@@ -1,0 +1,59 @@
+{
+  "categories": [
+    {
+      "id": "X1",
+      "name": "最小示例：运行环境（模板与产品无关，换 target 即换被测对象）",
+      "vendor_claim": "示例类别，用来演示引擎不依赖任何具体产品",
+      "checks": [
+        {
+          "id": "X1-01",
+          "name": "Python 版本",
+          "mechanism": "示例：命令用 {{PYTHON}} 占位符，由引擎填成当前解释器。",
+          "impact": "示例：低于 3.10 时 f-string 等语法不可用。",
+          "command": [
+            "{{PYTHON}}",
+            "-c",
+            "import sys;print('python', sys.version_info.major, sys.version_info.minor)"
+          ],
+          "pass_on": "(?i)python 3 (1[0-9]|[2-9][0-9])\\b",
+          "fail_on": "(?i)python [0-2] |Traceback",
+          "pass_criteria": "解释器为 Python 3.10+",
+          "fail_criteria": "解释器低于 3.10 或命令报错"
+        },
+        {
+          "id": "X1-02",
+          "name": "平台标识可读",
+          "mechanism": "示例：跨平台检查。",
+          "impact": "示例：平台识别失败时后续平台相关分支全部落空。",
+          "command": [
+            "{{PYTHON}}",
+            "-c",
+            "import sys;print('platform=' + sys.platform)"
+          ],
+          "pass_on": "(?im)^platform=(win32|linux|darwin)\\s*$",
+          "fail_on": "(?i)Traceback|platform=\\s*$",
+          "pass_criteria": "输出 platform=<sys.platform>",
+          "fail_criteria": "命令报错或输出为空"
+        },
+        {
+          "id": "X1-03",
+          "name": "仅 Windows 适用（platforms 过滤示例）",
+          "mechanism": "示例：声明 platforms 后，非 Windows 机器上该检查记为 SKIPPED，不计入未通过。",
+          "impact": "示例：避免把一个平台的命令拿到另一个平台去跑出假 FAIL。",
+          "command": [
+            "{{PYTHON}}",
+            "-c",
+            "print('windows-only')"
+          ],
+          "platforms": [
+            "windows"
+          ],
+          "pass_on": "(?i)windows-only",
+          "fail_on": "(?i)Traceback",
+          "pass_criteria": "Windows 上输出 windows-only",
+          "fail_criteria": "命令报错"
+        }
+      ]
+    }
+  ]
+}

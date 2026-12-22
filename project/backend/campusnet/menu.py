@@ -81,7 +81,9 @@ def register_bootstart(ask: Ask, out: Out) -> int:
         try:
             # 走 getpass 而不是注入的 ask：菜单是双击桌面图标进来的，屏幕后面可能
             # 还坐着别人。同一个密码在命令行的 bootstart 路径里用的就是 getpass。
-            password = getpass("输入当前 Windows 账户密码（不回显，只交给任务计划程序保存）: ")
+            password = getpass(
+                "输入当前 Windows 账户密码（不回显，只交给任务计划程序保存；直接回车 = 不存密码，用 S4U 方式）: "
+            )
         except (EOFError, KeyboardInterrupt):
             return 2
     # 端口取 paths.API_PORT（认 CAMPUSNET_API_PORT），不能写死 2268：

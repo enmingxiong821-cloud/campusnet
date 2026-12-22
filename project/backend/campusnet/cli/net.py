@@ -17,6 +17,14 @@ from ..storage import Store
 
 def cmd_check(args: argparse.Namespace) -> int:
     stdout_ready()
+    force_login = bool(getattr(args, "force_login", False))
+    if force_login and not args.account:
+        # 强制登录是逐个账号重放真实认证的动作，全量执行等于对着每个账号
+        # 都灌一次登录请求；而且拿哪个账号的下线做实验，必须由人明确指定。
+        # 放在建 Store / MonitorManager 之前：参数不合就不要产生任何副作用。
+        print("--force-login 需要配合 --account <ID> 使用。", file=sys.stderr)
+        return 2
+
     store = Store()
     manager = MonitorManager()
     monitor = manager.ensure(store)
@@ -31,7 +39,9 @@ def cmd_check(args: argparse.Namespace) -> int:
         # 直接调会绕过网络身份检查（SSID 是不是校园网）与门户会话复核：
         # 用户按 README 走单账号排障时，正在热点上这类问题一个都看不到，
         # 而全量 check 能看到——同一个账号两条路给出不同结论。
-        result = monitor.check_account(account)
+        if force_login:
+            print(f"[force] {account.name}: 探活已放行也会执行一次真实登录")
+        result = monitor.check_account(account, force_login=force_login)
         store.add_event(
             f"CLI 检测 {account.name}: {result.state} - {result.message}",
             level="info" if result.online else "warning",

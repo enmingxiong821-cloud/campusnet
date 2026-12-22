@@ -450,9 +450,13 @@ class Monitor:
         except Exception as exc:  # noqa: BLE001 - 判据查询失败绝不能打断检测
             return None, f"{type(exc).__name__}: {exc}"
 
-    def check_account(self, account: Account) -> CheckOutcome:
-        """探活一次并把结果喂给通知出口；真正的检测在 _check_account。"""
-        outcome = self._check_account(account)
+    def check_account(self, account: Account, force_login: bool = False) -> CheckOutcome:
+        """探活一次并把结果喂给通知出口；真正的检测在 _check_account。
+
+        force_login=True 时无视「探活已放行」的短路，强制走一遍真实登录，
+        用于在不拔网线的条件下验证门户登录链路（CLI 的 check --force-login）。
+        """
+        outcome = self._check_account(account, force_login=force_login)
         self._notify(account, outcome)
         return outcome
 
@@ -491,7 +495,7 @@ class Monitor:
                 account_id=account.id,
             )
 
-    def _check_account(self, account: Account) -> CheckOutcome:
+    def _check_account(self, account: Account, force_login: bool = False) -> CheckOutcome:
         """探活一次；离线则按 max_retries 重试登录。
 
         每个阶段都 emit_progress，调用方能实时看到「卡在哪一步」。
@@ -507,7 +511,16 @@ class Monitor:
 
         self.emit_progress(account, "probe", f"正在探测 {account.probe_url}")
         check = probe_mod.probe_configured(account.probe_url)
-        if check.online:
+
+        # --force-login：探活已放行也照样走一遍真实登录。
+        #
+        # 真实门户按 IP 判定会话，人在线时 check 必然短路成「已在线」，
+        # 登录代码一次都执行不到——于是「门户登录到底通不通」这条链
+        # 从来没被验证过，只有拔网线才能测。强制分支就是为了让这条链
+        # 在不拔线的条件下可达：它是一次显式的人工验证，不是自动重登。
+        forced = bool(force_login)
+
+        if check.online and not forced:
             self.emit_progress(account, "done", "网络已放行，无需登录")
             outcome = CheckOutcome(
                 account.id, account.name, True, STATE_ONLINE, "网络已放行", check.detail
@@ -522,61 +535,87 @@ class Monitor:
             )
             return outcome
 
-        self.store.set_state(account.id, STATE_OFFLINE)
-        self.store.add_event(
-            f"{account.name}: 探活失败 {check.status} - {check.detail}",
-            level="warning",
-            stage="probe",
-            state=STATE_OFFLINE,
-            account_id=account.id,
-        )
-
-        # 探活失败先别急着认定掉线。canary 地址在校园网里常年被墙、被 CDN 拦，
-        # 拿门户自己的会话表复核一次，能挡掉绝大多数假掉线 ——
-        # 否则一轮 60 秒的监控会对着根本没掉线的账号反复重登。
-        #
-        # 只在探活失败时查：在线时门户查询纯属多余的一次网络往返。
-        self.emit_progress(account, "verify", "探活未放行，正在向门户复核会话状态")
-        auth_ok, auth_detail = self._portal_recheck(account)
-        if auth_ok is True:
-            self.emit_progress(
-                account, "warn", f"门户会话存在，但网络探活失败（{auth_detail}）"
-            )
-            outcome = CheckOutcome(
-                account.id,
-                account.name,
-                False,
-                STATE_UNKNOWN,
-                f"门户会话存在，但网络连通未确认：{auth_detail}",
-                check.detail,
-            )
-            self.store.set_state(account.id, STATE_UNKNOWN)
+        if forced and check.online:
+            self.store.set_state(account.id, STATE_ONLINE)
             self.store.add_event(
-                f"{account.name}: 门户会话存在，跳过重复登录；探活失败（{check.status}）— {auth_detail}",
-                level="warning",
-                stage="portal_state",
-                state=STATE_UNKNOWN,
+                f"{account.name}: 探活已放行，按 --force-login 强制验证登录链路",
+                level="info",
+                stage="probe",
+                state=STATE_ONLINE,
                 account_id=account.id,
             )
-            return outcome
-        if auth_ok is False:
-            self.emit_progress(account, "offline", f"门户确认无会话（{auth_detail}）")
-        else:
             self.emit_progress(
-                account, "warn", f"门户状态问不出来（{auth_detail}），按探活结果处理"
+                account, "warn", "探活已放行；--force-login 指定，仍执行一次真实登录"
+            )
+        else:
+            self.store.set_state(account.id, STATE_OFFLINE)
+            self.store.add_event(
+                f"{account.name}: 探活失败 {check.status} - {check.detail}",
+                level="warning",
+                stage="probe",
+                state=STATE_OFFLINE,
+                account_id=account.id,
             )
 
-        self.emit_progress(
-            account, "offline", f"检测到掉线（{check.status}），准备登录重连"
-        )
+            # 探活失败先别急着认定掉线。canary 地址在校园网里常年被墙、被 CDN 拦，
+            # 拿门户自己的会话表复核一次，能挡掉绝大多数假掉线 ——
+            # 否则一轮 60 秒的监控会对着根本没掉线的账号反复重登。
+            #
+            # 只在探活失败时查：在线时门户查询纯属多余的一次网络往返。
+            # 强制验证更要把这步跳开：门户说「有会话」会把流程截成 UNKNOWN，
+            # 登录照样不可达，强制分支就白加了。
+            self.emit_progress(account, "verify", "探活未放行，正在向门户复核会话状态")
+            auth_ok, auth_detail = self._portal_recheck(account)
+            if auth_ok is True:
+                self.emit_progress(
+                    account, "warn", f"门户会话存在，但网络探活失败（{auth_detail}）"
+                )
+                outcome = CheckOutcome(
+                    account.id,
+                    account.name,
+                    False,
+                    STATE_UNKNOWN,
+                    f"门户会话存在，但网络连通未确认：{auth_detail}",
+                    check.detail,
+                )
+                self.store.set_state(account.id, STATE_UNKNOWN)
+                self.store.add_event(
+                    f"{account.name}: 门户会话存在，跳过重复登录；探活失败（{check.status}）— {auth_detail}",
+                    level="warning",
+                    stage="portal_state",
+                    state=STATE_UNKNOWN,
+                    account_id=account.id,
+                )
+                return outcome
+            if auth_ok is False:
+                self.emit_progress(account, "offline", f"门户确认无会话（{auth_detail}）")
+            else:
+                self.emit_progress(
+                    account, "warn", f"门户状态问不出来（{auth_detail}），按探活结果处理"
+                )
+
+            self.emit_progress(
+                account, "offline", f"检测到掉线（{check.status}），准备登录重连"
+            )
 
         # 凭据被门户拒绝后进入冷却：再试也是同样的结果，只会把无效请求灌给门户
         # （有些学校 5 次就锁号）。冷却期内跳过登录、只保留探活，改对密码后随
         # 下一轮自然恢复。冷却只拦「登录」，不拦探活——网络真的通了照样报在线。
+        #
+        # --force-login 是人工单次动作，冷却不拦它：刚把密码改对又要等冷却结束
+        # 才能验证，等于把这条验证路径也堵死。绕过时写一条 warning 事件留痕。
         with self._cooldown_lock:
             cooldown_until = self._credential_cooldown.get(account.id)
         now = time.monotonic()
-        if cooldown_until and now < cooldown_until:
+        if forced and cooldown_until and now < cooldown_until:
+            self.store.add_event(
+                f"{account.name}: --force-login 绕过凭据冷却（剩 {int(cooldown_until - now)} 秒）",
+                level="warning",
+                stage="login",
+                state=STATE_ONLINE,
+                account_id=account.id,
+            )
+        if cooldown_until and now < cooldown_until and not forced:
             remaining = int(cooldown_until - now)
             outcome = CheckOutcome(
                 account.id,

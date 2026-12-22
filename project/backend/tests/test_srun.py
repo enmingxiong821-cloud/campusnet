@@ -406,6 +406,51 @@ def test_config_strips_trailing_slash() -> None:
     assert "//cgi" not in cfg.challenge_url
 
 
+def test_config_with_portal_page_url_uses_origin_for_api() -> None:
+    """门户地址填的是整条门户页 URL 时，接口仍要挂在源站根下。
+
+    实测西农门户地址栏是 http://10.20.30.40/srun_portal_pc?ac_id=1&theme=pro：
+    直接拼 /cgi-bin/get_challenge 会把接口路径塞进查询串，门户回 HTML，
+    解析报「门户返回的不是合法 JSON：」。接口用源站，Referer 用门户页。
+    """
+    cfg = SrunConfig(
+        base_url="http://10.20.30.40/srun_portal_pc?ac_id=1&theme=pro",
+        username="u",
+        password="p",
+        ip="10.0.0.1",
+    )
+    assert cfg.challenge_url == "http://10.20.30.40/cgi-bin/get_challenge"
+    assert cfg.auth_url == "http://10.20.30.40/cgi-bin/srun_portal"
+    assert cfg.referer == "http://10.20.30.40/srun_portal_pc?ac_id=1&theme=pro"
+
+
+def test_config_referer_defaults_to_standard_page() -> None:
+    cfg = SrunConfig(base_url="http://10.0.0.1/", username="u", password="p", ip="1.1.1.1")
+    assert cfg.referer == "http://10.0.0.1/srun_portal_pc?ac_id=1&theme=pro"
+
+
+def test_auth_state_calls_origin_when_portal_url_has_query(monkeypatch: pytest.MonkeyPatch) -> None:
+    """会话复核（rad_user_info）在门户地址带查询串时同样只认源站。"""
+    from campusnet import srun
+
+    seen: dict[str, str] = {}
+
+    def fake_get(opener, url, params, referer, timeout):  # noqa: ANN001
+        seen["url"] = url
+        return {"res": "ok", "error": "ok", "online_device_total": 1}
+
+    monkeypatch.setattr(srun, "_get", fake_get)
+    cfg = SrunConfig(
+        base_url="http://10.20.30.40/srun_portal_pc?ac_id=1&theme=pro",
+        username="u",
+        password="p",
+        ip="1.1.1.1",
+    )
+    ok, _detail = srun.auth_state(cfg)
+    assert ok is True
+    assert seen["url"] == "http://10.20.30.40/cgi-bin/rad_user_info"
+
+
 # ---------- 端到端（起假门户） ----------
 
 

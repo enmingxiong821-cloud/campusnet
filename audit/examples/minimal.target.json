@@ -1,0 +1,14 @@
+{
+  "name": "minimal-example",
+  "description": "最小示例目标：不绑定任何产品的两条跨平台检查 + 一条仅 Windows 检查",
+  "workdir": ".",
+  "out_dir": ".",
+  "engagement": {
+    "contract_ref": "EXAMPLE",
+    "nda_ref": "EXAMPLE",
+    "target_product": "任意被测产品",
+    "target_build": "example",
+    "baseline_date": "2026-12-22"
+  },
+  "vars": {}
+}

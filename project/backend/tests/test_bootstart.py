@@ -123,6 +123,9 @@ def test_windows_uninstall_removes_entry(
     fake_home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _force(monkeypatch, "windows")
+    # 本机若真装过计划任务，uninstall 会去删真实任务（可能没权限）；
+    # 这里只测「启动文件夹」载体，固定成「没有计划任务」的干净机器。
+    monkeypatch.setattr(boot_mod, "task_registered", lambda: False)
     boot_mod.install(port=2268)
     result = boot_mod.uninstall()
     assert not result.installed
@@ -312,6 +315,8 @@ def test_status_reports_not_installed_on_clean_machine(
     fake_home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _force(monkeypatch, "windows")
+    # 「干净机器」= 本机也没注册过同名计划任务；否则 status 会如实报已安装。
+    monkeypatch.setattr(boot_mod, "task_registered", lambda: False)
     result = boot_mod.status()
     assert result.supported and not result.installed
 
@@ -363,6 +368,8 @@ def test_cli_bootstart_install_then_uninstall(
     fake_home: Path, monkeypatch: pytest.MonkeyPatch, capsys
 ) -> None:
     _force(monkeypatch, "windows")
+    # 不依赖本机是否注册过同名计划任务：删真实任务需要管理员权限。
+    monkeypatch.setattr(boot_mod, "task_registered", lambda: False)
     assert cli_mod.main(["bootstart", "install", "--port", "2268"]) == 0
     assert "已开启" in capsys.readouterr().out
     assert cli_mod.main(["bootstart", "uninstall"]) == 0
@@ -511,16 +518,33 @@ def test_task_install_registers_and_reports_success(
     assert "None" not in boot_mod.activate(result)
 
 
-def test_task_install_fails_without_password(
+def test_task_install_without_password_falls_back_to_s4u(
     fake_home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """不填 Windows 账户密码时走 S4U：照样「开机触发、无需登录」，只是不存密码。"""
     _force(monkeypatch, "windows")
+    monkeypatch.setenv("USERNAME", "tester")
+    monkeypatch.setenv("USERDOMAIN", "TESTBOX")
     monkeypatch.setattr(boot_mod, "verify_launch", lambda: (True, ""))
+    captured: dict[str, object] = {}
+
+    def fake_run(script: str, env: dict[str, str] | None = None):
+        captured["script"] = script
+        captured["env"] = dict(env or {})
+        return True, ""
+
+    monkeypatch.setattr(boot_mod, "_run_powershell_script", fake_run)
 
     result = boot_mod.install(port=2268, mode="task", password="")
 
-    assert result.installed is False
-    assert "密码" in result.detail
+    assert result.installed and result.effective
+    script = str(captured["script"])
+    assert "-LogonType S4U" in script
+    assert "-Password $sec" not in script
+    assert "CAMPUSNET_TASK_PASSWORD" not in captured["env"]
+    assert "-AtStartup" in script and "-ExecutionTimeLimit ([TimeSpan]::Zero)" in script
+    assert "-RestartCount 3" in script
+    assert "tester" in script
 
 
 def test_task_install_explains_admin_requirement(

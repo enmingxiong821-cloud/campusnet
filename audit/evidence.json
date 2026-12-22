@@ -1,0 +1,99 @@
+{
+  "C1-01": {
+    "id": "C1-01",
+    "status": "PASS",
+    "note": "命中 pass_on",
+    "command": "schtasks /query /tn campusnet /xml",
+    "returncode": 0,
+    "duration_ms": 28,
+    "run_at": "2026-12-22T16:03:32+08:00",
+    "output_tail": "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\r\n<Task version=\"1.3\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\r\n  <RegistrationInfo>\r\r\n    <URI>\\campusnet</URI>\r\r\n  </RegistrationInfo>\r\r\n  <Principals>\r\r\n    <Principal id=\"Author\">\r\r\n      <UserId>S-1-5-21-4097961392-3268929887-1172605926-1001</UserId>\r\r\n      <LogonType>S4U</LogonType>\r\r\n    </Principal>\r\r\n  </Principals>\r\r\n  <Settings>\r\r\n    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\r\n    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\r\n    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\r\n    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\r\n    <RestartOnFailure>\r\r\n      <Count>3</Count>\r\r\n      <Interval>PT1M</Interval>\r\r\n    </RestartOnFailure>\r\r\n    <StartWhenAvailable>true</StartWhenAvailable>\r\r\n    <IdleSettings>\r\r\n      <Duration>PT10M</Duration>\r\r\n      <WaitTimeout>PT1H</WaitTimeout>\r\r\n      <StopOnIdleEnd>false</StopOnIdleEnd>\r\r\n      <RestartOnIdle>false</RestartOnIdle>\r\r\n    </IdleSettings>\r\r\n    <UseUnifiedSchedulingEngine>true</UseUnifiedSchedulingEngine>\r\r\n  </Settings>\r\r\n  <Triggers>\r\r\n    <BootTrigger />\r\r\n    <LogonTrigger>\r\r\n      <UserId>CXEMCASPIAN6610\\Caspian6610</UserId>\r\r\n    </LogonTrigger>\r\r\n  </Triggers>\r\r\n  <Actions Context=\"Author\">\r\r\n    <Exec>\r\r\n      <Command>C:\\Users\\Caspian6610\\AppData\\Local\\Programs\\Python\\Python313\\pythonw.exe</Command>\r\r\n      <Arguments>C:\\Users\\Caspian6610\\Desktop\\校园网自连\\utils\\run.py serve --host 127.0.0.1 --port 2268</Arguments>\r\r\n    </Exec>\r\r\n  </Actions>\r\r\n</Task>"
+  },
+  "C1-02": {
+    "id": "C1-02",
+    "status": "PASS",
+    "note": "命中 pass_on",
+    "command": "reg query 'HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Power' /v HiberbootEnabled",
+    "returncode": 0,
+    "duration_ms": 14,
+    "run_at": "2026-12-22T16:03:32+08:00",
+    "output_tail": "\r\nHKEY_LOCAL_MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Power\r\n    HiberbootEnabled    REG_DWORD    0x0\r\n\r\n"
+  },
+  "C2-01": {
+    "id": "C2-01",
+    "status": "PASS",
+    "note": "命中 pass_on",
+    "command": "'C:\\Users\\Caspian6610\\AppData\\Local\\Programs\\Python\\Python313\\python.exe' utils/run.py check --account 12 --force-login",
+    "returncode": 0,
+    "duration_ms": 1734,
+    "run_at": "2026-12-22T16:03:32+08:00",
+    "output_tail": "[force] 校园网账号: 探活已放行也会执行一次真实登录\r\n[OK ] 校园网账号: logged_in - 登录成功且网络已放行 (1.3965535999996064s)\r\n"
+  },
+  "C2-02": {
+    "id": "C2-02",
+    "status": "PASS",
+    "note": "命中 pass_on",
+    "command": "'C:\\Users\\Caspian6610\\AppData\\Local\\Programs\\Python\\Python313\\python.exe' 'C:/Users/Caspian6610/Desktop/校园网自连/audit/probes/srun_params.py' project/backend/campusnet/srun.py",
+    "returncode": 0,
+    "duration_ms": 97,
+    "run_at": "2026-12-22T16:03:34+08:00",
+    "output_tail": "double_stack=0 captchaVal=\r\n"
+  },
+  "C3-01": {
+    "id": "C3-01",
+    "status": "PASS",
+    "note": "命中 pass_on",
+    "command": "'C:\\Users\\Caspian6610\\AppData\\Local\\Programs\\Python\\Python313\\python.exe' -c 'import sqlite3;c=sqlite3.connect('\"'\"'database/campusnet.db'\"'\"');cols=[r[1] for r in c.execute('\"'\"'pragma table_info(accounts)'\"'\"')];col=[x for x in cols if x.endswith('\"'\"'_obf'\"'\"')][0];print(c.execute(f'\"'\"'select substr({col},1,10),length({col}) from accounts'\"'\"').fetchall())'",
+    "returncode": 0,
+    "duration_ms": 78,
+    "run_at": "2026-12-22T16:03:34+08:00",
+    "output_tail": "[('v3.dpapi.A', 317)]\r\n"
+  },
+  "C3-02": {
+    "id": "C3-02",
+    "status": "PASS",
+    "note": "命中 pass_on",
+    "command": "powershell -NoProfile -Command 'Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -and $_.CommandLine -notmatch '\"'\"'Get-CimInstance'\"'\"' -and $_.CommandLine -match '\"'\"'(密码|passwd|upass)\\s*='\"'\"' } | Select-Object ProcessId,CommandLine | Format-List'",
+    "returncode": 0,
+    "duration_ms": 2002,
+    "run_at": "2026-12-22T16:03:34+08:00",
+    "output_tail": ""
+  },
+  "C4-01": {
+    "id": "C4-01",
+    "status": "PASS",
+    "note": "命中 pass_on",
+    "command": "'C:\\Users\\Caspian6610\\AppData\\Local\\Programs\\Python\\Python313\\python.exe' 'C:/Users/Caspian6610/Desktop/校园网自连/audit/probes/cooldown_probe.py' --backend 'C:/Users/Caspian6610/Desktop/校园网自连/project/backend'",
+    "returncode": 0,
+    "duration_ms": 453,
+    "run_at": "2026-12-22T16:03:36+08:00",
+    "output_tail": "first.state=failed first.attempts=1 login_calls=1\r\nsecond.state=offline second.attempts=0 message=认证被门户拒绝，冷却中（599 秒后自动重试；改对密码请更新账号）\r\nthird.state=logged_in cleared_first=True\r\nVERDICT terminal_retries=1 cooldown_written=yes cooldown_skip=yes cooldown_cleared=yes\r\n"
+  },
+  "C4-02": {
+    "id": "C4-02",
+    "status": "PASS",
+    "note": "命中 pass_on",
+    "command": "schtasks /query /tn campusnet /xml",
+    "returncode": 0,
+    "duration_ms": 22,
+    "run_at": "2026-12-22T16:03:36+08:00",
+    "output_tail": "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\r\n<Task version=\"1.3\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\r\n  <RegistrationInfo>\r\r\n    <URI>\\campusnet</URI>\r\r\n  </RegistrationInfo>\r\r\n  <Principals>\r\r\n    <Principal id=\"Author\">\r\r\n      <UserId>S-1-5-21-4097961392-3268929887-1172605926-1001</UserId>\r\r\n      <LogonType>S4U</LogonType>\r\r\n    </Principal>\r\r\n  </Principals>\r\r\n  <Settings>\r\r\n    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\r\n    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\r\n    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\r\n    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\r\n    <RestartOnFailure>\r\r\n      <Count>3</Count>\r\r\n      <Interval>PT1M</Interval>\r\r\n    </RestartOnFailure>\r\r\n    <StartWhenAvailable>true</StartWhenAvailable>\r\r\n    <IdleSettings>\r\r\n      <Duration>PT10M</Duration>\r\r\n      <WaitTimeout>PT1H</WaitTimeout>\r\r\n      <StopOnIdleEnd>false</StopOnIdleEnd>\r\r\n      <RestartOnIdle>false</RestartOnIdle>\r\r\n    </IdleSettings>\r\r\n    <UseUnifiedSchedulingEngine>true</UseUnifiedSchedulingEngine>\r\r\n  </Settings>\r\r\n  <Triggers>\r\r\n    <BootTrigger />\r\r\n    <LogonTrigger>\r\r\n      <UserId>CXEMCASPIAN6610\\Caspian6610</UserId>\r\r\n    </LogonTrigger>\r\r\n  </Triggers>\r\r\n  <Actions Context=\"Author\">\r\r\n    <Exec>\r\r\n      <Command>C:\\Users\\Caspian6610\\AppData\\Local\\Programs\\Python\\Python313\\pythonw.exe</Command>\r\r\n      <Arguments>C:\\Users\\Caspian6610\\Desktop\\校园网自连\\utils\\run.py serve --host 127.0.0.1 --port 2268</Arguments>\r\r\n    </Exec>\r\r\n  </Actions>\r\r\n</Task>"
+  },
+  "C5-01": {
+    "id": "C5-01",
+    "status": "PASS",
+    "note": "命中 pass_on",
+    "command": "'C:\\Users\\Caspian6610\\AppData\\Local\\Programs\\Python\\Python313\\python.exe' utils/run.py events --limit 50",
+    "returncode": 0,
+    "duration_ms": 279,
+    "run_at": "2026-12-22T16:03:36+08:00",
+    "output_tail": "2026-12-22 16:03:34 [info   ] cli          CLI 检测 校园网账号: logged_in - 登录成功且网络已放行\r\n2026-12-22 16:03:33 [info   ] login        校园网账号: 第 1 次登录 -> success (登录成功且网络已放行)\r\n2026-12-22 16:03:33 [info   ] probe        校园网账号: 探活已放行，按 --force-login 强制验证登录链路\r\n2026-12-22 16:02:53 [info   ] probe        校园网账号: 网络已放行（online）\r\n2026-12-22 16:01:52 [info   ] probe        校园网账号: 网络已放行（online）\r\n2026-12-22 16:00:52 [info   ] probe        校园网账号: 网络已放行（online）\r\n2026-12-22 15:59:51 [info   ] probe        校园网账号: 网络已放行（online）\r\n2026-12-22 15:58:50 [info   ] probe        校园网账号: 网络已放行（online）\r\n2026-12-22 15:57:50 [info   ] probe        校园网账号: 网络已放行（online）\r\n2026-12-22 15:56:49 [info   ] probe        校园网账号: 网络已放行（online）\r\n2026-12-22 15:56:26 [info   ] cli          CLI 检测 校园网账号: logged_in - 登录成功且网络已放行\r\n2026-12-22 15:56:26 [info   ] login        校园网账号: 第 1 次登录 -> success (登录成功且网络已放行)\r\n2026-12-22 15:56:25 [info   ] probe        校园网账号: 探活已放行，按 --force-login 强制验证登录链路\r\n2026-12-22 15:55:49 [info   ] probe        校园网账号: 网络已放行（online）\r\n2026-12-22 15:54:48 [info   ] probe        校园网账号: 网络已放行（online）\r\n2026-12-22 15:53:48 [info   ] probe        校园网账号: 网络已放行（online）\r\n2026-12-22 15:52:47 [info   ] probe        校园网账号: 网络已放行（online）\r\n2026-12-22 15:51:47 [info   ] probe        校园网账号: 网络已放行（online）\r\n2026-12-22 15:51:14 [info   ] manual_login 手动登录 校园网账号: success - 登录成功且网络已放行\r\n2026-12-22 15:50:46 [info   ] probe        校园网账号: 网络已放行（online）\r\n2026-12-22 15:49:45 [info   ] probe        校园网账号: 网络已放行（online）\r\n2026-12-22 15:48:45 [info   ] probe        校园网账号: 网络已放行（online）\r\n2026-12-22 15:47:44 [info   ] probe        校园网账号: 网络已放行（online）\r\n2026-12-22 15:46:43 [info   ] probe        校园网账号: 网络已放行（online）\r\n2026-12-22 15:46:00 [info   ] manual_login 手动登录 校园网账号: success - 登录成功且网络已放行\r\n2026-12-22 15:45:42 [info   ] maintenance  事件日志已启用自动裁剪（保留最近 2000 条），本次裁掉 8 条；后续统计见 settings.prune_stats\r\n2026-12-22 15:45:42 [info   ] probe        校园网账号: 网络已放行（online）\r\n2026-12-22 15:45:42 [info   ] server       服务启动 http://127.0.0.1:2268（自动监控=开）\r\n2026-12-22 15:42:53 [info   ] cli          CLI 检测 校园网账号: logged_in - 登录成功且网络已放行\r\n2026-12-22 15:42:52 [info   ] login        校园网账号: 第 1 次登录 -> success (登录成功且网络已放行)\r\n2026-12-22 15:42:52 [info   ] probe        校园网账号: 探活已放行，按 --force-login 强制验证登录链路\r\n2026-12-22 15:39:18 [info   ] cli          CLI 检测 校园网账号: logged_in - 门户按 IP 判定会话，这台机器已认证，无需重复登录\r\n2026-12-22 15:39:18 [info   ] login        校园网账号: 第 1 次登录 -> already_online (门户按 IP 判定会话，这台机器已认证，无需重复登录)\r\n2026-12-22 15:39:09 [info   ] probe        校园网账号: 探活已放行，按 --force-login 强制验证登录链路\r\n2026-12-13 22:54:11 [info   ] probe        校园网账号: 网络已放行（online）\r\n2026-12-13 22:53:11 [info   ] probe        校园网账号: 网络已放行（online）\r\n2026-12-13 22:52:10 [info   ] probe        校园网账号: 网络已放行（online）\r\n2026-12-13 22:51:09 [info   ] probe        校园网账号: 网络已放行（online）\r\n2026-12-13 22:50:08 [info   ] probe        校园网账号: 网络已放行（online）\r\n2026-12-13 22:49:08 [info   ] probe        校园网账号: 网络已放行（online）\r\n2026-12-13 22:48:07 [info   ] probe        校园网账号: 网络已放行（online）\r\n2026-12-13 22:47:06 [info   ] probe        校园网账号: 网络已放行（online）\r\n2026-12-13 22:46:06 [info   ] probe        校园网账号: 网络已放行（online）\r\n2026-12-13 22:45:05 [info   ] probe        校园网账号: 网络已放行（online）\r\n2026-12-13 22:44:05 [info   ] probe        校园网账号: 网络已放行（online）\r\n2026-12-13 22:43:04 [info   ] probe        校园网账号: 网络已放行（online）\r\n2026-12-13 22:42:04 [info   ] probe        校园网账号: 网络已放行（online）\r\n2026-12-13 22:41:02 [info   ] probe        校园网账号: 网络已放行（online）\r\n2026-12-13 22:40:02 [info   ] probe        校园网账号: 网络已放行（online）\r\n2026-12-13 22:39:01 [info   ] probe        校园网账号: 网络已放行（online）\r\n"
+  },
+  "_meta": {
+    "generated_at": "2026-12-22T16:03:37+08:00",
+    "target": "campusnet-windows",
+    "platform": "win32",
+    "spec": "checks.spec.json",
+    "workdir": "C:\\Users\\Caspian6610\\Desktop\\校园网自连"
+  }
+}

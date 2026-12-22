@@ -100,6 +100,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_check = sub.add_parser("check", help="立即探活（必要时自动登录）")
     p_check.add_argument("--account", type=int, default=0, help="指定账号 ID，省略则检查全部")
     p_check.add_argument("--headful", action="store_true", help="浏览器模式下显示窗口")
+    p_check.add_argument(
+        "--force-login",
+        action="store_true",
+        help="探活已放行也强制执行一次真实登录（需配合 --account），用于验证门户登录链路",
+    )
     p_check.set_defaults(func=cmd_check)
 
     p_events = sub.add_parser("events", help="查看最近事件日志")

@@ -451,6 +451,21 @@ def interpret(data: dict[str, Any]) -> tuple[bool, str]:
 # ---------------------------------------------------------------- 网络
 
 
+def portal_origin(url: str) -> str:
+    """门户地址的源站（scheme://host[:port]），去掉路径与查询串。
+
+    用户填进「门户地址」的往往是浏览器地址栏里那整条门户页 URL
+    （如 http://10.20.30.40/srun_portal_pc?ac_id=1&theme=pro），而
+    /cgi-bin/* 接口挂在源站根下。若直接拼在带路径和查询串的地址后面，
+    接口路径会落进查询串里（?ac_id=1&theme=pro/cgi-bin/get_challenge），
+    门户回的是 HTML 页面甚至空响应，JSON 解析当场失败。
+    """
+    parts = urllib.parse.urlsplit((url or "").strip())
+    if parts.scheme and parts.netloc:
+        return f"{parts.scheme}://{parts.netloc}"
+    return (url or "").strip().rstrip("/")
+
+
 @dataclass
 class SrunConfig:
     base_url: str
@@ -465,12 +480,24 @@ class SrunConfig:
     insecure: bool = False
 
     @property
+    def origin(self) -> str:
+        return portal_origin(self.base_url)
+
+    @property
     def challenge_url(self) -> str:
-        return self.base_url.rstrip("/") + CHALLENGE_PATH
+        return self.origin + CHALLENGE_PATH
 
     @property
     def auth_url(self) -> str:
-        return self.base_url.rstrip("/") + AUTH_PATH
+        return self.origin + AUTH_PATH
+
+    @property
+    def referer(self) -> str:
+        """/cgi-bin/* 请求附带的 Referer：门户页本身；没配页面地址时用标准页。"""
+        base = (self.base_url or "").strip()
+        if "srun_portal" in urllib.parse.urlsplit(base).path:
+            return base
+        return f"{self.origin}/srun_portal_pc?ac_id={self.ac_id}&theme=pro"
 
 
 class _NoProxy(urllib.request.ProxyHandler):
@@ -518,7 +545,7 @@ def _get(opener, url: str, params: dict[str, str], referer: str, timeout: float)
 
 def get_challenge(config: SrunConfig) -> str:
     """第一步：取 challenge token。有效期由门户给，通常 60 秒。"""
-    referer = f"{config.base_url.rstrip('/')}/srun_portal_pc?ac_id={config.ac_id}&theme=pro"
+    referer = config.referer
     data = _get(
         _opener(config.insecure),
         config.challenge_url,
@@ -554,7 +581,7 @@ def srun_login(config: SrunConfig, on_progress=None) -> tuple[bool, str]:
     )
     emit("submit", "三段密文已算好（hmd5 / info / chksum），提交登录")
 
-    referer = f"{config.base_url.rstrip('/')}/srun_portal_pc?ac_id={config.ac_id}&theme=pro"
+    referer = config.referer
     data = _get(
         _opener(config.insecure),
         config.auth_url,
@@ -589,7 +616,7 @@ def srun_logout(config: SrunConfig, on_progress=None) -> tuple[bool, str]:
     """注销。部分门户要求带 chksum，缺失时返回 false 而非崩溃。"""
     emit = on_progress or (lambda stage, msg: None)
     emit("connect", "正在注销")
-    referer = f"{config.base_url.rstrip('/')}/srun_portal_pc?ac_id={config.ac_id}&theme=pro"
+    referer = config.referer
     try:
         data = _get(
             _opener(config.insecure),
@@ -636,12 +663,12 @@ def auth_state(config: SrunConfig) -> tuple[bool | None, str]:
     这种情况必须让调用方回退到别的探活方式，不能当成「掉线」，
     否则门户版本一变就会无意义地反复登录。
     """
-    referer = f"{config.base_url.rstrip('/')}/srun_portal_pc?ac_id={config.ac_id}&theme=pro"
+    referer = config.referer
     ts = int(time.time() * 1000)
     try:
         data = _get(
             _opener(config.insecure),
-            f"{config.base_url.rstrip('/')}{AUTH_STATE_PATH}",
+            f"{config.origin}{AUTH_STATE_PATH}",
             {"callback": f"jQuery{ts}", "_": str(ts)},
             referer,
             config.timeout,

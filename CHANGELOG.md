@@ -6,6 +6,30 @@
 变更条目取自提交记录。**未发布**一节是 `main` 上已有、尚未打 tag 的内容；
 这里只记「用户能感知到什么变了」，实现细节看对应提交。
 
+## [未发布]
+
+### 新增
+
+- **SRUN 协议直登在真实门户上实测通过**：`check --account <ID> --force-login` 绕过
+  「探活已放行」的短路，在不拔网线的条件下走完 challenge → hmd5/info/chksum →
+  srun_portal 全链，真门户返回 `E0000: Login is successful.` 并复检放行。
+- **`bootstart install --mode task` 可以不留账户密码**：密码输入处直接回车即走
+  S4U（`New-ScheduledTaskPrincipal -LogonType S4U`）注册，不在系统里保存密码，
+  同样开机触发、无需登录；Web 控制台与菜单同步支持。本机实测 S4U 任务能解密
+  DPAPI 保存的账号密码并完成 SRUN 直登。
+- **`audit/` 通用防护能力审计工装**：一份技术类别模板 + 一份目标档案 → 执行检查 →
+  落证据 → 出底稿；产品名/任务名/库路径全是占位符，换产品只换 `--target`。
+
+### 修复
+
+- **门户地址填整条门户页 URL 时 SRUN 直登必然失败**：`/cgi-bin/get_challenge`、
+  `/cgi-bin/srun_portal`、`/cgi-bin/rad_user_info` 的路径被拼在带查询串的地址后面
+  （`?ac_id=1&theme=pro/cgi-bin/...`），门户回 HTML，解析报「门户返回的不是合法
+  JSON：」。现在接口统一按源站（scheme://host[:port]）拼路径，Referer 才用门户页本身。
+- **开机自启相关测试不再依赖本机真实计划任务状态**：本机装过同名任务后，
+  卸载/「干净机器」几个用例会因为没权限删真实任务而失败；现在把它们固定成
+  「本机没有同名任务」的隔离环境。
+
 ## [2.2.1] - 2026-10-17
 
 一轮以「中文 Windows 上到底判得对不对」为主线的修复。多数问题在英文系统上不会出现，

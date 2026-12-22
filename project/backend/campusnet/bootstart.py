@@ -245,23 +245,28 @@ def _looks_like_permission_denied(message: str) -> bool:
 def register_task(host: str, port: int, password: str) -> tuple[bool, str]:
     """注册「开机触发、无论是否登录都运行」的计划任务。
 
-    为什么要密码：Windows 只有两条路能让任务不经登录运行——把密码交给
-    任务计划程序保存（它存进 LSA），或者让机器自动登录（密码会落到注册表）。
-    这里选前者。密码**不进命令行**（`-Command` 后面的字符串谁都能从进程列表里
-    读到），只经子进程环境变量传给 PowerShell；同机同用户的进程理论上仍能读到
-    那个变量，但不走 stdin 是有原因的——`-Command -` 会把 stdin 整体当脚本来执行，
-    而 `[Console]::In.ReadLine()` 的输入编码在 Windows 上默认是 OEM 代码页，
-    非 ASCII 密码会被转坏成错的密码。详见 `_run_powershell_script` 的说明。
+    「不用登录就能跑」有两条路，按有没有给账户密码自动选：
 
-    三个容易踩的设置项，都必须显式写死：
+    - 给了密码：把密码交给任务计划程序保存（它存进 LSA），任务以「用密码登录」
+      方式运行，凭据最完整（可以访问需要域凭据的网络共享）。密码**不进命令行**
+      （`-Command` 后面的字符串谁都能从进程列表里读到），只经子进程环境变量传给
+      PowerShell；同机同用户的进程理论上仍能读到那个变量，但不走 stdin 是有原因的
+      ——`-Command -` 会把 stdin 整体当脚本来执行，而 `[Console]::In.ReadLine()` 的
+      输入编码在 Windows 上默认是 OEM 代码页，非 ASCII 密码会被转坏成错的密码。
+      详见 `_run_powershell_script` 的说明。
+    - 没给密码（空串）：走 S4U（`New-ScheduledTaskPrincipal -LogonType S4U`），
+      不保存密码也不用输密码，Windows 用服务凭据代登录。实测（本机，2026-12-22）：
+      S4U 任务在登录前启动服务，DPAPI 加密的账号密码能正常解密，SRUN 直登成功，
+      外网探活放行。已知限制是访问需要凭据的远端共享不带凭据；对本产品
+      （HTTP 认证 + 本机数据库）没有影响。
+
+    三个容易踩的设置项，两条路都必须显式写死：
     - `-ExecutionTimeLimit 0`：默认上限是 **3 天**，到点任务会被直接终止——
       对一个常驻守护来说等于「跑三天后悄悄消失」，而且只在开机时触发过、
       任务计划程序也不会自己重启它（错误码停在 0x41306）。
     - `-MultipleInstances IgnoreNew`：避免计划任务和桌面快捷方式叠加起两份。
     - `-DontStopOnIdleEnd`：空闲/切电池时不因为默认策略被掐掉。
     """
-    if not password:
-        return False, "需要当前 Windows 账户的密码，才能注册「无需登录」的任务"
     user = os.environ.get("USERNAME", "").strip()
     domain = os.environ.get("USERDOMAIN", "").strip()
     if not user:
@@ -269,15 +274,8 @@ def register_task(host: str, port: int, password: str) -> tuple[bool, str]:
     account = f"{domain}\\{user}" if domain else user
     exe, args = task_action(host, port)
     child_env = _child_env_with_modules()
-    child_env["CAMPUSNET_TASK_PASSWORD"] = password
-    script = (
+    shared = (
         "$ErrorActionPreference = 'Stop';"
-        # 用 .NET 直接构造 SecureString：不依赖任何需要自动加载的模块，
-        # 这样 PSModulePath 被改坏时也不会失败。
-        "$sec = New-Object System.Security.SecureString;"
-        "foreach ($ch in $env:CAMPUSNET_TASK_PASSWORD.ToCharArray())"
-        " { $sec.AppendChar($ch) };"
-        "$sec.MakeReadOnly();"
         f"$act = New-ScheduledTaskAction -Execute {_ps_quote(exe)}"
         f" -Argument {_ps_quote(args)};"
         # 开机触发覆盖「有电就来」；登录触发是补网：开机那一刻网卡/无线驱动
@@ -292,11 +290,29 @@ def register_task(host: str, port: int, password: str) -> tuple[bool, str]:
         " -DontStopOnIdleEnd"
         " -ExecutionTimeLimit ([TimeSpan]::Zero)"
         " -MultipleInstances IgnoreNew;"
-        f"Register-ScheduledTask -TaskName {_ps_quote(TASK_NAME)} -Action $act"
-        # Windows PowerShell 5.1 的参数名是 -User（-UserId 属于 New-ScheduledTaskPrincipal）
-        f" -Trigger $trg -Settings $set -User {_ps_quote(account)}"
-        " -Password $sec -Force | Out-Null;"
     )
+    if password:
+        child_env["CAMPUSNET_TASK_PASSWORD"] = password
+        script = shared + (
+            # 用 .NET 直接构造 SecureString：不依赖任何需要自动加载的模块，
+            # 这样 PSModulePath 被改坏时也不会失败。
+            "$sec = New-Object System.Security.SecureString;"
+            "foreach ($ch in $env:CAMPUSNET_TASK_PASSWORD.ToCharArray())"
+            " { $sec.AppendChar($ch) };"
+            "$sec.MakeReadOnly();"
+            f"Register-ScheduledTask -TaskName {_ps_quote(TASK_NAME)} -Action $act"
+            # Windows PowerShell 5.1 的参数名是 -User（-UserId 属于 New-ScheduledTaskPrincipal）
+            f" -Trigger $trg -Settings $set -User {_ps_quote(account)}"
+            " -Password $sec -Force | Out-Null;"
+        )
+    else:
+        script = shared + (
+            # S4U：不存密码、任务在登录前也能跑。
+            f"$pr = New-ScheduledTaskPrincipal -UserId {_ps_quote(account)}"
+            " -LogonType S4U -RunLevel Limited;"
+            f"Register-ScheduledTask -TaskName {_ps_quote(TASK_NAME)} -Action $act"
+            " -Trigger $trg -Settings $set -Principal $pr -Force | Out-Null;"
+        )
     ok, message = _run_powershell_script(script, child_env)
     if not ok and _looks_like_permission_denied(message):
         return False, (

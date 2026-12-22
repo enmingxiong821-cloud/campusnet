@@ -47,7 +47,9 @@ def cmd_bootstart(args: argparse.Namespace) -> int:
         if args.mode == "task" and bootstart_mod.platform_name() == "windows":
             from getpass import getpass
 
-            password = getpass("输入当前 Windows 账户密码（只交给任务计划程序保存）：")
+            password = getpass(
+                "输入当前 Windows 账户密码（只交给任务计划程序保存；直接回车 = 不保存密码，用 S4U 方式）："
+            )
         result = bootstart_mod.install(
             host=args.host, port=args.port, mode=args.mode, password=password
         )
@@ -59,7 +61,10 @@ def cmd_bootstart(args: argparse.Namespace) -> int:
         if result.detail:
             print(f"说明: {result.detail}")
         if args.mode == "task":
-            print("提示：任务会在开机时运行，不需要任何人登录；密码只由任务计划程序保存。")
+            if password:
+                print("提示：任务会在开机时运行，不需要任何人登录；密码只由任务计划程序保存。")
+            else:
+                print("提示：任务会在开机时运行，不需要任何人登录；未保存账户密码（S4U 方式）。")
         return 0
 
     result = bootstart_mod.uninstall()

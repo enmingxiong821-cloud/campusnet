@@ -369,9 +369,9 @@
         <div class="row" id="bootTaskRow" hidden>
           <span class="lbl" style="min-width:96px">免登录启动</span>
           <input type="password" id="bootTaskPw" autocomplete="new-password"
-                 placeholder="当前 Windows 账户密码" style="max-width:190px">
+                 placeholder="当前 Windows 账户密码（留空 = S4U）" style="max-width:190px">
           <button class="ghost" id="btnBootTask">注册计划任务</button>
-          <span class="hint">密码只交给任务计划程序保存一次，不落库、不进日志；需要管理员权限</span>
+          <span class="hint">密码只交给任务计划程序保存一次，不落库、不进日志；留空则用 S4U（不保存密码）；需要管理员权限</span>
         </div>
         <p class="hint" style="margin-top:8px">
           目标链路是：通电 → 程序自动运行 → 自动认证你配置好的网络；机器开不开机由你远程决定
@@ -1363,11 +1363,7 @@ async function registerBootTask() {
   const input = $('bootTaskPw');
   const btn = $('btnBootTask');
   const password = input.value;
-  if (!password) {
-    toast('请先填入当前 Windows 账户密码', 'err');
-    input.focus();
-    return;
-  }
+  // 留空 = S4U：不保存账户密码，任务同样在登录前运行（后端自动识别空密码）。
   btn.disabled = true;
   $('bootHint').textContent = '注册计划任务中…';
   try {
