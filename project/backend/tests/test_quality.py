@@ -296,6 +296,25 @@ def test_sample_falls_back_to_portal_tcp_then_canary(monkeypatch: pytest.MonkeyP
     assert s2.score == only_canary_score
 
 
+def test_sample_skips_all_steps_when_stop_already_set(monkeypatch: pytest.MonkeyPatch) -> None:
+    """stop 已置位时不再发起 ping / DNS / HTTP 探针：后台停止不该被采样拖住。"""
+    import threading
+
+    stop = threading.Event()
+    stop.set()
+    called: list[str] = []
+    monkeypatch.setattr(quality_mod, "default_gateway", lambda: called.append("gw") or "10.0.0.1")
+    monkeypatch.setattr(quality_mod, "dns_lookup_ms", lambda: called.append("dns") or 1.0)
+    monkeypatch.setattr(quality_mod, "ping_stats", lambda *a, **k: called.append("ping"))
+    monkeypatch.setattr(quality_mod.probe_mod, "probe", lambda *a, **k: called.append("probe"))
+
+    s = quality_mod.sample(stop=stop)
+
+    assert called == []
+    assert s.online is False and s.canary_ms is None
+    assert "probe=stopped" in s.detail
+
+
 def test_sample_probe_exception_is_contained(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(quality_mod, "default_gateway", lambda: "")
     _patch_ping(monkeypatch, None)
@@ -371,7 +390,7 @@ def _fake_quality_sample(score: int = 90, grade: str = "优") -> quality_mod.Qua
 def test_maybe_sample_quality_throttles_and_respects_switch(store, monkeypatch) -> None:  # noqa: ANN001
     mon = Monitor(store, interval=15)
     calls: list[int] = []
-    monkeypatch.setattr(mon, "sample_quality", lambda: calls.append(1) or None)
+    monkeypatch.setattr(mon, "sample_quality", lambda stop=None: calls.append(1) or None)
 
     now = [1000.0]
     monkeypatch.setattr(monitor_mod_time(), "monotonic", lambda: now[0])

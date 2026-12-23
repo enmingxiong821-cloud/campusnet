@@ -134,6 +134,12 @@ def test_decode_output_gbk_fallback():
     assert av.decode_output("你好".encode("gbk")) == "你好"
 
 
+def test_decode_output_gbk_fallback_under_western_locale(monkeypatch):
+    """西文 Windows 的 cp1252 什么都解得开，不能让它抢在 gb18030 前面。"""
+    monkeypatch.setattr(av.locale, "getpreferredencoding", lambda do_setlocale=True: "cp1252")
+    assert av.decode_output("你好".encode("gbk")) == "你好"
+
+
 def test_decode_output_empty():
     assert av.decode_output(b"") == ""
 
