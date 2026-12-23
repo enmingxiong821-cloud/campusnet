@@ -184,7 +184,15 @@ def decode_output(raw: bytes) -> str:
     再本地代码页（schtasks / reg 中文 Windows 回 GBK），最后兜底。"""
     if not raw:
         return ""
-    candidates = ["utf-8", locale.getpreferredencoding(False), "gb18030"]
+    # 顺序有讲究：西文 Windows 的 locale 是 cp1252 这种单字节编码，什么都解得开，
+    # 排在 gb18030 前面就会把 GBK 中文解成「ÄãºÃ」还一路成功。只有 locale 本身
+    # 是中文字符集时才让它先试；否则先试 gb18030，再落到 locale。
+    preferred = locale.getpreferredencoding(False) or ""
+    cjk_locale = preferred.lower().replace("-", "").startswith(("gb", "cp936"))
+    if preferred and cjk_locale:
+        candidates = ["utf-8", preferred, "gb18030"]
+    else:
+        candidates = ["utf-8", "gb18030", preferred]
     for enc in candidates:
         if not enc:
             continue
