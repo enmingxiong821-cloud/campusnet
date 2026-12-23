@@ -7,7 +7,7 @@
 #   docker build -t campusnet .
 # 或者直接 docker compose up -d
 
-FROM python:3.12-slim
+FROM python:3.15-slim
 
 # 不写 __pycache__（容器是一次性的，留在层里只占地方）；
 # 不缓冲输出（否则 docker logs 要等缓冲满才看得见）。
