@@ -87,3 +87,6 @@ _tmp/
 .ruff_cache/
 .mypy_cache/
 /.claude/
+
+# 自签 TLS 证书（serve --tls 首次启动时生成，含私钥，不入库）
+database/tls/
