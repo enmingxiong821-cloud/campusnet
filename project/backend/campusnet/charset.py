@@ -5,7 +5,9 @@
 
 from __future__ import annotations
 
+import gzip
 import re
+import zlib
 
 _META_CHARSET_RE = re.compile(
     rb"""<meta[^>]+charset\s*=\s*["']?\s*([\w-]+)""", re.I
@@ -79,6 +81,33 @@ def sniff(raw: bytes, content_type: str | None = None, declared: str = "") -> st
         except UnicodeDecodeError:
             continue
     return "latin-1"
+
+
+def decompress(raw: bytes, content_encoding: str | None = None) -> bytes:
+    """按 Content-Encoding 解压 gzip/deflate；解不开就原样返回（不丢正文）。
+
+    声明了 `Accept-Encoding: gzip, deflate` 之后门户/服务端可能回压缩体，
+    所有读响应的地方都要先过这一道，否则会把压缩字节当文本解析。
+    """
+    if not raw:
+        return raw
+    encoding = (content_encoding or "").lower()
+    if not encoding or "identity" in encoding:
+        return raw
+    if "gzip" in encoding:
+        try:
+            return gzip.decompress(raw)
+        except (OSError, EOFError, zlib.error):
+            return raw
+    if "deflate" in encoding:
+        try:
+            return zlib.decompress(raw)
+        except zlib.error:
+            try:
+                return zlib.decompress(raw, -zlib.MAX_WBITS)
+            except zlib.error:
+                return raw
+    return raw
 
 
 def decode(

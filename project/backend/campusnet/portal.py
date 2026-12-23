@@ -9,7 +9,6 @@
 from __future__ import annotations
 
 import html
-import json
 import re
 import time
 import urllib.error
@@ -17,12 +16,13 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from http.cookiejar import CookieJar
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Any, Callable
 
 from . import charset as charset_mod
 from . import probe as probe_mod
+from . import session as session_mod
+from . import stealth
 from . import tls as tls_mod
-from .paths import DEFAULT_USER_AGENT
 from .storage import Account
 
 if TYPE_CHECKING:  # srun 只在函数内延迟导入，避免模块级循环依赖
@@ -279,7 +279,7 @@ def _opener(cookies: CookieJar, insecure: bool = False) -> urllib.request.Opener
         urllib.request.HTTPCookieProcessor(cookies),
         urllib.request.HTTPSHandler(context=ctx),
     )
-    opener.addheaders = [("User-Agent", DEFAULT_USER_AGENT)]
+    opener.addheaders = stealth.opener_headers()
     return opener
 
 
@@ -290,14 +290,16 @@ def _fetch(
     referer: str = "",
     timeout: float = 10.0,
 ) -> tuple[int, str, str, dict[str, str]]:
-    headers = {"Accept": "text/html,application/xhtml+xml,*/*;q=0.8"}
-    if referer:
-        headers["Referer"] = referer
+    headers = stealth.headers(
+        referer=referer, accept="text/html,application/xhtml+xml,*/*;q=0.8",
+        method="POST" if data is not None else "GET",
+        origin=(urllib.parse.urlsplit(referer).scheme + "://" + urllib.parse.urlsplit(referer).netloc) if referer else "",
+    )
     request = urllib.request.Request(url, data=data, headers=headers)
     try:
         with opener.open(request, timeout=timeout) as resp:
             hdrs = {k.lower(): v for k, v in resp.headers.items()}
-            raw = resp.read(200_000)
+            raw = charset_mod.decompress(resp.read(200_000), hdrs.get("content-encoding"))
             return resp.status, charset_mod.decode(raw, content_type=hdrs.get("content-type")), resp.geturl(), hdrs
     except urllib.error.HTTPError as exc:
         hdrs = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
@@ -305,6 +307,7 @@ def _fetch(
             raw = exc.read(200_000)
         except Exception:  # noqa: BLE001
             raw = b""
+        raw = charset_mod.decompress(raw, hdrs.get("content-encoding"))
         # 3xx 不会被跟随（opener 挂了 _NoRedirect），Location 才是「门户把我们送去
         # 哪儿」。返回入参 url（提交地址）会让 classify_response 拿错 URL 去判
         # 「是否仍停留在登录页」——而表单 action 多半含 login/portal，于是一次
@@ -413,6 +416,7 @@ def http_login(
     timeout: float = 10.0,
     insecure: bool = False,
     on_progress: ProgressCallback | None = None,
+    store: Any = None,
 ) -> LoginResult:
     """按账号配置执行一次 HTTP 门户登录。
 
@@ -424,9 +428,9 @@ def http_login(
     if not portal:
         return LoginResult("error", "未配置门户地址", "")
 
-    cookies = CookieJar()
-    opener = _opener(cookies, insecure=insecure)
-    insecure_scheme = portal.lower().startswith("https")
+    cookies = session_mod.load(store, portal, account.username)
+    # 显式传 insecure=True 或门户本身是 https（多为自签证书）都跳过证书校验
+    insecure_scheme = insecure or portal.lower().startswith("https")
 
     emit("connect", f"正在连接认证门户 {portal}")
     status, page, final_url, hdrs = _fetch(
@@ -516,9 +520,11 @@ def http_login(
     check = probe_mod.probe(account.probe_url, timeout=timeout, insecure=insecure)
     if check.online:
         emit("done", "登录成功，网络已放行")
+        session_mod.save(store, portal, account.username, cookies)
         return LoginResult("success", "登录成功且网络已放行", check.detail)
     if result.state == "success":
         emit("done", "门户返回成功，但复检仍未放行")
+        session_mod.save(store, portal, account.username, cookies)
         return LoginResult("success", "门户返回成功，但探活未放行（可能需手动确认）", check.detail)
     emit("done", f"登录未成功：{result.message}")
     return result
@@ -564,7 +570,11 @@ def browser_login(
             emit("browser", "未找到系统 Chrome，改用 Playwright 内置 Chromium")
             browser = pw.chromium.launch(headless=headless)
         try:
-            ctx = browser.new_context(user_agent=DEFAULT_USER_AGENT)
+            ctx = browser.new_context(**stealth.playwright_context_options())
+            try:
+                ctx.add_init_script(stealth.PLAYWRIGHT_INIT_SCRIPT)
+            except Exception:  # noqa: BLE001 - 旧版 Playwright 或测试替身没有该方法
+                pass
             page = ctx.new_page()
             emit("connect", f"正在打开门户 {portal}")
             page.goto(
@@ -792,23 +802,100 @@ def _candidate_selectors(field_name: str) -> list[str]:
     ]
 
 
+def _plugin_login(account: Account, on_progress: ProgressCallback | None = None) -> "LoginResult | None":
+    """启用中的 login 插件可接管登录；返回 None 则走内置模式。"""
+    from . import plugins as plugins_mod
+
+    payload = {
+        "portal_url": account.portal_url,
+        "probe_url": account.probe_url,
+        "username": account.username,
+        "password": account.password,
+        "login_mode": account.login_mode,
+        "extra_fields": account.extra_fields,
+    }
+    for result in plugins_mod.run_kind("login", payload):
+        data = result.data if isinstance(result.data, dict) else {}
+        state = str(data.get("state") or "")
+        if not (result.ok and state):
+            continue
+        if on_progress is not None:
+            on_progress("login", f"插件 {result.name} 接管登录：{state}")
+        return LoginResult(
+            state,
+            str(data.get("message") or "plugin"),
+            str(data.get("detail") or ""),
+            bool(data.get("terminal", False)),
+        )
+    return None
+
+
 def login(
     account: Account,
     headless: bool = True,
     on_progress: ProgressCallback | None = None,
+    store: Any = None,
 ) -> LoginResult:
-    """按账号配置选择登录路径，并全程回调进度。"""
+    """按账号配置选择登录路径，并全程回调进度。
+
+    store 可选：传了就把门户 Cookie 加密存起来，下次登录先装回 CookieJar，
+    门户会话还在时可直接走成功页，少一次重复认证。
+    """
+    plugin_result = _plugin_login(account, on_progress)
+    if plugin_result is not None:
+        return plugin_result
     mode = (account.login_mode or "http").lower()
     if mode == "browser":
         return browser_login(account, headless=headless, on_progress=on_progress)
     if mode == "srun":
         return srun_login(account, on_progress=on_progress)
+    if mode == "drcom":
+        return drcom_login(account, on_progress=on_progress, store=store)
+    if mode == "ruijie":
+        return ruijie_login(account, on_progress=on_progress, store=store)
     if mode == "manual":
         check = probe_mod.probe(account.probe_url)
         if check.online:
             return LoginResult("already_online", "网络已放行，无需登录", check.detail)
         return LoginResult("error", "当前为人工模式：请在浏览器里手动完成认证", check.detail)
-    return http_login(account, on_progress=on_progress)
+    return http_login(account, on_progress=on_progress, store=store)
+
+
+def session_state(
+    account: Account, store: Any = None, timeout: float = 1.5
+) -> tuple[bool | None, str]:
+    """通用门户会话复核：带持久化 Cookie 打开门户页，判断是否仍需登录。
+
+    返回 (True, 说明) 门户认为已认证；(False, 说明) 仍返回登录表单；
+    (None, 说明) 问不出来，调用方按探活结果处理。
+    """
+    base = (account.portal_url or "").strip()
+    if not base:
+        return None, "未配置门户地址"
+    insecure = base.lower().startswith("https")
+    cookies = session_mod.load(store, base, account.username)
+    try:
+        status, page, final_url, hdrs = _fetch(
+            _opener(cookies, insecure=insecure), base, referer="", timeout=timeout
+        )
+    except Exception as exc:  # noqa: BLE001 - 复核失败不能打断检测
+        return None, f"{type(exc).__name__}: {exc}"
+    if status == 0:
+        return None, f"连不上门户（{hdrs.get('error', '未知原因')}）"
+    if status >= 400:
+        return None, f"门户 HTTP {status}"
+    if looks_already_authenticated(final_url):
+        return True, f"门户跳转到成功页（{final_url}）"
+    from . import profiles as profiles_mod
+
+    profile, _ = profiles_mod.identify(page, final_url or base)
+    if pick_login_form(parse_forms(page), profile) is not None:
+        return False, "门户仍返回登录表单"
+    low = (page or "").lower()
+    for marker in ("登录成功", "认证成功", "已在线", "already online", "already_authenticated"):
+        if marker in low:
+            return True, "门户页面显示已认证"
+    return None, "门户页面无法判读（既无登录表单也无成功标记）"
 
 
 def srun_config_for(
@@ -839,12 +926,20 @@ def srun_config_for(
     if not ip and guess_ip:
         ip = _local_ip_for_portal(base)
 
+    extra = account.extra_fields
     return srun_mod.SrunConfig(
         base_url=base,
         username=account.username,
         password=account.password,
         ip=ip,
-        ac_id=account.extra_fields.get("ac_id", srun_mod.DEFAULT_AC_ID),
+        ac_id=extra.get("ac_id", srun_mod.DEFAULT_AC_ID),
+        n=extra.get("n", srun_mod.DEFAULT_N),
+        type=extra.get("type", srun_mod.DEFAULT_TYPE),
+        enc_ver=extra.get("enc_ver") or extra.get("enc") or srun_mod.ENC_VER,
+        info_prefix=extra.get("info_prefix") or srun_mod.INFO_PREFIX,
+        os=extra.get("os", srun_mod.DEFAULT_OS),
+        name=extra.get("name", srun_mod.DEFAULT_NAME),
+        double_stack=str(extra.get("double_stack", "0")),
         timeout=timeout,
         insecure=base.lower().startswith("https"),
     )
@@ -887,6 +982,98 @@ def srun_login(account: Account, on_progress: ProgressCallback | None = None) ->
         return LoginResult("success", "登录成功且网络已放行", check.detail)
     emit("warn", "门户已受理，但复检仍未放行")
     return LoginResult("success", f"门户返回成功（{reason}），但复检未放行", check.detail)
+
+
+def drcom_login(
+    account: Account, on_progress: ProgressCallback | None = None, store: Any = None
+) -> LoginResult:
+    """Dr.COM 新版 ePortal：loadConfig 取 rcn → portal/login。"""
+    emit = on_progress or _noop
+    from . import drcom as drcom_mod
+
+    base = account.portal_url.strip()
+    if not base:
+        return LoginResult("error", "未配置门户地址", "")
+    cookies = session_mod.load(store, base, account.username)
+    try:
+        state, message, detail = drcom_mod.login(
+            base,
+            account.username,
+            account.password,
+            ip=account.extra_fields.get("ip", ""),
+            mac=account.extra_fields.get("mac", ""),
+            timeout=10.0,
+            on_progress=emit,
+            cookies=cookies,
+        )
+    except drcom_mod.DrcomError as exc:
+        emit("fail", str(exc))
+        return LoginResult("error", str(exc), "")
+    if state == "error":
+        if "rcn" in message:
+            # 旧式表单型 Dr.COM：没有 loadConfig 接口，退回通用表单登录
+            emit("parse", "未取到 rcn，按旧式表单门户处理")
+            return http_login(account, on_progress=emit, store=store)
+        return LoginResult("error", message, detail)
+    if state == "failed":
+        return LoginResult("failed", message, detail, terminal=_is_credential_failure(message))
+
+    session_mod.save(store, base, account.username, cookies)
+    check = probe_mod.probe(account.probe_url)
+    if check.online:
+        emit("done", "登录成功，网络已放行")
+        return LoginResult("success", "登录成功且网络已放行", check.detail)
+    if state == "already_online":
+        emit("done", f"{message}（复检未放行）")
+        return LoginResult("success", f"{message}；复检仍未放行", check.detail)
+    emit("warn", "门户已受理，但复检仍未放行")
+    return LoginResult("success", f"门户返回成功（{message}），但复检未放行", check.detail)
+
+
+def ruijie_login(
+    account: Account, on_progress: ProgressCallback | None = None, store: Any = None
+) -> LoginResult:
+    """锐捷 ePortal：queryString + pageInfo(RSA) → InterFace.do?method=login。"""
+    emit = on_progress or _noop
+    from . import ruijie as ruijie_mod
+
+    base = account.portal_url.strip()
+    if not base:
+        return LoginResult("error", "未配置门户地址", "")
+    cookies = session_mod.load(store, base, account.username)
+    try:
+        state, message, detail = ruijie_mod.login(
+            base,
+            account.username,
+            account.password,
+            ip=account.extra_fields.get("ip", ""),
+            mac=account.extra_fields.get("mac", ""),
+            query_string=account.extra_fields.get("queryString", ""),
+            insecure=base.lower().startswith("https"),
+            timeout=10.0,
+            on_progress=emit,
+            cookies=cookies,
+        )
+    except ruijie_mod.RuijieError as exc:
+        emit("fail", str(exc))
+        return LoginResult("error", str(exc), "")
+    if state == "error":
+        if "queryString" in message:
+            emit("parse", "未取到锐捷 queryString，退回通用表单登录")
+            return http_login(account, on_progress=emit, store=store)
+        return LoginResult("error", message, detail)
+    if state == "failed":
+        return LoginResult("failed", message, detail, terminal=_is_credential_failure(message))
+
+    session_mod.save(store, base, account.username, cookies)
+    check = probe_mod.probe(account.probe_url)
+    if check.online:
+        emit("done", "登录成功，网络已放行")
+        return LoginResult("success", "登录成功且网络已放行", check.detail)
+    if state == "already_online":
+        return LoginResult("success", f"{message}；复检仍未放行", check.detail)
+    emit("warn", "门户已受理，但复检仍未放行")
+    return LoginResult("success", f"门户返回成功（{message}），但复检未放行", check.detail)
 
 
 def _ip_from_portal_page(portal_url: str, timeout: float = 6.0) -> str:

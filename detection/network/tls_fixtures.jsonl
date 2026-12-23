@@ -1,0 +1,6 @@
+{"_case": "浏览器 UA + Python ssl 指纹", "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36", "ja3": "$PYTHON_JA3", "expect_class": "python-ssl", "expect_flagged": true}
+{"_case": "浏览器 UA + Chrome 真实基线指纹", "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36", "ja3": "$CHROME_JA3", "expect_class": "browser", "expect_flagged": false}
+{"_case": "Python UA + Python ssl 指纹（未伪装）", "user_agent": "Python-urllib/3.13", "ja3": "$PYTHON_JA3", "expect_class": "python-ssl", "expect_flagged": false}
+{"_case": "浏览器 UA + 未知指纹", "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36", "ja3": "00000000000000000000000000000000", "expect_class": "unknown", "expect_flagged": false}
+{"_case": "Edge UA + Edge 真实基线指纹", "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0", "ja3": "$EDGE_JA3", "expect_class": "browser", "expect_flagged": false}
+{"_case": "Firefox UA + Firefox 真实基线指纹", "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0", "ja3": "$FIREFOX_JA3", "expect_class": "browser", "expect_flagged": false}

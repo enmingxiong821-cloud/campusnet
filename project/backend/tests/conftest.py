@@ -11,6 +11,7 @@ BACKEND = Path(__file__).resolve().parents[1]
 if str(BACKEND) not in sys.path:
     sys.path.insert(0, str(BACKEND))
 
+from campusnet import stealth  # noqa: E402
 from campusnet.storage import Account, Store  # noqa: E402
 
 
@@ -43,3 +44,11 @@ def account() -> Account:
         username="20240001",
         password="p@ssw0rd",
     )
+
+
+@pytest.fixture(autouse=True)
+def _reset_stealth_config():
+    """隐身配置是进程级全局状态，每个用例前后都复位，避免串味。"""
+    stealth.reset()
+    yield
+    stealth.reset()

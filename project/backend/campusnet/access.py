@@ -17,7 +17,7 @@ from typing import Any
 
 from .auth import ApiAuth
 from .charset import decode as decode_text
-from .paths import API_HOST, API_PORT
+from .paths import API_PORT
 
 PROBE_TARGET = "8.8.8.8"
 CREATE_NO_WINDOW = 0x08000000

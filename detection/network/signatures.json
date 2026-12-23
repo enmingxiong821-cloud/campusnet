@@ -1,0 +1,204 @@
+{
+  "version": 1,
+  "logsource": "normalized http (proxy / Zeek http.log / Suricata http eve; 字段名见 detection/README.md)",
+  "signatures": [
+    {
+      "id": "NET-S2-01",
+      "title": "探测域名请求：浏览器 UA 但 Accept-Encoding 为 identity",
+      "attack": [
+        "T1071.001"
+      ],
+      "level": "medium",
+      "match": {
+        "host": [
+          "www.msftconnecttest.com",
+          "connectivitycheck.gstatic.com",
+          "captive.apple.com",
+          "detectportal.firefox.com",
+          "connect.rom.miui.com"
+        ],
+        "method": [
+          "GET"
+        ],
+        "user_agent_contains": [
+          "Chrome/",
+          "Firefox/",
+          "Edg/"
+        ],
+        "accept_encoding": [
+          "identity"
+        ]
+      },
+      "falsepositives": [
+        "老版本浏览器/代理改写 Accept-Encoding",
+        "企业内部 HTTP 客户端"
+      ]
+    },
+    {
+      "id": "NET-S3-01A",
+      "title": "Dr.COM ePortal 登录序列（loadConfig → portal/login）",
+      "attack": [
+        "T1071.001"
+      ],
+      "level": "medium",
+      "match": {
+        "method": [
+          "GET"
+        ],
+        "path_suffix": [
+          "/portal/page/loadConfig"
+        ]
+      },
+      "falsepositives": [
+        "浏览器正常登录 Dr.COM 门户"
+      ]
+    },
+    {
+      "id": "NET-S3-01B",
+      "title": "Dr.COM ePortal 登录提交（callback=dr1003 + login_method=1 + rcn）",
+      "attack": [
+        "T1071.001"
+      ],
+      "level": "medium",
+      "match": {
+        "method": [
+          "POST"
+        ],
+        "path_suffix": [
+          "/eportal/portal/login"
+        ],
+        "query_contains_all": [
+          "callback=dr1003",
+          "login_method=1",
+          "rcn="
+        ]
+      },
+      "falsepositives": [
+        "浏览器正常登录 Dr.COM 门户（前端同样带 callback=dr1003）"
+      ]
+    },
+    {
+      "id": "NET-S3-02A",
+      "title": "SRUN get_challenge 取 token",
+      "attack": [
+        "T1071.001"
+      ],
+      "level": "medium",
+      "match": {
+        "method": [
+          "GET"
+        ],
+        "path_suffix": [
+          "/cgi-bin/get_challenge"
+        ],
+        "query_contains_all": [
+          "callback=",
+          "username="
+        ]
+      },
+      "falsepositives": [
+        "浏览器正常使用深澜门户"
+      ]
+    },
+    {
+      "id": "NET-S3-02B",
+      "title": "SRUN srun_portal 登录提交（action=login + n=200 + type=1）",
+      "attack": [
+        "T1071.001"
+      ],
+      "level": "medium",
+      "match": {
+        "method": [
+          "GET"
+        ],
+        "path_suffix": [
+          "/cgi-bin/srun_portal"
+        ],
+        "query_contains_all": [
+          "action=login",
+          "n=200",
+          "type=1"
+        ]
+      },
+      "falsepositives": [
+        "浏览器正常使用深澜门户",
+        "其它校园网客户端"
+      ]
+    },
+    {
+      "id": "NET-S3-03A",
+      "title": "锐捷 ePortal pageInfo 取 RSA 公钥",
+      "attack": [
+        "T1071.001"
+      ],
+      "level": "medium",
+      "match": {
+        "method": [
+          "POST"
+        ],
+        "path_suffix": [
+          "/eportal/InterFace.do"
+        ],
+        "query_contains_any": [
+          "method=pageInfo"
+        ]
+      },
+      "falsepositives": [
+        "浏览器正常使用锐捷门户"
+      ]
+    },
+    {
+      "id": "NET-S3-03B",
+      "title": "锐捷 ePortal login 提交（passwordEncrypt=true + queryString）",
+      "attack": [
+        "T1071.001"
+      ],
+      "level": "medium",
+      "match": {
+        "method": [
+          "POST"
+        ],
+        "path_suffix": [
+          "/eportal/InterFace.do"
+        ],
+        "query_contains_any": [
+          "method=login"
+        ],
+        "body_contains_all": [
+          "passwordEncrypt=true",
+          "queryString="
+        ]
+      },
+      "falsepositives": [
+        "浏览器正常使用锐捷门户"
+      ]
+    },
+    {
+      "id": "NET-S3-04",
+      "title": "认证接口请求：浏览器 UA 但 Accept-Encoding 为 identity",
+      "attack": [
+        "T1071.001"
+      ],
+      "level": "high",
+      "match": {
+        "path_suffix": [
+          "/eportal/portal/login",
+          "/cgi-bin/srun_portal",
+          "/eportal/InterFace.do"
+        ],
+        "user_agent_contains": [
+          "Chrome/",
+          "Firefox/",
+          "Edg/"
+        ],
+        "accept_encoding": [
+          "identity"
+        ]
+      },
+      "falsepositives": [
+        "脚本化门户测试工具",
+        "代理层剥离/改写 Accept-Encoding"
+      ]
+    }
+  ]
+}

@@ -34,8 +34,9 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Any
 
+from . import stealth
 from .charset import decode as decode_body
-from .paths import DEFAULT_USER_AGENT
+from .charset import decompress
 from .tls import portal_context
 
 # SRUN 加密常量，三段密文都依赖它们，错一个就是 sign_error
@@ -43,6 +44,9 @@ DEFAULT_AC_ID = "1"
 DEFAULT_N = "200"
 DEFAULT_TYPE = "1"
 ENC_VER = "srun_bx1"
+INFO_PREFIX = "SRBX1"
+DEFAULT_OS = "Windows 10"
+DEFAULT_NAME = "windows"
 
 CHALLENGE_PATH = "/cgi-bin/get_challenge"
 AUTH_PATH = "/cgi-bin/srun_portal"
@@ -325,6 +329,7 @@ def encode_info(
     ac_id: str,
     token: str,
     enc_ver: str = ENC_VER,
+    info_prefix: str = INFO_PREFIX,
 ) -> str:
     """info 字段：xxtea 加密用户信息后换表 Base64，前缀 {SRBX1}。
 
@@ -352,7 +357,8 @@ def encode_info(
     # 让 JSON 把中文转成 \uXXXX 转义，这正是浏览器 JSON.stringify 的默认行为。
     text = json.dumps(payload, separators=(",", ":"), ensure_ascii=True)
     key = _token_key_words(token)
-    return "{SRBX1}" + srun_b64(xxtea_encrypt_text(text, key))
+    prefix = (info_prefix or INFO_PREFIX).strip() or INFO_PREFIX
+    return "{" + prefix + "}" + srun_b64(xxtea_encrypt_text(text, key))
 
 
 def _token_key_words(token: str) -> list[int]:
@@ -476,6 +482,10 @@ class SrunConfig:
     n: str = DEFAULT_N
     type: str = DEFAULT_TYPE
     enc_ver: str = ENC_VER
+    info_prefix: str = INFO_PREFIX
+    os: str = DEFAULT_OS
+    name: str = DEFAULT_NAME
+    double_stack: str = "0"
     timeout: float = 10.0
     insecure: bool = False
 
@@ -517,27 +527,31 @@ def _opener(insecure: bool):
         _NoProxy(),
         urllib.request.HTTPSHandler(context=ctx),
     )
-    opener.addheaders = [
-        ("User-Agent", DEFAULT_USER_AGENT),
-        ("Accept", "*/*"),
-    ]
+    opener.addheaders = stealth.opener_headers(xhr=True)
     return opener
 
 
 def _get(opener, url: str, params: dict[str, str], referer: str, timeout: float) -> dict[str, Any]:
     query = urllib.parse.urlencode(params)
     request = urllib.request.Request(f"{url}?{query}")
-    request.add_header("Referer", referer)
+    for key, value in stealth.headers(xhr=True, referer=referer, accept="*/*").items():
+        request.add_header(key, value)
     try:
         with opener.open(request, timeout=timeout) as resp:
-            body = decode_body(resp.read(200_000), content_type=resp.headers.get("Content-Type"))
+            body = decode_body(
+                decompress(resp.read(200_000), resp.headers.get("Content-Encoding")),
+                content_type=resp.headers.get("Content-Type"),
+            )
     except urllib.error.HTTPError as exc:
         raw = b""
         try:
             raw = exc.read(50_000)
         except Exception:  # noqa: BLE001
             pass
-        body = decode_body(raw, content_type=(exc.headers or {}).get("Content-Type"))
+        body = decode_body(
+            decompress(raw, (exc.headers or {}).get("Content-Encoding")),
+            content_type=(exc.headers or {}).get("Content-Type"),
+        )
     except Exception as exc:  # noqa: BLE001 - 网络异常统一转 SrunError
         raise SrunError(f"连不上认证服务器（{type(exc).__name__}）") from exc
     return parse_jsonp(body)
@@ -574,7 +588,8 @@ def srun_login(config: SrunConfig, on_progress=None) -> tuple[bool, str]:
 
     h = hmd5(config.password, token)
     info = encode_info(
-        config.username, config.password, config.ip, config.ac_id, token, config.enc_ver
+        config.username, config.password, config.ip, config.ac_id, token,
+        config.enc_ver, config.info_prefix,
     )
     chksum = compute_chksum(
         chkstr(token, config.username, h, config.ac_id, config.ip, config.n, config.type, info)
@@ -590,10 +605,10 @@ def srun_login(config: SrunConfig, on_progress=None) -> tuple[bool, str]:
             "action": "login",
             "username": config.username,
             "password": "{MD5}" + h,
-            "os": "Windows 10",
-            "name": "windows",
+            "os": config.os,
+            "name": config.name,
             "nas_ip": "",
-            "double_stack": "0",
+            "double_stack": config.double_stack,
             "chksum": chksum,
             "info": info,
             "ac_id": config.ac_id,

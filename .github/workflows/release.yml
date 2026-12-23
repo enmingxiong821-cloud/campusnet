@@ -38,8 +38,8 @@ jobs:
         # 与 ci.yml 同款门禁：tag 不一定打在 main 的绿色提交上（补发旧版本、
         # 直接往 tag 推提交都会绕过 CI），发布前这一遍是最后一道网。
         run: |
-          python -m pip install --upgrade pip pytest pytest-cov
-          python -m pytest project/backend/tests -q --cov=campusnet --cov-fail-under=90
+          python -m pip install --upgrade pip pytest pytest-cov pyyaml
+          python -m pytest project/backend/tests detection audit -q --cov=campusnet --cov-fail-under=90
 
       - name: 扩展测试
         run: |

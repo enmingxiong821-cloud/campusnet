@@ -1,0 +1,8 @@
+{
+  "name": "notify_echo",
+  "kind": "notify",
+  "entry": "main.py",
+  "timeout": 5,
+  "enabled": false,
+  "description": "示例插件：把收到的通知 JSON 回显到 stderr 并返回 ok"
+}

@@ -11,9 +11,22 @@ import time
 import urllib.parse
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any, Callable
 
-from . import __version__, bootstart, discovery, portal, ports, probe as probe_mod
+from . import (
+    __version__,
+    bootstart,
+    discovery,
+    portal,
+    ports,
+    quality,
+    speedup,
+    stealth,
+)
+from . import diagnose as diagnose_mod
+from . import plugins as plugins_mod
+from . import probe as probe_mod
 from .auth import ApiAuth
 from .lockfile import SingleInstance
 from .monitor import MonitorManager
@@ -30,6 +43,18 @@ BODY_READ_TIMEOUT = 5.0
 # handle_one_request 捕获 TimeoutError 并关闭连接，线程随即释放。
 # 10 秒比请求体的 5 秒宽：这里等的是正常的慢客户端，不是已经开始的传输。
 HEADER_READ_TIMEOUT = 10.0
+
+
+class _QuietServer(ThreadingHTTPServer):
+    """客户端半路断开、或往 TLS 端口发明文 HTTP 时，不打整段 traceback。"""
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        import ssl as _ssl
+
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (_ssl.SSLError, ConnectionError, TimeoutError)):
+            return
+        super().handle_error(request, client_address)
 
 
 class ApiError(Exception):
@@ -93,7 +118,7 @@ def _account_from_payload(
         raise ApiError(
             HTTPStatus.BAD_REQUEST, f"不支持的密码编码方式: {account.password_mode}"
         )
-    if account.login_mode not in ("http", "browser", "manual", "srun"):
+    if account.login_mode not in ("http", "browser", "manual", "srun", "drcom", "ruijie"):
         raise ApiError(
             HTTPStatus.BAD_REQUEST, f"不支持的登录模式: {account.login_mode}"
         )
@@ -171,6 +196,16 @@ class ApiHandler(BaseHTTPRequestHandler):
             raise ApiError(HTTPStatus.BAD_REQUEST, "请求体必须是 JSON 对象")
         return data
 
+    def _is_https(self) -> bool:
+        """当前连接是否 HTTPS：TLS 直连，或反代声明了 X-Forwarded-Proto: https。"""
+        import ssl as _ssl
+
+        if isinstance(self.connection, _ssl.SSLSocket):
+            return True
+        if getattr(self, "trust_proxy", False):
+            return self.headers.get("X-Forwarded-Proto", "").strip().lower() == "https"
+        return False
+
     def _send(
         self,
         status: int,
@@ -190,6 +225,9 @@ class ApiHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
+        # 免令牌的回环模式下，跨站 iframe 里的请求算同源，Sec-Fetch-Site 拦不到：
+        # 不让别的站点把控制台套进 iframe，避免点击劫持。
+        self.send_header("X-Frame-Options", "SAMEORIGIN")
         for key, value in (extra_headers or {}).items():
             self.send_header(key, value)
         self.end_headers()
@@ -220,9 +258,13 @@ class ApiHandler(BaseHTTPRequestHandler):
             self.store.add_event(
                 f"API 处理异常 {method} {path}: {exc}", level="error", stage="api"
             )
+            # 只回错误类型，异常消息可能带本机路径/内部细节，详情进事件日志。
             self._send(
                 HTTPStatus.INTERNAL_SERVER_ERROR,
-                {"ok": False, "error": f"{type(exc).__name__}: {exc}"},
+                {
+                    "ok": False,
+                    "error": f"服务器内部错误（{type(exc).__name__}），详情已记入事件日志",
+                },
             )
 
     def do_GET(self) -> None:  # noqa: N802
@@ -417,6 +459,7 @@ def routes_actions(
             on_progress=lambda stage, message: monitor.emit_progress(
                 account, stage, message
             ),
+            store=store,
         )
         store.add_event(
             f"手动登录 {account.name}: {result.state} - {result.message}",
@@ -561,6 +604,18 @@ _SETTING_KINDS: dict[str, type] = {
     "notify_key": str,
     "notify_after_failures": int,
     "notify_events": list,
+    "stealth_profile": str,
+    "stealth_jitter_pct": int,
+    "stealth_redact": bool,
+    "stealth_mask_network": bool,
+    "quality_enabled": bool,
+    "quality_interval": int,
+    "quality_alert_score": int,
+    "quality_alert_after": int,
+    "speedtest_url": str,
+    "daily_login_limit": int,
+    "session_keepalive": bool,
+    "session_keepalive_interval": int,
 }
 
 
@@ -610,6 +665,7 @@ def routes_system(store: Store) -> dict[tuple[str, str], Handler]:
                    for key, value in payload.items()}
         for key, value in checked.items():
             store.set_setting(key, value)
+        stealth.configure_from_store(store)
         h._send(HTTPStatus.OK, {"ok": True, "settings": store.all_settings()})
 
     def settings_get(_: dict[str, Any], h: ApiHandler) -> None:
@@ -919,6 +975,7 @@ def routes_wake(store: Store) -> dict[tuple[str, str], Handler]:
 
 _PAIR_SOURCE_FAILURES: dict[str, list[float]] = {}
 _PAIR_SOURCE_WINDOW = 300.0
+_PAIR_SOURCE_LOCK = threading.Lock()
 
 
 def _pair_source_failed(address: Any) -> bool:
@@ -931,20 +988,21 @@ def _pair_source_failed(address: Any) -> bool:
 
     source = address[0] if address else "?"
     now = time.monotonic()
-    for key in [
-        k
-        for k, hits in _PAIR_SOURCE_FAILURES.items()
-        if not any(now - t < _PAIR_SOURCE_WINDOW for t in hits)
-    ]:
-        del _PAIR_SOURCE_FAILURES[key]
-    hits = _PAIR_SOURCE_FAILURES.setdefault(source, [])
-    # 已经锁定的来源不再往列表里追加：窗口是 5 分钟，不设上限的话一个来源
-    # 能在这段时间里把列表撑到任意长度，猜码变成一条内存耗尽的路子。
-    # 旧时间戳仍会在下一次调用时被上面的清理循环淘汰。
-    if len(hits) >= pair_mod.MAX_FAILURES:
-        return True
-    hits.append(now)
-    return len(hits) >= pair_mod.MAX_FAILURES
+    with _PAIR_SOURCE_LOCK:
+        for key in [
+            k
+            for k, hits in _PAIR_SOURCE_FAILURES.items()
+            if not any(now - t < _PAIR_SOURCE_WINDOW for t in hits)
+        ]:
+            del _PAIR_SOURCE_FAILURES[key]
+        hits = _PAIR_SOURCE_FAILURES.setdefault(source, [])
+        # 已经锁定的来源不再往列表里追加：窗口是 5 分钟，不设上限的话一个来源
+        # 能在这段时间里把列表撑到任意长度，猜码变成一条内存耗尽的路子。
+        # 旧时间戳仍会在下一次调用时被上面的清理循环淘汰。
+        if len(hits) >= pair_mod.MAX_FAILURES:
+            return True
+        hits.append(now)
+        return len(hits) >= pair_mod.MAX_FAILURES
 
 
 def routes_pair(
@@ -1018,7 +1076,7 @@ def routes_pair(
             h._send(
                 HTTPStatus.OK,
                 {"ok": True, "authenticated": True},
-                extra_headers={"Set-Cookie": auth.set_cookie(session)},
+                extra_headers={"Set-Cookie": auth.set_cookie(session, secure=h._is_https())},
             )
         else:
             h._send(HTTPStatus.OK, {"ok": True})
@@ -1061,7 +1119,7 @@ def routes_auth(auth: ApiAuth | None) -> dict[tuple[str, str], Handler]:
         h._send(
             HTTPStatus.OK,
             {"ok": True, "required": True, "authenticated": True},
-            extra_headers={"Set-Cookie": auth.set_cookie(session)},
+            extra_headers={"Set-Cookie": auth.set_cookie(session, secure=h._is_https())},
         )
 
     def logout(_: dict[str, Any], h: ApiHandler) -> None:
@@ -1070,13 +1128,153 @@ def routes_auth(auth: ApiAuth | None) -> dict[tuple[str, str], Handler]:
         h._send(
             HTTPStatus.OK,
             {"ok": True},
-            extra_headers={"Set-Cookie": ApiAuth.clear_cookie()},
+            extra_headers={"Set-Cookie": ApiAuth.clear_cookie(secure=h._is_https())},
         )
 
     return {
         ("GET", "/api/auth/status"): status,
         ("POST", "/api/auth/login"): login,
         ("POST", "/api/auth/logout"): logout,
+    }
+
+
+def routes_quality(
+    store: Store, manager: MonitorManager
+) -> dict[tuple[str, str], Handler]:
+    """网络质量看板与网速体检/调优/测速。"""
+
+    def quality_get(ctx: dict[str, Any], h: ApiHandler) -> None:
+        query = ctx["query"]
+        limit = int(_clamped_float((query.get("limit") or ["60"])[0], 60, 1, 2000))
+        minutes = int(
+            _clamped_float((query.get("minutes") or ["60"])[0], 60, 1, 7 * 24 * 60)
+        )
+        samples = store.list_quality_samples(limit=limit, minutes=minutes)
+        h._send(
+            HTTPStatus.OK,
+            {
+                "ok": True,
+                "latest": samples[0] if samples else None,
+                "samples": samples,
+                "summary": quality.summarize(samples),
+                "settings": {
+                    "quality_enabled": bool(store.get_setting("quality_enabled", True)),
+                    "quality_interval": store.get_setting("quality_interval", quality.DEFAULT_QUALITY_INTERVAL),
+                    "quality_alert_score": store.get_setting("quality_alert_score", quality.DEFAULT_QUALITY_ALERT_SCORE),
+                    "quality_alert_after": store.get_setting("quality_alert_after", quality.DEFAULT_QUALITY_ALERT_AFTER),
+                },
+            },
+        )
+
+    def quality_sample(_: dict[str, Any], h: ApiHandler) -> None:
+        h._read_body()
+        monitor = manager.ensure(store)
+        sample = monitor.sample_quality()
+        if sample is None:
+            raise ApiError(HTTPStatus.INTERNAL_SERVER_ERROR, "网络质量采样失败")
+        h._send(HTTPStatus.OK, {"ok": True, "sample": sample})
+
+    def speed_get(_: dict[str, Any], h: ApiHandler) -> None:
+        items = [item.as_dict() for item in speedup.diagnose()]
+        counts: dict[str, int] = {}
+        for item in items:
+            counts[item["status"]] = counts.get(item["status"], 0) + 1
+        h._send(HTTPStatus.OK, {"ok": True, "items": items, "counts": counts})
+
+    def speed_test(_: dict[str, Any], h: ApiHandler) -> None:
+        payload = h._read_body()
+        url = payload.get("url", "")
+        if not isinstance(url, str):
+            raise ApiError(HTTPStatus.BAD_REQUEST, "url 必须是字符串")
+        streams = int(_clamped_float(payload.get("streams", 4), 4, 1, 16))
+        seconds = _clamped_float(payload.get("seconds", 6), 6.0, 1.0, 30.0)
+        if url.strip():
+            result = speedup.speedtest(url=url.strip(), streams=streams, seconds=seconds)
+        else:
+            # 没给地址用候选列表（Cloudflare 对超大单请求会 403，留给下一个源）
+            result = speedup.speedtest_auto(streams=streams, seconds=seconds)
+        store.add_event(
+            f"测速：{result.get('mbps', 0)} Mbps（{result.get('streams')} 流 × {result.get('seconds')} 秒）",
+            level="info",
+            stage="speed",
+        )
+        h._send(HTTPStatus.OK, {"ok": bool(result.get("ok")), **result})
+
+    def speed_fix(_: dict[str, Any], h: ApiHandler) -> None:
+        payload = h._read_body()
+        if not payload.get("confirm"):
+            raise ApiError(
+                HTTPStatus.BAD_REQUEST, "修改系统网络设置需要显式确认（confirm=true）"
+            )
+        restore = bool(payload.get("restore"))
+        aggressive = bool(payload.get("max"))
+        if restore:
+            saved = str(store.get_setting("tune_dns_interface", "") or "")
+            results = speedup.restore_defaults(dns_interface=saved, aggressive=aggressive)
+            label = "恢复默认"
+        else:
+            results = speedup.apply_fixes(
+                include_dns=bool(payload.get("dns")), aggressive=aggressive
+            )
+            if payload.get("dns"):
+                alias = speedup.dns_target_interface()
+                if alias:
+                    store.set_setting("tune_dns_interface", alias)
+            label = "一键提速（激进）" if aggressive else "一键提速"
+        ok_count = sum(1 for item in results if item.ok)
+        store.add_event(
+            f"网速调优（{label}）：{ok_count}/{len(results)} 项成功",
+            level="info" if ok_count == len(results) else "warning",
+            stage="tune",
+        )
+        h._send(
+            HTTPStatus.OK,
+            {
+                "ok": ok_count == len(results),
+                "results": [item.as_dict() for item in results],
+            },
+        )
+
+    def diagnose_get(ctx: dict[str, Any], h: ApiHandler) -> None:
+        query = ctx["query"]
+        flag = (query.get("mtu") or ["0"])[0].strip().lower()
+        with_mtu = flag in ("1", "true", "yes")
+        mtu_target = (query.get("mtu_target") or [""])[0].strip()
+        probe_url = str(store.get_setting("probe_url", "") or "")
+        diag = diagnose_mod.diagnose(
+            probe_url, with_mtu=with_mtu, mtu_target=mtu_target
+        )
+        h._send(HTTPStatus.OK, {"ok": True, "diagnosis": diag.as_dict()})
+
+    def plugins_list(_: dict[str, Any], h: ApiHandler) -> None:
+        items, errors = plugins_mod.scan()
+        h._send(
+            HTTPStatus.OK,
+            {"ok": True, "plugins": [p.as_dict() for p in items], "errors": errors},
+        )
+
+    def plugins_run(_: dict[str, Any], h: ApiHandler) -> None:
+        payload = h._read_body()
+        name = payload.get("name", "")
+        if not isinstance(name, str) or not name.strip():
+            raise ApiError(HTTPStatus.BAD_REQUEST, "name 必须是非空字符串")
+        args = payload.get("payload") or {}
+        if not isinstance(args, dict):
+            raise ApiError(HTTPStatus.BAD_REQUEST, "payload 必须是对象")
+        result = plugins_mod.run_named(name.strip(), args)
+        if result is None:
+            raise ApiError(HTTPStatus.NOT_FOUND, f"没有名为 {name.strip()} 的插件")
+        h._send(HTTPStatus.OK, {"ok": bool(result.ok), "result": result.as_dict()})
+
+    return {
+        ("GET", "/api/diagnose"): diagnose_get,
+        ("GET", "/api/plugins"): plugins_list,
+        ("POST", "/api/plugins/run"): plugins_run,
+        ("GET", "/api/quality"): quality_get,
+        ("POST", "/api/quality/sample"): quality_sample,
+        ("GET", "/api/speed"): speed_get,
+        ("POST", "/api/speed/test"): speed_test,
+        ("POST", "/api/speed/fix"): speed_fix,
     }
 
 
@@ -1088,6 +1286,7 @@ def build_handler(
     trust_proxy: bool = False,
 ) -> type[ApiHandler]:
     routes: dict[tuple[str, str], Handler] = {}
+    stealth.configure_from_store(store)
     for group in (
         routes_accounts(store, manager),
         routes_actions(store, manager),
@@ -1096,6 +1295,7 @@ def build_handler(
         routes_system(store),
         routes_wake(store),
         routes_pair(store, auth),
+        routes_quality(store, manager),
         routes_auth(auth),
     ):
         routes.update(group)
@@ -1341,9 +1541,13 @@ def _install_dispatch(handler: type[ApiHandler]) -> None:
             self.store.add_event(
                 f"API 处理异常 {method} {path}: {exc}", level="error", stage="api"
             )
+            # 只回错误类型，异常消息可能带本机路径/内部细节，详情进事件日志。
             self._send(
                 HTTPStatus.INTERNAL_SERVER_ERROR,
-                {"ok": False, "error": f"{type(exc).__name__}: {exc}"},
+                {
+                    "ok": False,
+                    "error": f"服务器内部错误（{type(exc).__name__}），详情已记入事件日志",
+                },
             )
 
     handler.do_GET = lambda self: _dispatch(self, "GET")  # type: ignore[method-assign]
@@ -1392,6 +1596,9 @@ def serve(
     blocking: bool = True,
     auto_shift: bool = False,
     auth_required: bool | None = None,
+    tls: bool = False,
+    tls_cert: str = "",
+    tls_key: str = "",
 ) -> ThreadingHTTPServer:
     """启动 API + 前端静态服务。
 
@@ -1436,19 +1643,41 @@ def serve(
             raise SystemExit(1) from exc
 
         try:
-            httpd = ThreadingHTTPServer((host, port), handler_cls)
+            httpd = _QuietServer((host, port), handler_cls)
         except OSError as exc:
             # 预检通过但 bind 仍失败：端口在竞态窗口内被抢占
             print(f"[错误] 端口 {port} 绑定失败：{exc}", file=sys.stderr)
             raise SystemExit(1) from exc
         httpd.daemon_threads = True
 
+        scheme = "http"
+        if tls or tls_cert or tls_key:
+            import ssl as _ssl
+
+            from . import selfcert
+
+            cert_path = Path(tls_cert) if tls_cert else store.db_path.parent / "tls" / "cert.pem"
+            key_path = Path(tls_key) if tls_key else store.db_path.parent / "tls" / "key.pem"
+            if not (tls_cert and tls_key):
+                cert_path, key_path = selfcert.ensure_self_signed(cert_path, key_path)
+            ctx = _ssl.SSLContext(_ssl.PROTOCOL_TLS_SERVER)
+            try:
+                ctx.load_cert_chain(str(cert_path), str(key_path))
+            except (OSError, _ssl.SSLError) as exc:
+                print(f"[错误] TLS 证书/私钥加载失败：{exc}", file=sys.stderr)
+                raise SystemExit(1) from exc
+            # 握手放到各连接自己的处理线程里做：慢客户端不会卡住 accept
+            httpd.socket = ctx.wrap_socket(
+                httpd.socket, server_side=True, do_handshake_on_connect=False
+            )
+            scheme = "https"
+
         if autostart:
             want = bool(store.get_setting("autostart", True))
             if want:
                 manager.start(store)
             store.add_event(
-                f"服务启动 http://{host}:{port}（自动监控={'开' if want else '关'}）",
+                f"服务启动 {scheme}://{host}:{port}（自动监控={'开' if want else '关'}）",
                 level="info",
                 stage="server",
             )
@@ -1483,10 +1712,18 @@ def serve(
             thread.start()
             return httpd
 
-        print(f"校园网自连服务已启动： http://{host}:{port}  （Ctrl+C 停止）")
+        print(f"校园网自连服务已启动： {scheme}://{host}:{port}  （Ctrl+C 停止）")
         if auth is not None:
             print(
                 "局域网控制台已启用令牌保护。令牌可用 `python utils/run.py token` 查看。"
+            )
+        if scheme == "https":
+            print("已启用 HTTPS（自签证书，浏览器首次访问需点「继续前往」）。")
+        elif auth is not None:
+            print(
+                "提示：当前是明文 HTTP，同一局域网内抓包能看到令牌与 Cookie；"
+                "加 --tls 即可启用 HTTPS（自签证书，免安装）。",
+                file=sys.stderr,
             )
         try:
             httpd.serve_forever()

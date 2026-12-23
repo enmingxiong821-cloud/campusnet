@@ -14,8 +14,8 @@ from typing import Any
 from urllib.parse import urljoin, urlsplit
 
 from . import charset as charset_mod
+from . import stealth
 from . import tls as tls_mod
-from .paths import DEFAULT_USER_AGENT
 
 DEFAULT_PROBES = (
     "http://www.msftconnecttest.com/connecttest.txt",
@@ -90,7 +90,7 @@ def _build_opener(insecure: bool) -> urllib.request.OpenerDirector:
         urllib.request.HTTPSHandler(context=ctx),
     ]
     opener = urllib.request.build_opener(*handlers)
-    opener.addheaders = [("User-Agent", DEFAULT_USER_AGENT), ("Accept", "*/*")]
+    opener.addheaders = stealth.opener_headers()
     return opener
 
 
@@ -172,7 +172,7 @@ def probe(
     # 同一次探活只建一个 opener：每层重建一次，Cookie 与处理器状态
     # 都丢在重来里，跟跳转深度叠加后纯属白烧。
     opener = _opener if _opener is not None else _build_opener(insecure)
-    request = urllib.request.Request(url, headers={"Cache-Control": "no-cache"})
+    request = urllib.request.Request(url, headers=stealth.headers())
     try:
         with opener.open(request, timeout=timeout) as resp:
             body = _decode_body(resp.read(4096), resp.headers)
@@ -254,6 +254,22 @@ def probe_any(
     return last
 
 
+def _plugin_probe(raw: str, timeout: float) -> ProbeResult | None:
+    """启用中的 probe 插件可接管本次探活；返回 None 则走内置探针。"""
+    from . import plugins as plugins_mod
+
+    for result in plugins_mod.run_kind("probe", {"probe_url": raw, "timeout": timeout}):
+        data = result.data if isinstance(result.data, dict) else {}
+        if result.ok and isinstance(data.get("online"), bool):
+            return ProbeResult(
+                bool(data["online"]),
+                str(data.get("status") or f"plugin:{result.name}"),
+                str(data.get("detail") or ""),
+                str(data.get("final_url") or ""),
+            )
+    return None
+
+
 def probe_configured(
     raw: str, timeout: float = 5.0, insecure: bool = False
 ) -> ProbeResult:
@@ -267,6 +283,9 @@ def probe_configured(
     分隔符用空格、逗号或换行都行，例如：
         http://www.msftconnecttest.com/connecttest.txt, http://captive.apple.com/hotspot-detect.html
     """
+    plugin_result = _plugin_probe(raw, timeout)
+    if plugin_result is not None:
+        return plugin_result
     targets = [item for item in (raw or "").replace(",", " ").split() if item]
     if not targets:
         # 留空时沿用默认 canary，与 probe() 的行为保持一致。
@@ -280,7 +299,7 @@ def detect_portal_url(start_url: str, timeout: float = 5.0) -> str | None:
     if parts.scheme not in ("http", "https"):
         return None
     opener = _build_opener(insecure=parts.scheme == "https")
-    request = urllib.request.Request(start_url, headers={"Cache-Control": "no-cache"})
+    request = urllib.request.Request(start_url, headers=stealth.headers())
     try:
         with opener.open(request, timeout=timeout) as resp:
             return resp.geturl() if is_portal_url(resp.geturl()) else None

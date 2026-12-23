@@ -1006,3 +1006,56 @@ def test_srun_config_for_defaults_ac_id_when_absent() -> None:
 
     acc = Account(name="x", portal_url="http://10.0.0.1", username="u", password="p")
     assert portal.srun_config_for(acc).ac_id == srun.DEFAULT_AC_ID
+
+
+# ---------- 不同学校变体：info_prefix / os / name / double_stack ----------
+
+
+def test_encode_info_custom_prefix() -> None:
+    """不同学校用不同 info 前缀（SRBX1 / srun_bx1 等），不能写死。"""
+    info = encode_info("u", "p", "1.1.1.1", "1", "tok", info_prefix="SRBX2")
+    assert info.startswith("{SRBX2}") and not info.startswith("{SRBX1}")
+    assert encode_info("u", "p", "1.1.1.1", "1", "tok", info_prefix="").startswith("{SRBX1}")
+
+
+def test_srun_config_for_carries_protocol_variants() -> None:
+    """附加字段里的学校变体参数要原样进 SrunConfig。"""
+    from campusnet import portal
+    from campusnet.storage import Account
+
+    acc = Account(
+        name="x", portal_url="http://10.0.0.1", username="u", password="p",
+        extra_fields={"info_prefix": "SRBX2", "enc": "srun_bx2", "os": "Android",
+                      "name": "android", "double_stack": 1, "n": "50", "type": "3"},
+    )
+    cfg = portal.srun_config_for(acc)
+    assert cfg.info_prefix == "SRBX2"
+    assert cfg.enc_ver == "srun_bx2"
+    assert cfg.os == "Android" and cfg.name == "android"
+    assert cfg.double_stack == "1"
+    assert cfg.n == "50" and cfg.type == "3"
+
+
+def test_srun_config_for_protocol_defaults() -> None:
+    from campusnet import portal
+    from campusnet.storage import Account
+
+    cfg = portal.srun_config_for(Account(name="x", portal_url="http://10.0.0.1", username="u", password="p"))
+    assert cfg.info_prefix == "SRBX1"
+    assert cfg.os == srun.DEFAULT_OS and cfg.name == srun.DEFAULT_NAME
+    assert cfg.double_stack == "0"
+    assert cfg.enc_ver == srun.ENC_VER
+
+
+def test_srun_login_sends_os_name_double_stack_and_custom_prefix(srun_server) -> None:  # noqa: ANN001
+    base, handler = srun_server
+    cfg = SrunConfig(
+        base_url=base, username="u", password="p", ip="1.1.1.1",
+        info_prefix="SRBX2", os="Android", name="android", double_stack="1",
+    )
+    srun_login(cfg)
+    seen = handler.seen
+    assert seen["info"].startswith("{SRBX2}")
+    assert seen["os"] == "Android"
+    assert seen["name"] == "android"
+    assert seen["double_stack"] == "1"

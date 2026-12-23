@@ -1,0 +1,28 @@
+id: DET-S5-01
+title: python 进程删除临时目录中的文件
+status: experimental
+author: campusnet detection engineering
+date: 2026/12/22
+description: stealth.wipe_file() 用零覆盖后 unlink。Sysmon 23/26 记录删除事件，Image 为 python 且路径在 \Temp\ 下是擦除动作的最小特征。注意：当前版本
+  wipe_file 无生产调用点，规则覆盖能力而不假设行为必发生。
+references:
+- https://attack.mitre.org/techniques/T1070/004/
+tags:
+- attack.defense_evasion
+- attack.t1070.004
+logsource:
+  product: windows
+  category: file_event
+detection:
+  selection:
+    EventID:
+    - 23
+    - 26
+    Image|endswith:
+    - \python.exe
+    - \pythonw.exe
+    TargetFilename|contains: \Temp\
+  condition: selection
+falsepositives:
+- pip/pytest/任何 Python 进程清理自身临时文件
+level: low

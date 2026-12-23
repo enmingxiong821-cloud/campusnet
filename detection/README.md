@@ -1,0 +1,109 @@
+# 隐身层检测工装（detection）
+
+把 `campusnet` 的隐身/反检测行为拆成 6 个阶段，每个阶段给出 **ATT&CK 映射 + 检测笔记 + 可执行签名 + 正反例夹具**。
+规则有两种载体：主机/日志侧用 Sigma（`rules/`），网络侧用归一化 HTTP 签名 + Suricata 规则（`network/`）。
+报告正文见 `doc/威胁情报-隐身层技术拆解与检测特征.md`。
+
+## 快速验证
+
+```bash
+python detection/verify_signatures.py          # 17 条 Sigma × 90 条事件夹具
+python detection/network/verify_network.py     # 8 条 HTTP 签名 × 37 条请求 + 6 条 beacon + 4 条 TLS
+python -m pytest detection -q                  # 13 条自测
+```
+
+预期输出：两个脚本退出码均为 0，末尾打印「全部通过 / 夹具比对：全部匹配」；pytest 13 passed。
+
+依赖：`PyYAML`（仅规则解析用）。`tshark` 可选，用于从真实抓包提取 JA3/HTTP 字段。
+
+## 目录
+
+| 路径 | 内容 |
+|---|---|
+| `sigma_lite.py` | Sigma 子集评估器（logsource、字段修饰符、布尔条件、`count() by` 聚合） |
+| `verify_signatures.py` | 规则结构校验 + 夹具逐条比对 + 覆盖检查（每条规则至少 1 正例、1 同 logsource 负例） |
+| `rules/DET-S*.yml` | 17 条 Sigma 规则 |
+| `fixtures/events.jsonl` | 90 条事件夹具，`expect` 是期望命中的规则 ID 集合（精确相等） |
+| `network/signatures.json` | 8 条归一化 HTTP 签名（NET-*） |
+| `network/http_fixtures.jsonl` | 37 条请求夹具（与 `fixtures/events.jsonl` 的 web 事件同源） |
+| `network/beacon_fixtures.jsonl` | 6 组时间戳，验证轮询节律 CV 判定 |
+| `network/tls_fixtures.jsonl` | 4 条 TLS 分类夹具（含 `$PYTHON_JA3` 占位符，运行时解析） |
+| `network/ja3.py` | 纯标准库 ClientHello 解析 + JA3 计算 + 来源分类 |
+| `network/verify_network.py` | HTTP / beacon / TLS 三组回放 |
+| `network/portal.rules` | 与 NET-* 对应的 Suricata 告警规则（sid 9002001–9003007） |
+| `network/browser_baseline.json` | 浏览器 JA3 基线；当前 `_fixture_only: true`，换真实抓包后替换 |
+| `test_detection.py` | 工装自测（边界、负对照、聚合阈值、JA3 解析） |
+
+## 规则清单
+
+| 阶段 | Sigma | 级别 | ATT&CK | 检测点 |
+|---|---|---|---|---|
+| S1 自启 | DET-S1-01 | high | T1053.005 | 安全日志 4698/4699，TaskName 含 campusnet |
+| S1 自启 | DET-S1-02 | medium | T1053.005, T1059.001 | PowerShell `New-ScheduledTaskTrigger -AtStartup` + `Register-ScheduledTask`；或 `schtasks /Create /SC ONSTART` |
+| S1 自启 | DET-S1-03 | medium | T1547.001 | 启动文件夹写入 `campusnet-autostart.cmd`（python 写入） |
+| S1 自启 | DET-S1-04 | low | T1053.005 | `schtasks /Query /TN campusnet`，父进程 python |
+| S2 探测 | DET-S2-01 | low | T1016, T1071.004 | python 查询 msftconnecttest / gstatic 204 / captive.apple.com |
+| S2 探测 | DET-S2-02 | medium | T1071.001 | 探测域名 + 浏览器 UA + `Accept-Encoding: identity` |
+| S2 探测 | DET-S2-03 | low | T1071.001, T1016 | 10 分钟内同 (host, src_ip) 请求 >20 次 |
+| S3 认证 | DET-S3-01 | medium | T1071.001 | Dr.COM：`loadConfig` → `portal/login`（callback=dr1003, login_method=1, rcn=） |
+| S3 认证 | DET-S3-02 | medium | T1071.001 | SRUN：`get_challenge` / `srun_portal`（action=login, n=200, type=1） |
+| S3 认证 | DET-S3-03 | medium | T1071.001 | 锐捷：`InterFace.do?method=pageInfo` / `method=login` + `passwordEncrypt=true` |
+| S3 认证 | DET-S3-04 | high | T1071.001 | 认证接口 + 浏览器 UA + `identity` |
+| S4 保活 | DET-S4-01 | low | T1071.001 | python 10 分钟对同 DestinationIp 建连 >15 次（80/443） |
+| S5 痕迹 | DET-S5-01 | low | T1070.004 | python 删除 `\Temp\` 下文件（Sysmon 23/26） |
+| S5 痕迹 | DET-S5-02 | medium | T1112 | python 写 HiberbootEnabled / fDenyTSConnections / NetworkThrottlingIndex / NonBestEffortLimit |
+| S5 痕迹 | DET-S5-03 | low | T1552.001 | 导出 `campusnet-credentials.json` |
+| S6 传输 | DET-S6-01 | high | T1071.001 | UA 声称浏览器但 TLS 指纹分类为 `python-ssl` |
+| S6 传输 | DET-S6-02 | medium | T1071.001 | python 拉起 chrome.exe 且命令行含 `--remote-debugging-pipe` |
+
+网络侧另有：
+
+| 签名 | 类型 | 判定 |
+|---|---|---|
+| NET-S2-01 | HTTP | 探测域名 + 浏览器 UA + identity |
+| NET-S3-01 / 02 / 03 | HTTP | 三类门户登录序列（与 DET-S3-01/02/03 同构） |
+| NET-S3-04 | HTTP | 认证接口 + 浏览器 UA + identity |
+| BEACON | 时间序列 | n≥8、中位间隔 2–1800s、间隔 CV < 0.35 → 周期轮询 |
+| TLS-CLASS | JA3 | `ja3 == 本机 python_ja3()` → `python-ssl`；命中基线 → `browser`；否则 `unknown` |
+
+## 字段约定
+
+夹具里的 `logsource` 与 `fields` 是归一化后的最小字段集。落到真实数据源时的映射：
+
+| 夹具 logsource | 来源 | 关键字段 |
+|---|---|---|
+| `windows/security` | Security.evtx | 4698/4699：`TaskName`、`TaskContent` |
+| `windows/process_creation` | Sysmon 1 / Security 4688 | `Image`、`ParentImage`、`CommandLine`、`User` |
+| `windows/file_event` | Sysmon 11/23/26 | `TargetFilename`、`Image` |
+| `windows/registry_set` | Sysmon 13 | `TargetObject`、`Details` |
+| `windows/dns_query` | Sysmon 22 | `QueryName`、`Image` |
+| `windows/network_connection` | Sysmon 3 | `DestinationIp`、`DestinationPort`、`Image` |
+| `category: web, product: proxy` | Zeek `http.log` / Squid / 自建代理 | `method`、`host`、`path`、`query`、`body`、`user_agent`、`accept_encoding`、`src_ip` |
+| `product: zeek, service: tls` | Zeek `ssl.log` + 分类器 | `user_agent`（从同流 HTTP 关联）、`tls_client`（`ja3.py classify` 输出） |
+
+真实抓包提取命令：
+
+```bash
+# HTTP 归一化字段
+tshark -r cap.pcap -Y "http.request" -T fields \
+  -e frame.time_epoch -e ip.src -e http.request.method -e http.host \
+  -e http.request.uri -e http.user_agent -e http.accept_encoding
+
+# TLS ClientHello 的 JA3 / JA4
+tshark -r cap.pcap -Y "tls.handshake.type==1" -T fields \
+  -e ip.src -e tcp.srcport -e tls.handshake.extensions_server_name \
+  -e tls.handshake.ja3 -e tls.handshake.ja4
+```
+
+## 部署
+
+- Sigma：`rules/*.yml` 可直接进 `sigma convert` 支持的 SIEM 后端；`timeframe` 字段在 `DET-S2-03` / `DET-S4-01` 上生效于后端，本工装的离线回放把输入当作单一时间窗。
+- Suricata：`suricata -T -S detection/network/portal.rules` 做语法自检，`-l /var/log/suricata -S ...` 上线；全部为告警规则。
+- 基线：在同一主机、同一出口抓一次 Chrome/Edge/Firefox 的 ClientHello，把 `tls.handshake.ja3` 填进 `network/browser_baseline.json`，并删掉 `_fixture_only`。
+
+## 调优原则
+
+1. 低级别规则（low）只进关联，不单独告警；中级别（medium）看单条 + 上下文；high 可直接派单。
+2. 浏览器 UA + `Accept-Encoding: identity` 是最稳的一层，因为 `stealth.headers()` 不补 `Accept-Encoding`，标准库会填 `identity`。
+3. 轮询 CV 阈值 0.35 对 ±15% 均匀抖动（CV≈0.087）和 ±30%（CV≈0.173）都成立；固定间隔 CV=0 也会命中。
+4. `DET-S5-01`（wipe_file）与 `DET-S6-02` 的 `--remote-debugging-pipe` 在当前版本中分别对应「能力已实现但无生产调用点」与「launch 参数未传入」，规则保留是为了覆盖后续接线。

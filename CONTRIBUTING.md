@@ -40,6 +40,9 @@ cp utils/pre-commit .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit
 也可全局启用：`git config core.hooksPath .githooks`，再把 `utils/pre-commit` 放到
 `.githooks/pre-commit`。钩子命中时只报文件名与规则名，不打印凭据原文。
 
+用 [pre-commit](https://pre-commit.com/) 框架的话仓库根有 `.pre-commit-config.yaml`，
+`pre-commit install` 后同样会跑敏感串扫描与 ruff。
+
 ## 入库红线
 
 以下内容保持本地，绝不 `git add`：

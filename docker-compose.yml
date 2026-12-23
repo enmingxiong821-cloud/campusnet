@@ -31,6 +31,9 @@ services:
     volumes:
       # 账号、事件、控制台令牌、实例锁都在 database/ 下，卷一挂就带得走。
       - campusnet-data:/app/database
+    # 容器里也会给 0.0.0.0 明文起控制台；要 HTTPS 就取消下面这行注释，
+    # 自签证书生成在数据卷的 database/tls/ 里（容器重建不丢）：
+    # command: ["serve", "--host", "0.0.0.0", "--port", "2268", "--tls"]
 
 volumes:
   campusnet-data:
@@ -46,4 +49,4 @@ volumes:
 #
 # 代价是 2268 会真的监听在宿主机所有网卡上（Dockerfile 里 CMD 用的是
 # --host 0.0.0.0），所以这时务必先确认控制台令牌已设好，
-# 或者防火墙只放行你信得过的网段。
+# 或者加 --tls（见上面 command 注释），或者防火墙只放行你信得过的网段。

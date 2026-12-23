@@ -1,0 +1,30 @@
+id: DET-S3-01
+title: Dr.COM ePortal 登录序列（loadConfig → portal/login）
+status: experimental
+author: campusnet detection engineering
+date: 2026/12/22
+description: drcom.login() 先 GET /portal/page/loadConfig 取一次性 rcn，再 POST /eportal/portal/login，查询串固定带 callback=dr1003、login_method=1、user_account、user_password、rcn、v=
+  随机数。
+references:
+- https://attack.mitre.org/techniques/T1071/001/
+tags:
+- attack.command_and_control
+- attack.t1071.001
+logsource:
+  category: web
+  product: proxy
+detection:
+  selection_config:
+    method: GET
+    path|endswith: /portal/page/loadConfig
+  selection_login:
+    method: POST
+    path|endswith: /eportal/portal/login
+    query|contains|all:
+    - callback=dr1003
+    - login_method=1
+    - rcn=
+  condition: selection_config or selection_login
+falsepositives:
+- 浏览器正常登录 Dr.COM 门户（前端同样带 callback=dr1003）
+level: medium

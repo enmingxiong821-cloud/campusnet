@@ -299,6 +299,9 @@ def _install_fake_playwright(monkeypatch: pytest.MonkeyPatch, page) -> dict:  # 
         def new_page(self):
             return page
 
+        def add_init_script(self, script=None):
+            captured["init_script"] = script or ""
+
         def close(self):
             self.closed = True
 
@@ -307,7 +310,8 @@ def _install_fake_playwright(monkeypatch: pytest.MonkeyPatch, page) -> dict:  # 
             self.closed = False
             self.ctx = _Ctx()
 
-        def new_context(self, user_agent=None):
+        def new_context(self, **kwargs):
+            captured["context_kwargs"] = dict(kwargs)
             return self.ctx
 
         def close(self):

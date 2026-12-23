@@ -1,0 +1,260 @@
+"""Dr.COM / 城市热点新版 ePortal 登录（`rcn` 一次性令牌 + JSON 结果）。
+
+与旧版表单 Dr.COM 的区别：
+
+- 页面没有可提交的登录表单，登录走 JSON(P) 接口；
+- `/eportal/portal/login` 必须带 `loadConfig` 刚下发的 `rcn`，是一次性令牌；
+- 账号可能带运营商后缀（`学号@unicom` 等），由用户在 username 里自行填写；
+- `wlan_user_mac` 必须大写且不带冒号；
+- `ret_code=2` / “已经在线” 不是失败，等价于当前 IP 已认证。
+
+参考：公开逆向记录（Jiangyu0911/campus-net-auto-login）与 SZU 客户端参数表。
+"""
+
+from __future__ import annotations
+
+import json
+import random
+import re
+import socket
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from http.cookiejar import CookieJar
+from typing import Any, Callable
+
+from . import charset as charset_mod
+from . import stealth
+from . import tls as tls_mod
+
+ProgressCallback = Callable[[str, str], None]
+
+DEFAULT_JS_VERSION = "4.1.3"
+DEFAULT_TERMINAL_TYPE = "1"
+DEFAULT_LANG = "zh-cn"
+CALLBACK = "dr1003"
+_TIMEOUT = 10.0
+
+_ERR_HINTS: tuple[tuple[str, str], ...] = (
+    ("页面已超时", "rcn 令牌过期或缺失，需重新取令牌"),
+    ("请重新刷新", "rcn 令牌过期或缺失，需重新取令牌"),
+    ("Radius检查账号/密码无效", "账号或密码错误"),
+    ("检查账号/密码无效", "账号或密码错误"),
+    ("密码错误", "账号或密码错误"),
+    ("AC认证失败", "账号不存在或运营商后缀不对"),
+    ("账号不存在", "账号不存在或运营商后缀不对"),
+    ("策略检查", "登录触发实名/共享策略管控（凭据正确）"),
+    ("违规", "登录触发实名/共享策略管控（凭据正确）"),
+)
+
+
+class DrcomError(Exception):
+    """Dr.COM ePortal 调用失败。"""
+
+
+class _NoProxy(urllib.request.ProxyHandler):
+    def __init__(self) -> None:
+        super().__init__({})
+
+
+def eportal_root(portal_url: str) -> str:
+    """从门户地址推出 `/eportal` 根路径（保留非标准端口）。"""
+    parts = urllib.parse.urlsplit((portal_url or "").strip())
+    if not parts.scheme or not parts.netloc:
+        return ""
+    path = parts.path or ""
+    idx = path.lower().find("/eportal")
+    prefix = path[:idx] if idx > 0 else ""
+    return f"{parts.scheme}://{parts.netloc}{prefix}/eportal"
+
+
+def _opener(insecure: bool, cookies: CookieJar | None = None) -> urllib.request.OpenerDirector:
+    ctx = tls_mod.portal_context(insecure)
+    opener = urllib.request.build_opener(
+        _NoProxy(), urllib.request.HTTPCookieProcessor(cookies if cookies is not None else CookieJar()),
+        urllib.request.HTTPSHandler(context=ctx),
+    )
+    first = stealth.opener_headers()
+    opener.addheaders = first
+    return opener
+
+
+def _request(
+    opener: urllib.request.OpenerDirector,
+    url: str,
+    *,
+    method: str = "GET",
+    body: dict[str, str] | None = None,
+    referer: str = "",
+    xhr: bool = True,
+    timeout: float = _TIMEOUT,
+) -> tuple[int, str]:
+    hdrs = stealth.headers(xhr=xhr, referer=referer, method=method, origin=_origin_of(referer))
+    data = urllib.parse.urlencode(body).encode("utf-8") if body is not None else None
+    if data is not None:
+        hdrs["Content-Type"] = "application/x-www-form-urlencoded; charset=UTF-8"
+    request = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+    try:
+        with opener.open(request, timeout=timeout) as resp:
+            raw = charset_mod.decompress(resp.read(300_000), resp.headers.get("Content-Encoding"))
+            return resp.status, charset_mod.decode(raw, content_type=resp.headers.get("Content-Type"))
+    except urllib.error.HTTPError as exc:
+        raw = b""
+        try:
+            raw = exc.read(300_000)
+        except Exception:  # noqa: BLE001
+            pass
+        raw = charset_mod.decompress(raw, (exc.headers or {}).get("Content-Encoding"))
+        return exc.code, charset_mod.decode(raw)
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise DrcomError(f"连不上门户接口（{type(exc).__name__}）") from exc
+
+
+def _origin_of(url: str) -> str:
+    parts = urllib.parse.urlsplit((url or "").strip())
+    if parts.scheme and parts.netloc:
+        return f"{parts.scheme}://{parts.netloc}"
+    return ""
+
+
+def parse_json_body(text: str) -> dict[str, Any]:
+    """兼容 `callback({...})` 与裸 JSON；解析失败返回空 dict。"""
+    raw = (text or "").strip()
+    if not raw:
+        return {}
+    if raw[0] not in "{[":
+        start = raw.find("(")
+        end = raw.rfind(")")
+        if start != -1 and end > start:
+            raw = raw[start + 1:end].strip()
+    try:
+        data = json.loads(raw)
+    except (json.JSONDecodeError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def local_mac() -> str:
+    """本机 MAC（大写无冒号）；取不到返回空串。"""
+    node = uuid.getnode()
+    if node == 0:
+        return ""
+    return f"{node:012X}"
+
+
+def local_ip(portal_url: str) -> str:
+    """本机走到门户的源 IPv4；不实际发包。"""
+    parts = urllib.parse.urlsplit((portal_url or "").strip())
+    host = parts.hostname or ""
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    if not host:
+        return ""
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.settimeout(0.5)
+            sock.connect((host, port))
+            return str(sock.getsockname()[0])
+        finally:
+            sock.close()
+    except OSError:
+        return ""
+
+
+def fetch_rcn(opener: urllib.request.OpenerDirector, root: str, referer: str, timeout: float) -> str:
+    """GET loadConfig 取一次性 `rcn`；取不到返回空串。"""
+    url = f"{root}/portal/page/loadConfig?program_index="
+    status, text = _request(opener, url, referer=referer, xhr=True, timeout=timeout)
+    if status >= 400:
+        return ""
+    data = parse_json_body(text)
+    nested = data.get("data")
+    if isinstance(nested, dict) and nested.get("rcn"):
+        return str(nested["rcn"])
+    if data.get("rcn"):
+        return str(data["rcn"])
+    match = re.search(r'"rcn"\s*:\s*"([^"]+)"', text or "")
+    return match.group(1) if match else ""
+
+
+def interpret(data: dict[str, Any], text: str = "") -> tuple[str, str]:
+    """把 Dr.COM 响应折成 (state, message)，state ∈ success/already_online/failed。"""
+    msg = str(data.get("msg") or data.get("message") or "").strip()
+    try:
+        ret_code = int(data.get("ret_code", 0) or 0)
+    except (TypeError, ValueError):
+        ret_code = 0
+    try:
+        result = int(data.get("result", 0) if data.get("result") is not None else data.get("result", 0))
+    except (TypeError, ValueError):
+        result = 1 if str(data.get("result", "")).lower() in ("1", "true", "success") else 0
+
+    if ret_code == 2 or "已经在线" in msg:
+        return "already_online", msg or "该 IP 已经在线"
+    if result == 1 or ret_code == 1:
+        return "success", msg or "登录成功"
+    combined = f"{msg} {text or ''}"
+    for hint, reason in _ERR_HINTS:
+        if hint in combined:
+            return "failed", reason
+    return "failed", msg or (text or "门户未返回结果")[:120]
+
+
+def login(
+    portal_url: str,
+    username: str,
+    password: str,
+    *,
+    ip: str = "",
+    mac: str = "",
+    timeout: float = _TIMEOUT,
+    on_progress: ProgressCallback | None = None,
+    cookies: CookieJar | None = None,
+) -> tuple[str, str, str]:
+    """执行新版 Dr.COM ePortal 两步登录，返回 (state, message, detail)。"""
+    emit = on_progress or (lambda _s, _m: None)
+    base = (portal_url or "").strip()
+    root = eportal_root(base)
+    if not root:
+        return "error", "未配置门户地址", ""
+
+    insecure = base.lower().startswith("https")
+    opener = _opener(insecure, cookies)
+    emit("connect", f"正在获取 ePortal 一次性令牌（{root}）")
+    rcn = fetch_rcn(opener, root, base, timeout)
+    if not rcn:
+        # 揪不到 rcn：可能被旧式表单门户或 HTML 错误页挡住了
+        return "error", "门户未下发 rcn 令牌（可能不是新版 Dr.COM ePortal）", f"root={root}"
+
+    client_ip = (ip or local_ip(base)).strip()
+    client_mac = re.sub(r"[^0-9A-Fa-f]", "", mac or local_mac()).upper()
+    params = {
+        "callback": CALLBACK,
+        "login_method": "1",
+        "user_account": username,
+        "user_password": password,
+        "wlan_user_ip": client_ip,
+        "wlan_user_ipv6": "",
+        "wlan_user_mac": client_mac,
+        "wlan_ac_ip": "",
+        "wlan_ac_name": "",
+        "jsVersion": DEFAULT_JS_VERSION,
+        "terminal_type": DEFAULT_TERMINAL_TYPE,
+        "lang": DEFAULT_LANG,
+        "is_page": "1",
+        "is_page_new": "1234",
+        "rcn": rcn,
+        "v": str(random.SystemRandom().randint(500, 10499)),
+        "_": str(int(time.time() * 1000)),
+    }
+    url = f"{root}/portal/login?{urllib.parse.urlencode(params)}"
+    emit("submit", f"令牌已取到，提交登录（账号 {username}）")
+    status, text = _request(opener, url, method="POST", body={}, referer=base, xhr=True, timeout=timeout)
+    data = parse_json_body(text)
+    state, message = interpret(data, text)
+    if state == "failed" and status >= 400:
+        message = f"HTTP {status}: {message}"
+    emit("done" if state in ("success", "already_online") else "fail", message)
+    return state, message, f"root={root} ip={client_ip} mac={client_mac}"

@@ -8,6 +8,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from pathlib import Path
 
 import pytest
 
@@ -121,6 +122,10 @@ def call(url: str, method: str = "GET", body: dict | None = None) -> tuple[int, 
         ("POST", "/api/accounts"),
         ("PUT", "/api/accounts/1"),
         ("DELETE", "/api/accounts/1"),
+        ("POST", "/api/quality/sample"),
+        ("POST", "/api/speed/test"),
+        ("POST", "/api/speed/fix"),
+        ("POST", "/api/plugins/run"),
     ],
 )
 def test_write_routes_reject_foreign_origin(api, method, path):
@@ -1176,6 +1181,60 @@ def test_settings_get_and_put(api: _Api) -> None:
     assert status == 200 and data["settings"]["headless"] is False
 
 
+def test_settings_stealth_keys_roundtrip_and_apply(api: _Api) -> None:
+    """隐身参数能写、能读，并且写完后运行期配置立即生效。"""
+    from campusnet import stealth
+
+    payload = {
+        "stealth_profile": "firefox",
+        "stealth_jitter_pct": 25,
+        "stealth_redact": False,
+        "stealth_mask_network": True,
+    }
+    status, data = call(f"{api}/api/settings", "PUT", payload)
+    assert status == 200, data
+    for key, value in payload.items():
+        assert data["settings"][key] == value, key
+
+    status, data = call(f"{api}/api/settings")
+    assert status == 200
+    for key, value in payload.items():
+        assert data["settings"][key] == value, key
+
+    cfg = stealth.config()
+    assert cfg["profile"] == "firefox"
+    assert abs(cfg["jitter"] - 0.25) < 1e-9
+    assert cfg["redact"] is False and cfg["mask_network"] is True
+    assert "Firefox" in stealth.user_agent()
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"stealth_profile": 1},
+        {"stealth_profile": ["chrome"]},
+        {"stealth_jitter_pct": "15"},
+        {"stealth_jitter_pct": True},
+        {"stealth_redact": "yes"},
+        {"stealth_mask_network": 1},
+    ],
+)
+def test_settings_stealth_rejects_bad_type(api: _Api, payload: dict) -> None:
+    status, data = call(f"{api}/api/settings", "PUT", payload)
+    assert status == 400, payload
+    assert data["ok"] is False
+
+
+def test_settings_stealth_unknown_profile_keeps_current(api: _Api) -> None:
+    """拼错档位名不报错，但也不该把当前档位改坏。"""
+    from campusnet import stealth
+
+    call(f"{api}/api/settings", "PUT", {"stealth_profile": "chrome"})
+    status, data = call(f"{api}/api/settings", "PUT", {"stealth_profile": "netscape"})
+    assert status == 200
+    assert stealth.config()["profile"] == "chrome"
+
+
 def test_settings_rejects_unknown_key(api: _Api) -> None:
     """不在白名单里的键要 400，而不是悄悄落库。
 
@@ -1345,7 +1404,8 @@ def test_server_exception_returns_500(
     )
     status, data = call(f"{api}/api/accounts")
     assert status == 500
-    assert "boom" in data["error"]
+    assert "RuntimeError" in data["error"]
+    assert "boom" not in data["error"]  # 异常消息只进事件日志，不回给客户端
 
 
 def test_account_password_kept_when_blank_on_update(api: _Api) -> None:
@@ -1953,7 +2013,8 @@ def _patch_serve_env(monkeypatch, lock, manager, server_cls) -> None:  # noqa: A
     monkeypatch.setattr(
         server_mod.ports, "resolve_ports", lambda spec, **kw: {p: p for p in spec}
     )
-    monkeypatch.setattr(server_mod, "ThreadingHTTPServer", server_cls)
+    # serve() 现在实例化的是 _QuietServer（ThreadingHTTPServer 的子类）
+    monkeypatch.setattr(server_mod, "_QuietServer", server_cls)
 
 
 class _BlockingServer:
@@ -2214,3 +2275,227 @@ def test_idle_connection_is_closed_by_header_read_timeout(store: Store) -> None:
         httpd.shutdown()
         httpd.server_close()
         thread.join(timeout=5)
+
+
+# ---------- 网络质量与网速调优 ----------
+
+
+def test_quality_get_empty_and_put_settings(api: _Api) -> None:
+    status, data = call(f"{api}/api/quality")
+    assert status == 200
+    assert data["latest"] is None and data["samples"] == []
+    assert data["summary"]["count"] == 0
+    assert data["settings"]["quality_enabled"] is True
+    assert data["settings"]["quality_interval"] == 60
+
+    status, data = call(
+        f"{api}/api/settings", "PUT",
+        {
+            "quality_enabled": False,
+            "quality_interval": 30,
+            "quality_alert_score": 60,
+            "quality_alert_after": 2,
+            "speedtest_url": "https://example.com/file",
+        },
+    )
+    assert status == 200
+    assert data["settings"]["quality_enabled"] is False
+    assert data["settings"]["quality_interval"] == 30
+    assert data["settings"]["speedtest_url"] == "https://example.com/file"
+
+    status, data = call(f"{api}/api/settings", "PUT", {"quality_enabled": "yes"})
+    assert status == 400
+
+
+def test_quality_sample_endpoint(api: _Api, monkeypatch: pytest.MonkeyPatch) -> None:
+    from campusnet.monitor import Monitor
+
+    sample = {
+        "score": 88, "grade": "优", "latency_ms": 9.0, "jitter_ms": 1.0, "loss_pct": 0.0,
+        "dns_ms": 8.0, "portal_ms": 5.0, "canary_ms": 20.0, "online": True, "detail": "ok",
+    }
+    monkeypatch.setattr(Monitor, "sample_quality", lambda self: sample)
+    status, data = call(f"{api}/api/quality/sample", "POST", {})
+    assert status == 200 and data["sample"]["score"] == 88
+
+    monkeypatch.setattr(Monitor, "sample_quality", lambda self: None)
+    status, data = call(f"{api}/api/quality/sample", "POST", {})
+    assert status == 500 and "失败" in data["error"]
+
+
+def test_speed_diagnose_endpoint(api: _Api, monkeypatch: pytest.MonkeyPatch) -> None:
+    from campusnet import speedup as speedup_mod
+
+    items = [
+        speedup_mod.TuneItem("link", "物理链路", "ok", "1000 Mbps"),
+        speedup_mod.TuneItem("tcp_ecn", "ECN", "warn", "disabled", "应启用", True),
+    ]
+    monkeypatch.setattr(speedup_mod, "diagnose", lambda: items)
+    status, data = call(f"{api}/api/speed")
+    assert status == 200
+    assert data["ok"] is True and len(data["items"]) == 2
+    assert data["counts"] == {"ok": 1, "warn": 1}
+    assert data["items"][1]["fixable"] is True
+
+
+def test_speed_test_endpoint_with_and_without_url(api: _Api, monkeypatch: pytest.MonkeyPatch, store: Store) -> None:
+    from campusnet import speedup as speedup_mod
+
+    seen: dict = {}
+
+    def fake_speedtest(url="", streams=4, seconds=6.0, timeout=15.0):  # noqa: ANN001, ANN201
+        seen.update(url=url, streams=streams, seconds=seconds)
+        return {"ok": True, "mbps": 123.4, "bytes": 1000, "seconds": 6.0, "streams": streams, "url": url, "errors": []}
+
+    def fake_auto(urls=None, streams=4, seconds=6.0):  # noqa: ANN001, ANN201
+        seen.update(auto=True, streams=streams)
+        return {"ok": True, "mbps": 99.0, "bytes": 1000, "seconds": 6.0, "streams": streams, "url": "auto", "errors": []}
+
+    monkeypatch.setattr(speedup_mod, "speedtest", fake_speedtest)
+    monkeypatch.setattr(speedup_mod, "speedtest_auto", fake_auto)
+
+    status, data = call(f"{api}/api/speed/test", "POST", {"url": "https://example.com/big", "streams": 8, "seconds": 2})
+    assert status == 200 and data["ok"] is True and data["mbps"] == 123.4
+    assert seen == {"url": "https://example.com/big", "streams": 8, "seconds": 2.0}
+
+    status, data = call(f"{api}/api/speed/test", "POST", {})
+    assert status == 200 and data["url"] == "auto"
+    assert seen.get("auto") is True
+
+    status, data = call(f"{api}/api/speed/test", "POST", {"url": 123})
+    assert status == 400
+
+    events = store.list_events(limit=10)
+    assert any(e["stage"] == "speed" for e in events)
+
+
+def test_speed_fix_requires_confirm_and_records_event(api: _Api, monkeypatch: pytest.MonkeyPatch, store: Store) -> None:
+    from campusnet import speedup as speedup_mod
+
+    calls: list[dict] = []
+
+    def fake_apply(include_dns=False, dry_run=False, *, dns_servers_to_set=None, aggressive=False):  # noqa: ANN001, ANN201
+        calls.append({"include_dns": include_dns, "aggressive": aggressive})
+        return [speedup_mod.FixResult("tcp_rss", "RSS", "netsh ...", True, "ok")]
+
+    def fake_restore(dry_run=False, *, dns_interface="", aggressive=False):  # noqa: ANN001, ANN201
+        calls.append({"restore": True, "dns_interface": dns_interface, "aggressive": aggressive})
+        return [speedup_mod.FixResult("tcp_rss", "RSS", "netsh ...", False, "需要管理员权限")]
+
+    monkeypatch.setattr(speedup_mod, "apply_fixes", fake_apply)
+    monkeypatch.setattr(speedup_mod, "restore_defaults", fake_restore)
+    monkeypatch.setattr(speedup_mod, "dns_target_interface", lambda: "以太网")
+
+    status, data = call(f"{api}/api/speed/fix", "POST", {})
+    assert status == 400 and "confirm" in data["error"]
+    assert calls == []
+
+    status, data = call(f"{api}/api/speed/fix", "POST", {"confirm": True, "dns": True})
+    assert status == 200 and data["ok"] is True
+    assert calls[-1] == {"include_dns": True, "aggressive": False}
+
+    status, data = call(f"{api}/api/speed/fix", "POST", {"confirm": True, "restore": True})
+    assert status == 200 and data["ok"] is False
+    # 第一次 --dns 后记录了接口，restore 只恢复那张网卡
+    assert calls[-1] == {"restore": True, "dns_interface": "以太网", "aggressive": False}
+    assert data["results"][0]["detail"] == "需要管理员权限"
+
+    tune_events = [e for e in store.list_events(limit=10) if e["stage"] == "tune"]
+    assert len(tune_events) == 2
+
+
+def test_diagnose_endpoint_returns_diagnosis(api, monkeypatch):  # noqa: ANN001
+    from campusnet import diagnose as diagnose_mod
+
+    seen: dict = {}
+
+    def fake(probe_url: str = "", **kwargs):  # noqa: ANN003
+        seen["probe_url"] = probe_url
+        seen.update(kwargs)
+        return diagnose_mod.Diagnosis(cause="link_down", summary="网卡未连接")
+
+    monkeypatch.setattr(server_mod.diagnose_mod, "diagnose", fake)
+    status, data = call(f"{api}/api/diagnose?mtu=1&mtu_target=223.5.5.5")
+    assert status == 200 and data["ok"] is True
+    assert data["diagnosis"]["cause"] == "link_down"
+    assert seen["with_mtu"] is True and seen["mtu_target"] == "223.5.5.5"
+
+
+def test_plugins_list_and_run(api, monkeypatch):  # noqa: ANN001
+    from campusnet import plugins as plugins_mod
+
+    plugin = plugins_mod.Plugin(
+        name="echo", kind="notify", entry=Path("echo.py"), directory=Path(".")
+    )
+    monkeypatch.setattr(server_mod.plugins_mod, "scan", lambda: ([plugin], ["坏的插件"]))
+    status, data = call(f"{api}/api/plugins")
+    assert status == 200 and data["errors"] == ["坏的插件"]
+    assert data["plugins"][0]["name"] == "echo"
+
+    result = plugins_mod.PluginResult("echo", "notify", True, {"pong": True})
+    monkeypatch.setattr(
+        server_mod.plugins_mod,
+        "run_named",
+        lambda name, args: result if name == "echo" else None,
+    )
+    status, data = call(
+        f"{api}/api/plugins/run", "POST", {"name": "echo", "payload": {"a": 1}}
+    )
+    assert status == 200 and data["result"]["data"] == {"pong": True}
+
+    status, data = call(f"{api}/api/plugins/run", "POST", {"name": "missing"})
+    assert status == 404
+    status, data = call(f"{api}/api/plugins/run", "POST", {"name": ""})
+    assert status == 400
+    status, data = call(f"{api}/api/plugins/run", "POST", {"name": "echo", "payload": 3})
+    assert status == 400
+
+
+def test_tls_server_marks_cookie_secure(store: Store, tmp_path: Path) -> None:  # noqa: ANN001
+    """HTTPS 直连时 Set-Cookie 带 Secure；明文时不带。"""
+    import ssl as _ssl
+
+    from campusnet import selfcert
+    from campusnet.auth import ApiAuth
+
+    cert, key = selfcert.ensure_self_signed(
+        tmp_path / "tls" / "cert.pem", tmp_path / "tls" / "key.pem", bits=2048
+    )
+    manager = MonitorManager()
+    auth = ApiAuth(token="t" * 43)
+    handler = server_mod.build_handler(store, manager, auth=auth, auth_required=True)
+    server_mod._install_dispatch(handler)
+    httpd = server_mod._QuietServer(("127.0.0.1", 0), handler)
+    httpd.daemon_threads = True
+    ctx = _ssl.SSLContext(_ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(str(cert), str(key))
+    httpd.socket = ctx.wrap_socket(
+        httpd.socket, server_side=True, do_handshake_on_connect=False
+    )
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    body = json.dumps({"token": "t" * 43}).encode()
+    request = (
+        b"POST /api/auth/login HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+        b"Content-Type: application/json\r\nOrigin: https://127.0.0.1\r\n"
+        b"Sec-Fetch-Site: same-origin\r\n"
+        b"Content-Length: " + str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body
+    )
+    try:
+        client = _ssl._create_unverified_context()
+        with socket.create_connection(("127.0.0.1", httpd.server_address[1]), timeout=5) as raw:
+            with client.wrap_socket(raw, server_hostname="127.0.0.1") as tls:
+                tls.sendall(request)
+                data = b""
+                while True:
+                    chunk = tls.recv(65536)
+                    if not chunk:
+                        break
+                    data += chunk
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=5)
+    head = data.split(b"\r\n\r\n", 1)[0].decode("latin1")
+    assert " 200 " in head.splitlines()[0]
+    assert "Set-Cookie:" in head and "Secure" in head

@@ -3,7 +3,7 @@
   "name": "锐捷",
   "match_url": ["eportal_ruijie", "wlanlogin", "ruijie"],
   "match_body": ["锐捷"],
-  "login_mode": "http",
+  "login_mode": "ruijie",
   "password_mode": "plain",
   "username_fields": ["username", "user"],
   "password_fields": ["password", "pwd"],

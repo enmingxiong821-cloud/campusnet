@@ -167,12 +167,14 @@ class ApiAuth:
                 self._sessions.pop(session, None)
 
     @staticmethod
-    def set_cookie(session: str, max_age: int = SESSION_TTL) -> str:
+    def set_cookie(session: str, max_age: int = SESSION_TTL, *, secure: bool = False) -> str:
+        flag = "; Secure" if secure else ""
         return (
             f"{SESSION_COOKIE}={session}; Max-Age={max_age}; Path=/; "
-            "HttpOnly; SameSite=Strict"
+            f"HttpOnly; SameSite=Strict{flag}"
         )
 
     @staticmethod
-    def clear_cookie() -> str:
-        return f"{SESSION_COOKIE}=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict"
+    def clear_cookie(*, secure: bool = False) -> str:
+        flag = "; Secure" if secure else ""
+        return f"{SESSION_COOKIE}=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict{flag}"

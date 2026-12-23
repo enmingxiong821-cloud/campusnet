@@ -1,0 +1,31 @@
+id: DET-S3-04
+title: 认证接口请求：浏览器 UA 但 Accept-Encoding 为 identity
+status: experimental
+author: campusnet detection engineering
+date: 2026/12/22
+description: 登录请求的 path 落在三类门户认证接口，UA 是浏览器但编码头仍是 urllib 的 identity；单看 UA 会漏，单看 path 会混入真实浏览器，两者与编码头交叉后精度最高。
+references:
+- https://attack.mitre.org/techniques/T1071/001/
+tags:
+- attack.command_and_control
+- attack.defense_evasion
+- attack.t1071.001
+logsource:
+  category: web
+  product: proxy
+detection:
+  selection:
+    path|endswith:
+    - /eportal/portal/login
+    - /cgi-bin/srun_portal
+    - /eportal/InterFace.do
+    user_agent|contains:
+    - Chrome/
+    - Firefox/
+    - Edg/
+    accept_encoding: identity
+  condition: selection
+falsepositives:
+- 脚本化门户测试工具
+- 代理层剥离/改写 Accept-Encoding
+level: high

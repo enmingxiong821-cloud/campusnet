@@ -61,9 +61,22 @@ def _run(args: list[str], timeout: int = 20) -> tuple[bool, str]:
 
 
 def _is_admin() -> bool:
-    """当前进程是否提权（管理员）。无法判断时按「非管理员」处理。"""
-    ok, _ = _run(["net", "session"])
-    return ok
+    """当前进程是否提权（管理员）。无法判断时按「非管理员」处理。
+
+    `net session` 依赖 Server 服务：服务没启动时管理员也会被判成非管理员
+    （System error 2114）。遇到这种情况改用 IsUserAnAdmin() 复核。
+    """
+    ok, text = _run(["net", "session"])
+    if ok:
+        return True
+    if os.name == "nt" and ("2114" in text or "服务尚未启动" in text or "not started" in text.lower()):
+        try:
+            import ctypes
+
+            return bool(ctypes.windll.shell32.IsUserAnAdmin())
+        except Exception:  # noqa: BLE001 - 复核也失败就按非管理员
+            return False
+    return False
 
 
 def _reg_query_value(key: str, value: str) -> str | None:
@@ -250,7 +263,6 @@ def _check_wake_armed() -> PowerItem:
 
 def _check_sleep_timeout(fix: bool) -> PowerItem:
     """睡眠/休眠超时：远程开机场景下应只关显示器、不睡眠（睡眠后需要人按电源键）。"""
-    undo = "改回去：powercfg /change standby-timeout-ac <原分钟数>"
     ok, text = _run(["powercfg", "/query", "SCHEME_CURRENT", "SUB_SLEEP", "STANDBYIDLE"])
     if not ok:
         return PowerItem("睡眠超时", MANUAL, "无法读取（powercfg /query 失败）")
@@ -263,6 +275,7 @@ def _check_sleep_timeout(fix: bool) -> PowerItem:
         return PowerItem("睡眠超时", MANUAL, "无法解析睡眠超时设置")
     raw = match.group(1)
     minutes = int(raw, 16) if raw.startswith("0x") else int(raw)
+    undo = f"改回去：powercfg /change standby-timeout-ac {minutes}"
     if minutes != 0:
         if fix:
             if not _is_admin():
@@ -373,6 +386,15 @@ def _check_bios_ac_recovery() -> PowerItem:
         match = re.search(r"(.+?)\s+(.+)", text.splitlines()[-1] if text.splitlines() else "")
         if match:
             board = match.group(1).strip() or "未知主板"
+    else:
+        # Win11 24H2 / Server 2025 起 wmic 默认已移除：换 CIM 查一次
+        ok2, text2 = _run([
+            "powershell", "-NoProfile", "-NonInteractive", "-Command",
+            "$b = Get-CimInstance Win32_BaseBoard -ErrorAction SilentlyContinue | Select-Object -First 1; "
+            "if ($b) { ($b.Manufacturer + ' ' + $b.Product).Trim() }",
+        ])
+        if ok2 and text2.strip():
+            board = text2.strip().splitlines()[-1].strip() or "未知主板"
     return PowerItem(
         "BIOS 来电自启",
         MANUAL,

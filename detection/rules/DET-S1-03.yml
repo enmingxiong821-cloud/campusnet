@@ -1,0 +1,31 @@
+id: DET-S1-03
+title: 启动文件夹被写入 campusnet 启动器
+status: experimental
+author: campusnet detection engineering
+date: 2026/12/22
+description: 非管理员路径下 install(mode='auto') 把 campusnet-autostart.cmd 写入当前用户 Start Menu\Programs\Startup，内容为 start
+  拉起 python utils/run.py serve。
+references:
+- https://attack.mitre.org/techniques/T1547/001/
+tags:
+- attack.persistence
+- attack.t1547.001
+logsource:
+  product: windows
+  category: file_event
+detection:
+  selection:
+    TargetFilename|contains: \Start Menu\Programs\Startup\
+    TargetFilename|endswith:
+    - .cmd
+    - .bat
+    - .lnk
+    - .vbs
+    Image|endswith:
+    - \python.exe
+    - \pythonw.exe
+    - \powershell.exe
+  condition: selection
+falsepositives:
+- 开发者在启动文件夹放自己的 .cmd/.lnk 脚本
+level: medium

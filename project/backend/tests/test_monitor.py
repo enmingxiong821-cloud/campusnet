@@ -18,6 +18,7 @@ from campusnet.storage import (
     STATE_ONLINE,
     STATE_UNKNOWN,
     Account,
+    Store,
 )
 
 
@@ -406,7 +407,7 @@ def test_manager_survives_poisoned_settings(store, poison) -> None:  # noqa: ANN
     """
     store.set_setting("interval", poison)
     mon = MonitorManager().ensure(store)
-    assert mon.interval == 60
+    assert mon.interval == monitor_mod.DEFAULT_INTERVAL
 
 
 def test_prune_stats_survives_poisoned_max_events(store) -> None:  # noqa: ANN001
@@ -468,10 +469,13 @@ def _patch_probe_offline(monkeypatch: pytest.MonkeyPatch, detail: str = "") -> N
 
 
 def test_portal_recheck_short_circuits_non_srun(store, account, monkeypatch) -> None:  # noqa: ANN001
-    """非 SRUN 门户必须短路，绝不能为它白打一次 rad_user_info。"""
+    """非 SRUN 门户走通用会话复核，绝不能为它白打一次 rad_user_info。"""
     account.portal_url = "http://10.0.0.1/eportal/portal/login"  # Dr.COM 风格
     account.login_mode = "http"
     calls = _patch_auth_state(monkeypatch, (True, "x"))
+    monkeypatch.setattr(
+        monitor_mod.portal, "session_state", lambda *_a, **_k: (None, "非 SRUN 门户：通用会话复核未确认")
+    )
 
     got, detail = Monitor(store, interval=10)._portal_recheck(account)
 
@@ -567,7 +571,9 @@ def test_unknown_session_uses_regular_interval(store, monkeypatch):
 
     monkeypatch.setattr(mon._stop, "wait", wait)
     mon._loop()
-    assert delays == [300.0]
+    # 固定节奏会叠加 ±15% 抖动（stealth.jitter_delay），落在 300 ± 45 之内
+    assert len(delays) == 1
+    assert 255.0 <= delays[0] <= 345.0
 
 
 def test_probe_offline_and_portal_offline_logs_in(
@@ -1027,13 +1033,19 @@ def test_retry_backoff_wait_honors_stop(
         return LoginResult("failed", "密码错误")
 
     monkeypatch.setattr(monitor_mod.portal, "login", fake_login)
+    monkeypatch.setattr(monitor_mod.portal, "session_state", lambda *_a, **_k: (None, "离线"))
 
+    def no_sleep(seconds: float) -> None:
+        raise AssertionError(f"退避走了 time.sleep({seconds})，而不是 self._stop.wait")
+
+    # 不靠墙钟断言：慢机器上 <1s 可能假红，这里直接钉死「不许调 time.sleep」
+    monkeypatch.setattr(monitor_mod.time, "sleep", no_sleep)
     started = time.monotonic()
     mon.check_account(store.get_account(acc_id))
     elapsed = time.monotonic() - started
 
     assert calls["n"] == 1, "叫停后不该继续重试"
-    assert elapsed < 1.0, "退避应被 stop 立即打断，而不是等满 3 秒"
+    assert elapsed < 2.0, "退避应被 stop 立即打断，而不是等满 3 秒"
 
 
 def test_manager_ensure_creates_single_monitor_under_concurrency(
@@ -1072,3 +1084,25 @@ def test_manager_ensure_creates_single_monitor_under_concurrency(
     assert len(results) == 8
     assert len(created) == 1, "并发调用 ensure 只应创建一个 Monitor"
     assert all(item is results[0] for item in results)
+
+
+def test_unknown_escalates_after_consecutive_rounds(store, monkeypatch):
+    """连续 3 轮 STATE_UNKNOWN 后切到 retry_interval，不再按常规间隔干等。"""
+    mon = Monitor(store, interval=300, retry_interval=20, warmup_seconds=0)
+    monkeypatch.setattr(
+        mon,
+        "check_all",
+        lambda: [{"online": False, "state": monitor_mod.STATE_UNKNOWN}],
+    )
+    delays = []
+
+    def wait(delay):
+        delays.append(delay)
+        if len(delays) >= 4:
+            mon._stop.set()
+
+    monkeypatch.setattr(mon._stop, "wait", wait)
+    mon._loop()
+    assert 255.0 <= delays[0] <= 345.0
+    assert 255.0 <= delays[1] <= 345.0
+    assert 17.0 <= delays[2] <= 23.0

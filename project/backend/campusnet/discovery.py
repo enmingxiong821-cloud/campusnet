@@ -18,8 +18,8 @@ from urllib.parse import urlsplit
 from . import charset as charset_mod
 from . import probe as probe_mod
 from . import profiles as profiles_mod
+from . import stealth
 from . import tls as tls_mod
-from .paths import DEFAULT_USER_AGENT
 
 # 高频门户路径候选：Dr.COM / 深菱 / H3C / 新网 / 华为 / 深澜 SRUN 等常见形态
 PORTAL_PATHS: tuple[str, ...] = (
@@ -98,10 +98,7 @@ def _fetch_opener() -> urllib.request.OpenerDirector:
         _NoRedirect(),
         urllib.request.HTTPSHandler(context=ctx),
     )
-    opener.addheaders = [
-        ("User-Agent", DEFAULT_USER_AGENT),
-        ("Accept", "text/html,application/xhtml+xml,*/*;q=0.8"),
-    ]
+    opener.addheaders = stealth.opener_headers()
     return opener
 
 
@@ -116,13 +113,14 @@ def _fetch(url: str, timeout: float, method: str = "GET", data: bytes | None = N
     这里跟上。
     """
     opener = _fetch_opener()
-    if referer:
-        opener.addheaders.append(("Referer", referer))
-    request = urllib.request.Request(url, data=data, method=method)
+    request = urllib.request.Request(
+        url, data=data, method=method,
+        headers=stealth.headers(referer=referer, method=method),
+    )
     try:
         with opener.open(request, timeout=timeout) as resp:
-            raw = resp.read(200_000)
             hdrs = {k.lower(): v for k, v in resp.headers.items()}
+            raw = charset_mod.decompress(resp.read(200_000), hdrs.get("content-encoding"))
             body = charset_mod.decode(raw, content_type=hdrs.get("content-type"))
             return resp.status, body, resp.geturl(), hdrs
     except urllib.error.HTTPError as exc:
@@ -132,6 +130,7 @@ def _fetch(url: str, timeout: float, method: str = "GET", data: bytes | None = N
         except Exception:  # noqa: BLE001
             pass
         hdrs = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
+        raw = charset_mod.decompress(raw, hdrs.get("content-encoding"))
         return (
             exc.code,
             charset_mod.decode(raw, content_type=hdrs.get("content-type")),
@@ -529,7 +528,7 @@ def discover(
     best = unique[0]
     report["hints"].append(
         f"最佳候选：{best.vendor} / {best.url}"
-        + (f"，需浏览器登录" if best.needs_captcha else "")
+        + ("，需浏览器登录" if best.needs_captcha else "")
     )
     return report
 

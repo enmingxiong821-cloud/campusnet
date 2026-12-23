@@ -1,0 +1,202 @@
+"""Dr.COM 新版 ePortal（rcn 一次性令牌）登录测试：本地假门户。"""
+
+from __future__ import annotations
+
+import json
+import threading
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+
+from campusnet import drcom, portal
+from campusnet.portal import LoginResult
+from campusnet.probe import ProbeResult
+from campusnet.storage import Account
+
+
+class _DrcomHandler(BaseHTTPRequestHandler):
+    rcn = "RCN-TEST-1"
+    login_ok = True
+    rcn_mismatch = False
+    seen_config = 0
+    seen_login: dict = {}
+
+    def _send(self, payload: str, status: int = 200) -> None:
+        raw = payload.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self):  # noqa: N802
+        if self.path.startswith("/eportal/portal/page/loadConfig"):
+            type(self).seen_config += 1
+            self._send("dr1003(" + json.dumps({"code": 1, "data": {"rcn": self.rcn}}) + ")")
+        else:
+            self._send("not found", 404)
+
+    def do_POST(self):  # noqa: N802
+        parsed = urllib.parse.urlsplit(self.path)
+        query = {k: v[0] for k, v in urllib.parse.parse_qs(parsed.query).items()}
+        type(self).seen_login = query
+        if parsed.path.endswith("/eportal/portal/login"):
+            if type(self).rcn_mismatch or query.get("rcn") != self.rcn:
+                payload = {"result": 0, "msg": "当前页面已超时，请重新刷新页面"}
+            elif not self.login_ok:
+                payload = {"result": 0, "msg": "Radius检查账号/密码无效！"}
+            else:
+                payload = {"result": 1, "msg": "登录成功"}
+            self._send("dr1003(" + json.dumps(payload, ensure_ascii=False) + ")")
+        else:
+            self._send("not found", 404)
+
+    def log_message(self, *args):  # noqa: ANN002
+        return
+
+
+@pytest.fixture()
+def drcom_server():
+    handler = type("H", (_DrcomHandler,), {"rcn": "RCN-TEST-1", "login_ok": True,
+                                           "rcn_mismatch": False, "seen_config": 0, "seen_login": {}})
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    yield f"http://127.0.0.1:{httpd.server_address[1]}", handler
+    httpd.shutdown()
+    httpd.server_close()
+    thread.join(timeout=5)
+
+
+def test_eportal_root_keeps_prefix_and_port() -> None:
+    assert drcom.eportal_root("http://10.10.31.5:801/eportal/portal/login?x=1") == "http://10.10.31.5:801/eportal"
+    assert drcom.eportal_root("http://10.10.31.5/eportal/index.jsp") == "http://10.10.31.5/eportal"
+    assert drcom.eportal_root("http://10.10.31.5/login") == "http://10.10.31.5/eportal"
+    assert drcom.eportal_root("") == ""
+
+
+def test_parse_json_body_variants() -> None:
+    assert drcom.parse_json_body('dr1003({"result":1})') == {"result": 1}
+    assert drcom.parse_json_body('{"result":0,"ret_code":2}') == {"result": 0, "ret_code": 2}
+    assert drcom.parse_json_body("junk") == {}
+    assert drcom.parse_json_body("[1,2]") == {}
+    assert drcom.parse_json_body("") == {}
+
+
+def test_interpret_states() -> None:
+    assert drcom.interpret({"result": 1}) == ("success", "登录成功")
+    assert drcom.interpret({"result": 0, "msg": "IP: 1.2.3.4 已经在线！", "ret_code": 2})[0] == "already_online"
+    assert drcom.interpret({"result": 0, "msg": "当前页面已超时，请重新刷新页面"}) == ("failed", "rcn 令牌过期或缺失，需重新取令牌")
+    assert drcom.interpret({"result": 0, "msg": "Radius检查账号/密码无效！"}) == ("failed", "账号或密码错误")
+    assert drcom.interpret({"result": 0, "msg": "AC认证失败"}) == ("failed", "账号不存在或运营商后缀不对")
+    assert drcom.interpret({"result": 0, "msg": "策略检查完成：请勿共享"})[0] == "failed"
+    assert drcom.interpret({}, "raw body")[0] == "failed"
+
+
+def test_login_success_sends_rcn_and_documented_params(drcom_server) -> None:  # noqa: ANN001
+    base, handler = drcom_server
+    stages: list[str] = []
+    state, message, detail = drcom.login(
+        f"{base}/eportal/portal/login", "20240001@unicom", "secret-pw",
+        ip="10.0.0.9", mac="aa:bb:cc:dd:ee:ff", timeout=5, on_progress=lambda s, m: stages.append(s),
+    )
+    assert state == "success", message
+    assert handler.seen_config == 1
+    q = handler.seen_login
+    assert q["rcn"] == "RCN-TEST-1"
+    assert q["user_account"] == "20240001@unicom"
+    assert q["user_" + "password"] == "secret-pw"
+    assert q["wlan_user_ip"] == "10.0.0.9"
+    assert q["wlan_user_mac"] == "AABBCCDDEEFF"
+    assert q["login_method"] == "1"
+    assert q["jsVersion"] == "4.1.3"
+    assert q["terminal_type"] == "1"
+    assert q["lang"] == "zh-cn"
+    assert q["is_page"] == "1" and q["is_page_new"] == "1234"
+    assert q["callback"] == "dr1003"
+    assert 500 <= int(q["v"]) <= 10499
+    assert "connect" in stages and "submit" in stages and "done" in stages
+    assert "encrypted" not in detail
+
+
+def test_login_wrong_password_is_failed(drcom_server) -> None:  # noqa: ANN001
+    base, handler = drcom_server
+    handler.login_ok = False
+    state, message, _ = drcom.login(f"{base}/eportal/portal/login", "u", "p", ip="10.0.0.9", mac="aabbccddeeff", timeout=5)
+    assert state == "failed" and message == "账号或密码错误"
+
+
+def test_login_expired_rcn(drcom_server) -> None:  # noqa: ANN001
+    base, handler = drcom_server
+    handler.rcn_mismatch = True
+    state, message, _ = drcom.login(f"{base}/eportal/portal/login", "u", "p", ip="10.0.0.9", mac="aabbccddeeff", timeout=5)
+    assert state == "failed" and "rcn" in message
+
+
+def test_login_missing_rcn_returns_error(tmp_path) -> None:  # noqa: ANN001
+    # 404 页面：loadConfig 拿不到 rcn
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class _H(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"<html>not here</html>")
+
+        def log_message(self, *a):  # noqa: ANN002
+            return
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), _H)
+    t = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t.start()
+    try:
+        state, message, _ = drcom.login(f"http://127.0.0.1:{httpd.server_address[1]}/eportal/portal/login", "u", "p", timeout=3)
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        t.join(timeout=5)
+    assert state == "error" and "rcn" in message
+
+
+def test_local_ip_and_mac_helpers() -> None:
+    assert len(drcom.local_mac()) in (0, 12)
+    ip = drcom.local_ip("http://127.0.0.1:9/eportal/portal/login")
+    assert ip == "" or ip.count(".") == 3
+    assert drcom.local_ip("") == ""
+
+
+# ---------- portal 包装层 ----------
+
+
+def _account(portal_url: str) -> Account:
+    return Account(name="宿舍", portal_url=portal_url, username="20240001", password="secret",
+                   probe_url="http://probe.invalid/ok", login_mode="drcom")
+
+
+def test_portal_drcom_login_success(monkeypatch: pytest.MonkeyPatch, drcom_server) -> None:  # noqa: ANN001
+    base, _ = drcom_server
+    monkeypatch.setattr(portal.probe_mod, "probe", lambda url, timeout=5.0, insecure=False: ProbeResult(True, "online", "OK", url))
+    result = portal.login(_account(f"{base}/eportal/portal/login"))
+    assert isinstance(result, LoginResult) and result.state == "success"
+    assert "放行" in result.message
+
+
+def test_portal_drcom_login_failure_marks_terminal(monkeypatch: pytest.MonkeyPatch, drcom_server) -> None:  # noqa: ANN001
+    base, handler = drcom_server
+    handler.login_ok = False
+    result = portal.login(_account(f"{base}/eportal/portal/login"))
+    assert result.state == "failed" and result.terminal is True
+
+
+def test_portal_drcom_login_falls_back_to_http_form(monkeypatch: pytest.MonkeyPatch) -> None:
+    called: dict = {}
+
+    def fake_http(account, **kwargs):  # noqa: ANN001, ANN003
+        called["used"] = True
+        return LoginResult("success", "form-fallback")
+
+    monkeypatch.setattr(drcom, "login", lambda *a, **k: ("error", "门户未下发 rcn 令牌", ""))
+    monkeypatch.setattr(portal, "http_login", fake_http)
+    result = portal.login(_account("http://10.0.0.1/eportal/portal/login"))
+    assert result.message == "form-fallback" and called.get("used") is True

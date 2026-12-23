@@ -45,6 +45,8 @@ def test_menu_lists_every_capability() -> None:
         "远程接入向导",
         "自检报告",
         "运行日志",
+        "网络质量",
+        "网速体检",
         "电源体检",
         "远程关机",
         "远程重启",
@@ -775,3 +777,27 @@ def test_run_menu_returns_zero_when_return_prompt_interrupted(
             raise KeyboardInterrupt from None
 
     assert menu_mod.run_menu(ask, lambda *_: None) == 0
+
+
+def test_network_tune_menu_handler_runs_diagnose_then_choice(monkeypatch) -> None:  # noqa: ANN001
+    from campusnet import cli
+
+    calls: list[list[str]] = []
+
+    def fake_main(argv=None):  # noqa: ANN001, ANN201
+        calls.append(list(argv or []))
+        return 0
+
+    monkeypatch.setattr(cli, "main", fake_main)
+    out: list[str] = []
+
+    assert menu_mod.network_tune(_feed(["1"]), out.append) == 0
+    assert calls == [["tune"], ["tune", "--fix"]]
+
+    calls.clear()
+    assert menu_mod.network_tune(_feed(["2"]), out.append) == 0
+    assert calls == [["tune"], ["tune", "--restore"]]
+
+    calls.clear()
+    assert menu_mod.network_tune(_feed([""]), out.append) == 0
+    assert calls == [["tune"]]

@@ -1,0 +1,282 @@
+"""锐捷 ePortal（Ruijie）认证：`InterFace.do` + queryString + RSA。
+
+公开实现的共同链路：
+
+1. 从被拦截的 HTTP 请求（`generate_204` / 任意 http 地址）里取 `index.jsp?...`
+   的 `queryString`，或者直接用门户地址自带的查询串；
+2. `POST /eportal/InterFace.do?method=pageInfo` 用 `queryString` 换 RSA 公钥
+   （`publicKeyExponent` / `publicKeyModulus`）；
+3. 密码按 `明文>MAC` 拼接后做无填充教科书 RSA（`pow(m, e, n)`，十六进制左补零），
+   带 `passwordEncrypt=true` 提交 `InterFace.do?method=login`；
+4. 返回 JSON 的 `result == "success"` 即成功，`message` 含“已经在线”也算在线。
+
+只用标准库（`pow` 做模幂），不依赖 requests。
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from http.cookiejar import CookieJar
+from typing import Any, Callable
+
+from . import charset as charset_mod
+from . import stealth
+from . import tls as tls_mod
+from .drcom import local_ip, local_mac
+
+ProgressCallback = Callable[[str, str], None]
+
+_TIMEOUT = 12.0
+_INTERCEPT_PROBES: tuple[str, ...] = (
+    "http://connect.rom.miui.com/generate_204",
+    "http://www.msftconnecttest.com/connecttest.txt",
+    "http://connectivitycheck.gstatic.com/generate_204",
+)
+_QUERY_RE = re.compile(r"""['"]([^'"]*index\.jsp\?[^'"]+)['"]""", re.I)
+
+
+class RuijieError(Exception):
+    """锐捷 ePortal 调用失败。"""
+
+
+class _NoProxy(urllib.request.ProxyHandler):
+    def __init__(self) -> None:
+        super().__init__({})
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D102, ANN001
+        return None
+
+
+def eportal_root(portal_url: str) -> str:
+    """`scheme://host[:port][/prefix]/eportal`。"""
+    parts = urllib.parse.urlsplit((portal_url or "").strip())
+    if not parts.scheme or not parts.netloc:
+        return ""
+    path = parts.path or ""
+    idx = path.lower().find("/eportal")
+    prefix = path[:idx] if idx > 0 else ""
+    return f"{parts.scheme}://{parts.netloc}{prefix}/eportal"
+
+
+def _origin(url: str) -> str:
+    parts = urllib.parse.urlsplit((url or "").strip())
+    return f"{parts.scheme}://{parts.netloc}" if parts.scheme and parts.netloc else ""
+
+
+def _opener(
+    insecure: bool, follow: bool = True, cookies: CookieJar | None = None
+) -> urllib.request.OpenerDirector:
+    ctx = tls_mod.portal_context(insecure)
+    handlers: list[Any] = [_NoProxy()]
+    if not follow:
+        handlers.append(_NoRedirect())
+    handlers.extend([
+        urllib.request.HTTPCookieProcessor(cookies if cookies is not None else CookieJar()),
+        urllib.request.HTTPSHandler(context=ctx),
+    ])
+    opener = urllib.request.build_opener(*handlers)
+    opener.addheaders = stealth.opener_headers()
+    return opener
+
+
+def _request(
+    opener: urllib.request.OpenerDirector,
+    url: str,
+    *,
+    method: str = "GET",
+    form: dict[str, str] | None = None,
+    referer: str = "",
+    xhr: bool = True,
+    timeout: float = _TIMEOUT,
+) -> tuple[int, str, dict[str, str]]:
+    hdrs = stealth.headers(xhr=xhr, referer=referer, method=method, origin=_origin(referer))
+    data = urllib.parse.urlencode(form).encode("utf-8") if form is not None else None
+    if data is not None:
+        hdrs["Content-Type"] = "application/x-www-form-urlencoded; charset=UTF-8"
+    request = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+    try:
+        with opener.open(request, timeout=timeout) as resp:
+            raw = charset_mod.decompress(resp.read(300_000), resp.headers.get("Content-Encoding"))
+            hdrs_out = {k.lower(): v for k, v in resp.headers.items()}
+            return resp.status, charset_mod.decode(raw, content_type=resp.headers.get("Content-Type")), hdrs_out
+    except urllib.error.HTTPError as exc:
+        raw = b""
+        try:
+            raw = exc.read(300_000)
+        except Exception:  # noqa: BLE001
+            pass
+        hdrs_out = {k.lower(): v for k, v in (exc.headers or {}).items()}
+        raw = charset_mod.decompress(raw, hdrs_out.get("content-encoding"))
+        return exc.code, charset_mod.decode(raw), hdrs_out
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise RuijieError(f"连不上门户接口（{type(exc).__name__}）") from exc
+
+
+def extract_query_string(text: str, location: str = "") -> str:
+    """从拦截页的脚本/跳转里提取 `index.jsp?...` 的查询串。"""
+    for candidate in (location or "", text or ""):
+        if "index.jsp?" in candidate:
+            match = re.search(r"index\.jsp\?([^'\"\s<>]+)", candidate)
+            if match:
+                return match.group(1)
+        found = _QUERY_RE.search(candidate or "")
+        if found:
+            query = found.group(1)
+            idx = query.find("?")
+            if idx != -1:
+                return query[idx + 1:]
+    return ""
+
+
+def query_string_from_portal(portal_url: str) -> str:
+    """门户地址自身带查询串时直接用（如用户从浏览器地址栏复制）。"""
+    parts = urllib.parse.urlsplit((portal_url or "").strip())
+    return parts.query if parts.query else ""
+
+
+def probe_query_string(portal_url: str, timeout: float = 6.0) -> str:
+    """请求会被门户劫持的 HTTP 地址，从返回页 / Location 里取 queryString。"""
+    insecure = portal_url.lower().startswith("https")
+    # 探针地址一般是 http；若将来换成 https 探针，按门户 scheme 决定是否校验证书
+    opener = _opener(insecure=insecure, follow=False)
+    targets = list(_INTERCEPT_PROBES)
+    for url in targets:
+        try:
+            status, text, hdrs = _request(
+                opener, url, referer="", xhr=False, timeout=min(timeout, 5.0),
+            )
+        except RuijieError:
+            continue
+        if status == 204:
+            return ""
+        query = extract_query_string(text, hdrs.get("location", ""))
+        if query:
+            return query
+    return ""
+
+
+def rsa_encrypt(secret: str, exponent: str, modulus: str) -> str:
+    """无填充教科书 RSA：`pow(int(secret), e, n)`，输出固定长度十六进制。"""
+    try:
+        exp = int(exponent, 16) if isinstance(exponent, str) and not exponent.lower().startswith("0x") else int(exponent, 0)
+        mod = int(modulus, 16) if isinstance(modulus, str) and not modulus.lower().startswith("0x") else int(modulus, 0)
+    except (TypeError, ValueError) as exc:
+        raise RuijieError("RSA 公钥格式不对") from exc
+    if mod <= 0:
+        raise RuijieError("RSA 模数为空")
+    cipher = pow(int.from_bytes(secret.encode("utf-8"), "big"), exp, mod)
+    width = ((mod.bit_length() + 7) // 8) * 2
+    return format(cipher, "x").rjust(width, "0")
+
+
+def parse_json(text: str) -> dict[str, Any]:
+    raw = (text or "").strip()
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+    except (json.JSONDecodeError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def interpret(data: dict[str, Any], status: int = 200, text: str = "") -> tuple[str, str]:
+    result = str(data.get("result", "")).strip().lower()
+    message = str(data.get("message") or data.get("msg") or "").strip()
+    if result == "success":
+        return "success", message or "登录成功"
+    low = f"{message} {text or ''}".lower()
+    if "已经在线" in low or "already online" in low:
+        return "already_online", message or "已经在线"
+    if result in ("fail", "failed") or message:
+        if "密码" in message or "password" in message:
+            return "failed", message
+        return "failed", message
+    return "failed", message or f"门户返回 HTTP {status}"
+
+
+def login(
+    portal_url: str,
+    username: str,
+    password: str,
+    *,
+    ip: str = "",
+    mac: str = "",
+    query_string: str = "",
+    insecure: bool = False,
+    timeout: float = _TIMEOUT,
+    on_progress: ProgressCallback | None = None,
+    cookies: CookieJar | None = None,
+) -> tuple[str, str, str]:
+    """执行锐捷 ePortal 登录，返回 (state, message, detail)。"""
+    emit = on_progress or (lambda _s, _m: None)
+    base = (portal_url or "").strip()
+    root = eportal_root(base)
+    if not root:
+        return "error", "未配置门户地址", ""
+
+    if insecure is False:
+        insecure = base.lower().startswith("https")
+    opener = _opener(insecure, follow=True, cookies=cookies)
+
+    qs = query_string or query_string_from_portal(base) or probe_query_string(base, timeout=timeout)
+    if not qs:
+        return "error", "未能从拦截页取到锐捷 queryString（可能已在线，或门户地址不是拦截页）", ""
+
+    mac_value = re.sub(r"[^0-9A-Fa-f]", "", mac or local_mac()).upper()
+    params = urllib.parse.parse_qs(qs)
+    mac_from_qs = (params.get("mac") or params.get("user_mac") or [""])[0]
+    if mac_from_qs:
+        mac_value = re.sub(r"[^0-9A-Fa-f]", "", mac_from_qs).upper()
+
+    emit("connect", f"正在获取锐捷 RSA 公钥（{root}）")
+    referer = base if "?" in base else f"{root}/index.jsp?{qs}"
+    status, text, _ = _request(
+        opener, f"{root}/InterFace.do?method=pageInfo",
+        method="POST", form={"queryString": qs}, referer=referer, xhr=True, timeout=timeout,
+    )
+    info = parse_json(text)
+    if not info and status >= 400:
+        return "error", f"pageInfo 失败（HTTP {status}）", f"root={root}"
+    exponent = str(info.get("publicKeyExponent") or "")
+    modulus = str(info.get("publicKeyModulus") or "")
+    if exponent and modulus:
+        # 公开实现：secret = 明文 + ">" + MAC；passwordEncrypt=true
+        secret = f"{password}>{mac_value}"
+        try:
+            encrypted = rsa_encrypt(secret, exponent, modulus)
+        except RuijieError as exc:
+            return "error", str(exc), ""
+        password_field = encrypted
+        encrypt_flag = "true"
+    else:
+        password_field = password
+        encrypt_flag = "false"
+
+    emit("submit", f"提交锐捷登录（账号 {username}）")
+    form = {
+        "userId": username,
+        "password": password_field,
+        "service": "",
+        "queryString": qs,
+        "operatorPwd": "",
+        "operatorUserId": "",
+        "validcode": "",
+        "passwordEncrypt": encrypt_flag,
+        "_": str(int(time.time() * 1000)),
+    }
+    status, text, _ = _request(
+        opener, f"{root}/InterFace.do?method=login",
+        method="POST", form=form, referer=referer, xhr=True, timeout=timeout,
+    )
+    data = parse_json(text)
+    state, message = interpret(data, status, text)
+    emit("done" if state in ("success", "already_online") else "fail", message)
+    return state, message, f"root={root} encrypted={encrypt_flag} ip={ip or local_ip(base)}"

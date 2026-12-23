@@ -72,6 +72,11 @@ def test_parser_exposes_all_commands() -> None:
         "profiles",
         "portal-report",
         "openapi",
+        "quality",
+        "speedtest",
+        "tune",
+        "diagnose",
+        "plugin",
     }
 
 

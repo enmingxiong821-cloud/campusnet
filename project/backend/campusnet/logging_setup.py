@@ -21,6 +21,7 @@ from datetime import date, datetime
 from pathlib import Path
 from typing import Any, TextIO
 
+from . import stealth
 from .paths import DATABASE_DIR
 
 DEFAULT_KEEP_DAYS = 7
@@ -120,7 +121,7 @@ class _SinkHandler(logging.Handler):
 
     def emit(self, record: logging.LogRecord) -> None:
         try:
-            self.sink.write(self.format(record) + "\n")
+            self.sink.write(stealth.scrub(self.format(record)) + "\n")
         except Exception:  # noqa: BLE001 - 日志失败绝不能影响主流程
             self.handleError(record)
 

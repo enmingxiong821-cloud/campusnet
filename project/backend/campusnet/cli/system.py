@@ -122,6 +122,34 @@ def cmd_shortcut(args: argparse.Namespace) -> int:
 
 def cmd_menu(_: argparse.Namespace) -> int:
     """交互式主菜单：桌面快捷方式指向这里。"""
+    if sys.stdin is None or sys.stdout is None:
+        # 被 pythonw 之类无控制台宿主拉起时 sys.std* 是 None，input() 会抛
+        # RuntimeError。换带控制台的 python.exe 新开窗口重跑；再不行尝试接回
+        # CONIN$/CONOUT$，最后才报错。
+        from pathlib import Path
+
+        exe = Path(sys.executable)
+        console = exe.with_name("python.exe") if exe.name.lower() == "pythonw.exe" else None
+        if console is not None and console.exists():
+            import subprocess
+
+            from ..bootstart import run_script
+
+            flags = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
+            subprocess.Popen([str(console), str(run_script()), "menu"], creationflags=flags)
+            return 0
+        for name, mode in (("CONIN$", "r"), ("CONOUT$", "w")):
+            try:
+                stream = open(name, mode, encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if mode == "r":
+                sys.stdin = stream
+            else:
+                sys.stdout = stream
+        if sys.stdin is None or sys.stdout is None:
+            print("当前宿主没有控制台输入，请用 python.exe 运行：python utils/run.py menu", file=sys.stderr)
+            return 1
     stdout_ready()
     from ..menu import run_menu
 

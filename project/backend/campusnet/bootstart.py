@@ -370,12 +370,31 @@ def launch_command(host: str = API_HOST, port: int = API_PORT) -> list[str]:
     return [str(python_executable()), str(run_script()), *launch_args(host, port)]
 
 
-def launch_command_line(args: Sequence[str]) -> str:
-    """把一段子命令拼成命令行（自启动脚本与桌面快捷方式共用）。"""
+def console_python_executable() -> Path:
+    """带控制台的解释器：`cmd /k` 快捷方式与交互菜单用，stdin/stdout 必须在。
+
+    pythonw.exe 没有控制台子系统，脱离控制台启动时 sys.std* 全是 None，
+    菜单的 input() 会直接抛 RuntimeError。
+    """
+    exe = Path(sys.executable)
+    if platform_name() == "windows" and exe.name.lower() == "pythonw.exe":
+        candidate = exe.with_name("python.exe")
+        if candidate.exists():
+            return candidate
+    return exe
+
+
+def launch_command_line(args: Sequence[str], *, console: bool = False) -> str:
+    """把一段子命令拼成命令行（自启动脚本与桌面快捷方式共用）。
+
+    console=True 时用带控制台的 python.exe（快捷方式里要看输出、要读输入）。
+    """
     frozen = frozen_prefix()
-    prefix = (
-        frozen if frozen is not None else [str(python_executable()), str(run_script())]
-    )
+    if frozen is not None:
+        prefix = frozen
+    else:
+        exe = console_python_executable() if console else python_executable()
+        prefix = [str(exe), str(run_script())]
     return subprocess.list2cmdline([*prefix, *args])
 
 
@@ -441,8 +460,10 @@ def windows_launcher_text(host: str = API_HOST, port: int = API_PORT) -> str:
     cd 到仓库根再跑，和用户手动执行 utils\\start.bat 的行为保持一致；
     run.py 自己处理 sys.path，所以这里不需要再设 PYTHONPATH。
     """
+    # cmd 的 .cmd 里 `%` 在双引号内照样展开（要写 %%）；
+    # `& | < > ^` 在双引号内安全。所以每个参数都加引号，并转义 %。
     command = " ".join(
-        f'"{item}"' if " " in item else item for item in launch_command(host, port)
+        '"' + item.replace("%", "%%") + '"' for item in launch_command(host, port)
     )
     return (
         "@echo off\r\n"

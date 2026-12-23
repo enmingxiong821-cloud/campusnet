@@ -1,0 +1,384 @@
+"""Sigma 子集评估器：只做检测规则校验与离线回放，不依赖 sigma-cli。
+
+支持的范围刻意很小，够覆盖 `detection/rules/*.yml` 里的规则即可：
+
+- logsource：`product` / `service` / `category` 全等匹配；
+- 字段条件：等值、`|contains`、`|startswith`、`|endswith`、`|re`、`|all`、
+  以及未加修饰符时的 `*` / `?` 通配；
+- 条件表达式：`and` / `or` / `not` / 括号、`1 of x*`、`all of them`；
+- 聚合：`selection | count() by Field > N`（时间窗由回放输入保证，规则里的
+  `timeframe` 只作文档字段）。
+
+判定语义向 Sigma 靠拢：字符串比较大小写不敏感；列表默认是 OR，`|all` 是 AND。
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+from typing import Any, Iterable
+
+try:
+    import yaml
+except ImportError as exc:  # pragma: no cover - 环境检查
+    raise SystemExit("需要 PyYAML：pip install pyyaml") from exc
+
+LEVELS = ("informational", "low", "medium", "high", "critical")
+REQUIRED_FIELDS = ("id", "title", "description", "logsource", "detection", "level")
+ATTACK_TAG = re.compile(r"^attack\.t\d{4}(\.\d{3})?$")
+CONDITION_TOKEN = re.compile(r"\s*(\(|\)|[A-Za-z_][A-Za-z0-9_*]*|\d+)\s*")
+AGG_RE = re.compile(
+    r"^\s*count\(\)\s*(?:by\s+([A-Za-z0-9_,\s]+?))?\s*(>=|<=|==|=|>|<)\s*(\d+)\s*$",
+    re.I,
+)
+QUANTIFIER_RE = re.compile(r"\b(1|all)\s+of\s+([A-Za-z_][A-Za-z0-9_*]*)", re.I)
+
+
+class RuleError(ValueError):
+    """规则文件结构不合法。"""
+
+
+# ---------------------------------------------------------------- 加载与校验
+
+
+def load_rule(path: Path | str) -> dict[str, Any]:
+    source = Path(path)
+    try:
+        data = yaml.safe_load(source.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError) as exc:
+        raise RuleError(f"{source.name}: 读取失败：{exc}") from exc
+    if not isinstance(data, dict):
+        raise RuleError(f"{source.name}: 顶层必须是映射")
+    data["_path"] = str(source)
+    issues = validate_rule(data)
+    if issues:
+        raise RuleError(f"{source.name}: " + "；".join(issues))
+    return data
+
+
+def validate_rule(rule: dict[str, Any]) -> list[str]:
+    issues: list[str] = []
+    for key in REQUIRED_FIELDS:
+        if key not in rule or rule[key] in (None, "", {}):
+            issues.append(f"缺少 {key}")
+    if issues:
+        return issues
+    if rule["level"] not in LEVELS:
+        issues.append(f"level 非法：{rule['level']}")
+    tags = rule.get("tags") or []
+    if not any(ATTACK_TAG.match(str(tag)) for tag in tags):
+        issues.append("tags 至少包含一个 attack.tXXXX[.XXX]")
+    if not isinstance(rule["logsource"], dict) or not rule["logsource"]:
+        issues.append("logsource 必须是非空映射")
+    detection = rule["detection"]
+    if not isinstance(detection, dict) or "condition" not in detection:
+        issues.append("detection 缺少 condition")
+        return issues
+    selections = {k: v for k, v in detection.items() if k != "condition"}
+    if not selections:
+        issues.append("detection 没有任何 selection")
+    names = set(selections)
+    for name, body in selections.items():
+        if not isinstance(body, (dict, list)):
+            issues.append(f"selection {name} 必须是映射或列表")
+    base_condition = str(detection["condition"]).split("|", 1)[0]
+    referenced = set(
+        re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", base_condition)
+    ) - {"and", "or", "not", "of", "all", "them", "count", "by"}
+    for token in referenced:
+        if token in names:
+            continue
+        if "*" in token or token.isdigit():
+            continue
+        if any(fnmatch(name, token) for name in names):
+            continue
+        issues.append(f"condition 引用了不存在的 selection：{token}")
+    if rule.get("falsepositives") in (None, []):
+        issues.append("缺少 falsepositives")
+    return issues
+
+
+def fnmatch(name: str, pattern: str) -> bool:
+    regex = "^" + re.escape(pattern).replace(r"\*", ".*") + "$"
+    return re.match(regex, name) is not None
+
+
+# ---------------------------------------------------------------- 匹配原语
+
+
+def _fold(value: Any) -> str:
+    return str(value).casefold()
+
+
+def _field_values(fields: dict[str, Any], name: str) -> list[Any]:
+    if name in fields:
+        value = fields[name]
+    else:
+        lowered = {k.casefold(): v for k, v in fields.items()}
+        if name.casefold() not in lowered:
+            return []
+        value = lowered[name.casefold()]
+    return list(value) if isinstance(value, (list, tuple)) else [value]
+
+
+def _wildcard_regex(pattern: str) -> re.Pattern[str]:
+    parts = []
+    for chunk in re.split(r"(\*|\?)", pattern):
+        if chunk == "*":
+            parts.append(".*")
+        elif chunk == "?":
+            parts.append(".")
+        else:
+            parts.append(re.escape(chunk))
+    return re.compile("^" + "".join(parts) + "$", re.I | re.S)
+
+
+def _match_one(actual: Any, expected: Any, modifier: str) -> bool:
+    if expected is None:
+        return actual is None
+    if isinstance(actual, bool) or isinstance(expected, bool):
+        return str(actual).casefold() == str(expected).casefold()
+    if modifier == "re":
+        return re.search(str(expected), str(actual)) is not None
+    a, e = _fold(actual), _fold(expected)
+    if modifier == "contains":
+        return e in a
+    if modifier == "startswith":
+        return a.startswith(e)
+    if modifier == "endswith":
+        return a.endswith(e)
+    if modifier == "":
+        if "*" in e or "?" in e:
+            return _wildcard_regex(e).match(a) is not None
+        return a == e
+    raise RuleError(f"不支持的修饰符：{modifier}")
+
+
+def _match_field(fields: dict[str, Any], spec: str, expected: Any) -> bool:
+    bits = spec.split("|")
+    field, modifiers = bits[0], bits[1:]
+    want_all = "all" in modifiers
+    modifiers = [m for m in modifiers if m != "all"]
+    modifier = modifiers[0] if modifiers else ""
+    if len(modifiers) > 1:
+        raise RuleError(f"字段 {spec} 修饰符过多")
+    actuals = _field_values(fields, field)
+    if not actuals:
+        return False
+    expectations = list(expected) if isinstance(expected, (list, tuple)) else [expected]
+    results = [
+        any(_match_one(actual, exp, modifier) for actual in actuals)
+        for exp in expectations
+    ]
+    return all(results) if want_all else any(results)
+
+
+def _match_selection(body: Any, fields: dict[str, Any]) -> bool:
+    if isinstance(body, list):
+        return any(_match_selection(item, fields) for item in body)
+    if isinstance(body, dict):
+        return all(_match_field(fields, spec, exp) for spec, exp in body.items())
+    raise RuleError("selection 只能是映射或列表")
+
+
+def _logsource_match(rule: dict[str, Any], event: dict[str, Any]) -> bool:
+    want = rule.get("logsource") or {}
+    have = event.get("logsource") or {}
+    have_folded = {str(k).casefold(): _fold(v) for k, v in have.items()}
+    for key, value in want.items():
+        if have_folded.get(str(key).casefold()) != _fold(value):
+            return False
+    return True
+
+
+# ---------------------------------------------------------------- 条件表达式
+
+
+def _tokenize(condition: str) -> list[str]:
+    tokens: list[str] = []
+    pos = 0
+    while pos < len(condition):
+        match = CONDITION_TOKEN.match(condition, pos)
+        if not match:
+            if condition[pos:].strip() == "":
+                break
+            raise RuleError(f"condition 无法解析：{condition[pos:]!r}")
+        tokens.append(match.group(1))
+        pos = match.end()
+    return tokens
+
+
+class _ConditionParser:
+    def __init__(self, tokens: list[str], selections: dict[str, Any], event: dict[str, Any]):
+        self.tokens = tokens
+        self.pos = 0
+        self.selections = selections
+        self.event = event
+
+    def _peek(self) -> str | None:
+        return self.tokens[self.pos] if self.pos < len(self.tokens) else None
+
+    def _take(self) -> str:
+        token = self._peek()
+        if token is None:
+            raise RuleError("condition 提前结束")
+        self.pos += 1
+        return token
+
+    def parse(self) -> bool:
+        value = self._or()
+        if self._peek() is not None:
+            raise RuleError(f"condition 多余 token：{self._peek()}")
+        return value
+
+    def _or(self) -> bool:
+        value = self._and()
+        while self._peek() and self._peek().lower() == "or":
+            self._take()
+            rhs = self._and()
+            value = value or rhs
+        return value
+
+    def _and(self) -> bool:
+        value = self._not()
+        while self._peek() and self._peek().lower() == "and":
+            self._take()
+            rhs = self._not()
+            value = value and rhs
+        return value
+
+    def _not(self) -> bool:
+        token = self._peek()
+        if token and token.lower() == "not":
+            self._take()
+            return not self._not()
+        return self._atom()
+
+    def _atom(self) -> bool:
+        token = self._take()
+        if token == "(":
+            value = self._or()
+            if self._take() != ")":
+                raise RuleError("condition 括号不匹配")
+            return value
+        if token.isdigit():
+            return bool(int(token))
+        name = self._resolve(token)
+        return _match_selection(self.selections[name], self.event)
+
+    def _resolve(self, token: str) -> str:
+        if token in self.selections:
+            return token
+        matches = [name for name in self.selections if fnmatch(name, token)]
+        if len(matches) == 1:
+            return matches[0]
+        raise RuleError(f"condition 引用了未知 selection：{token}")
+
+
+def _expand_quantifiers(condition: str, selections: dict[str, Any]) -> str:
+    def repl(match: re.Match[str]) -> str:
+        how, pattern = match.group(1).lower(), match.group(2)
+        if pattern.lower() == "them":
+            names = sorted(selections)
+        else:
+            names = sorted(name for name in selections if fnmatch(name, pattern))
+        if not names:
+            return "(0)"
+        joiner = " or " if how == "1" else " and "
+        return "(" + joiner.join(names) + ")"
+
+    return QUANTIFIER_RE.sub(repl, condition)
+
+
+def _eval_condition(
+    condition: str,
+    selections: dict[str, Any],
+    event: dict[str, Any],
+) -> bool:
+    expanded = _expand_quantifiers(condition, selections)
+    tokens = _tokenize(expanded)
+    if not tokens:
+        return False
+    return _ConditionParser(tokens, selections, event).parse()
+
+
+# ---------------------------------------------------------------- 规则求值
+
+
+def evaluate_rule(rule: dict[str, Any], events: list[dict[str, Any]]) -> set[int]:
+    """返回规则命中的事件下标集合；聚合规则按组阈值返回整组。"""
+    detection = rule["detection"]
+    condition = str(detection["condition"])
+    selections = {k: v for k, v in detection.items() if k != "condition"}
+    candidates = [
+        idx for idx, event in enumerate(events) if _logsource_match(rule, event)
+    ]
+    fields_of = lambda idx: events[idx].get("fields") or {}  # noqa: E731
+    if "|" not in condition:
+        return {
+            idx
+            for idx in candidates
+            if _eval_condition(condition, selections, fields_of(idx))
+        }
+    base, agg = condition.split("|", 1)
+    match = AGG_RE.match(agg)
+    if not match:
+        raise RuleError(f"不支持的聚合条件：{agg.strip()}")
+    fields_raw, op, threshold_raw = match.groups()
+    threshold = int(threshold_raw)
+    base_matched = {
+        idx
+        for idx in candidates
+        if _eval_condition(base, selections, fields_of(idx))
+    }
+    group_fields = [f.strip() for f in (fields_raw or "").split(",") if f.strip()]
+    groups: dict[tuple[str, ...], list[int]] = {}
+    for idx in base_matched:
+        fields = fields_of(idx)
+        key = tuple(_fold(fields.get(name, "")) for name in group_fields)
+        groups.setdefault(key, []).append(idx)
+    hits: set[int] = set()
+    for members in groups.values():
+        count = len(members)
+        ok = {
+            ">": count > threshold,
+            ">=": count >= threshold,
+            "<": count < threshold,
+            "<=": count <= threshold,
+            "=": count == threshold,
+            "==": count == threshold,
+        }[op]
+        if ok:
+            hits.update(members)
+    return hits
+
+
+def load_rules(directory: Path | str) -> list[dict[str, Any]]:
+    root = Path(directory)
+    rules = [load_rule(path) for path in sorted(root.glob("*.yml"))]
+    rules += [load_rule(path) for path in sorted(root.glob("*.yaml"))]
+    ids = [rule["id"] for rule in rules]
+    duplicates = {rid for rid in ids if ids.count(rid) > 1}
+    if duplicates:
+        raise RuleError(f"规则 ID 重复：{sorted(duplicates)}")
+    return rules
+
+
+def load_events(path: Path | str) -> list[dict[str, Any]]:
+    import json
+
+    events: list[dict[str, Any]] = []
+    for lineno, line in enumerate(Path(path).read_text(encoding="utf-8").splitlines(), 1):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        try:
+            events.append(json.loads(line))
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"{path}:{lineno} 不是合法 JSON：{exc}") from exc
+    return events
+
+
+def evaluate_all(
+    rules: Iterable[dict[str, Any]], events: list[dict[str, Any]]
+) -> dict[str, list[int]]:
+    return {rule["id"]: sorted(evaluate_rule(rule, events)) for rule in rules}

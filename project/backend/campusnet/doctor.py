@@ -15,7 +15,8 @@ import sys
 from dataclasses import asdict, dataclass
 from typing import Any
 
-from . import __version__, bootstart, ports, probe as probe_mod
+from . import __version__, bootstart, ports
+from . import probe as probe_mod
 from .lockfile import SingleInstance, pid_alive
 from .paths import (
     API_HOST,

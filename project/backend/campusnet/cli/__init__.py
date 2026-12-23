@@ -10,10 +10,21 @@ from __future__ import annotations
 import argparse
 
 from .. import __version__
+from .. import discovery as discovery_mod  # noqa: F401 - 调用方与测试按 cli.discovery_mod 取，勿删
 from ..paths import API_HOST, API_PORT
-from .. import discovery as discovery_mod  # 调用方与测试按 cli.discovery_mod 取，勿删
 from .account import cmd_add, cmd_cred, cmd_list, cmd_setup, cmd_token
-from .net import cmd_check, cmd_discover, cmd_doctor, cmd_portal_report, cmd_profiles
+from .net import (
+    cmd_check,
+    cmd_diagnose,
+    cmd_discover,
+    cmd_doctor,
+    cmd_portal_report,
+    cmd_profiles,
+    cmd_quality,
+    cmd_speedtest,
+    cmd_tune,
+)
+from .plugin import cmd_plugin
 from .power import cmd_power
 from .service import cmd_console, cmd_logs, cmd_openapi, cmd_serve
 from .system import (
@@ -44,6 +55,13 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="端口被占时自动往后找一个空闲端口",
     )
+    p_serve.add_argument(
+        "--tls",
+        action="store_true",
+        help="启用 HTTPS：没有现成证书时自动生成自签证书（database/tls/）",
+    )
+    p_serve.add_argument("--tls-cert", default="", help="自定义证书 PEM 路径（配合 --tls-key）")
+    p_serve.add_argument("--tls-key", default="", help="自定义私钥 PEM 路径（配合 --tls-cert）")
     p_serve.set_defaults(func=cmd_serve)
 
     p_add = sub.add_parser("add", help="添加一个校园网账号")
@@ -66,8 +84,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_add.add_argument(
         "--login-mode",
         default="http",
-        choices=["http", "browser", "manual", "srun"],
-        help="http=表单登录；browser=真浏览器；srun=深澜challenge 加密；manual=只检测不登录",
+        choices=["http", "browser", "manual", "srun", "drcom", "ruijie"],
+        help="http=表单登录；browser=真浏览器；srun=深澜；drcom=Dr.COM 新版 ePortal；ruijie=锐捷 ePortal；manual=只检测不登录",
     )
     p_add.add_argument("--extra", default="", help='附加字段 JSON，如 \'{"upass":"1"}\'')
     p_add.add_argument(
@@ -197,6 +215,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_console = sub.add_parser("console", help="在默认浏览器里打开控制台")
     p_console.add_argument("--host", default="127.0.0.1")
     p_console.add_argument("--port", type=int, default=API_PORT)
+    p_console.add_argument(
+        "--tls", action="store_true", help="服务以 https 启动时用，打开 https:// 地址"
+    )
     p_console.set_defaults(func=cmd_console)
 
     p_logs = sub.add_parser("logs", help="查看运行日志的位置与最近内容")
@@ -264,6 +285,50 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_report.add_argument("--replay", default="", help="回放已有 fixture，不抓取也不写文件")
     p_report.set_defaults(func=cmd_portal_report)
+
+    p_quality = sub.add_parser(
+        "quality", help="网络质量：延迟 / 抖动 / 丢包 / DNS / 门户往返采样与历史"
+    )
+    p_quality.add_argument("--json", action="store_true", help="输出 JSON")
+    p_quality.add_argument("--history", type=int, default=0, help="只看最近 N 条历史，不重新采样")
+    p_quality.add_argument("--watch", type=int, default=0, help="每 N 秒持续采样，Ctrl+C 结束")
+    p_quality.set_defaults(func=cmd_quality)
+
+    p_speedtest = sub.add_parser("speedtest", help="多线程并发测速（下行吞吐 Mbps）")
+    p_speedtest.add_argument("--url", default="", help="自定义下载源（默认依次尝试内置测速源）")
+    p_speedtest.add_argument("--streams", type=int, default=4, help="并发流数（默认 4）")
+    p_speedtest.add_argument("--seconds", type=float, default=6.0, help="限时秒数（默认 6）")
+    p_speedtest.add_argument("--json", action="store_true", help="输出 JSON")
+    p_speedtest.set_defaults(func=cmd_speedtest)
+
+    p_tune = sub.add_parser(
+        "tune", help="网速体检；--fix 应用系统调优，--restore 一键恢复默认"
+    )
+    p_tune.add_argument("--fix", action="store_true", help="应用提速设置（需管理员）")
+    p_tune.add_argument("--dns", action="store_true", help="配合 --fix：同时把 DNS 换成实测最快的公网 DNS")
+    p_tune.add_argument("--max", dest="max", action="store_true", help="配合 --fix/--restore：激进档（关网卡节能、关延迟 ACK/Nagle）")
+    p_tune.add_argument("--restore", action="store_true", help="恢复 Windows 默认网络设置")
+    p_tune.add_argument("--dry-run", action="store_true", help="只打印将执行的命令，不改系统")
+    p_tune.add_argument("--json", action="store_true", help="输出 JSON")
+    p_tune.set_defaults(func=cmd_tune)
+
+    p_diag = sub.add_parser("diagnose", help="离线原因分层（只读）；--mtu 追加路径 MTU 探测")
+    p_diag.add_argument("--probe-url", default="", help="只诊断指定探针地址；留空用默认探针")
+    p_diag.add_argument("--mtu", action="store_true", help="追加 RFC 1191 路径 MTU 二分探测")
+    p_diag.add_argument("--target", default="", help="MTU 探测目标（默认默认网关）")
+    p_diag.add_argument("--json", action="store_true", help="输出 JSON")
+    p_diag.set_defaults(func=cmd_diagnose)
+
+    p_plugin = sub.add_parser("plugin", help="插件扩展点：列出与手动执行")
+    plugin_sub = p_plugin.add_subparsers(dest="plugin_action", required=True)
+    p_plugin_list = plugin_sub.add_parser("list", help="列出插件与清单错误")
+    p_plugin_list.add_argument("--json", action="store_true", help="输出 JSON")
+    p_plugin_list.set_defaults(func=cmd_plugin)
+    p_plugin_run = plugin_sub.add_parser("run", help="手动执行一个插件")
+    p_plugin_run.add_argument("name", help="插件名")
+    p_plugin_run.add_argument("--payload", default="{}", help="传给插件的 JSON 对象")
+    p_plugin_run.add_argument("--json", action="store_true", help="输出 JSON")
+    p_plugin_run.set_defaults(func=cmd_plugin)
 
     return parser
 

@@ -1,0 +1,28 @@
+id: DET-S6-01
+title: UA 声称浏览器但 TLS 指纹属于 Python/OpenSSL 栈
+status: experimental
+author: campusnet detection engineering
+date: 2026/12/22
+description: 标准库 urllib 走 Python ssl 的 ClientHello，JA3/JA4 与 Chrome/Edge/Firefox 不同。tls_client 字段由 detection/network/ja3.py
+  对抓包结果分类（python-ssl / browser / unknown）后写入。
+references:
+- https://github.com/FoxIO-LLC/ja4
+- https://blog.cloudflare.com/ja4-signals/
+tags:
+- attack.command_and_control
+- attack.t1071.001
+logsource:
+  product: zeek
+  service: tls
+detection:
+  selection:
+    user_agent|contains:
+    - Chrome/
+    - Firefox/
+    - Edg/
+    tls_client: python-ssl
+  condition: selection
+falsepositives:
+- 浏览器扩展/企业代理终止 TLS 后重放
+- 基线未采集完整时的误分类
+level: high

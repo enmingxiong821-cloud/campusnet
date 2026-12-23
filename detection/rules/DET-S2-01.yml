@@ -1,0 +1,34 @@
+id: DET-S2-01
+title: python 进程查询连通性探测域名
+status: experimental
+author: campusnet detection engineering
+date: 2026/12/22
+description: probe.py 的 DEFAULT_PROBES 含 msftconnecttest / generate_204 / captive.apple.com。系统自检通常由 svchost/浏览器发起，python
+  直接查这些域名是脚本探测的强信号。
+references:
+- https://learn.microsoft.com/troubleshoot/windows-server/networking/troubleshoot-ncsi-guidance
+- https://attack.mitre.org/techniques/T1016/
+tags:
+- attack.discovery
+- attack.t1016
+- attack.t1071.004
+logsource:
+  product: windows
+  category: dns_query
+detection:
+  selection:
+    Image|endswith:
+    - \python.exe
+    - \pythonw.exe
+    QueryName|contains:
+    - www.msftconnecttest.com
+    - connectivitycheck.gstatic.com
+    - captive.apple.com
+    - detectportal.firefox.com
+    - www.msftncsi.com
+    - connect.rom.miui.com
+  condition: selection
+falsepositives:
+- 开发者自己写的网络诊断脚本
+- 其它 Python 工具（pip、requests）的连通性自检
+level: low

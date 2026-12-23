@@ -9,7 +9,9 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Callable
 
-from . import portal, probe as probe_mod, wifi as wifi_mod
+from . import portal, stealth
+from . import probe as probe_mod
+from . import wifi as wifi_mod
 from .storage import (
     STATE_FAILED,
     STATE_LOGGED_IN,
@@ -20,7 +22,9 @@ from .storage import (
     Store,
 )
 
-DEFAULT_INTERVAL = 60
+# 常规检测间隔。掉线检测的延迟上限就是这个值：15 秒一轮，一轮一次小请求，
+# 比早先的 60 秒少等 45 秒——「断了自动重连」的体感全在这里。
+DEFAULT_INTERVAL = 15
 MIN_INTERVAL = 10
 MAX_INTERVAL = 3600
 DEFAULT_MAX_EVENTS = 2000
@@ -42,13 +46,27 @@ AUTH_STATE_TIMEOUT = 5.0
 DEFAULT_WARMUP_SECONDS = 180
 DEFAULT_WARMUP_INTERVAL = 15
 # 常规期某轮失败后的快速重试间隔，不等满整个 interval。
-# 掉线是分钟级事件，按 60 秒一轮去等，用户感知到的「恢复速度」被拉长了。
-DEFAULT_RETRY_INTERVAL = 60
+# 掉线是分钟级事件，失败后 5 秒就再试一轮，不等整轮 interval。
+DEFAULT_RETRY_INTERVAL = 5
+
+# 网络质量采样（quality.py）：默认跟常规轮次同一个节奏采样一次。
+# quality_enabled / quality_interval / quality_alert_score / quality_alert_after
+# 都能在设置里改；关闭后后台不采样，手动接口仍可用。
+DEFAULT_QUALITY_ENABLED = True
+DEFAULT_QUALITY_INTERVAL = 60
+DEFAULT_QUALITY_ALERT_SCORE = 50
+DEFAULT_QUALITY_ALERT_AFTER = 3
 
 # 凭据被门户拒绝后的冷却时长：密码错、账号被停用这类「重试不会改结果」的失败，
 # 再试也只是在给门户送无效请求（有些学校 5 次就锁号）。冷却期内跳过登录、
 # 只保留探活，改对密码后随下一轮自然恢复。
 CREDENTIAL_BACKOFF_SECONDS = 600
+# 单账号每日登录尝试硬上限（0 表示不限制）；防止异常循环把登录请求灌给门户。
+DEFAULT_DAILY_LOGIN_LIMIT = 60
+# 在线时周期碰一下门户会话（带持久化 Cookie）；默认开启，间隔 300 秒。
+DEFAULT_SESSION_KEEPALIVE = True
+DEFAULT_SESSION_KEEPALIVE_INTERVAL = 300
+UNKNOWN_ESCALATE_AFTER = 3
 
 
 @dataclass
@@ -127,6 +145,10 @@ class Monitor:
         retry_interval: int = DEFAULT_RETRY_INTERVAL,
     ) -> None:
         self.store = store
+        try:
+            stealth.configure_from_store(store)
+        except Exception:  # noqa: BLE001 - 配置读取失败退回环境变量默认值
+            pass
         self.interval = self._clamp(interval)
         # 热身间隔不套 _clamp：它要的是「短」，而 _clamp 的下界是
         # MIN_INTERVAL=10，套上去会把 15 秒抬到 15（恰好相同）但也会
@@ -163,6 +185,7 @@ class Monitor:
         # 凭据失败冷却：account_id -> 冷却截止时刻（monotonic 秒）。
         # 只在「认证被门户明确拒绝」时写入，网络类失败不进这里，照常退避重试。
         self._credential_cooldown: dict[int, float] = {}
+        self._last_session_check: dict[int, float] = {}
         # 冷却字典要自己的锁：self._lock 是 check_all 的可重入保护，
         # 在 check_account 期间一直被持有，复用它会死锁。
         self._cooldown_lock = threading.Lock()
@@ -170,6 +193,16 @@ class Monitor:
         # 「判 is_alive()」与「重新赋值 _thread」两步之间必须原子，
         # 否则两个调用会各起一个循环线程（与 MonitorManager._lock 同一类竞态）。
         self._lifecycle_lock = threading.Lock()
+        # 网络质量采样状态：上次采样时刻（monotonic，0 表示还没采过）、
+        # 连续低分次数、最近一次样本（status() 里回给界面）。
+        self._quality_last_at = 0.0
+        self._quality_low_streak = 0
+        self._quality_alerted = False
+        self._quality_lock = threading.Lock()
+        self.last_quality: dict[str, Any] | None = None
+        # 连续 UNKNOWN 轮数：门户说「有会话」但连通一直没确认时，
+        # 超过阈值切到 retry_interval 复核，避免长期停在常规节奏里干等。
+        self._unknown_rounds = 0
 
     # ---------- 实时进度 ----------
     def emit_progress(self, account: Account, stage: str, message: str) -> None:
@@ -308,6 +341,23 @@ class Monitor:
                         if results
                         else False
                     )
+                    all_unknown = bool(results) and all(
+                        r.get("state") == STATE_UNKNOWN and not r.get("online")
+                        for r in results
+                    )
+                    self._unknown_rounds = self._unknown_rounds + 1 if all_unknown else 0
+                    if self._unknown_rounds >= UNKNOWN_ESCALATE_AFTER:
+                        # 连续几轮都只是「门户说有会话、连通未确认」：不再按常规
+                        # 间隔干等，切 retry_interval 复核，并留一条事件说明。
+                        ok = False
+                        if self._unknown_rounds == UNKNOWN_ESCALATE_AFTER:
+                            self._safe_add_event(
+                                f"连续 {self._unknown_rounds} 轮连通未确认（STATE_UNKNOWN），"
+                                "改为按重试间隔复核",
+                                level="warning",
+                                stage="monitor",
+                                state=STATE_UNKNOWN,
+                            )
                 except Exception as exc:  # noqa: BLE001 - 循环线程不能因单次异常退出
                     self._safe_add_event(
                         f"监控循环异常: {exc}", level="error", stage="monitor"
@@ -320,12 +370,22 @@ class Monitor:
                         f"唤醒计划调度异常: {exc}", level="error", stage="wake"
                     )
                 try:
+                    # 网络质量采样：按 quality_interval 节流，失败只记事件，
+                    # 绝不打断探活/重连节奏。
+                    self._maybe_sample_quality()
+                except Exception as exc:  # noqa: BLE001
+                    self._safe_add_event(
+                        f"网络质量采样异常: {exc}", level="error", stage="quality"
+                    )
+                try:
                     delay = self._next_delay(started_at, ok)
                 except Exception as exc:  # noqa: BLE001 - 读设置失败不能让循环停摆
                     self._safe_add_event(
                         f"计算下一轮间隔异常: {exc}", level="error", stage="monitor"
                     )
                     delay = float(MIN_INTERVAL)
+                # 固定节奏是脚本最容易留下的特征：叠加 ±jitter 的随机扰动
+                delay = stealth.jitter_delay(delay)
                 self._stop.wait(delay)
         except Exception as exc:  # noqa: BLE001 - 兜底：异常绝不允许穿出线程体
             self._safe_add_event(
@@ -333,6 +393,89 @@ class Monitor:
             )
         finally:
             self.running_loop = False
+
+    def _maybe_sample_quality(self) -> None:
+        """按 quality_interval 节流采样网络质量；关闭时什么都不做。"""
+        if not bool(self.store.get_setting("quality_enabled", DEFAULT_QUALITY_ENABLED)):
+            return
+        gap = max(5, _int_setting(self.store, "quality_interval", DEFAULT_QUALITY_INTERVAL))
+        now = time.monotonic()
+        if self._quality_last_at and now - self._quality_last_at < gap:
+            return
+        self._quality_last_at = now
+        self.sample_quality()
+
+    def sample_quality(self) -> dict[str, Any] | None:
+        """采样一次网络质量：入库、更新 last_quality、按阈值写告警事件与通知。
+
+        手动调用（POST /api/quality/sample、campusnet quality）不受节流与
+        quality_enabled 限制；后台循环走 _maybe_sample_quality。
+        """
+        try:
+            from . import quality as quality_mod
+
+            accounts = self.store.list_accounts(enabled_only=True)
+            portal_url = accounts[0].portal_url if accounts else ""
+            probe_url = accounts[0].probe_url if accounts else ""
+            sample = quality_mod.sample(
+                portal_url=portal_url,
+                canary_url=probe_url or quality_mod.DEFAULT_CANARY,
+            )
+            data = sample.as_dict()
+            self.store.add_quality_sample(data)
+            self.last_quality = data
+            self._handle_quality_alert(data)
+            return data
+        except Exception as exc:  # noqa: BLE001 - 质量采样失败不能拖垮监控
+            self._safe_add_event(
+                f"网络质量采样失败: {type(exc).__name__}: {exc}",
+                level="error",
+                stage="quality",
+            )
+            return None
+
+    def _handle_quality_alert(self, sample: dict[str, Any]) -> None:
+        """连续 quality_alert_after 次低于 quality_alert_score 时写告警事件。"""
+        threshold = _int_setting(
+            self.store, "quality_alert_score", DEFAULT_QUALITY_ALERT_SCORE
+        )
+        after = max(
+            1, _int_setting(self.store, "quality_alert_after", DEFAULT_QUALITY_ALERT_AFTER)
+        )
+        score = int(sample.get("score", 100))
+        alert = recover = False
+        with self._quality_lock:
+            if score < threshold:
+                self._quality_low_streak += 1
+                if self._quality_low_streak >= after and not self._quality_alerted:
+                    self._quality_alerted = True
+                    alert = True
+            else:
+                recover = self._quality_alerted
+                self._quality_low_streak = 0
+                self._quality_alerted = False
+        # 通知可能走网络，放在锁外发；标志位已经一次性置好，不会双发。
+        if alert:
+            text = (
+                f"网络质量持续偏低：评分 {score}（{sample.get('grade')}），"
+                f"延迟 {sample.get('latency_ms')} ms，丢包 {sample.get('loss_pct')} %，"
+                f"已连续 {after} 次"
+            )
+            self._safe_add_event(text, level="warning", stage="quality", state="degraded")
+            self._send_quality_notify(text, "degraded")
+        elif recover:
+            text = f"网络质量恢复正常：评分 {score}（{sample.get('grade')}）"
+            self._safe_add_event(text, level="info", stage="quality", state="online")
+            self._send_quality_notify(text, "online")
+
+    def _send_quality_notify(self, text: str, state: str) -> None:
+        try:
+            from .notify import refresh
+
+            self.notifier = refresh(self.notifier, self.store)
+            self.notifier.send_event("quality", f"📶 {text}", state=state)
+        except Exception:  # noqa: BLE001 - 通知失败不影响质量监控
+            pass
 
     def _next_delay(self, started_at: float, all_ok: bool) -> float:
         """下一轮前的等待秒数。
@@ -436,7 +579,8 @@ class Monitor:
         except ImportError:  # pragma: no cover - 同包模块，正常不会缺
             return None, "srun 模块不可用"
         if not (account.login_mode == "srun" or srun_mod.is_srun_portal(base)):
-            return None, "非 SRUN 门户"
+            # 非 SRUN：带持久化 Cookie 打开门户页看是否仍返回登录表单。
+            return portal.session_state(account, store=self.store, timeout=1.5)
 
         # stop() 只等 5 秒，这里最多再花 AUTH_STATE_TIMEOUT。
         # 已被要求停止时不要再发起新请求，否则 stop() 会超时返回 False，
@@ -449,6 +593,38 @@ class Monitor:
             return srun_mod.auth_state(config)
         except Exception as exc:  # noqa: BLE001 - 判据查询失败绝不能打断检测
             return None, f"{type(exc).__name__}: {exc}"
+
+    def _session_keepalive(self, account: Account) -> bool | None:
+        """在线时的周期会话保活：带持久化 Cookie 碰一下门户。
+
+        探活已放行时调用；返回 True/False/None（未到期或关闭）。
+        门户说无会话也只记 warning，不因一次复核把在线判成掉线。
+        """
+        try:
+            enabled = bool(self.store.get_setting("session_keepalive", DEFAULT_SESSION_KEEPALIVE))
+        except Exception:  # noqa: BLE001
+            enabled = DEFAULT_SESSION_KEEPALIVE
+        if not enabled:
+            return None
+        interval = max(
+            30,
+            _int_setting(self.store, "session_keepalive_interval", DEFAULT_SESSION_KEEPALIVE_INTERVAL),
+        )
+        now = time.monotonic()
+        last = self._last_session_check.get(account.id)
+        if last is not None and now - last < interval:
+            return None
+        self._last_session_check[account.id] = now
+        ok, detail = self._portal_recheck(account)
+        if ok is False:
+            self.store.add_event(
+                f"{account.name}: 会话保活复核：门户暂未列出会话（{detail}），探活仍放行，不重复登录",
+                level="warning",
+                stage="session",
+                state=STATE_ONLINE,
+                account_id=account.id,
+            )
+        return ok
 
     def check_account(self, account: Account, force_login: bool = False) -> CheckOutcome:
         """探活一次并把结果喂给通知出口；真正的检测在 _check_account。
@@ -521,6 +697,8 @@ class Monitor:
         forced = bool(force_login)
 
         if check.online and not forced:
+            if self.running_loop:
+                self._session_keepalive(account)
             self.emit_progress(account, "done", "网络已放行，无需登录")
             outcome = CheckOutcome(
                 account.id, account.name, True, STATE_ONLINE, "网络已放行", check.detail
@@ -638,6 +816,33 @@ class Monitor:
             )
             return outcome
 
+        daily_limit = _int_setting(self.store, "daily_login_limit", DEFAULT_DAILY_LOGIN_LIMIT)
+        remaining_budget: int | None = None
+        if daily_limit > 0 and not forced:
+            used_today = self.store.count_login_attempts_today(account.id)
+            remaining_budget = max(0, daily_limit - used_today)
+            if used_today >= daily_limit:
+                outcome = CheckOutcome(
+                    account.id,
+                    account.name,
+                    False,
+                    STATE_OFFLINE,
+                    f"今日登录尝试已达上限（{used_today}/{daily_limit}），明日自动恢复；可用 --force-login 人工放行",
+                    check.detail,
+                    0,
+                    time.perf_counter() - started,
+                )
+                self.store.set_state(account.id, STATE_OFFLINE)
+                self.emit_progress(account, "wait", outcome.message)
+                self.store.add_event(
+                    f"{account.name}: 今日登录尝试已达上限（{used_today}/{daily_limit}），跳过登录",
+                    level="warning",
+                    stage="login",
+                    state=STATE_OFFLINE,
+                    account_id=account.id,
+                )
+                return outcome
+
         attempts = 0
         network_confirmed = False
         last = portal.LoginResult("failed", "未执行登录", "")
@@ -651,6 +856,20 @@ class Monitor:
                     self.emit_progress(account, "abort", "收到停止指令，中断重连")
                     aborted = True
                     break
+            if remaining_budget is not None:
+                if remaining_budget <= 0:
+                    # 上限是「硬」的：进循环前查过一次，循环里每发一次请求前再扣预算，
+                    # 否则 used==limit-1 时一轮重试还能多打 max_retries-1 次。
+                    self.emit_progress(account, "wait", "今日登录尝试已达上限，停止本轮重试")
+                    self.store.add_event(
+                        f"{account.name}: 本轮重试已达今日上限（{daily_limit}），停止重试",
+                        level="warning",
+                        stage="login",
+                        account_id=account.id,
+                    )
+                    aborted = True
+                    break
+                remaining_budget -= 1
             attempts = attempt
             total = max(1, account.max_retries)
             self.emit_progress(account, "retry", f"第 {attempt}/{total} 次尝试登录")
@@ -658,7 +877,8 @@ class Monitor:
             def _progress(stage: str, message: str, _acc: Account = account) -> None:
                 self.emit_progress(_acc, stage, message)
 
-            last = portal.login(account, headless=self.headless, on_progress=_progress)
+            self.store.record_login_attempt(account.id)
+            last = portal.login(account, headless=self.headless, on_progress=_progress, store=self.store)
             self.store.add_event(
                 f"{account.name}: 第 {attempt} 次登录 -> {last.state} ({last.message})",
                 level="info" if last.ok else "warning",
@@ -824,7 +1044,7 @@ class Monitor:
     def _prune_events(self) -> None:
         """每轮检查后裁剪历史事件。
 
-        默认 60 秒一轮、每轮至少一条事件，不裁剪的话库会一直涨。
+        默认 15 秒一轮、每轮至少一条事件，不裁剪的话库会一直涨。
         裁剪本身出错只记事件，不影响本轮检测结果。
 
         裁剪统计必须放在 settings 表，不能放events：
@@ -896,6 +1116,7 @@ class Monitor:
             "headless": self.headless,
             "checking": self.running,
             "last_results": self.last_results,
+            "last_quality": self.last_quality,
         }
 
 

@@ -1,0 +1,744 @@
+"""网速体检 / 调优 / 测速单元测试：全部用假命令输出与假注册表，不碰真机。"""
+
+from __future__ import annotations
+
+import sys
+import threading
+import types
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+
+from campusnet import speedup as sp
+
+
+# ---------------------------------------------------------------- 解析工具
+
+
+def test_kv_and_find_value() -> None:
+    text = "项目 : 值\n空的 :\n没有分隔符\n  状态 : 已连接  \n"
+    pairs = sp._kv(text)
+    assert pairs == [("项目", "值"), ("状态", "已连接")]
+    assert sp._find_value(pairs, "状态", "State") == "已连接"
+    assert sp._find_value(pairs, "不存在") == ""
+
+
+def test_looks_enabled_disabled() -> None:
+    for value in ("enabled", "已启用", "allowed", "允许", "开启"):
+        assert sp._looks_enabled(value), value
+    for value in ("disabled", "已禁用", "禁用"):
+        assert sp._looks_disabled(value), value
+    assert not sp._looks_enabled("disabled")
+    assert not sp._looks_disabled("enabled")
+    assert not sp._looks_enabled("")
+    assert not sp._looks_disabled("default")
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("1 Gbps", 1000.0),
+        ("100 Mbps", 100.0),
+        ("866.7 Mbps", 866.7),
+        ("1.2 Gbps", 1200.0),
+        ("9600 kbps", 9.6),
+        ("weird", None),
+        ("", None),
+    ],
+)
+def test_speed_mbps(text: str, expected: float | None) -> None:
+    assert sp._speed_mbps(text) == expected
+
+
+def test_tcp_setting_matches_needles_case_insensitive() -> None:
+    tcp = {"接收窗口自动调节级别": "normal", "Receive-Side Scaling State": "enabled"}
+    assert sp._tcp_setting(tcp, "接收窗口自动调节", "auto-tun") == "normal"
+    assert sp._tcp_setting(tcp, "receive-side scaling", "rss") == "enabled"
+    assert sp._tcp_setting(tcp, "ECN") == ""
+
+
+def test_build_dns_query_format() -> None:
+    q = sp.build_dns_query("www.example.com")
+    assert len(q) > 12
+    assert q[2:4] == b"\x01\x00"  # 标准查询 + 递归期望
+    assert q[4:6] == b"\x00\x01"  # QDCOUNT=1
+    assert q.endswith(b"\x00" + b"\x00\x01" + b"\x00\x01")
+    assert b"\x03www\x07example\x03com\x00" in q
+    empty = sp.build_dns_query("")
+    assert empty[12:] == b"\x00\x00\x00\x01\x00\x01"
+
+
+# ---------------------------------------------------------------- Windows 采集（假 _run）
+
+
+def test_windows_only_helpers_return_empty_on_other_platforms(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sp.platform, "system", lambda: "Linux")
+    assert sp.is_windows() is False
+    assert sp.net_adapters() == []
+    assert sp.wifi_status() is None
+    assert sp.tcp_global() == {}
+    assert sp.wifi_power_ac() is None
+    assert sp._reg_get(sp.SYS_PROFILE_KEY, "X") is None
+    assert sp._reg_set(sp.SYS_PROFILE_KEY, "X", 1)[0] is False
+    assert sp._reg_delete(sp.SYS_PROFILE_KEY, "X")[0] is False
+    assert sp.dns_servers() == []
+
+
+def test_net_adapters_parses_powershell_lines(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sp.platform, "system", lambda: "Windows")
+    out = "以太网|Realtek PCIe GbE|1 Gbps|802.3\n坏行\nWi-Fi|Intel AX201|866.7 Mbps|Native 802.11\n"
+    monkeypatch.setattr(sp, "_run", lambda args, timeout=20.0: (0, out))
+    items = sp.net_adapters()
+    assert len(items) == 2
+    assert items[0]["name"] == "以太网" and items[0]["link_speed"] == "1 Gbps"
+    assert items[1]["media"] == "Native 802.11"
+
+    monkeypatch.setattr(sp, "_run", lambda args, timeout=20.0: (1, "err"))
+    assert sp.net_adapters() == []
+
+
+def test_wifi_status_connected_and_disconnected(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sp.platform, "system", lambda: "Windows")
+    connected = (
+        "    状态                  : 已连接\n"
+        "    SSID                  : CampusWiFi\n"
+        "    信号                  : 72%\n"
+        "    接收速率              : 866.7 Mbps\n"
+        "    传输速率              : 433.3 Mbps\n"
+    )
+    monkeypatch.setattr(sp, "_run", lambda args, timeout=20.0: (0, connected))
+    st = sp.wifi_status()
+    assert st == {"ssid": "CampusWiFi", "signal_pct": 72, "rx_mbps": 866.7, "tx_mbps": 433.3}
+
+    disconnected = "    状态                  : 已断开连接\n"
+    monkeypatch.setattr(sp, "_run", lambda args, timeout=20.0: (0, disconnected))
+    assert sp.wifi_status() is None
+
+    english = (
+        "    State                  : connected\n"
+        "    SSID                   : Dorm\n"
+        "    Signal                 : 40%\n"
+        "    Receive rate (Mbps)    : 150\n"
+        "    Transmit rate (Mbps)   : 72.2\n"
+    )
+    monkeypatch.setattr(sp, "_run", lambda args, timeout=20.0: (0, english))
+    # "Receive rate (Mbps) : 150" → _speed_mbps 认不出纯数字，rx 为 None 但信号/SSID 正常解析
+    st2 = sp.wifi_status()
+    assert st2 is not None and st2["ssid"] == "Dorm" and st2["signal_pct"] == 40
+
+    monkeypatch.setattr(sp, "_run", lambda args, timeout=20.0: (1, ""))
+    assert sp.wifi_status() is None
+
+
+def test_tcp_global_parses_kv(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sp.platform, "system", lambda: "Windows")
+    out = (
+        "接收窗口自动调节级别                 : normal\n"
+        "接收方缩放状态                       : enabled\n"
+        "ECN 功能                             : disabled\n"
+    )
+    monkeypatch.setattr(sp, "_run", lambda args, timeout=20.0: (0, out))
+    tcp = sp.tcp_global()
+    assert tcp["接收窗口自动调节级别"] == "normal"
+    assert tcp["ECN 功能"] == "disabled"
+
+    monkeypatch.setattr(sp, "_run", lambda args, timeout=20.0: (1, ""))
+    assert sp.tcp_global() == {}
+
+
+def test_wifi_power_ac_parses_hex_and_decimal(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sp.platform, "system", lambda: "Windows")
+    hex_out = "    当前交流电源设置索引: 0x00000000\n"
+    monkeypatch.setattr(sp, "_run", lambda args, timeout=20.0: (0, hex_out))
+    assert sp.wifi_power_ac() == 0
+
+    dec_out = "    Current AC Power Setting Index: 3\n"
+    monkeypatch.setattr(sp, "_run", lambda args, timeout=20.0: (0, dec_out))
+    assert sp.wifi_power_ac() == 3
+
+    monkeypatch.setattr(sp, "_run", lambda args, timeout=20.0: (0, "nothing here"))
+    assert sp.wifi_power_ac() is None
+
+    monkeypatch.setattr(sp, "_run", lambda args, timeout=20.0: (1, ""))
+    assert sp.wifi_power_ac() is None
+
+
+def test_dns_servers_parses_lines(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sp.platform, "system", lambda: "Windows")
+    out = "以太网|10.0.0.2,223.5.5.5\nWLAN|10.0.0.2, 10.0.0.3\nno pipe line\n"
+    monkeypatch.setattr(sp, "_run", lambda args, timeout=20.0: (0, out))
+    rows = sp.dns_servers()
+    assert rows == [
+        {"interface": "以太网", "servers": ["10.0.0.2", "223.5.5.5"]},
+        {"interface": "WLAN", "servers": ["10.0.0.2", "10.0.0.3"]},
+    ]
+    monkeypatch.setattr(sp, "_run", lambda args, timeout=20.0: (1, ""))
+    assert sp.dns_servers() == []
+
+
+# ---------------------------------------------------------------- 注册表（假 winreg）
+
+
+class _FakeKey:
+    def __init__(self, store: dict) -> None:
+        self.store = store
+
+    def __enter__(self):  # noqa: ANN204
+        return self
+
+    def __exit__(self, *a):  # noqa: ANN002, ANN204
+        return False
+
+
+def _install_fake_winreg(monkeypatch: pytest.MonkeyPatch, store: dict | None = None):
+    store = {} if store is None else store
+
+    def query(key, name):  # noqa: ANN001, ANN201
+        if name not in key.store:
+            raise FileNotFoundError(name)
+        return key.store[name], 4
+
+    def delete(key, name):  # noqa: ANN001, ANN201
+        if name not in key.store:
+            raise FileNotFoundError(name)
+        del key.store[name]
+
+    fake = types.SimpleNamespace(
+        HKEY_LOCAL_MACHINE=object(),
+        KEY_SET_VALUE=2,
+        REG_DWORD=4,
+        OpenKey=lambda root, path, *a: _FakeKey(store.setdefault(path, {})),
+        CreateKeyEx=lambda root, path, *a: _FakeKey(store.setdefault(path, {})),
+        QueryValueEx=query,
+        SetValueEx=lambda key, name, _reserved, _typ, value: key.store.__setitem__(name, value),
+        DeleteValue=delete,
+    )
+    monkeypatch.setitem(sys.modules, "winreg", fake)
+    monkeypatch.setattr(sp.platform, "system", lambda: "Windows")
+    return store
+
+
+def test_registry_get_set_delete_roundtrip(monkeypatch: pytest.MonkeyPatch) -> None:
+    store = _install_fake_winreg(monkeypatch)
+    assert sp._reg_get(sp.SYS_PROFILE_KEY, "X") is None
+    ok, detail = sp._reg_set(sp.SYS_PROFILE_KEY, "X", 0xFFFFFFFF)
+    assert ok and "X=" in detail
+    assert sp._reg_get(sp.SYS_PROFILE_KEY, "X") == 0xFFFFFFFF
+    ok, detail = sp._reg_delete(sp.SYS_PROFILE_KEY, "X")
+    assert ok
+    ok, detail = sp._reg_delete(sp.SYS_PROFILE_KEY, "X")
+    assert ok and "本来就不存在" in detail
+
+
+def test_registry_errors_are_caught(monkeypatch: pytest.MonkeyPatch) -> None:
+    _install_fake_winreg(monkeypatch)
+
+    def bad_open(*a, **k):  # noqa: ANN002, ANN003
+        raise PermissionError("denied")
+
+    sys.modules["winreg"].OpenKey = bad_open
+    sys.modules["winreg"].CreateKeyEx = bad_open
+    assert sp._reg_get(sp.SYS_PROFILE_KEY, "X") is None
+    ok, detail = sp._reg_set(sp.SYS_PROFILE_KEY, "X", 1)
+    assert ok is False and "PermissionError" in detail
+
+
+# ---------------------------------------------------------------- DNS 探测与排序
+
+
+def test_dns_latency_ok_short_and_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _Sock:
+        def __init__(self, reply: bytes, fail: bool = False) -> None:
+            self.reply = reply
+            self.fail = fail
+            self.closed = False
+
+        def settimeout(self, t):  # noqa: ANN001, ANN201
+            pass
+
+        def sendto(self, data, addr):  # noqa: ANN001, ANN201
+            self.addr = addr
+
+        def recvfrom(self, n):  # noqa: ANN001, ANN201
+            if self.fail:
+                raise OSError("timeout")
+            return self.reply, ("1.1.1.1", 53)
+
+        def close(self):  # noqa: ANN201
+            self.closed = True
+
+    holder: dict = {}
+
+    def factory(*a, **k):  # noqa: ANN002, ANN003
+        holder["sock"] = _Sock(holder["reply"])
+        return holder["sock"]
+
+    monkeypatch.setattr(sp.socket, "socket", factory)
+    holder["reply"] = b"\x00" * 12
+    assert sp.dns_latency("223.5.5.5") is not None
+
+    holder["reply"] = b"\x00" * 4
+    assert sp.dns_latency("223.5.5.5") is None
+
+    holder["reply"] = b""
+    holder["fail"] = True
+    assert sp.dns_latency("223.5.5.5") is None
+    assert sp.dns_latency("") is None
+
+
+def test_rank_dns_sorts_none_last(monkeypatch: pytest.MonkeyPatch) -> None:
+    table = {"a": 30.0, "b": None, "c": 5.0}
+    monkeypatch.setattr(sp, "dns_latency", lambda server, **k: table[server])
+    ranked = sp.rank_dns(["a", "b", "c"])
+    assert [r["server"] for r in ranked] == ["c", "a", "b"]
+    assert ranked[-1]["latency_ms"] is None
+
+
+# ---------------------------------------------------------------- 体检
+
+
+def test_diagnose_non_windows(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sp.platform, "system", lambda: "Linux")
+    items = sp.diagnose()
+    assert len(items) == 1
+    assert items[0].key == "platform" and items[0].status == "unknown"
+
+
+def test_diagnose_windows_reports_statuses(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sp.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(sp, "net_adapters", lambda: [
+        {"name": "以太网", "description": "Realtek PCIe GbE", "link_speed": "1 Gbps", "media": "802.3"},
+        {"name": "Wi-Fi", "description": "Intel AX201", "link_speed": "300 Mbps", "media": "Native 802.11"},
+        {"name": "Npcap", "description": "Npcap Loopback Adapter", "link_speed": "10 Gbps", "media": "802.3"},
+    ])
+    monkeypatch.setattr(sp, "wifi_status", lambda: {
+        "ssid": "Campus", "signal_pct": 80, "rx_mbps": 866.7, "tx_mbps": 433.3
+    })
+    monkeypatch.setattr(sp, "tcp_global", lambda: {
+        "接收窗口自动调节级别": "normal",
+        "接收方缩放状态": "enabled",
+        "ECN 功能": "disabled",
+        "TCP 启发式": "disabled",
+        "RFC 1323 时间戳": "allowed",
+    })
+    reg = {"NetworkThrottlingIndex": 0xFFFFFFFF, "SystemResponsiveness": 10, "NonBestEffortLimit": None}
+    monkeypatch.setattr(sp, "_reg_get", lambda path, name: reg[name])
+    monkeypatch.setattr(sp, "wifi_power_ac", lambda: 0)
+    monkeypatch.setattr(sp, "dns_servers", lambda: [{"interface": "以太网", "servers": ["1.1.1.1"]}])
+    monkeypatch.setattr(sp, "rank_dns", lambda: [{"server": "223.5.5.5", "latency_ms": 5.0}])
+    monkeypatch.setattr(sp, "dns_latency", lambda server, **k: 8.0)
+
+    by_key = {item.key: item for item in sp.diagnose()}
+    # Npcap Loopback 被过滤，只剩以太网与 Wi-Fi 两条 link
+    links = [item for item in sp.diagnose() if item.key == "link"]
+    assert len(links) == 2
+    assert any(i.status == "ok" and "1000 Mbps" in i.value for i in links)
+    assert any(i.status == "warn" and "无线" in i.name for i in links)
+    assert by_key["wifi"].status == "ok"
+    assert by_key["tcp_autotuning"].status == "ok"
+    assert by_key["tcp_rss"].status == "ok"
+    assert by_key["tcp_ecn"].status == "warn"
+    assert by_key["tcp_heuristics"].status == "ok"
+    assert by_key["tcp_timestamps"].status == "ok"
+    assert by_key["throttling"].status == "ok"
+    assert by_key["responsiveness"].status == "ok"
+    assert by_key["psched"].status == "warn"
+    assert by_key["wifi_power"].status == "ok"
+    assert by_key["dns"].status == "ok"
+
+
+def test_diagnose_windows_degraded_values(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sp.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(sp, "net_adapters", lambda: [])
+    monkeypatch.setattr(sp, "wifi_status", lambda: None)
+    monkeypatch.setattr(sp, "tcp_global", lambda: {
+        "接收窗口自动调节级别": "disabled",
+        "接收方缩放状态": "disabled",
+        "ECN 功能": "disabled",
+        "TCP 启发式": "enabled",
+        "RFC 1323 时间戳": "disabled",
+    })
+    reg = {"NetworkThrottlingIndex": 10, "SystemResponsiveness": 20, "NonBestEffortLimit": 80}
+    monkeypatch.setattr(sp, "_reg_get", lambda path, name: reg[name])
+    monkeypatch.setattr(sp, "wifi_power_ac", lambda: 2)
+    monkeypatch.setattr(sp, "dns_servers", lambda: [])
+    monkeypatch.setattr(sp, "rank_dns", lambda: [{"server": "223.5.5.5", "latency_ms": None}])
+    monkeypatch.setattr(sp, "dns_latency", lambda server, **k: None)
+
+    by_key = {item.key: item for item in sp.diagnose()}
+    assert by_key["link"].status == "warn"
+    assert by_key["wifi"].status == "skip"
+    for key in ("tcp_autotuning", "tcp_rss", "tcp_ecn", "tcp_heuristics", "tcp_timestamps",
+                "throttling", "responsiveness", "psched", "wifi_power"):
+        assert by_key[key].status == "warn", key
+        assert by_key[key].fixable is True
+    assert by_key["dns"].status == "unknown"
+
+
+def test_diagnose_unknown_link_speed(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sp.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(sp, "net_adapters", lambda: [
+        {"name": "X", "description": "Unknown NIC", "link_speed": "?", "media": "802.3"}
+    ])
+    monkeypatch.setattr(sp, "wifi_status", lambda: None)
+    monkeypatch.setattr(sp, "tcp_global", lambda: {})
+    monkeypatch.setattr(sp, "_reg_get", lambda path, name: 0xFFFFFFFF if name == "NetworkThrottlingIndex" else 0)
+    monkeypatch.setattr(sp, "wifi_power_ac", lambda: None)
+    monkeypatch.setattr(sp, "dns_servers", lambda: [{"interface": "以太网", "servers": ["210.0.0.1"]}])
+    monkeypatch.setattr(sp, "rank_dns", lambda: [{"server": "223.5.5.5", "latency_ms": 3.0}])
+    monkeypatch.setattr(sp, "dns_latency", lambda server, **k: 5.0)
+    by_key = {item.key: item for item in sp.diagnose()}
+    assert by_key["link"].status == "unknown"
+    assert "tcp_autotuning" not in by_key and "wifi_power" not in by_key
+    assert by_key["dns"].status == "ok"
+
+
+# ---------------------------------------------------------------- 调优与恢复
+
+
+def test_apply_fixes_dry_run_windows(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sp.platform, "system", lambda: "Windows")
+    called: list = []
+    monkeypatch.setattr(sp, "_run", lambda *a, **k: called.append(a) or (0, ""))
+    monkeypatch.setattr(sp, "_reg_set", lambda *a, **k: called.append(a) or (True, ""))
+    results = sp.apply_fixes(dry_run=True)
+    assert called == []
+    assert results and all(r.ok for r in results)
+    keys = {r.key for r in results}
+    assert {"tcp_autotuning", "tcp_rss", "tcp_ecn", "tcp_timestamps", "tcp_heuristics",
+            "throttling", "responsiveness", "psched", "wifi_power"} <= keys
+    assert "dns" not in keys
+
+
+def test_apply_fixes_non_windows(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sp.platform, "system", lambda: "Linux")
+    results = sp.apply_fixes()
+    assert len(results) == 1 and results[0].ok is False and results[0].key == "platform"
+
+
+def test_apply_fixes_runs_commands_and_dns(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sp.platform, "system", lambda: "Windows")
+    commands: list[list[str]] = []
+    reg_sets: list[tuple] = []
+
+    def fake_run(args, timeout=20.0):  # noqa: ANN001, ANN201
+        commands.append(args)
+        return (0, "ok")
+
+    monkeypatch.setattr(sp, "_run", fake_run)
+    monkeypatch.setattr(sp, "_reg_set", lambda path, name, value: reg_sets.append((path, name, value)) or (True, "ok"))
+    monkeypatch.setattr(sp, "dns_servers", lambda: [
+        {"interface": "vEthernet (WSL)", "servers": ["172.1.1.1"]},
+        {"interface": "以太网", "servers": ["10.0.0.2"]},
+    ])
+    results = sp.apply_fixes(include_dns=True, dns_servers_to_set=["223.5.5.5", "119.29.29.29"])
+    assert all(r.ok for r in results)
+    assert ("网络节流" in "".join(r.name for r in results))
+    assert (sp.SYS_PROFILE_KEY, "NetworkThrottlingIndex", sp.NET_THROTTLING_OFF) in reg_sets
+    assert (sp.SYS_PROFILE_KEY, "SystemResponsiveness", 0) in reg_sets
+    assert (sp.PSCHED_KEY, "NonBestEffortLimit", 0) in reg_sets
+    dns_cmds = [c for c in commands if "dnsservers" in c]
+    assert dns_cmds[0] == [
+        "netsh", "interface", "ipv4", "set", "dnsservers", "name=以太网", "static",
+        "223.5.5.5", "primary",
+    ]
+    assert dns_cmds[1][:6] == ["netsh", "interface", "ipv4", "add", "dnsservers", "name=以太网"]
+    assert dns_cmds[1][-1] == "index=2"
+
+
+def test_apply_fixes_dns_without_alias_or_candidates(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sp.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(sp, "_run", lambda *a, **k: (0, ""))
+    monkeypatch.setattr(sp, "_reg_set", lambda *a, **k: (True, "ok"))
+    monkeypatch.setattr(sp, "dns_servers", lambda: [])
+    monkeypatch.setattr(sp, "rank_dns", lambda: [{"server": "223.5.5.5", "latency_ms": None}])
+    results = sp.apply_fixes(include_dns=True)
+    dns_results = [r for r in results if r.key == "dns"]
+    assert len(dns_results) == 1 and dns_results[0].ok is False
+
+
+def test_apply_fixes_dns_falls_back_to_first_interface(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sp.platform, "system", lambda: "Windows")
+    cmds: list[list[str]] = []
+    monkeypatch.setattr(sp, "_run", lambda args, timeout=20.0: cmds.append(args) or (0, ""))
+    monkeypatch.setattr(sp, "_reg_set", lambda *a, **k: (True, "ok"))
+    monkeypatch.setattr(sp, "dns_servers", lambda: [{"interface": "Loopback Pseudo-Interface 1", "servers": ["127.0.0.1"]}])
+    results = sp.apply_fixes(include_dns=True, dns_servers_to_set=["223.5.5.5"])
+    dns_results = [r for r in results if r.key == "dns"]
+    assert dns_results and all(r.ok for r in dns_results)
+    assert any("Loopback" in " ".join(c) for c in cmds)
+
+
+def test_apply_fixes_reports_command_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sp.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(sp, "_run", lambda args, timeout=20.0: (1, "需要管理员权限"))
+    monkeypatch.setattr(sp, "_reg_set", lambda *a, **k: (False, "拒绝访问"))
+    results = sp.apply_fixes()
+    assert all(r.ok is False for r in results)
+    assert any("需要管理员权限" in r.detail for r in results)
+
+
+def test_restore_defaults_dry_run_and_real(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sp.platform, "system", lambda: "Windows")
+    called: list = []
+    monkeypatch.setattr(sp, "_run", lambda args, timeout=20.0: called.append(args) or (0, ""))
+    monkeypatch.setattr(sp, "_reg_delete", lambda *a, **k: called.append(a) or (True, ""))
+    monkeypatch.setattr(sp, "dns_servers", lambda: [{"interface": "以太网", "servers": ["1.1.1.1"]}])
+
+    dry = sp.restore_defaults(dry_run=True)
+    assert called == [] and all(r.ok for r in dry)
+    assert any(r.key == "throttling" for r in dry)
+
+    real = sp.restore_defaults()
+    assert all(r.ok for r in real)
+    cmds = [c for c in called if isinstance(c, list) and c]
+    assert any(c[-1] == "rss=default" for c in cmds)
+    assert any(c[-1] == "source=dhcp" and "name=以太网" in c for c in cmds)
+    assert any(c[-1] == "1" for c in cmds if c[:1] == ["powercfg"])
+
+
+def test_restore_defaults_non_windows(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sp.platform, "system", lambda: "Linux")
+    results = sp.restore_defaults()
+    assert len(results) == 1 and results[0].ok is False
+
+
+# ---------------------------------------------------------------- 测速
+
+
+class _DownloadHandler(BaseHTTPRequestHandler):
+    body = b"x" * (256 * 1024)
+
+    def do_GET(self):  # noqa: N802
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(self.body)))
+        self.end_headers()
+        self.wfile.write(self.body)
+
+    def log_message(self, *args):  # noqa: ANN002, ANN002
+        return
+
+
+@pytest.fixture()
+def download_server():
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), _DownloadHandler)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    yield f"http://127.0.0.1:{httpd.server_address[1]}/file"
+    httpd.shutdown()
+    httpd.server_close()
+    thread.join(timeout=5)
+
+
+def test_speedtest_downloads_and_computes_mbps(download_server: str) -> None:
+    result = sp.speedtest(url=download_server, streams=2, seconds=1.0, timeout=3.0)
+    assert result["ok"] is True
+    assert result["streams"] == 2
+    assert result["bytes"] >= 2 * 256 * 1024
+    assert result["mbps"] > 0
+    assert result["url"] == download_server
+    assert result["errors"] == []
+
+
+def test_speedtest_rejects_bad_scheme_and_clamps_streams(download_server: str) -> None:
+    bad = sp.speedtest(url="ftp://example.com/file")
+    assert bad["ok"] is False and "http" in bad["error"]
+    many = sp.speedtest(url=download_server, streams=999, seconds=1.0, timeout=3.0)
+    assert many["streams"] == 16
+    few = sp.speedtest(url=download_server, streams=0, seconds=1.0, timeout=3.0)
+    assert few["streams"] == 1
+
+
+def test_speedtest_records_worker_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _BadOpener:
+        def open(self, target, timeout=15.0):  # noqa: ANN001, ANN201
+            raise OSError("connection refused")
+
+    monkeypatch.setattr(sp, "_opener", lambda: _BadOpener())
+    result = sp.speedtest(url="http://127.0.0.1:1/x", streams=1, seconds=1.0)
+    assert result["ok"] is False and result["mbps"] == 0.0
+    assert any("connection refused" in e for e in result["errors"])
+
+
+def test_speedtest_auto_falls_through_candidates(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[str] = []
+
+    def fake_speedtest(url="", streams=4, seconds=6.0, timeout=15.0):  # noqa: ANN001, ANN201
+        calls.append(url)
+        if url == "u1":
+            return {"ok": False, "mbps": 0.0, "errors": ["403"]}
+        return {"ok": True, "mbps": 88.8, "bytes": 1, "seconds": 6.0, "streams": streams, "url": url, "errors": []}
+
+    monkeypatch.setattr(sp, "speedtest", fake_speedtest)
+    result = sp.speedtest_auto(urls=["u1", "u2", "u3"], streams=2, seconds=1.0)
+    assert result["ok"] is True and result["url"] == "u2"
+    assert calls == ["u1", "u2"]
+    assert result["tried"] == ["u1", "u2"]
+
+    monkeypatch.setattr(sp, "speedtest", lambda **k: {"ok": False, "mbps": 0.0, "errors": ["x"]})
+    failed = sp.speedtest_auto(urls=["a", "b"])
+    assert failed["ok"] is False and failed["tried"] == ["a", "b"]
+
+    empty = sp.speedtest_auto(urls=[], streams=1)
+    # urls=[] 会回落到内置候选；用假 speedtest 再测一次全失败路径
+    assert "tried" in empty
+
+
+def test_opener_has_no_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
+    # 传的是 ProxyHandler({})：空代理表。urllib 在表为空时不会把 ProxyHandler
+    # 放进 handlers 列表，所以「要么没有 ProxyHandler，要么它的代理表是空的」都算直连。
+    monkeypatch.setenv("https_proxy", "http://127.0.0.1:7890")
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:7890")
+    opener = sp._opener()
+    proxies = [h for h in opener.handlers if type(h).__name__ == "ProxyHandler"]
+    assert not proxies or not proxies[0].proxies
+    assert any(type(h).__name__ == "HTTPSHandler" for h in opener.handlers)
+    headers = dict(opener.addheaders)
+    assert "User-Agent" in headers and "Cache-Control" in headers
+
+
+def test_tcp_supplemental_parses_and_guards_platform(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sp.platform, "system", lambda: "Linux")
+    assert sp.tcp_supplemental() == {}
+    monkeypatch.setattr(sp.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(sp, "_run", lambda args, timeout=20.0: (0, "拥塞控制提供程序 : cubic\n模板 : internet"))
+    assert sp.tcp_supplemental()["拥塞控制提供程序"] == "cubic"
+    monkeypatch.setattr(sp, "_run", lambda args, timeout=20.0: (1, ""))
+    assert sp.tcp_supplemental() == {}
+
+
+def test_diagnose_reports_rsc_and_congestion(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sp.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(sp, "net_adapters", lambda: [])
+    monkeypatch.setattr(sp, "wifi_status", lambda: None)
+    monkeypatch.setattr(sp, "wifi_power_ac", lambda: None)
+    monkeypatch.setattr(sp, "dns_servers", lambda: [])
+    monkeypatch.setattr(sp, "rank_dns", lambda: [])
+    monkeypatch.setattr(sp, "_reg_get", lambda path, name: 0xFFFFFFFF if name == "NetworkThrottlingIndex" else 0)
+    monkeypatch.setattr(sp, "tcp_global", lambda: {
+        "接收窗口自动调节级别": "normal", "接收方缩放状态": "enabled", "ECN 功能": "enabled",
+        "TCP 启发式": "disabled", "RFC 1323 时间戳": "enabled", "接收段合并状态": "enabled",
+    })
+    monkeypatch.setattr(sp, "tcp_supplemental", lambda: {"拥塞控制提供程序": "cubic"})
+    by_key = {item.key: item for item in sp.diagnose()}
+    assert by_key["tcp_rsc"].status == "ok" and by_key["tcp_rsc"].fixable is True
+    assert by_key["tcp_congestion"].status == "ok" and by_key["tcp_congestion"].value == "cubic"
+
+    monkeypatch.setattr(sp, "tcp_global", lambda: {
+        "接收窗口自动调节级别": "normal", "接收方缩放状态": "enabled", "ECN 功能": "enabled",
+        "TCP 启发式": "disabled", "RFC 1323 时间戳": "enabled", "接收段合并状态": "disabled",
+    })
+    monkeypatch.setattr(sp, "tcp_supplemental", lambda: {"拥塞控制提供程序": "ctcp"})
+    by_key = {item.key: item for item in sp.diagnose()}
+    assert by_key["tcp_rsc"].status == "warn"
+    assert by_key["tcp_congestion"].status == "warn" and by_key["tcp_congestion"].fixable is True
+
+
+def test_apply_fixes_toggles_rsc_and_congestion(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sp.platform, "system", lambda: "Windows")
+    cmds: list[list[str]] = []
+    monkeypatch.setattr(sp, "_run", lambda args, timeout=20.0: cmds.append(args) or (0, "ok"))
+    monkeypatch.setattr(sp, "_reg_set", lambda *a, **k: (True, "ok"))
+    monkeypatch.setattr(sp, "dns_servers", lambda: [])
+    dry = sp.apply_fixes(dry_run=True)
+    keys = {r.key for r in dry}
+    assert {"tcp_rsc", "tcp_congestion"} <= keys
+    assert cmds == []
+
+    real = sp.apply_fixes()
+    assert all(r.ok for r in real)
+    assert ["netsh", "int", "tcp", "set", "global", "rsc=enabled"] in cmds
+    assert ["netsh", "int", "tcp", "set", "supplemental", "template=internet", "congestionprovider=cubic"] in cmds
+
+
+def test_restore_defaults_resets_rsc_and_congestion(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sp.platform, "system", lambda: "Windows")
+    cmds: list[list[str]] = []
+    monkeypatch.setattr(sp, "_run", lambda args, timeout=20.0: cmds.append(args) or (0, "ok"))
+    monkeypatch.setattr(sp, "_reg_delete", lambda *a, **k: (True, "ok"))
+    monkeypatch.setattr(sp, "dns_servers", lambda: [])
+    results = sp.restore_defaults()
+    assert any(r.key == "tcp_rsc" for r in results) and any(r.key == "tcp_congestion" for r in results)
+    assert ["netsh", "int", "tcp", "set", "global", "rsc=default"] in cmds
+    assert ["netsh", "int", "tcp", "set", "supplemental", "template=internet", "congestionprovider=default"] in cmds
+
+
+def test_dataclasses_as_dict() -> None:
+    item = sp.TuneItem("k", "n", "warn", "v", "h", True)
+    assert item.as_dict() == {"key": "k", "name": "n", "status": "warn", "value": "v", "hint": "h", "fixable": True}
+    res = sp.FixResult("k", "n", "cmd", True, "d")
+    assert res.as_dict() == {"key": "k", "name": "n", "command": "cmd", "ok": True, "detail": "d"}
+
+
+# ---------------------------------------------------------------- 激进档 / DNS 恢复范围
+
+
+def test_aggressive_apply_dry_run_lists_low_latency_and_nic_power(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sp.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(sp, "active_ipv4_interfaces", lambda: ["{GUID-1}", "{GUID-2}"])
+    results = sp.apply_fixes(aggressive=True, dry_run=True)
+    keys = {r.key for r in results}
+    assert "nic_power" in keys and "tcp_low_latency" in keys and "qos_priority" in keys
+    assert all(r.ok for r in results)
+    assert sum(1 for r in results if r.key == "tcp_low_latency") == 6
+
+
+def test_aggressive_restore_dry_run_lists_registry_deletes(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sp.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(sp, "active_ipv4_interfaces", lambda: ["{GUID-1}"])
+    monkeypatch.setattr(sp, "dns_servers", lambda: [])
+    results = sp.restore_defaults(dry_run=True, aggressive=True)
+    deletes = [r for r in results if r.key == "tcp_low_latency"]
+    assert len(deletes) == 3 and all("reg delete" in r.command for r in deletes)
+    assert any(r.key == "nic_power" for r in results) and any(r.key == "qos_priority" for r in results)
+
+
+def test_restore_dns_only_touches_recorded_interface(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sp.platform, "system", lambda: "Windows")
+    called: list = []
+    monkeypatch.setattr(sp, "_run", lambda args, timeout=20.0: called.append(args) or (0, ""))
+    monkeypatch.setattr(sp, "_reg_delete", lambda *a, **k: (True, ""))
+    monkeypatch.setattr(
+        sp, "dns_servers", lambda: [
+            {"interface": "以太网", "servers": ["1.1.1.1"]},
+            {"interface": "WLAN", "servers": ["2.2.2.2"]},
+        ]
+    )
+    sp.restore_defaults(dns_interface="以太网")
+    dns_cmds = [c for c in called if c[:3] == ["netsh", "interface", "ipv4"] and c[-1] == "source=dhcp"]
+    assert len(dns_cmds) == 1 and "name=以太网" in dns_cmds[0]
+
+
+def test_restore_dns_skips_auto_interfaces_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sp.platform, "system", lambda: "Windows")
+    called: list = []
+
+    def fake_run(args, timeout=20.0):
+        called.append(args)
+        if "show" in args:
+            text = "通过 DHCP 配置的 DNS 服务器: 10.0.0.1" if "WLAN" in args[-1] else "静态配置的 DNS 服务器: 1.1.1.1"
+            return 0, text
+        return 0, ""
+
+    monkeypatch.setattr(sp, "_run", fake_run)
+    monkeypatch.setattr(sp, "_reg_delete", lambda *a, **k: (True, ""))
+    monkeypatch.setattr(
+        sp, "dns_servers", lambda: [
+            {"interface": "以太网", "servers": ["1.1.1.1"]},
+            {"interface": "WLAN", "servers": ["10.0.0.1"]},
+        ]
+    )
+    sp.restore_defaults()
+    dns_cmds = [c for c in called if c[:3] == ["netsh", "interface", "ipv4"] and c[-1] == "source=dhcp"]
+    assert len(dns_cmds) == 1 and "name=以太网" in dns_cmds[0]
+
+
+def test_dns_target_interface_prefers_last_non_loopback(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        sp, "dns_servers", lambda: [
+            {"interface": "Loopback Pseudo-Interface 1", "servers": ["127.0.0.1"]},
+            {"interface": "WLAN", "servers": ["1.1.1.1"]},
+            {"interface": "以太网", "servers": ["2.2.2.2"]},
+        ]
+    )
+    assert sp.dns_target_interface() == "以太网"

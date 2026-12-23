@@ -86,19 +86,6 @@ WEB_PORT = int(os.environ.get("CAMPUSNET_WEB_PORT", "1268"))
 API_HOST = os.environ.get("CAMPUSNET_API_HOST", "127.0.0.1")
 WEB_HOST = os.environ.get("CAMPUSNET_WEB_HOST", "127.0.0.1")
 
-DEFAULT_USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-)
-
-
-def ensure_dirs() -> None:
-    # 只保证「要写的地方」存在：资源目录在冻结运行时是解包出来的，不该也不需要在里面建目录。
-    for path in (DATABASE_DIR, DATABASE_DIR / "logs"):
-        path.mkdir(parents=True, exist_ok=True)
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
-
-
 def frozen_prefix() -> list[str] | None:
     """冻结运行时返回 [exe]；开发环境返回 None（调用方回落到解释器 + run.py）。"""
     return [sys.executable] if IS_FROZEN else None

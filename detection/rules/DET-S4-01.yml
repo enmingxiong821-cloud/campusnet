@@ -1,0 +1,28 @@
+id: DET-S4-01
+title: python 进程 10 分钟内对同一目标高频建连（80/443）
+status: experimental
+author: campusnet detection engineering
+date: 2026/12/22
+description: Monitor 循环每轮探活 + 可选质量采样，同一目标在 10 分钟内会反复出现连接；按 DestinationIp 聚合计数，>15 次进入候选，再交给网络侧 beacon 分析（CV 判定）。
+references:
+- https://attack.mitre.org/techniques/T1071/001/
+tags:
+- attack.command_and_control
+- attack.t1071.001
+logsource:
+  product: windows
+  category: network_connection
+detection:
+  selection:
+    Image|endswith:
+    - \python.exe
+    - \pythonw.exe
+    DestinationPort:
+    - 80
+    - 443
+  condition: selection | count() by DestinationIp > 15
+timeframe: 10m
+falsepositives:
+- 浏览器以外的 Python 长连接服务
+- pip/镜像同步
+level: low

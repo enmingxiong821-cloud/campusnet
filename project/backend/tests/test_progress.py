@@ -199,7 +199,7 @@ def test_offline_path_emits_full_stage_sequence(
 
     monkeypatch.setattr(monitor_mod.probe_mod, "probe", fake_probe)
 
-    def fake_login(account_obj, headless=True, on_progress=None):  # noqa: ANN001
+    def fake_login(account_obj, headless=True, on_progress=None, store=None):  # noqa: ANN001
         if on_progress:
             on_progress("connect", "正在连接认证门户")
             on_progress("parse", "正在识别登录表单")

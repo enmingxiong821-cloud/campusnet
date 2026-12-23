@@ -1,0 +1,29 @@
+id: DET-S1-01
+title: campusnet 计划任务注册或删除（4698/4699）
+status: experimental
+author: campusnet detection engineering
+date: 2026/12/22
+description: campusnet 以 AtStartup+AtLogOn 触发器注册名为 campusnet 的计划任务（bootstart.register_task），卸载时删除同名任务。任务名是固定常量 TASK_NAME='campusnet'，事件
+  4698 的 TaskName 直接命中。
+references:
+- https://attack.mitre.org/techniques/T1053/005/
+- https://learn.microsoft.com/windows/security/threat-protection/auditing/event-4698
+tags:
+- attack.persistence
+- attack.privilege_escalation
+- attack.t1053.005
+logsource:
+  product: windows
+  service: security
+detection:
+  selection:
+    EventID: 4698
+    TaskName|contains: campusnet
+  selection_delete:
+    EventID: 4699
+    TaskName|contains: campusnet
+  condition: selection or selection_delete
+falsepositives:
+- 管理员手工创建同名任务
+- 重装/升级时重复注册（本身也是被审计行为）
+level: high

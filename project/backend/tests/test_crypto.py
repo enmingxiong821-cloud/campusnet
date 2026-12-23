@@ -198,13 +198,19 @@ def test_v2_token_with_missing_parts(posix, no_dpapi) -> None:
 def test_local_key_regenerates_when_file_unreadable(
     monkeypatch: pytest.MonkeyPatch, tmp_path
 ) -> None:  # noqa: ANN001
-    """密钥文件被写坏（不是合法 base64）时重新生成，不让整条链路崩掉。"""
+    """密钥文件被写坏时：改名备份旧密钥、生成新密钥，程序照常可用。"""
     key_file = tmp_path / "obf.key"
     key_file.write_text("这不是 base64", encoding="utf-8")
     monkeypatch.delenv("CAMPUSNET_OBF_KEY", raising=False)
     monkeypatch.setenv("CAMPUSNET_KEY_FILE", str(key_file))
 
-    assert len(crypto._local_key()) == 32
+    key = crypto._local_key()
+    assert len(key) == 32
+    # 旧内容原样进了备份文件，新密钥已落盘
+    backups = list(tmp_path.glob("obf.key.corrupt-*.bak"))
+    assert len(backups) == 1
+    assert backups[0].read_text(encoding="utf-8") == "这不是 base64"
+    assert crypto._read_key_file(key_file) == key
 
 
 def test_unb64_rejects_bad_encoding() -> None:
@@ -257,3 +263,43 @@ def test_export_blob_roundtrip_with_fixed_params() -> None:
 
     with pytest.raises(crypto.CredentialExportError, match="口令不对"):
         crypto.decrypt_blob(envelope, "wrong")
+
+def test_local_key_corrupt_file_is_not_overwritten(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:  # noqa: ANN001
+    key_file = tmp_path / "obf.key"
+    key_file.write_text("not-base64!!!", encoding="utf-8")
+    monkeypatch.delenv("CAMPUSNET_OBF_KEY", raising=False)
+    monkeypatch.setenv("CAMPUSNET_KEY_FILE", str(key_file))
+
+    key = crypto._local_key()
+    assert len(key) == 32
+    # 坏文件不丢：改名到备份，新密钥另起一份
+    backups = list(tmp_path.glob("obf.key.corrupt-*.bak"))
+    assert len(backups) == 1
+    assert backups[0].read_text(encoding="utf-8") == "not-base64!!!"
+    assert crypto._read_key_file(key_file) == key
+
+
+def test_local_key_wrong_length_raises(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:  # noqa: ANN001
+    key_file = tmp_path / "obf.key"
+    key_file.write_text(base64.urlsafe_b64encode(b"short").decode("ascii"), encoding="utf-8")
+    monkeypatch.delenv("CAMPUSNET_OBF_KEY", raising=False)
+    monkeypatch.setenv("CAMPUSNET_KEY_FILE", str(key_file))
+
+    key = crypto._local_key()
+    assert len(key) == 32
+    backups = list(tmp_path.glob("obf.key.corrupt-*.bak"))
+    assert len(backups) == 1
+    assert backups[0].read_text(encoding="utf-8") == base64.urlsafe_b64encode(b"short").decode("ascii")
+    assert crypto._read_key_file(key_file) == key
+
+
+def test_decrypt_blob_rejects_absurd_iterations() -> None:
+    envelope = crypto.encrypt_blob(b"data", "pw", iterations=1000)
+    with pytest.raises(crypto.CredentialExportError, match="迭代次数"):
+        crypto.decrypt_blob({**envelope, "iterations": 2**31}, "pw")
+    with pytest.raises(crypto.CredentialExportError, match="迭代次数"):
+        crypto.decrypt_blob({**envelope, "iterations": 0}, "pw")

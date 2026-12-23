@@ -161,9 +161,9 @@ def fetch_page(url: str, timeout: float = 8.0) -> str:
     import urllib.request
 
     from . import charset as charset_mod
-    from .paths import DEFAULT_USER_AGENT
+    from . import stealth
 
-    request = urllib.request.Request(url, headers={"User-Agent": DEFAULT_USER_AGENT})
+    request = urllib.request.Request(url, headers=stealth.headers())
     context = (
         ssl._create_unverified_context()  # noqa: S323 - 校园门户普遍自签
         if url.lower().startswith("https")

@@ -11,6 +11,8 @@ import hashlib
 import hmac
 import os
 import secrets
+import sys
+import time
 from pathlib import Path
 
 _PASSWORD_MODES = ("plain", "base64", "md5", "md5_base64", "sha256")
@@ -162,33 +164,85 @@ def _dpapi_unprotect(raw: bytes) -> bytes | None:
         return None
 
 
+def _read_key_file(key_file: Path) -> bytes:
+    """读取已有密钥；损坏时抛错而不是覆盖——覆盖等于永久丢掉所有旧密文。"""
+    try:
+        raw = base64.urlsafe_b64decode(key_file.read_text(encoding="utf-8").strip().encode("ascii"))
+    except Exception as exc:  # noqa: BLE001 - 统一转成可读的说明
+        raise RuntimeError(
+            f"密钥文件 {key_file} 读不出或已损坏。已保留原文件不覆盖；"
+            "请先备份它，确认内容后删除再重试（删掉会生成新密钥，旧密文将无法解密）。"
+        ) from exc
+    if len(raw) != 32:
+        raise RuntimeError(
+            f"密钥文件 {key_file} 长度不对（{len(raw)} 字节，应为 32）。"
+            "已保留原文件不覆盖；请先备份再处理。"
+        )
+    return raw
+
+
 def _local_key() -> bytes:
-    """密钥优先来自环境变量；否则在用户目录放一个 .key 文件。"""
+    """密钥优先来自环境变量；否则在用户目录放一个 .key 文件。
+
+    已有文件能读就用；读不出（损坏/长度不对）时把它改名成 .corrupt-<时间>.bak
+    备份后另生成新密钥，程序照常可用，旧密文还能拿备份密钥恢复。
+    新建用 O_EXCL，两个进程同时首次启动时后到者读先到者写好的那份。
+    """
     env = os.environ.get("CAMPUSNET_OBF_KEY")
     if env:
         return hashlib.sha256(env.encode("utf-8")).digest()
     key_file = Path(os.environ.get("CAMPUSNET_KEY_FILE", _key_file_path())).expanduser()
-    try:
-        if key_file.exists():
-            return base64.urlsafe_b64decode(key_file.read_text(encoding="utf-8").strip().encode("ascii"))
-    except Exception:
-        pass
+    if key_file.exists():
+        try:
+            return _read_key_file(key_file)
+        except RuntimeError as exc:
+            # 损坏的旧密钥不覆盖，改名备份后生成新密钥：程序照常能用，
+            # 旧密文也还有用备份密钥恢复的机会。
+            backup = key_file.with_name(f"{key_file.name}.corrupt-{int(time.time())}.bak")
+            try:
+                key_file.replace(backup)
+            except OSError:
+                raise exc from None
+            print(
+                f"[警告] {exc} 已把损坏的密钥备份为 {backup}，并生成新密钥；"
+                "此前保存的 v2 密文需要把备份文件放回原位才能解开。",
+                file=sys.stderr,
+            )
     key = secrets.token_bytes(32)
+    encoded = base64.urlsafe_b64encode(key)
     try:
         key_file.parent.mkdir(parents=True, exist_ok=True)
         # 以 0600 建好再写：write_text 是按 umask 落盘的（POSIX 通常 0644），
         # 「写完再 chmod」中间那段窗口里，同机其他用户就能读到这把钥匙——
         # 读到它等于解开库里所有账号密码。
-        fd = os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            os.write(fd, base64.urlsafe_b64encode(key))
-            # 老版本留下的 0644 文件不会被 O_CREAT 的 mode 改过来，补一次；
-            # 就算这里失败，文件已是本次以 0600 新建的，不是安全缺口。
-            os.chmod(key_file, 0o600)
-        finally:
-            os.close(fd)
+        fd = os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        return _read_key_file(key_file)
     except OSError:
-        pass
+        # 目录不可写：本次会话用临时密钥，至少还能跑。
+        return key
+    try:
+        written = os.write(fd, encoded)
+        if written != len(encoded):
+            # 半截文件比没有文件更糟：下次读会判损坏。自己删掉重来。
+            try:
+                key_file.unlink()
+            except OSError:
+                pass
+            return key
+        # 老版本留下的 0644 文件不会被 O_CREAT 的 mode 改过来，补一次；
+        # 就算这里失败，文件已是本次以 0600 新建的，不是安全缺口。
+        try:
+            os.chmod(key_file, 0o600)
+        except OSError:
+            pass
+    except OSError:
+        return key
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
     return key
 
 
@@ -275,14 +329,22 @@ def decrypt_blob(envelope: object, passphrase: str) -> bytes:
         iterations = int(envelope["iterations"])  # type: ignore[arg-type]
     except (KeyError, TypeError, ValueError) as exc:
         raise CredentialExportError("导出文件缺少 KDF 参数") from exc
+    # 迭代次数来自外部文件：设成 2**31 能把单线程挂死，0/负数会让 pbkdf2 抛裸异常。
+    if not (1000 <= iterations <= 10_000_000):
+        raise CredentialExportError(
+            f"导出文件的 KDF 迭代次数不合理：{iterations}（应在 1000–10000000 之间）"
+        )
     salt = _unb64(str(envelope.get("salt", "")))
     body = _unb64(str(envelope.get("body", "")))
     expected = _unb64(str(envelope.get("mac", "")))
     if len(body) <= EXPORT_NONCE_BYTES:
         raise CredentialExportError("导出文件内容不完整")
-    key = hashlib.pbkdf2_hmac(
-        "sha256", passphrase.encode("utf-8"), salt, iterations
-    )
+    try:
+        key = hashlib.pbkdf2_hmac(
+            "sha256", passphrase.encode("utf-8"), salt, iterations
+        )
+    except ValueError as exc:
+        raise CredentialExportError("导出文件的 KDF 参数无法使用") from exc
     actual = hmac.new(key, salt + body, hashlib.sha256).digest()
     if not hmac.compare_digest(actual, expected):
         # 口令错与文件被改在密码学上不可区分，如实说明两种可能。

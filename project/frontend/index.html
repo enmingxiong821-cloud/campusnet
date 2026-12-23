@@ -97,6 +97,8 @@
   .s-online,.s-logged_in{background:rgba(47,191,113,.14);color:var(--ok)}
   .s-offline,.s-failed{background:rgba(229,83,75,.14);color:var(--err)}
   .s-unknown{background:rgba(152,162,179,.14);color:var(--txt-dim)}
+  .s-fair{background:rgba(79,140,255,.14);color:var(--accent)}
+  .s-warn{background:rgba(226,163,54,.14);color:var(--warn)}
   .e-info{color:var(--txt-dim)} .e-warning{color:var(--warn)} .e-error{color:var(--err)}
   .row-actions{display:flex;gap:6px}
   .empty{padding:40px 18px;text-align:center;color:var(--txt-mute)}
@@ -287,6 +289,7 @@
     <div class="tabs" role="tablist">
       <button class="tab active" role="tab" aria-selected="true" data-tab="accounts">账号</button>
       <button class="tab" role="tab" aria-selected="false" data-tab="events">事件日志</button>
+      <button class="tab" role="tab" aria-selected="false" data-tab="net">网络</button>
       <button class="tab" role="tab" aria-selected="false" data-tab="power">电源</button>
       <button class="tab" role="tab" aria-selected="false" data-tab="settings">设置</button>
     </div>
@@ -314,6 +317,63 @@
         <button class="ghost danger" id="btnClearEvents">清空</button>
       </div>
       <div id="eventList"></div>
+    </section>
+
+    <section id="tab-net" hidden>
+      <div class="panel-body">
+        <div class="row" style="align-items:center">
+          <strong>网络质量</strong>
+          <span class="badge s-unknown" id="qGrade">—</span>
+          <span class="hint" style="margin:0" id="qDetail">每分钟自动采样，也可手动触发</span>
+          <button class="ghost" id="btnQualitySample" style="margin-left:auto">立即采样</button>
+        </div>
+        <div class="grid cards" style="margin-top:12px">
+          <div class="card"><h3>综合评分</h3><div class="val" id="qScore">—</div><div class="sub" id="qScoreSub">—</div></div>
+          <div class="card"><h3>延迟</h3><div class="val" id="qLatency">—</div><div class="sub" id="qJitter">抖动 —</div></div>
+          <div class="card"><h3>丢包</h3><div class="val" id="qLoss">—</div><div class="sub" id="qOnline">—</div></div>
+          <div class="card"><h3>DNS / 门户往返</h3><div class="val" id="qDns">—</div><div class="sub" id="qPortal">—</div></div>
+        </div>
+        <div class="hint" id="qSummary" style="margin-top:8px">暂无采样数据</div>
+      </div>
+
+      <div class="panel-body" style="border-top:1px solid var(--line)">
+        <div class="row" style="align-items:center">
+          <strong>网速体检</strong>
+          <span class="hint" style="margin:0" id="speedHint"></span>
+          <button class="ghost" id="btnSpeedRefresh">重新体检</button>
+          <label class="hint" style="margin:0;display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="chkSpeedMax"> 激进（关网卡节能 / 延迟 ACK / QoS 优先）</label>
+          <button id="btnSpeedFix">一键提速</button>
+          <button class="ghost danger" id="btnSpeedRestore">恢复默认</button>
+        </div>
+        <div id="speedItems" style="margin-top:10px"></div>
+      </div>
+
+      <div class="panel-body" style="border-top:1px solid var(--line)">
+        <div class="row" style="align-items:center">
+          <strong>并发测速</strong>
+          <button class="ghost" id="btnSpeedTest">开始测速</button>
+          <span class="hint" style="margin:0" id="speedTestResult">多线程并发下载，测当前链路的下行吞吐（约 6 秒）</span>
+        </div>
+      </div>
+
+      <div class="panel-body" style="border-top:1px solid var(--line)">
+        <div class="row" style="align-items:center">
+          <strong>离线诊断</strong>
+          <span class="hint" style="margin:0" id="diagHint">断网时跑一次，判断卡在网卡、网关、DNS 还是门户</span>
+          <label class="hint" style="margin:0;display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="chkDiagMtu"> 测路径 MTU</label>
+          <button class="ghost" id="btnDiagnose" style="margin-left:auto">开始诊断</button>
+        </div>
+        <div class="hint" id="diagResult" style="margin-top:8px">尚未诊断</div>
+      </div>
+
+      <div class="panel-body" style="border-top:1px solid var(--line)">
+        <div class="row" style="align-items:center">
+          <strong>插件</strong>
+          <span class="hint" style="margin:0" id="pluginHint">probe / login / notify / speedtest 四类扩展</span>
+          <button class="ghost" id="btnPluginsRefresh" style="margin-left:auto">刷新</button>
+        </div>
+        <div id="pluginList" style="margin-top:8px"></div>
+      </div>
     </section>
 
     <section id="tab-settings" hidden>
@@ -345,6 +405,30 @@
           </label>
           <label><span class="lbl">连续失败几次后通知</span>
             <input type="number" id="setNotifyAfter" min="1" max="99" placeholder="3">
+          </label>
+          <label><span class="lbl">网络质量变差时通知</span>
+            <select id="setQualityNotify"><option value="1">是</option><option value="0">否</option></select>
+          </label>
+          <label><span class="lbl">后台质量采样</span>
+            <select id="setQualityEnabled"><option value="1">开启</option><option value="0">关闭</option></select>
+          </label>
+          <label><span class="lbl">质量采样间隔（秒）</span><input type="number" id="setQualityInterval" min="5" max="3600"></label>
+          <label><span class="lbl">质量告警分数线（低于则告警）</span><input type="number" id="setQualityScore" min="0" max="100"></label>
+          <label><span class="lbl">连续几次低分后告警</span><input type="number" id="setQualityAfter" min="1" max="99"></label>
+          <label><span class="lbl">浏览器指纹档位</span>
+            <select id="setStealthProfile">
+              <option value="chrome">Chrome（默认）</option>
+              <option value="edge">Edge</option>
+              <option value="firefox">Firefox</option>
+              <option value="random">随机（进程内固定）</option>
+            </select>
+          </label>
+          <label><span class="lbl">轮询抖动（%，0–50）</span><input type="number" id="setStealthJitter" min="0" max="50"></label>
+          <label><span class="lbl">日志/事件脱敏</span>
+            <select id="setStealthRedact"><option value="1">开启</option><option value="0">关闭</option></select>
+          </label>
+          <label><span class="lbl">脱敏时连同 IP/MAC 打码</span>
+            <select id="setStealthMask"><option value="0">否</option><option value="1">是</option></select>
           </label>
         </div>
         <div class="row">
@@ -460,6 +544,9 @@
           <select id="fLoginMode">
             <option value="http">HTTP 表单登录</option>
             <option value="browser">浏览器登录（Playwright）</option>
+            <option value="drcom">Dr.COM 新版 ePortal（rcn 令牌）</option>
+            <option value="ruijie">锐捷 ePortal（InterFace.do）</option>
+            <option value="srun">深澜 SRUN（challenge 加密）</option>
             <option value="manual">人工（只检测不登录）</option>
           </select>
         </label>
@@ -628,7 +715,7 @@ async function api(path, opts = {}) {
   } finally {
     clearTimeout(timer);
   }
-  if (res.status === 401 && authRequired && !path.startsWith('/api/auth/') && !path.startsWith('/api/pair/')) {
+  if (res.status === 401 && authRequired && !authPending && !path.startsWith('/api/auth/') && !path.startsWith('/api/pair/')) {
     showAuth('会话已失效，请重新输入控制台令牌');
   }
   if (!res.ok || data.ok === false) throw new Error(data.error || `HTTP ${res.status}`);
@@ -1227,7 +1314,9 @@ async function probeNow() {
 let settingsDirty = false;
 
 const SETTINGS_FIELDS = ['setInterval', 'setHeadless', 'setAutostart',
-  'setNotifyChannel', 'setNotifyUrl', 'setNotifyKey', 'setNotifyAfter'];
+  'setNotifyChannel', 'setNotifyUrl', 'setNotifyKey', 'setNotifyAfter',
+  'setQualityNotify', 'setQualityEnabled', 'setQualityInterval', 'setQualityScore', 'setQualityAfter',
+  'setStealthProfile', 'setStealthJitter', 'setStealthRedact', 'setStealthMask'];
 
 for (const id of SETTINGS_FIELDS) {
   const el = $(id);
@@ -1251,6 +1340,17 @@ async function loadSettings() {
     $('setNotifyUrl').value = settings.notify_url ?? '';
     $('setNotifyKey').value = settings.notify_key ?? '';
     $('setNotifyAfter').value = settings.notify_after_failures ?? 3;
+    const ev = Array.isArray(settings.notify_events) ? settings.notify_events : ['recovered', 'failing'];
+    state.notifyEvents = ev;
+    $('setQualityNotify').value = ev.includes('quality') ? '1' : '0';
+    $('setQualityEnabled').value = (settings.quality_enabled === false) ? '0' : '1';
+    $('setQualityInterval').value = settings.quality_interval ?? 60;
+    $('setQualityScore').value = settings.quality_alert_score ?? 50;
+    $('setQualityAfter').value = settings.quality_alert_after ?? 3;
+    $('setStealthProfile').value = settings.stealth_profile || 'chrome';
+    $('setStealthJitter').value = settings.stealth_jitter_pct ?? 15;
+    $('setStealthRedact').value = (settings.stealth_redact === false) ? '0' : '1';
+    $('setStealthMask').value = settings.stealth_mask_network ? '1' : '0';
     toggleNotifyFields();
   } catch (e) { toast('加载设置失败: ' + e.message, 'err'); }
 }
@@ -1280,6 +1380,18 @@ async function saveSettings() {
         notify_url: $('setNotifyUrl').value.trim(),
         notify_key: $('setNotifyKey').value.trim(),
         notify_after_failures: +$('setNotifyAfter').value || 3,
+        notify_events: [...new Set([
+          ...(state.notifyEvents || ['recovered', 'failing']).filter(x => x !== 'quality'),
+          ...($('setQualityNotify').value === '1' ? ['quality'] : []),
+        ])],
+        quality_enabled: $('setQualityEnabled').value === '1',
+        quality_interval: Math.max(5, +$('setQualityInterval').value || 60),
+        quality_alert_score: Math.min(100, Math.max(0, +$('setQualityScore').value || 50)),
+        quality_alert_after: Math.max(1, +$('setQualityAfter').value || 3),
+        stealth_profile: $('setStealthProfile').value,
+        stealth_jitter_pct: Math.min(50, Math.max(0, +$('setStealthJitter').value || 0)),
+        stealth_redact: $('setStealthRedact').value === '1',
+        stealth_mask_network: $('setStealthMask').value === '1',
       }});
       // PUT 落库成功，表单里的值就是服务端值了，脏标记随之清掉，
       // 之后再切回设置页可以正常重新读取。
@@ -1385,6 +1497,142 @@ async function registerBootTask() {
   }
 }
 
+const QUALITY_GRADE_CLS = { '优': 's-online', '良': 's-fair', '一般': 's-warn', '差': 's-offline', '断': 's-offline' };
+const SPEED_LABEL = { ok: '正常', warn: '可优化', skip: '跳过', unknown: '未知' };
+const SPEED_CLS = { ok: 's-online', warn: 's-warn', skip: 's-unknown', unknown: 's-unknown' };
+
+function qNum(v) { return (v === null || v === undefined || v === '') ? '—' : String(v); }
+
+function renderQuality(d) {
+  const s = d && d.latest;
+  if (!s) {
+    $('qGrade').textContent = '—';
+    $('qGrade').className = 'badge s-unknown';
+    $('qScore').textContent = '—';
+    $('qScoreSub').textContent = '尚未采样';
+    $('qLatency').textContent = '—'; $('qJitter').textContent = '抖动 —';
+    $('qLoss').textContent = '—'; $('qOnline').textContent = '—';
+    $('qDns').textContent = '—'; $('qPortal').textContent = '—';
+    $('qDetail').textContent = '每分钟自动采样，也可手动触发';
+    return;
+  }
+  $('qGrade').textContent = s.grade || '—';
+  $('qGrade').className = 'badge ' + (QUALITY_GRADE_CLS[s.grade] || 's-unknown');
+  $('qScore').textContent = s.score;
+  $('qScore').style.color = s.score >= 85 ? 'var(--ok)' : s.score >= 70 ? 'var(--accent)' : s.score >= 50 ? 'var(--warn)' : 'var(--err)';
+  $('qScoreSub').textContent = '采样时间 ' + (s.ts || '—');
+  $('qLatency').textContent = qNum(s.latency_ms) + (s.latency_ms == null ? '' : ' ms');
+  $('qJitter').textContent = '抖动 ' + qNum(s.jitter_ms) + (s.jitter_ms == null ? '' : ' ms');
+  $('qLoss').textContent = qNum(s.loss_pct) + (s.loss_pct == null ? '' : '%');
+  $('qLoss').style.color = (s.loss_pct || 0) > 5 ? 'var(--err)' : (s.loss_pct || 0) > 0 ? 'var(--warn)' : 'var(--ok)';
+  $('qOnline').textContent = s.online === false ? '外网未放行' : s.online ? '外网正常' : '外网状态未知';
+  $('qDns').textContent = qNum(s.dns_ms) + (s.dns_ms == null ? '' : ' ms');
+  $('qPortal').textContent = '门户 ' + qNum(s.portal_ms) + (s.portal_ms == null ? '' : ' ms') + ' · 外网 ' + qNum(s.canary_ms) + (s.canary_ms == null ? '' : ' ms');
+  $('qDetail').textContent = s.detail || '';
+  const sm = d.summary || {};
+  if ((sm.count || 0) > 0) {
+    $('qSummary').textContent = `近 ${sm.count} 次：均分 ${sm.avg_score}，最低 ${sm.min_score}，平均延迟 ${qNum(sm.avg_latency_ms)} ms，平均丢包 ${qNum(sm.avg_loss_pct)}%，在线率 ${qNum(sm.online_pct)}%`;
+  }
+}
+
+async function loadQuality() {
+  try {
+    const d = await api('/api/quality?limit=60');
+    renderQuality(d);
+  } catch (e) { $('qDetail').textContent = '读取失败：' + e.message; }
+}
+
+async function sampleQuality() {
+  await once($('btnQualitySample'), async () => {
+    try {
+      const r = await api('/api/quality/sample', { method: 'POST', body: {}, timeout: 0 });
+      toast(`采样完成：${r.sample.grade} ${r.sample.score} 分`, r.sample.score >= 70 ? 'ok' : '');
+      await loadQuality();
+    } catch (e) { toast('采样失败：' + e.message, 'err'); }
+  });
+}
+
+function renderSpeed(d) {
+  const items = d.items || [];
+  const c = d.counts || {};
+  $('speedHint').textContent = `共 ${items.length} 项，可优化 ${c.warn || 0} 项`;
+  if (!items.length) { $('speedItems').innerHTML = '<div class="empty">没有可显示的体检项。</div>'; return; }
+  $('speedItems').innerHTML = `<table><thead><tr><th>项目</th><th>状态</th><th>当前值</th><th>建议</th></tr></thead><tbody>${
+    items.map(it => `<tr>
+      <td>${esc(it.name)}</td>
+      <td><span class="badge ${SPEED_CLS[it.status] || 's-unknown'}">${esc(SPEED_LABEL[it.status] || it.status)}</span></td>
+      <td class="mono">${esc(it.value)}</td>
+      <td class="hint" style="margin:0">${esc(it.hint || '')}</td>
+    </tr>`).join('')}</tbody></table>`;
+}
+
+async function runDiagnose() {
+  await once($('btnDiagnose'), async () => {
+    $('diagResult').textContent = '诊断中…';
+    try {
+      const mtu = $('chkDiagMtu').checked ? '1' : '0';
+      const r = await api('/api/diagnose?mtu=' + mtu, { timeout: 0 });
+      const d = r.diagnosis || {};
+      let text = `${d.cause || 'unknown'}：${d.summary || ''}`;
+      if (d.mtu) text += d.mtu.ok ? `（路径 MTU ${d.mtu.mtu}）` : `（MTU 探测失败：${d.mtu.error || '未知'}）`;
+      $('diagResult').textContent = text;
+      $('diagHint').textContent = '最近一次诊断结果';
+    } catch (e) { $('diagResult').textContent = '诊断失败：' + e.message; toast('诊断失败：' + e.message, 'err'); }
+  });
+}
+
+async function loadPlugins() {
+  try {
+    const r = await api('/api/plugins');
+    const list = r.plugins || [];
+    const box = $('pluginList');
+    if (!list.length) { box.innerHTML = '<div class="hint">没有插件（plugins/ 目录为空）</div>'; return; }
+    box.innerHTML = list.map(p => `<div class="row" style="align-items:center;gap:8px;padding:4px 0">
+        <strong>${esc(p.name)}</strong>
+        <span class="badge s-unknown">${esc(p.kind)}</span>
+        ${p.enabled ? '' : '<span class="badge s-unknown">已停用</span>'}
+        <span class="hint" style="margin:0">${esc(p.description || '')}</span>
+      </div>`).join('');
+  } catch (e) {
+    $('pluginList').innerHTML = `<div class="hint">读取插件失败：${esc(e.message)}</div>`;
+  }
+}
+
+async function loadSpeed() {
+  $('speedHint').textContent = '体检中…';
+  try { renderSpeed(await api('/api/speed', { timeout: 60000 })); }
+  catch (e) { $('speedHint').textContent = '体检失败：' + e.message; }
+}
+
+async function speedFix(restore) {
+  const btn = restore ? $('btnSpeedRestore') : $('btnSpeedFix');
+  const label = restore ? '恢复 Windows 默认网络设置' : '应用系统网络提速设置（TCP 自动调节 / RSS / ECN / 时间戳 / 系统节流 / 无线网卡节能）';
+  if (!confirm(`确定${label}？${restore ? '将撤销之前的优化。' : '可能需要管理员权限，可用「恢复默认」随时回退。'}`)) return;
+  await once(btn, async () => {
+    try {
+      const max = Boolean($('chkSpeedMax') && $('chkSpeedMax').checked);
+      const r = await api('/api/speed/fix', { method: 'POST', body: { confirm: true, restore, max }, timeout: 180000 });
+      const okCount = r.results.filter(x => x.ok).length;
+      toast(`${restore ? '恢复默认' : '一键提速'}：${okCount}/${r.results.length} 项成功`, okCount === r.results.length ? 'ok' : 'err');
+      await loadSpeed();
+    } catch (e) { toast('执行失败：' + e.message, 'err'); }
+  });
+}
+
+async function runSpeedTest() {
+  await once($('btnSpeedTest'), async () => {
+    $('speedTestResult').textContent = '测速中…（多流并发下载，约 6 秒）';
+    try {
+      const r = await api('/api/speed/test', { method: 'POST', body: {}, timeout: 90000 });
+      if (r.ok) {
+        $('speedTestResult').textContent = `下行吞吐 ${r.mbps} Mbps（${r.streams} 流并发 × ${r.seconds} 秒，共 ${(r.bytes / 1e6).toFixed(1)} MB）`;
+      } else {
+        $('speedTestResult').textContent = '测速失败：' + ((r.errors && r.errors.length ? r.errors.join('; ') : r.error) || '未知原因');
+      }
+    } catch (e) { $('speedTestResult').textContent = '测速失败：' + e.message; }
+  });
+}
+
 document.querySelectorAll('.tab').forEach(t => t.onclick = () => {
   document.querySelectorAll('.tab').forEach(x => {
     x.classList.remove('active');
@@ -1392,10 +1640,11 @@ document.querySelectorAll('.tab').forEach(t => t.onclick = () => {
   });
   t.classList.add('active');
   t.setAttribute('aria-selected', 'true');
-  ['accounts','events','power','settings'].forEach(k => {
+  ['accounts','events','net','power','settings'].forEach(k => {
     $('tab-' + k).hidden = k !== t.dataset.tab;
   });
   if (t.dataset.tab === 'events') loadEvents();
+  if (t.dataset.tab === 'net') { loadQuality(); loadSpeed(); loadPlugins(); }
   if (t.dataset.tab === 'power') loadPower();
   if (t.dataset.tab === 'settings') { loadSettings(); loadBootstart(); }
 });
@@ -1407,6 +1656,13 @@ $('modalBg').onclick = e => { if (e.target === $('modalBg')) $('modalBg').classL
 $('btnToggleMonitor').onclick = toggleMonitor;
 $('btnProbe').onclick = probeNow;
 $('btnRefreshEvents').onclick = () => loadEvents(true);
+$('btnQualitySample').onclick = sampleQuality;
+$('btnSpeedRefresh').onclick = loadSpeed;
+$('btnSpeedFix').onclick = () => speedFix(false);
+$('btnSpeedRestore').onclick = () => speedFix(true);
+$('btnSpeedTest').onclick = runSpeedTest;
+$('btnDiagnose').onclick = runDiagnose;
+$('btnPluginsRefresh').onclick = loadPlugins;
 $('evtAccount').onchange = () => loadEvents(true);
 $('evtLevel').onchange = () => loadEvents(true);
 $('btnClearEvents').onclick = async () => {
@@ -1746,6 +2002,7 @@ state.timer = setInterval(async () => {
   refresh();
   pollProgress();
   if (!$('tab-events').hidden) loadEvents();
+  if (!$('tab-net').hidden) { loadQuality(); loadPlugins(); }
 }, 10000);
 </script>
 </body>

@@ -1,0 +1,31 @@
+id: DET-S3-03
+title: 锐捷 ePortal InterFace.do 登录序列（pageInfo → login）
+status: experimental
+author: campusnet detection engineering
+date: 2026/12/22
+description: ruijie.login() 先 POST /eportal/InterFace.do?method=pageInfo 用 queryString 换 RSA 公钥，再 POST ?method=login，表单固定含
+  passwordEncrypt=true、queryString、userId、passwd。
+references:
+- https://attack.mitre.org/techniques/T1071/001/
+tags:
+- attack.command_and_control
+- attack.t1071.001
+logsource:
+  category: web
+  product: proxy
+detection:
+  selection_pageinfo:
+    method: POST
+    path|endswith: /eportal/InterFace.do
+    query|contains: method=pageInfo
+  selection_login:
+    method: POST
+    path|endswith: /eportal/InterFace.do
+    query|contains: method=login
+    body|contains|all:
+    - passwordEncrypt=true
+    - queryString=
+  condition: selection_pageinfo or selection_login
+falsepositives:
+- 浏览器正常使用锐捷门户
+level: medium

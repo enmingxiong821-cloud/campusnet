@@ -1,0 +1,27 @@
+id: DET-S1-04
+title: 脚本进程查询 campusnet 计划任务状态
+status: experimental
+author: campusnet detection engineering
+date: 2026/12/22
+description: task_registered() 每次检查都执行 schtasks /Query /TN campusnet；父进程是 python，属于对自启载体的发现/复核动作。
+references:
+- https://attack.mitre.org/techniques/T1053/005/
+tags:
+- attack.discovery
+- attack.t1053.005
+logsource:
+  product: windows
+  category: process_creation
+detection:
+  selection:
+    Image|endswith: \schtasks.exe
+    CommandLine|contains|all:
+    - /Query
+    - campusnet
+    ParentImage|endswith:
+    - \python.exe
+    - \pythonw.exe
+  condition: selection
+falsepositives:
+- 运维脚本用 python 批量查询计划任务
+level: low

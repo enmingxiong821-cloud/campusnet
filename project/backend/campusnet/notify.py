@@ -192,6 +192,7 @@ class Notifier:
             "pair": "配对",
             "auth": "认证",
             "test": "测试",
+            "quality": "网络质量",
         }.get(kind, kind)
 
     def observe(

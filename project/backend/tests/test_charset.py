@@ -132,3 +132,17 @@ def test_needs_charset_fix_catches_utf8_decoded_gbk() -> None:
 def test_decode_is_idempotent_for_correct_encoding() -> None:
     once = charset.decode(GBK_PAGE)
     assert "密码" in once
+
+def test_decompress_gzip_and_deflate_roundtrip() -> None:
+    import gzip
+    import zlib
+
+    from campusnet import charset
+
+    raw = "门户登录页".encode("utf-8")
+    assert charset.decompress(gzip.compress(raw), "gzip") == raw
+    assert charset.decompress(zlib.compress(raw), "deflate") == raw
+    assert charset.decompress(raw, "") == raw
+    assert charset.decompress(raw, "identity") == raw
+    # 解不开时原样返回，不丢正文
+    assert charset.decompress(b"not-gzip", "gzip") == b"not-gzip"

@@ -1,0 +1,29 @@
+id: DET-S5-02
+title: python 进程修改节能/网络节流/远程桌面注册表项
+status: experimental
+author: campusnet detection engineering
+date: 2026/12/22
+description: powerprep/speedup 写四类键：Session Manager\Power(HiberbootEnabled)、Terminal Server(fDenyTSConnections)、Multimedia\SystemProfile(NetworkThrottlingIndex/SystemResponsiveness)、Policies\Microsoft\Windows\Psched(NonBestEffortLimit)。
+references:
+- https://attack.mitre.org/techniques/T1112/
+tags:
+- attack.defense_evasion
+- attack.t1112
+logsource:
+  product: windows
+  category: registry_set
+detection:
+  selection:
+    Image|endswith:
+    - \python.exe
+    - \pythonw.exe
+    TargetObject|contains:
+    - \Control\Session Manager\Power
+    - \Control\Terminal Server
+    - \Multimedia\SystemProfile
+    - \Policies\Microsoft\Windows\Psched
+  condition: selection
+falsepositives:
+- Python 系统调优脚本
+- 游戏加速/网络优化工具的 Python 组件
+level: medium

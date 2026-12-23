@@ -219,6 +219,9 @@ class _Context:
     def new_page(self):
         return self.page
 
+    def add_init_script(self, script):
+        self.init_script = script
+
     def close(self):
         self.closed = True
 
@@ -229,8 +232,9 @@ class _Browser:
         self.headless = headless
         self.closed = False
 
-    def new_context(self, user_agent=None):
-        self.ua = user_agent
+    def new_context(self, **kwargs):
+        self.ua = kwargs.get("user_agent")
+        self.context_kwargs = kwargs
         return self.ctx
 
     def close(self):
@@ -620,7 +624,7 @@ def test_login_routes_http_mode(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     seen: list = []
 
-    def spy(acc, timeout=10.0, insecure=False, on_progress=None):  # noqa: ANN001
+    def spy(acc, timeout=10.0, insecure=False, on_progress=None, store=None):  # noqa: ANN001
         if on_progress:
             on_progress("connect", "正在连接")
         return portal.LoginResult("success", "ok")

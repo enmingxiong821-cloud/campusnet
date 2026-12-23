@@ -206,6 +206,22 @@ def _power_handler(action: str, label: str) -> Callable[[Ask, Out], int]:
     return handler
 
 
+def network_tune(ask: Ask, out: Out) -> int:
+    """菜单里的网速体检：先打印体检结果，再问要不要提速 / 恢复默认。"""
+    from . import cli
+
+    code = cli.main(["tune"])
+    try:
+        choice = ask("输入 1 应用一键提速，2 恢复默认，直接回车跳过: ").strip()
+    except (EOFError, KeyboardInterrupt):
+        return 0
+    if choice == "1":
+        return cli.main(["tune", "--fix"])
+    if choice == "2":
+        return cli.main(["tune", "--restore"])
+    return code
+
+
 ITEMS: tuple[MenuItem, ...] = (
     MenuItem("打开控制台（浏览器）", "看状态、改设置、点按钮", "启动与检测", ("console",)),
     MenuItem("启动服务", "前台运行，Ctrl+C 停止", "启动与检测", ("serve",)),
@@ -222,6 +238,8 @@ ITEMS: tuple[MenuItem, ...] = (
     ),
     MenuItem("查看自检报告", "含版本更新提示（联网时）", "状态", ("doctor",)),
     MenuItem("查看运行日志", "最近 40 行", "状态", ("logs", "--lines", "40")),
+    MenuItem("网络质量检测", "延迟 / 抖动 / 丢包 / DNS 一次采样", "状态", ("quality",)),
+    MenuItem("网速体检与提速", "先体检，再选一键提速或恢复默认", "状态", handler=network_tune),
     # 体检排在关机前面：没确认过前置条件就关机，很可能再也开不回来。
     MenuItem("电源体检", "关机 / 唤醒的前置条件逐项检查", "电源与自启", ("power", "prep")),
     MenuItem(

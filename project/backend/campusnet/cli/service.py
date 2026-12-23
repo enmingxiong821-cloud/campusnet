@@ -23,6 +23,9 @@ def cmd_serve(args: argparse.Namespace) -> int:
             autostart=not args.no_autostart,
             blocking=True,
             auto_shift=args.auto_shift,
+            tls=bool(getattr(args, "tls", False)),
+            tls_cert=str(getattr(args, "tls_cert", "") or ""),
+            tls_key=str(getattr(args, "tls_key", "") or ""),
         )
     except SystemExit:
         raise
@@ -34,7 +37,8 @@ def cmd_console(args: argparse.Namespace) -> int:
     stdout_ready()
     import webbrowser
 
-    url = f"http://{args.host}:{args.port}"
+    scheme = "https" if getattr(args, "tls", False) else "http"
+    url = f"{scheme}://{args.host}:{args.port}"
     opened = webbrowser.open(url)
     print(f"已在浏览器打开 {url}" if opened else f"未能自动打开，请手动访问 {url}")
     return 0
@@ -58,7 +62,6 @@ def cmd_logs(args: argparse.Namespace) -> int:
 def cmd_openapi(args: argparse.Namespace) -> int:
     """打印（或写出）控制台 API 的 OpenAPI 契约。"""
     stdout_ready()
-    import json
     from pathlib import Path
 
     from .. import openapi as openapi_mod

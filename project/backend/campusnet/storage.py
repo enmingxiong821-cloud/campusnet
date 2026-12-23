@@ -12,11 +12,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
-from . import crypto
-from .paths import SCHEMA_PATH, db_path as db_path_default
+from . import crypto, stealth
+from .paths import SCHEMA_PATH
+from .paths import db_path as db_path_default
 
 _WRITE_LOCK = threading.Lock()
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 7
 
 STATE_UNKNOWN = "unknown"
 STATE_ONLINE = "online"
@@ -356,6 +357,7 @@ class Store:
         state: str = "",
         account_id: int | None = None,
     ) -> int:
+        message = stealth.scrub(message)
         with _WRITE_LOCK, self._connection() as conn:
             cur = conn.execute(
                 """
@@ -388,7 +390,7 @@ class Store:
     def prune_events(self, keep: int = 2000) -> int:
         """只保留最近 keep 条，避免监控长期运行把库撑爆。
 
-        监控默认 60 秒一轮，每轮至少写一条事件，一年下来就是几十万行。
+        监控默认 15 秒一轮，每轮至少写一条事件，一年下来就是上百万行。
         """
         keep = max(1, int(keep))
         with _WRITE_LOCK, self._connection() as conn:
@@ -415,6 +417,59 @@ class Store:
                 "SELECT 1 FROM events WHERE id = ? LIMIT 1", (event_id,)
             ).fetchone()
         return row is not None
+
+    # ---------- portal sessions ----------
+
+    def save_portal_session(self, key: str, blob: str) -> None:
+        with _WRITE_LOCK, self._connection() as conn:
+            conn.execute(
+                "INSERT INTO portal_sessions (session_key, cookies, updated_at) "
+                "VALUES (?, ?, datetime('now','localtime')) "
+                "ON CONFLICT(session_key) DO UPDATE SET cookies = excluded.cookies, "
+                "updated_at = excluded.updated_at",
+                (key, blob),
+            )
+
+    def get_portal_session(self, key: str) -> str:
+        with self._connection() as conn:
+            row = conn.execute(
+                "SELECT cookies FROM portal_sessions WHERE session_key = ?", (key,)
+            ).fetchone()
+        return str(row["cookies"]) if row else ""
+
+    def delete_portal_session(self, key: str) -> bool:
+        with _WRITE_LOCK, self._connection() as conn:
+            cur = conn.execute(
+                "DELETE FROM portal_sessions WHERE session_key = ?", (key,)
+            )
+            return (cur.rowcount or 0) > 0
+
+    # ---------- login attempts ----------
+
+    def record_login_attempt(self, account_id: int) -> int:
+        with _WRITE_LOCK, self._connection() as conn:
+            cur = conn.execute(
+                "INSERT INTO login_attempts (account_id) VALUES (?)", (int(account_id),)
+            )
+            return int(cur.lastrowid or 0)
+
+    def count_login_attempts_today(self, account_id: int) -> int:
+        with self._connection() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS n FROM login_attempts "
+                "WHERE account_id = ? AND date(ts) = date('now','localtime')",
+                (int(account_id),),
+            ).fetchone()
+        return int(row["n"]) if row else 0
+
+    def prune_login_attempts(self, keep_days: int = 7) -> int:
+        keep = max(1, int(keep_days))
+        with _WRITE_LOCK, self._connection() as conn:
+            cur = conn.execute(
+                "DELETE FROM login_attempts WHERE date(ts) < date('now','localtime', ?)",
+                (f"-{keep} days",),
+            )
+            return max(0, cur.rowcount or 0)
 
     # ---------- settings ----------
     def set_setting(self, key: str, value: Any) -> None:
@@ -558,6 +613,69 @@ class Store:
                 "DELETE FROM pair_codes WHERE expires_at < datetime('now','localtime')"
             )
             return cur.rowcount or 0
+
+    # ---------- quality samples ----------
+
+    def add_quality_sample(self, sample: dict[str, Any]) -> int:
+        """存一条网络质量样本；字段来自 quality.QualitySample.as_dict()。"""
+        online = sample.get("online")
+        with _WRITE_LOCK, self._connection() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO quality_samples
+                    (score, grade, latency_ms, jitter_ms, loss_pct, dns_ms,
+                     portal_ms, canary_ms, online, detail)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    int(sample.get("score", 0)),
+                    str(sample.get("grade", "")),
+                    sample.get("latency_ms"),
+                    sample.get("jitter_ms"),
+                    sample.get("loss_pct"),
+                    sample.get("dns_ms"),
+                    sample.get("portal_ms"),
+                    sample.get("canary_ms"),
+                    None if online is None else (1 if online else 0),
+                    str(sample.get("detail", ""))[:500],
+                ),
+            )
+            rowid = cur.lastrowid
+            return int(rowid) if rowid is not None else 0
+
+    def list_quality_samples(self, limit: int = 120, minutes: int | None = None) -> list[dict[str, Any]]:
+        """最近的样本（按时间倒序）。minutes 给了就只取该窗口内的。"""
+        sql = "SELECT * FROM quality_samples"
+        params: list[Any] = []
+        if minutes is not None:
+            sql += " WHERE ts >= datetime('now','localtime', ?)"
+            params.append(f"-{max(1, int(minutes))} minutes")
+        sql += " ORDER BY id DESC LIMIT ?"
+        params.append(max(1, min(int(limit), 2000)))
+        with self._connection() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            d["online"] = None if d.get("online") is None else bool(d["online"])
+            out.append(d)
+        return out
+
+    def quality_summary(self, minutes: int = 60) -> dict[str, Any]:
+        """窗口内的汇总：平均/最低分、平均延迟、平均丢包、在线比例、最差等级。"""
+        from .quality import summarize
+
+        return summarize(self.list_quality_samples(limit=2000, minutes=minutes))
+
+    def prune_quality_samples(self, keep: int = 2000) -> int:
+        keep = max(1, int(keep))
+        with _WRITE_LOCK, self._connection() as conn:
+            cur = conn.execute(
+                "DELETE FROM quality_samples WHERE id NOT IN "
+                "(SELECT id FROM quality_samples ORDER BY id DESC LIMIT ?)",
+                (keep,),
+            )
+            return max(0, cur.rowcount or 0)
 
 
 def accounts_to_rows(accounts: Iterable[Account]) -> list[dict[str, Any]]:

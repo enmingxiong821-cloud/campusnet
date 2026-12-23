@@ -1,0 +1,30 @@
+id: DET-S2-03
+title: 探测域名 10 分钟内被同一主机高频访问
+status: experimental
+author: campusnet detection engineering
+date: 2026/12/22
+description: 监控循环每轮先做探活（默认 15s，热身窗口更密）。对单个探测域名在 10 分钟窗口内统计次数，>20 次即超出 Windows NCSI 自身节奏。
+references:
+- https://attack.mitre.org/techniques/T1071/001/
+tags:
+- attack.command_and_control
+- attack.t1071.001
+- attack.t1016
+logsource:
+  category: web
+  product: proxy
+detection:
+  selection:
+    host:
+    - www.msftconnecttest.com
+    - connectivitycheck.gstatic.com
+    - captive.apple.com
+    - detectportal.firefox.com
+    - connect.rom.miui.com
+    method: GET
+  condition: selection | count() by host, src_ip > 20
+timeframe: 10m
+falsepositives:
+- Windows NCSI 在断网时高频重试（通常伴随 svchost，可用 UA 区分）
+- 网络排障期间的手工刷新
+level: low

@@ -1,0 +1,33 @@
+id: DET-S3-02
+title: SRUN get_challenge 与 srun_portal 登录序列
+status: experimental
+author: campusnet detection engineering
+date: 2026/12/22
+description: srun.get_challenge 先 GET /cgi-bin/get_challenge（callback=jQuery<ms>&username=&ip=&_=），随后 GET /cgi-bin/srun_portal（action=login&n=200&type=1&enc=xxtea&password={MD5}...）。
+references:
+- https://attack.mitre.org/techniques/T1071/001/
+tags:
+- attack.command_and_control
+- attack.t1071.001
+logsource:
+  category: web
+  product: proxy
+detection:
+  selection_challenge:
+    method: GET
+    path|endswith: /cgi-bin/get_challenge
+    query|contains|all:
+    - callback=
+    - username=
+  selection_login:
+    method: GET
+    path|endswith: /cgi-bin/srun_portal
+    query|contains|all:
+    - action=login
+    - n=200
+    - type=1
+  condition: selection_challenge or selection_login
+falsepositives:
+- 浏览器正常使用深澜门户（get_challenge 同构）
+- 其它校园网客户端
+level: medium

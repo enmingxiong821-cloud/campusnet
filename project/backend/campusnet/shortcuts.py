@@ -15,7 +15,12 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from .bootstart import desktop_arg, launch_command_line, platform_name, python_executable
+from .bootstart import (
+    desktop_arg,
+    launch_command_line,
+    platform_name,
+    python_executable,
+)
 from .charset import decode_bytes
 from .paths import ROOT, frozen_prefix
 
@@ -183,7 +188,8 @@ def create_windows(shortcuts: tuple[Shortcut, ...], directory: Path) -> tuple[bo
         "New-Item -ItemType Directory -Force -Path $dir | Out-Null;",
     ]
     for item in shortcuts:
-        command = launch_command_line(item.args)
+        # cmd /k 里要能看输出、能敲菜单：用带控制台的 python.exe 而不是 pythonw
+        command = launch_command_line(item.args, console=True)
         script.append(
             "$s = $W.CreateShortcut([IO.Path]::Combine($dir, "
             + _ps_quote(item.name + ".lnk")
@@ -217,7 +223,7 @@ def create_windows_elevated(
         "New-Item -ItemType Directory -Force -Path $dir | Out-Null;",
     ]
     for item in shortcuts:
-        command = launch_command_line(item.args)
+        command = launch_command_line(item.args, console=True)
         inner = elevate_command_line("/k " + command)
         script.append(
             "$s = $W.CreateShortcut([IO.Path]::Combine($dir, "

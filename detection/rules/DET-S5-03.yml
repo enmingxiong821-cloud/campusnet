@@ -1,0 +1,26 @@
+id: DET-S5-03
+title: 凭据封套文件导出（campusnet-credentials.json）
+status: experimental
+author: campusnet detection engineering
+date: 2026/12/22
+description: cred export 默认写出 campusnet-credentials.json（PBKDF2 口令封套，内含全部账号明文密码），由 python.exe 创建。导出后文件离开本机即脱离 DPAPI
+  保护。
+references:
+- https://attack.mitre.org/techniques/T1552/001/
+tags:
+- attack.credential_access
+- attack.t1552.001
+logsource:
+  product: windows
+  category: file_event
+detection:
+  selection:
+    EventID: 11
+    Image|endswith:
+    - \python.exe
+    - \pythonw.exe
+    TargetFilename|endswith: campusnet-credentials.json
+  condition: selection
+falsepositives:
+- 用户主动备份账号（预期行为，按操作留痕）
+level: low

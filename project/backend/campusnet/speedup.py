@@ -1,0 +1,842 @@
+"""网速体检、系统调优与多线程测速。
+
+三件事分开做，每一步都可单独跑、可回退：
+
+- `diagnose()`：只读体检。链路协商速率、无线信号/协商速率、TCP 全局参数
+  （自动调谐 / RSS / ECN / 启发式）、Windows 网络限流与保留带宽注册表、
+  无线网卡节能模式、当前 DNS 与各候选 DNS 的响应延迟。
+- `apply_fixes(include_dns=False)`：逐项应用可逆的提速设置；`restore_defaults()`
+  把它们恢复成 Windows 默认值。
+- `speedtest()`：多线程并发下载测峰值吞吐（Mbps）。
+
+能改的是本机协议栈与系统策略；账号在校园网侧被限速多少，软件改不了，
+`diagnose()` 的 `link` 项会在链路只有 100 Mbps 或无线协商速率过低时点出来。
+"""
+
+from __future__ import annotations
+
+import platform
+import re
+import socket
+import struct
+import subprocess
+import threading
+import time
+import urllib.request
+from dataclasses import asdict, dataclass
+from typing import Any
+from urllib.parse import urlsplit
+
+from . import stealth
+from . import tls as tls_mod
+from .quality import _decode as _decode_text
+
+DEFAULT_SPEEDTEST_URL = "https://speed.cloudflare.com/__down?bytes=20000000"
+# 没显式给 URL 时按顺序试：一个地址被 WAF/限流挡了（实测 Cloudflare 对
+# 100MB 的单次请求会回 403）就换下一个，别让测速因为一个源挂掉而没结果。
+SPEEDTEST_CANDIDATES = (
+    "https://speed.cloudflare.com/__down?bytes=20000000",
+    "https://proof.ovh.net/files/10Mb.dat",
+    "http://speedtest.tele2.net/10MB.zip",
+)
+DEFAULT_SPEEDTEST_SECONDS = 8.0
+DEFAULT_STREAMS = 4
+SPEEDTEST_CHUNK = 65536
+
+DNS_CANDIDATES = (
+    "223.5.5.5",
+    "223.6.6.6",
+    "119.29.29.29",
+    "114.114.114.114",
+    "180.76.76.76",
+    "1.1.1.1",
+    "8.8.8.8",
+)
+DNS_TEST_DOMAIN = "www.msftconnecttest.com"
+
+# powercfg：无线适配器设置 → 节能模式（0=最高性能）
+WIFI_SUB_GUID = "19cbb8fa-5279-450e-9fac-8a3d5fedd0c1"
+WIFI_SET_GUID = "12bbebe6-58d6-4636-95bb-3217ef867c1a"
+SYS_PROFILE_KEY = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile"
+PSCHED_KEY = r"SOFTWARE\Policies\Microsoft\Windows\Psched"
+NET_THROTTLING_OFF = 0xFFFFFFFF
+# 激进档（--max）：关闭每接口的延迟 ACK / Nagle，并让网卡不参与节能。
+# 这些值挂在每个接口 GUID 下，只动当前有 IPv4 地址的接口。
+TCPIP_IFACE_KEY = r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces"
+TCP_LOW_LATENCY = (("TcpAckFrequency", 1), ("TCPNoDelay", 1), ("TcpDelAckTicks", 0))
+
+
+@dataclass
+class TuneItem:
+    key: str
+    name: str
+    status: str  # ok / warn / unknown / skip
+    value: str
+    hint: str = ""
+    fixable: bool = False
+
+    def as_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass
+class FixResult:
+    key: str
+    name: str
+    command: str
+    ok: bool
+    detail: str = ""
+
+    def as_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def is_windows() -> bool:
+    return platform.system().lower() == "windows"
+
+
+def _run(args: list[str], timeout: float = 20.0) -> tuple[int, str]:
+    """跑一条系统命令；非 0 返回码也把输出带回来（netsh 失败原因在输出里）。"""
+    try:
+        proc = subprocess.run(args, capture_output=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        return -1, f"{type(exc).__name__}: {exc}"
+    text = _decode_text(proc.stdout or b"") + _decode_text(proc.stderr or b"")
+    return proc.returncode, text.strip()
+
+
+def _kv(text: str, sep: str = ":") -> list[tuple[str, str]]:
+    """把「键 : 值」形式的命令输出拆成二元组列表。"""
+    out: list[tuple[str, str]] = []
+    for line in (text or "").splitlines():
+        if sep not in line:
+            continue
+        key, value = line.split(sep, 1)
+        key = key.strip()
+        value = value.strip()
+        if key and value:
+            out.append((key, value))
+    return out
+
+
+def _find_value(pairs: list[tuple[str, str]], *needles: str) -> str:
+    """按子串找第一个命中的值（标签中英文都写）。"""
+    for key, value in pairs:
+        low = key.lower()
+        if any(n.lower() in low for n in needles):
+            return value
+    return ""
+
+
+def _looks_enabled(value: str) -> bool:
+    low = (value or "").lower()
+    return "enabled" in low or "已启用" in low or "开启" in low or "允许" in low or "allowed" in low
+
+
+def _looks_disabled(value: str) -> bool:
+    low = (value or "").lower()
+    return "disabled" in low or "已禁用" in low or "禁用" in low
+
+
+# ---------------------------------------------------------------- 采集：Windows 系统项
+
+
+def net_adapters() -> list[dict[str, str]]:
+    """已连接的物理网卡：name / description / link_speed / media。非 Windows 返回 []。"""
+    if not is_windows():
+        return []
+    rc, out = _run([
+        "powershell", "-NoProfile", "-NonInteractive", "-Command",
+        "Get-NetAdapter -Physical | Where-Object Status -eq 'Up' | ForEach-Object "
+        "{ $_.Name + '|' + $_.InterfaceDescription + '|' + $_.LinkSpeed + '|' + $_.MediaType }",
+    ])
+    if rc != 0:
+        return []
+    items = []
+    for line in out.splitlines():
+        parts = line.split("|")
+        if len(parts) == 4:
+            items.append(
+                {"name": parts[0], "description": parts[1], "link_speed": parts[2], "media": parts[3]}
+            )
+    return items
+
+
+def _speed_mbps(text: str) -> float | None:
+    """'1 Gbps' / '100 Mbps' / '866.7 Mbps' / '1.2 Gbps' → Mbps。"""
+    m = re.search(r"([\d.]+)\s*(gbps|mbps|kbps)", (text or "").lower())
+    if not m:
+        return None
+    value = float(m.group(1))
+    unit = m.group(2)
+    return value * 1000 if unit == "gbps" else value / 1000 if unit == "kbps" else value
+
+
+def wifi_status() -> dict[str, Any] | None:
+    """当前无线接口的 SSID / 信号 / 协商速率。没在 Wi-Fi 上或查询失败返回 None。"""
+    if not is_windows():
+        return None
+    rc, out = _run(["netsh", "wlan", "show", "interfaces"])
+    if rc != 0:
+        return None
+    pairs = _kv(out)
+    state = _find_value(pairs, "状态", "State")
+    if not state or not any(x in state for x in ("已连接", "connected")):
+        return None
+    signal = _find_value(pairs, "信号", "Signal")
+    recv = _find_value(pairs, "接收速率", "Receive rate")
+    tx = _find_value(pairs, "传输速率", "Transmit rate")
+    ssid = _find_value(pairs, "SSID")
+    return {
+        "ssid": ssid,
+        "signal_pct": int(m.group(1)) if (m := re.search(r"(\d+)\s*%", signal or "")) else None,
+        "rx_mbps": _speed_mbps(recv),
+        "tx_mbps": _speed_mbps(tx),
+    }
+
+
+def tcp_global() -> dict[str, str]:
+    """netsh int tcp show global 的原始键值对。"""
+    if not is_windows():
+        return {}
+    rc, out = _run(["netsh", "int", "tcp", "show", "global"])
+    if rc != 0:
+        return {}
+    return dict(_kv(out, ":"))
+
+
+def tcp_supplemental() -> dict[str, str]:
+    """netsh int tcp show supplemental 的键值对（拥塞控制提供程序等）。"""
+    if not is_windows():
+        return {}
+    rc, out = _run(["netsh", "int", "tcp", "show", "supplemental"])
+    if rc != 0:
+        return {}
+    return dict(_kv(out, ":"))
+
+
+def _tcp_setting(tcp: dict[str, str], *needles: str) -> str:
+    for key, value in tcp.items():
+        low = key.lower()
+        if any(n.lower() in low for n in needles):
+            return value
+    return ""
+
+
+def wifi_power_ac() -> int | None:
+    """当前电源计划下无线网卡节能模式的交流值：0 最高性能，1/2/3 为各级节能。"""
+    if not is_windows():
+        return None
+    rc, out = _run([
+        "powercfg", "/query", "SCHEME_CURRENT", WIFI_SUB_GUID, WIFI_SET_GUID
+    ])
+    if rc != 0:
+        return None
+    m = re.search(r"(?:当前交流电源设置索引|Current AC Power Setting Index)\s*:\s*(0x[0-9a-fA-F]+|\d+)", out)
+    if not m:
+        return None
+    raw = m.group(1)
+    return int(raw, 16) if raw.lower().startswith("0x") else int(raw)
+
+
+def _reg_get(path: str, name: str) -> int | None:
+    if not is_windows():
+        return None
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path) as key:
+            value, _ = winreg.QueryValueEx(key, name)
+        return int(value)
+    except (OSError, ImportError, ValueError):
+        return None
+
+
+def _reg_set(path: str, name: str, value: int) -> tuple[bool, str]:
+    if not is_windows():
+        return False, "仅 Windows"
+    try:
+        import winreg
+
+        with winreg.CreateKeyEx(winreg.HKEY_LOCAL_MACHINE, path, 0, winreg.KEY_SET_VALUE) as key:
+            winreg.SetValueEx(key, name, 0, winreg.REG_DWORD, int(value))
+        return True, f"{name}={value}"
+    except (OSError, ImportError) as exc:
+        return False, f"{type(exc).__name__}: {exc}"
+
+
+def _reg_delete(path: str, name: str) -> tuple[bool, str]:
+    if not is_windows():
+        return False, "仅 Windows"
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path, 0, winreg.KEY_SET_VALUE) as key:
+            winreg.DeleteValue(key, name)
+        return True, "已恢复默认"
+    except FileNotFoundError:
+        return True, "本来就不存在"
+    except (OSError, ImportError) as exc:
+        return False, f"{type(exc).__name__}: {exc}"
+
+
+def dns_servers() -> list[dict[str, Any]]:
+    """各接口当前配置的 DNS：interface / servers。"""
+    if not is_windows():
+        return []
+    rc, out = _run([
+        "powershell", "-NoProfile", "-NonInteractive", "-Command",
+        "Get-DnsClientServerAddress -AddressFamily IPv4 | Where-Object {$_.ServerAddresses} "
+        "| ForEach-Object { $_.InterfaceAlias + '|' + ($_.ServerAddresses -join ',') }",
+    ])
+    if rc != 0:
+        return []
+    items = []
+    for line in out.splitlines():
+        if "|" in line:
+            alias, servers = line.split("|", 1)
+            items.append({"interface": alias.strip(), "servers": [s.strip() for s in servers.split(",") if s.strip()]})
+    return items
+
+
+def dns_target_interface() -> str:
+    """apply_fixes 改 DNS 时会选的那张网卡：最后一个非 loopback 接口。"""
+    for item in reversed(dns_servers()):
+        if item["interface"] and "loopback" not in item["interface"].lower():
+            return item["interface"]
+    return ""
+
+
+def _dns_is_auto(alias: str) -> bool:
+    """该接口的 DNS 是否已经是自动获取；读不到时按「是」处理，别乱改。"""
+    rc, out = _run(["netsh", "interface", "ipv4", "show", "dnsservers", "name=" + alias])
+    if rc != 0:
+        return True
+    return "DHCP" in out.upper() or "自动" in out
+
+
+def _reg_get_text(path: str, name: str) -> str:
+    if not is_windows():
+        return ""
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path) as key:
+            value, _ = winreg.QueryValueEx(key, name)
+        if isinstance(value, (list, tuple)):
+            return ",".join(str(v) for v in value)
+        return str(value or "")
+    except (OSError, ImportError, ValueError):
+        return ""
+
+
+def _physical_up_guids() -> set[str]:
+    """当前物理且 Up 的网卡 GUID（去掉花括号大写）；查不到返回空集合。"""
+    rc, out = _run([
+        _powershell_exe(), "-NoProfile", "-NonInteractive", "-Command",
+        "Get-NetAdapter -Physical -ErrorAction SilentlyContinue | "
+        "Where-Object { $_.Status -eq 'Up' } | ForEach-Object { $_.InterfaceGuid }",
+    ])
+    if rc != 0:
+        return set()
+    return {line.strip().strip("{}").upper() for line in out.splitlines() if line.strip()}
+
+
+def active_ipv4_interfaces() -> list[str]:
+    """注册表里配了 IPv4 地址、且物理网卡在 Up 的接口 GUID；虚拟/断开的不碰。
+
+    PowerShell 查不到物理网卡时退回「有 IPv4 地址就算」；APIPA(169.254.x) 跳过。
+    """
+    if not is_windows():
+        return []
+    try:
+        import winreg
+
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, TCPIP_IFACE_KEY) as root:
+            names: list[str] = []
+            index = 0
+            while True:
+                try:
+                    names.append(winreg.EnumKey(root, index))
+                except OSError:
+                    break
+                index += 1
+    except (OSError, ImportError):
+        return []
+    physical = _physical_up_guids()
+    active = []
+    for sub in names:
+        path = TCPIP_IFACE_KEY + "\\" + sub
+        ip = _reg_get_text(path, "DhcpIPAddress") or _reg_get_text(path, "IPAddress")
+        if not ip or ip.startswith("169.254.") or ip.startswith("0.0.0.0"):
+            continue
+        if physical and sub.strip("{}").upper() not in physical:
+            continue
+        active.append(sub)
+    return active
+
+
+def _powershell_exe() -> str:
+    import shutil
+
+    return shutil.which("powershell") or shutil.which("pwsh") or "powershell"
+
+
+def _nic_power_command(disable: bool) -> list[str]:
+    verb = (
+        "Disable-NetAdapterPowerManagement" if disable else "Enable-NetAdapterPowerManagement"
+    )
+    selector = (
+        "Get-NetAdapter -Physical -ErrorAction SilentlyContinue | Where-Object { $_.Status -eq 'Up' }"
+        if disable
+        else "Get-NetAdapter -Physical -ErrorAction SilentlyContinue"
+    )
+    script = (
+        f"{selector} | "
+        f"ForEach-Object {{ {verb} -Name $_.Name -NoRestart -ErrorAction SilentlyContinue }}"
+    )
+    return [_powershell_exe(), "-NoProfile", "-NonInteractive", "-Command", script]
+
+
+def _qos_policy_command(remove: bool) -> list[str]:
+    """给本机 python 流量打 DSCP 46（EF）；路由器/交换机支持 WMM/QoS 时会优先转发。"""
+    if remove:
+        script = (
+            "Remove-NetQosPolicy -Name 'CampusNet-Priority' -Confirm:$false "
+            "-ErrorAction SilentlyContinue"
+        )
+    else:
+        script = (
+            "if (-not (Get-NetQosPolicy -Name 'CampusNet-Priority' -ErrorAction SilentlyContinue)) { "
+            "New-NetQosPolicy -Name 'CampusNet-Priority' -AppPathNameMatchCondition 'python.exe' "
+            "-DSCPAction 46 -NetworkProfile All -ErrorAction Stop | Out-Null }"
+        )
+    return [_powershell_exe(), "-NoProfile", "-NonInteractive", "-Command", script]
+
+
+def build_dns_query(domain: str) -> bytes:
+    """构造一个 A 记录的标准 DNS 查询包。"""
+    tid = int(time.time() * 1000) & 0xFFFF
+    header = struct.pack("!HHHHHH", tid, 0x0100, 1, 0, 0, 0)
+    qname = b""
+    for label in (domain or "").strip(".").split("."):
+        raw = label.encode("ascii", "ignore")
+        qname += bytes([len(raw)]) + raw
+    qname += b"\x00"
+    return header + qname + struct.pack("!HH", 1, 1)
+
+
+def dns_latency(server: str, domain: str = DNS_TEST_DOMAIN, timeout: float = 1.5) -> float | None:
+    """向 server 发一个 UDP DNS 查询并计时（毫秒）；超时/出错返回 None。"""
+    if not server:
+        return None
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.settimeout(timeout)
+        t0 = time.perf_counter()
+        sock.sendto(build_dns_query(domain), (server, 53))
+        data, _ = sock.recvfrom(512)
+        elapsed = (time.perf_counter() - t0) * 1000
+        return round(elapsed, 2) if len(data) >= 12 else None
+    except OSError:
+        return None
+    finally:
+        sock.close()
+
+
+def rank_dns(servers: tuple[str, ...] | list[str] = DNS_CANDIDATES) -> list[dict[str, Any]]:
+    """按响应延迟给候选 DNS 排序；超时的排最后且 latency_ms 为 None。"""
+    rows = [{"server": s, "latency_ms": dns_latency(s)} for s in servers]
+    rows.sort(key=lambda r: (r["latency_ms"] is None, r["latency_ms"] if r["latency_ms"] is not None else 1e9))
+    return rows
+
+
+# ---------------------------------------------------------------- 体检
+
+
+def diagnose() -> list[TuneItem]:
+    """只读体检：返回每一项的状态与建议；不修改任何系统设置。"""
+    items: list[TuneItem] = []
+    if not is_windows():
+        items.append(TuneItem("platform", "平台", "unknown", platform.system(), "网速调优项目前只适配 Windows；质量监控与测速仍可用"))
+        return items
+
+    adapters = net_adapters()
+    if not adapters:
+        items.append(TuneItem("link", "物理链路", "warn", "没有已连接的物理网卡", "检查网线/Wi-Fi 是否断开"))
+    for ad in adapters:
+        if "loopback" in ad["description"].lower() or "npcap" in ad["description"].lower():
+            continue
+        mbps = _speed_mbps(ad["link_speed"])
+        wireless = "802.11" in ad["media"] or "wireless" in ad["media"].lower()
+        if mbps is None:
+            items.append(TuneItem("link", f"物理链路（{ad['name']}）", "unknown", ad["link_speed"], ad["description"]))
+        elif wireless:
+            ok = mbps >= 400
+            items.append(TuneItem(
+                "link", f"物理链路（{ad['name']}，无线）", "ok" if ok else "warn", f"{mbps:g} Mbps",
+                "无线协商速率" + ("正常" if ok else "偏低：靠近 AP、切 5GHz 或改用网线"),
+            ))
+        else:
+            ok = mbps >= 1000
+            items.append(TuneItem(
+                "link", f"物理链路（{ad['name']}）", "ok" if ok else "warn", f"{mbps:g} Mbps",
+                "千兆协商正常" if ok else "只协商到百兆：检查网线（Cat5e 以上）、网口与交换机是否千兆",
+            ))
+
+    wifi = wifi_status()
+    if wifi:
+        signal = wifi.get("signal_pct")
+        rx = wifi.get("rx_mbps")
+        low_signal = signal is not None and signal < 50
+        low_rate = rx is not None and rx < 200
+        items.append(TuneItem(
+            "wifi", "无线信号", "warn" if (low_signal or low_rate) else "ok",
+            f"SSID={wifi.get('ssid', '?')} 信号={signal if signal is not None else '?'}% 协商={rx if rx is not None else '?'} Mbps",
+            "信号弱或协商速率低：靠近路由器 / 切 5GHz 频段" if (low_signal or low_rate) else "无线状态良好",
+        ))
+    else:
+        items.append(TuneItem("wifi", "无线信号", "skip", "未连接 Wi-Fi", "有线连接不受影响"))
+
+    tcp = tcp_global()
+    if tcp:
+        auto = _tcp_setting(tcp, "接收窗口自动调节", "auto-tun")
+        auto_ok = "normal" in auto.lower() or "正常" in auto
+        items.append(TuneItem("tcp_autotuning", "接收窗口自动调谐", "ok" if auto_ok else "warn", auto or "?",
+                              "应为 normal；被改成 disabled/restricted 会限制大窗口吞吐", True))
+        rss = _tcp_setting(tcp, "接收方缩放", "receive-side scaling", "rss")
+        items.append(TuneItem("tcp_rss", "接收端缩放 RSS", "ok" if _looks_enabled(rss) else "warn", rss or "?",
+                              "多核并行收包；应启用", True))
+        ecn = _tcp_setting(tcp, "ECN")
+        items.append(TuneItem("tcp_ecn", "ECN", "ok" if _looks_enabled(ecn) else "warn", ecn or "?",
+                              "显式拥塞通知，减少丢包重传；应启用", True))
+        heur = _tcp_setting(tcp, "启发式", "heuristics")
+        if heur:
+            items.append(TuneItem("tcp_heuristics", "TCP 启发式限速", "ok" if _looks_disabled(heur) else "warn", heur,
+                                  "Windows 的启发式会按历史 RTT 压窗口；建议禁用", True))
+        ts = _tcp_setting(tcp, "时间戳", "timestamps")
+        if ts:
+            items.append(TuneItem("tcp_timestamps", "RFC 1323 时间戳", "ok" if _looks_enabled(ts) else "warn", ts,
+                                  "有助于 RTT 估算与大窗口；应启用", True))
+        rsc = _tcp_setting(tcp, "接收段合并", "receive segment coalescing", "rsc")
+        if rsc:
+            items.append(TuneItem("tcp_rsc", "接收段合并 RSC", "ok" if _looks_enabled(rsc) else "warn", rsc or "?",
+                                  "网卡侧合并数据包降低 CPU 占用；应启用", True))
+
+    supp = tcp_supplemental()
+    if supp:
+        congestion = _tcp_setting(supp, "拥塞控制提供程序", "congestion")
+        if congestion:
+            ok_cong = "cubic" in congestion.lower()
+            items.append(TuneItem("tcp_congestion", "TCP 拥塞控制算法", "ok" if ok_cong else "warn",
+                                  congestion, "Windows 11 默认 CUBIC；显式设为 cubic 即可", True))
+
+    throttle = _reg_get(SYS_PROFILE_KEY, "NetworkThrottlingIndex")
+    if throttle != NET_THROTTLING_OFF:
+        items.append(TuneItem("throttling", "网络节流（NetworkThrottlingIndex）",
+                              "warn" if throttle is not None else "unknown",
+                              str(throttle) if throttle is not None else "未设置（默认 10）",
+                              "默认每毫秒限 10 个包；设为 0xffffffff 关闭限流", True))
+    else:
+        items.append(TuneItem("throttling", "网络节流（NetworkThrottlingIndex）", "ok", "已关闭", ""))
+
+    resp = _reg_get(SYS_PROFILE_KEY, "SystemResponsiveness")
+    resp_ok = resp is not None and resp <= 10
+    items.append(TuneItem("responsiveness", "多媒体系统响应度（SystemResponsiveness）",
+                          "ok" if resp_ok else "warn",
+                          str(resp) if resp is not None else "未设置（默认 20）",
+                          "默认给多媒体保留 20% CPU；设为 0/10 让网络处理优先", True))
+
+    limit = _reg_get(PSCHED_KEY, "NonBestEffortLimit")
+    items.append(TuneItem("psched", "可保留带宽上限（NonBestEffortLimit）",
+                          "ok" if limit == 0 else "warn",
+                          str(limit) if limit is not None else "未设置（默认 80）",
+                          "QoS 默认保留 20% 带宽；设为 0 不保留", True))
+
+    power = wifi_power_ac()
+    if power is not None:
+        items.append(TuneItem("wifi_power", "无线网卡节能模式（已接通电源）",
+                              "ok" if power == 0 else "warn", str(power),
+                              "0=最高性能；非 0 时空闲会降功率，可能掉速/断流", True))
+
+    current = dns_servers()
+    candidates = rank_dns()
+    fastest = next((r for r in candidates if r["latency_ms"] is not None), None)
+    current_servers = [s for item in current for s in item["servers"]]
+    current_rows = [{"server": s, "latency_ms": dns_latency(s)} for s in current_servers]
+    worst_current = max((r["latency_ms"] for r in current_rows if r["latency_ms"] is not None), default=None)
+    dns_ok = worst_current is not None and worst_current <= 60
+    items.append(TuneItem(
+        "dns", "DNS 延迟",
+        "ok" if dns_ok else "warn" if current_servers else "unknown",
+        f"当前 {current_servers or '未读取到'}；最快候选 {fastest['server'] if fastest else '?'} "
+        f"({fastest['latency_ms'] if fastest else '?'} ms)",
+        "校园网内网域名依赖校内 DNS；只想提速公网解析可用 --dns 把首选换成最快的公网 DNS",
+        True,
+    ))
+    return items
+
+
+# ---------------------------------------------------------------- 调优（可逆）
+
+
+def _tcp_fix_commands() -> list[tuple[str, str, list[str]]]:
+    return [
+        ("tcp_autotuning", "接收窗口自动调谐 → normal", ["netsh", "int", "tcp", "set", "global", "autotuninglevel=normal"]),
+        ("tcp_rss", "接收端缩放 → enabled", ["netsh", "int", "tcp", "set", "global", "rss=enabled"]),
+        ("tcp_ecn", "ECN → enabled", ["netsh", "int", "tcp", "set", "global", "ecncapability=enabled"]),
+        ("tcp_timestamps", "RFC 1323 时间戳 → enabled", ["netsh", "int", "tcp", "set", "global", "timestamps=enabled"]),
+        ("tcp_heuristics", "TCP 启发式 → disabled", ["netsh", "int", "tcp", "set", "global", "heuristics=disabled"]),
+        ("tcp_rsc", "接收段合并 → enabled", ["netsh", "int", "tcp", "set", "global", "rsc=enabled"]),
+        ("tcp_congestion", "拥塞控制 → cubic", ["netsh", "int", "tcp", "set", "supplemental", "template=internet", "congestionprovider=cubic"]),
+    ]
+
+
+def _powercfg_wifi(value: int) -> list[tuple[str, str, list[str]]]:
+    return [
+        ("wifi_power", f"无线节能模式 → {value}", ["powercfg", "/setacvalueindex", "SCHEME_CURRENT", WIFI_SUB_GUID, WIFI_SET_GUID, str(value)]),
+        ("wifi_power_apply", "应用电源方案", ["powercfg", "/setactive", "SCHEME_CURRENT"]),
+    ]
+
+
+def apply_fixes(
+    include_dns: bool = False,
+    dry_run: bool = False,
+    *,
+    dns_servers_to_set: list[str] | None = None,
+    aggressive: bool = False,
+) -> list[FixResult]:
+    """应用提速设置；每项独立，失败不拦后续。dry_run 只回报要做什么。
+
+    aggressive=True（CLI 的 `tune --max`）再加两项低延迟设置：
+    关闭网卡节能、关闭每接口的延迟 ACK/Nagle（TcpAckFrequency/TCPNoDelay）。
+    """
+    results: list[FixResult] = []
+
+    def run_cmd(key: str, name: str, args: list[str]) -> None:
+        command = " ".join(args)
+        if dry_run:
+            results.append(FixResult(key, name, command, True, "dry-run"))
+            return
+        rc, out = _run(args)
+        results.append(FixResult(key, name, command, rc == 0, out[-200:] if out else ""))
+
+    if not is_windows():
+        results.append(FixResult("platform", "平台", "", False, "提速调优目前只支持 Windows"))
+        return results
+
+    for key, name, args in _tcp_fix_commands():
+        run_cmd(key, name, args)
+
+    reg_targets = [
+        ("throttling", "关闭网络节流（NetworkThrottlingIndex=0xffffffff）", SYS_PROFILE_KEY, "NetworkThrottlingIndex", NET_THROTTLING_OFF),
+        ("responsiveness", "SystemResponsiveness=0", SYS_PROFILE_KEY, "SystemResponsiveness", 0),
+        ("psched", "保留带宽上限=0（NonBestEffortLimit）", PSCHED_KEY, "NonBestEffortLimit", 0),
+    ]
+    for key, name, path, value_name, value in reg_targets:
+        if dry_run:
+            results.append(FixResult(key, name, f"reg {path}\\{value_name}={value}", True, "dry-run"))
+            continue
+        ok, detail = _reg_set(path, value_name, value)
+        results.append(FixResult(key, name, f"reg {path}\\{value_name}={value}", ok, detail))
+
+    for key, name, args in _powercfg_wifi(0):
+        run_cmd(key, name, args)
+
+    if aggressive:
+        run_cmd("nic_power", "网卡电源管理 → 禁用（不因省电断网）", _nic_power_command(True))
+        run_cmd("qos_priority", "QoS 策略 → 本机 python 流量 DSCP 46（EF）", _qos_policy_command(False))
+        guids = active_ipv4_interfaces()
+        if not guids:
+            results.append(FixResult("tcp_low_latency", "关闭延迟 ACK / Nagle", "", False, "没有找到活动的 IPv4 接口"))
+        for guid in guids:
+            path = TCPIP_IFACE_KEY + "\\" + guid
+            for value_name, value in TCP_LOW_LATENCY:
+                command = f"reg {path}\\{value_name}={value}"
+                if dry_run:
+                    results.append(FixResult("tcp_low_latency", f"{value_name}={value}（{guid[:8]}…）", command, True, "dry-run"))
+                    continue
+                ok, detail = _reg_set(path, value_name, value)
+                results.append(FixResult("tcp_low_latency", f"{value_name}={value}（{guid[:8]}…）", command, ok, detail))
+
+    if include_dns:
+        servers = list(dns_servers_to_set or [r["server"] for r in rank_dns() if r["latency_ms"] is not None][:2])
+        if not servers:
+            results.append(FixResult("dns", "切换 DNS", "", False, "没有可用的 DNS 候选"))
+        else:
+            # 只改一张网卡：最后一个非 loopback 接口（通常才是物理网卡）
+            alias = dns_target_interface()
+            if not alias:
+                alias = dns_servers()[0]["interface"] if dns_servers() else ""
+            if not alias:
+                results.append(FixResult("dns", "切换 DNS", "", False, "读不到网卡名"))
+            else:
+                run_cmd("dns", f"首选 DNS → {servers[0]}（{alias}）",
+                        ["netsh", "interface", "ipv4", "set", "dnsservers", "name=" + alias, "static", servers[0], "primary"])
+                if len(servers) > 1:
+                    run_cmd("dns", f"备用 DNS → {servers[1]}（{alias}）",
+                            ["netsh", "interface", "ipv4", "add", "dnsservers", "name=" + alias, servers[1], "index=2"])
+    return results
+
+
+def restore_defaults(
+    dry_run: bool = False,
+    *,
+    dns_interface: str = "",
+    aggressive: bool = False,
+) -> list[FixResult]:
+    """把 apply_fixes 改过的项恢复成 Windows 默认值。
+
+    DNS 只恢复 `dns_interface` 指定的接口；没指定时只恢复当前是静态 DNS 的接口，
+    不动用户本来就用自动获取的网络（原来会把所有网卡的静态 DNS 一起清掉）。
+    """
+    results: list[FixResult] = []
+
+    def run_cmd(key: str, name: str, args: list[str]) -> None:
+        command = " ".join(args)
+        if dry_run:
+            results.append(FixResult(key, name, command, True, "dry-run"))
+            return
+        rc, out = _run(args)
+        results.append(FixResult(key, name, command, rc == 0, out[-200:] if out else ""))
+
+    if not is_windows():
+        results.append(FixResult("platform", "平台", "", False, "仅 Windows"))
+        return results
+
+    for key, name, args in [
+        ("tcp_autotuning", "自动调谐 → normal（默认）", ["netsh", "int", "tcp", "set", "global", "autotuninglevel=normal"]),
+        ("tcp_rss", "RSS → default", ["netsh", "int", "tcp", "set", "global", "rss=default"]),
+        ("tcp_ecn", "ECN → default", ["netsh", "int", "tcp", "set", "global", "ecncapability=default"]),
+        ("tcp_timestamps", "时间戳 → default", ["netsh", "int", "tcp", "set", "global", "timestamps=default"]),
+        ("tcp_heuristics", "启发式 → default", ["netsh", "int", "tcp", "set", "global", "heuristics=default"]),
+        ("tcp_rsc", "RSC → default", ["netsh", "int", "tcp", "set", "global", "rsc=default"]),
+        ("tcp_congestion", "拥塞控制 → default", ["netsh", "int", "tcp", "set", "supplemental", "template=internet", "congestionprovider=default"]),
+    ]:
+        run_cmd(key, name, args)
+
+    for key, name, path, value_name in [
+        ("throttling", "删除 NetworkThrottlingIndex（回到默认）", SYS_PROFILE_KEY, "NetworkThrottlingIndex"),
+        ("responsiveness", "删除 SystemResponsiveness（回到默认）", SYS_PROFILE_KEY, "SystemResponsiveness"),
+        ("psched", "删除 NonBestEffortLimit（回到默认）", PSCHED_KEY, "NonBestEffortLimit"),
+    ]:
+        if dry_run:
+            results.append(FixResult(key, name, f"reg delete {path}\\{value_name}", True, "dry-run"))
+            continue
+        ok, detail = _reg_delete(path, value_name)
+        results.append(FixResult(key, name, f"reg delete {path}\\{value_name}", ok, detail))
+
+    for key, name, args in _powercfg_wifi(1):
+        run_cmd(key, name, args)
+
+    if aggressive:
+        for guid in active_ipv4_interfaces():
+            path = TCPIP_IFACE_KEY + "\\" + guid
+            for value_name, _ in TCP_LOW_LATENCY:
+                if dry_run:
+                    results.append(FixResult("tcp_low_latency", f"删除 {value_name}（{guid[:8]}…）", f"reg delete {path}\\{value_name}", True, "dry-run"))
+                    continue
+                ok, detail = _reg_delete(path, value_name)
+                results.append(FixResult("tcp_low_latency", f"删除 {value_name}（{guid[:8]}…）", f"reg delete {path}\\{value_name}", ok, detail))
+        run_cmd("nic_power", "网卡电源管理 → 恢复默认", _nic_power_command(False))
+        run_cmd("qos_priority", "移除 QoS 策略 CampusNet-Priority", _qos_policy_command(True))
+
+    if dns_interface:
+        aliases = [dns_interface]
+    elif dry_run:
+        # dry-run 只查询不动系统：不去跑 netsh show，按全部接口列出来
+        aliases = [item["interface"] for item in dns_servers() if item["interface"]]
+    else:
+        aliases = [
+            item["interface"]
+            for item in dns_servers()
+            if item["interface"] and not _dns_is_auto(item["interface"])
+        ]
+    for alias in aliases:
+        run_cmd("dns", f"DNS 恢复自动获取（{alias}）",
+                ["netsh", "interface", "ipv4", "set", "dnsservers", "name=" + alias, "source=dhcp"])
+    return results
+
+
+# ---------------------------------------------------------------- 测速
+
+
+def _opener():
+    """测速直连：不读 http_proxy（校园网门户是内网地址，代理到不了）。"""
+    ctx = tls_mod.portal_context(False)
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        urllib.request.HTTPSHandler(context=ctx),
+    )
+    opener.addheaders = [("User-Agent", stealth.user_agent()), ("Cache-Control", "no-cache")]
+    return opener
+
+
+def speedtest(
+    url: str = "",
+    streams: int = DEFAULT_STREAMS,
+    seconds: float = DEFAULT_SPEEDTEST_SECONDS,
+    timeout: float = 15.0,
+) -> dict[str, Any]:
+    """多线程并发下载，返回总吞吐 Mbps（bytes*8/elapsed/1e6）。"""
+    target = (url or DEFAULT_SPEEDTEST_URL).strip()
+    parts = urlsplit(target)
+    if parts.scheme.lower() not in ("http", "https"):
+        return {"ok": False, "error": f"只支持 http/https: {target}", "mbps": 0.0}
+    streams = max(1, min(int(streams), 16))
+    seconds = max(1.0, min(float(seconds), 60.0))
+    stop = threading.Event()
+    counts = [0] * streams
+    errors: list[str] = []
+
+    def worker(idx: int) -> None:
+        try:
+            opener = _opener()
+            with opener.open(target, timeout=timeout) as resp:
+                while not stop.is_set():
+                    chunk = resp.read(SPEEDTEST_CHUNK)
+                    if not chunk:
+                        break
+                    counts[idx] += len(chunk)
+        except Exception as exc:  # noqa: BLE001 - 单个流失败只记录
+            errors.append(f"{type(exc).__name__}: {exc}")
+
+    threads = [threading.Thread(target=worker, args=(i,), daemon=True) for i in range(streams)]
+    t0 = time.perf_counter()
+    for t in threads:
+        t.start()
+    time.sleep(seconds)
+    stop.set()
+    # 计时到「停止」为止：join 等待卡住的流可能多出十几秒，算进去会低估吞吐
+    elapsed = max(0.001, time.perf_counter() - t0)
+    for t in threads:
+        t.join(timeout=timeout)
+    total = sum(counts)
+    mbps = total * 8 / elapsed / 1_000_000
+    return {
+        "ok": total > 0,
+        "mbps": round(mbps, 2),
+        "bytes": total,
+        "seconds": round(elapsed, 2),
+        "streams": streams,
+        "url": target,
+        "errors": errors[:3],
+    }
+
+
+def speedtest_auto(
+    urls: tuple[str, ...] | list[str] | None = None,
+    streams: int = DEFAULT_STREAMS,
+    seconds: float = DEFAULT_SPEEDTEST_SECONDS,
+) -> dict[str, Any]:
+    """按候选列表依次测速，返回第一个测到数据的源，并附上尝试过的源。"""
+    tried: list[str] = []
+    last: dict[str, Any] = {"ok": False, "mbps": 0.0, "errors": ["没有可用测速地址"]}
+    for url in urls or SPEEDTEST_CANDIDATES:
+        tried.append(url)
+        last = speedtest(url=url, streams=streams, seconds=seconds)
+        last["tried"] = tried
+        if last.get("ok"):
+            return last
+    last["tried"] = tried
+    return last

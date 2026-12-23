@@ -11,7 +11,6 @@ import re
 import subprocess
 from pathlib import Path
 
-
 SENSITIVE_NAMES = {"config.json", ".env", ".campusnet_obf.key"}
 SENSITIVE_SUFFIXES = (
     ".db",

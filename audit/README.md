@@ -30,6 +30,7 @@ python audit/audit_verify.py --list                 # 列出检查项与本机�
 ## 换一个被测产品 / 换一台机器
 
 ```bash
+mkdir -p audit/targets
 cp audit/target.json audit/targets/<产品>.json    # 改 engagement 和 vars
 python audit/audit_verify.py --target audit/targets/<产品>.json --dry-run
 ```

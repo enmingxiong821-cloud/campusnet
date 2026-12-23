@@ -1,0 +1,138 @@
+"""检测工装自测：规则可加载、夹具正反例成立、聚合/beacon/JA3 边界正确。"""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import pytest
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE / "network"))
+
+import ja3 as ja3_mod  # noqa: E402
+import sigma_lite  # noqa: E402
+import verify_network as net  # noqa: E402
+import verify_signatures as sig  # noqa: E402
+
+
+def test_all_sigma_rules_pass_fixture_replay() -> None:
+    result = sig.run(sig.DEFAULT_RULES, sig.DEFAULT_FIXTURES)
+    assert result["ok"], result["event_failures"]
+    assert result["rules"] == 17
+    assert all(item["ok"] for item in result["coverage"])
+
+
+def test_rule_inventory_has_attack_tags_and_known_levels() -> None:
+    rules = sigma_lite.load_rules(sig.DEFAULT_RULES)
+    for rule in rules:
+        assert rule["id"].startswith("DET-S")
+        assert rule["level"] in sigma_lite.LEVELS
+        assert any(str(t).startswith("attack.t") for t in rule["tags"])
+        assert rule["falsepositives"]
+
+
+def test_negative_control_task_name_breaks_match() -> None:
+    rule = next(r for r in sigma_lite.load_rules(sig.DEFAULT_RULES) if r["id"] == "DET-S1-01")
+    events = [
+        {"logsource": {"product": "windows", "service": "security"},
+         "fields": {"EventID": 4698, "TaskName": "\\OneDrive Update"}},
+    ]
+    assert sigma_lite.evaluate_rule(rule, events) == set()
+    events[0]["fields"]["TaskName"] = "\\campusnet"
+    assert sigma_lite.evaluate_rule(rule, events) == {0}
+
+
+def test_aggregation_threshold_is_strictly_greater() -> None:
+    rule = next(r for r in sigma_lite.load_rules(sig.DEFAULT_RULES) if r["id"] == "DET-S2-03")
+    base = {"logsource": {"category": "web", "product": "proxy"}}
+    fields = {"src_ip": "10.0.0.5", "method": "GET", "host": "www.msftconnecttest.com"}
+    twenty = [dict(base, fields=dict(fields)) for _ in range(20)]
+    assert sigma_lite.evaluate_rule(rule, twenty) == set()
+    twenty_one = twenty + [dict(base, fields=dict(fields))]
+    assert sigma_lite.evaluate_rule(rule, twenty_one) == set(range(21))
+
+
+def test_condition_parser_handles_quantifiers_and_not() -> None:
+    selections = {"selection_a": {"x": "1"}, "selection_b": {"y": "2"}, "filter": {"z": "3"}}
+    event = {"x": "1", "y": "2", "z": "9"}
+    assert sigma_lite._eval_condition("1 of selection_*", selections, event)
+    assert sigma_lite._eval_condition("all of selection_* and not filter", selections, event)
+    assert not sigma_lite._eval_condition("selection_a and filter", selections, event)
+
+
+def test_http_signatures_pass_fixtures() -> None:
+    signatures = __import__("json").loads(net.SIGNATURES.read_text(encoding="utf-8"))["signatures"]
+    assert net.evaluate_http(signatures, net.load_jsonl(net.HTTP_FIXTURES)) == []
+    assert net.evaluate_http(signatures, net.load_jsonl(net.HTTP_FIXTURES)) == []
+
+
+def test_http_match_requires_all_conditions() -> None:
+    sig_row = {
+        "method": ["POST"],
+        "path_suffix": ["/eportal/portal/login"],
+        "query_contains_all": ["callback=dr1003", "login_method=1", "rcn="],
+    }
+    good = {"method": "POST", "path": "/eportal/portal/login",
+            "query": "callback=dr1003&login_method=1&rcn=abc"}
+    assert net.match_request(sig_row, good)
+    assert not net.match_request(sig_row, dict(good, method="GET"))
+    assert not net.match_request(sig_row, dict(good, query="callback=dr1003&login_method=1"))
+    assert not net.match_request(sig_row, dict(good, path="/eportal/portal/login/extra"))
+
+
+def test_beacon_cv_boundaries() -> None:
+    import random
+
+    rng = random.Random(7)
+    t = 1700000000.0
+    steady = [t]
+    for _ in range(15):
+        t += 15 * (1 + rng.uniform(-0.15, 0.15))
+        steady.append(t)
+    result = net.beacon_analysis(steady)
+    assert result["is_beacon"] and result["cv"] < 0.35
+    assert net.beacon_analysis([t + i * 15 for i in range(4)])["is_beacon"] is False
+    assert net.beacon_analysis([t + x for x in (0, 5, 60, 61, 200, 205, 400, 403)])["is_beacon"] is False
+    # 固定 15s 间隔 CV=0，但 2 小时级间隔超出上限
+    assert net.beacon_analysis([t + i * 7200 for i in range(10)])["is_beacon"] is False
+
+
+def test_beacon_fixtures_pass() -> None:
+    assert net.evaluate_beacon(net.load_jsonl(net.BEACON_FIXTURES)) == []
+
+
+def test_ja3_parses_python_client_hello() -> None:
+    hello = ja3_mod.parse_client_hello(ja3_mod.python_client_hello("portal.example.edu"))
+    assert hello["sni"] == "portal.example.edu"
+    assert hello["version"] == 771
+    assert hello["ciphers"] and hello["extensions"]
+    assert 0x000A in hello["extensions"] and 0x000B in hello["extensions"]
+    text = ja3_mod.ja3_string(hello)
+    assert len(text.split(",")) == 5
+    assert len(ja3_mod.ja3_hash(hello)) == 32
+
+
+def test_ja3_rejects_non_handshake() -> None:
+    with pytest.raises(ja3_mod.ClientHelloError):
+        ja3_mod.parse_client_hello(b"GET / HTTP/1.1\r\n\r\n")
+    with pytest.raises(ja3_mod.ClientHelloError):
+        ja3_mod.parse_client_hello(b"\x16\x03\x01\x00\x05\x02\x00\x00\x01\x00")
+
+
+def test_tls_classification_and_fixtures() -> None:
+    baseline = ja3_mod.load_baseline()
+    py = ja3_mod.python_ja3()
+    assert ja3_mod.classify(py, baseline=baseline, python=py) == "python-ssl"
+    assert ja3_mod.classify("deadbeef", baseline=baseline, python=py) == "unknown"
+    assert net.evaluate_tls(net.load_jsonl(net.TLS_FIXTURES), baseline) == []
+
+
+def test_cli_entrypoints_exit_zero(capsys: pytest.CaptureFixture[str]) -> None:
+    assert sig.main(["--list"]) == 0
+    assert sig.main(["--json"]) == 0
+    assert net.main(["--list"]) == 0
+    assert net.main(["--json"]) == 0
+    out = capsys.readouterr().out
+    assert "DET-S1-01" in out or "NET-S3-04" in out

@@ -1,0 +1,13 @@
+{
+  "_note": "2026-12-23 在本机用 _tmp/review/capture_ja3.py 抓真实浏览器 ClientHello 后计算（Chrome 159.0.8154.113 / Edge 159.0.4402.72 / Firefox 162.0.1，Windows）。换浏览器大版本后可用同一脚本重抓更新。",
+  "_fixture_only": false,
+  "chrome": [
+    "f494989af19c4763d6045f3ea53cacb4"
+  ],
+  "edge": [
+    "1e40948962807b4f1c7810c2bcb0be99"
+  ],
+  "firefox": [
+    "a6d822a3f8c8542526830987918a61f9"
+  ]
+}

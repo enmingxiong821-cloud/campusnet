@@ -1,0 +1,19 @@
+# campusnet 隐身层 HTTP 特征（Suricata 语法，对应 signatures.json 的 NET-* 规则）
+# 部署前按自己的 HOME_NET / 端口调整；所有规则只做告警，不阻断，避免误伤真实门户登录。
+# 语法核对：suricata -T -S detection/network/portal.rules
+
+alert http $HOME_NET any -> $HOME_NET any (msg:"DET NET-S2-01 connectivity probe with browser UA and identity encoding"; flow:established,to_server; http.method; content:"GET"; http.host; pcre:"/(www\.msftconnecttest\.com|connectivitycheck\.gstatic\.com|captive\.apple\.com|detectportal\.firefox\.com)$/i"; http.user_agent; content:"Chrome/"; nocase; http.accept_encoding; content:"identity"; nocase; classtype:policy-violation; metadata:attack_technique T1071.001; sid:9002001; rev:1;)
+
+alert http $HOME_NET any -> $HOME_NET any (msg:"DET NET-S3-01 Dr.COM ePortal login (callback=dr1003 login_method=1 rcn)"; flow:established,to_server; http.method; content:"POST"; http.uri; content:"/eportal/portal/login"; http.uri; content:"callback=dr1003"; http.uri; content:"login_method=1"; http.uri; content:"rcn="; classtype:policy-violation; metadata:attack_technique T1071.001; sid:9003001; rev:1;)
+
+alert http $HOME_NET any -> $HOME_NET any (msg:"DET NET-S3-01 Dr.COM loadConfig (rcn fetch)"; flow:established,to_server; http.method; content:"GET"; http.uri; content:"/portal/page/loadConfig"; http.uri; content:"program_index="; classtype:policy-violation; metadata:attack_technique T1071.001; sid:9003002; rev:1;)
+
+alert http $HOME_NET any -> $HOME_NET any (msg:"DET NET-S3-02 SRUN get_challenge"; flow:established,to_server; http.method; content:"GET"; http.uri; content:"/cgi-bin/get_challenge"; http.uri; content:"callback="; http.uri; content:"username="; classtype:policy-violation; metadata:attack_technique T1071.001; sid:9003003; rev:1;)
+
+alert http $HOME_NET any -> $HOME_NET any (msg:"DET NET-S3-02 SRUN srun_portal login (action=login n=200 type=1)"; flow:established,to_server; http.method; content:"GET"; http.uri; content:"/cgi-bin/srun_portal"; http.uri; content:"action=login"; http.uri; content:"n=200"; http.uri; content:"type=1"; classtype:policy-violation; metadata:attack_technique T1071.001; sid:9003004; rev:1;)
+
+alert http $HOME_NET any -> $HOME_NET any (msg:"DET NET-S3-03 Ruijie pageInfo"; flow:established,to_server; http.method; content:"POST"; http.uri; content:"/eportal/InterFace.do"; http.uri; content:"method=pageInfo"; classtype:policy-violation; metadata:attack_technique T1071.001; sid:9003005; rev:1;)
+
+alert http $HOME_NET any -> $HOME_NET any (msg:"DET NET-S3-03 Ruijie login (passwordEncrypt=true)"; flow:established,to_server; http.method; content:"POST"; http.uri; content:"/eportal/InterFace.do"; http.uri; content:"method=login"; http.request_body; content:"passwordEncrypt=true"; nocase; http.request_body; content:"queryString="; nocase; classtype:policy-violation; metadata:attack_technique T1071.001; sid:9003006; rev:1;)
+
+alert http $HOME_NET any -> $HOME_NET any (msg:"DET NET-S3-04 portal auth endpoint with browser UA and identity encoding"; flow:established,to_server; http.uri; pcre:"/(\/eportal\/portal\/login|\/cgi-bin\/srun_portal|\/eportal\/InterFace\.do)(\?|$)/"; http.user_agent; pcre:"/(Chrome|Firefox|Edg)\//"; http.accept_encoding; content:"identity"; nocase; classtype:policy-violation; metadata:attack_technique T1071.001; sid:9003007; rev:1;)

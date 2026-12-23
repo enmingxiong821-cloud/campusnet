@@ -257,3 +257,155 @@ def cmd_portal_report(args: argparse.Namespace) -> int:
           f" 验证码={'有' if info['needs_captcha'] else '无'}")
     print("这份文件可以直接贴到 issue / PR，用来补一条学校规则。")
     return 0
+
+
+def cmd_quality(args: argparse.Namespace) -> int:
+    """网络质量：采样一次（默认）或看历史；--watch 持续采样。"""
+    stdout_ready()
+    import time
+
+    store = Store()
+    if args.history:
+        rows = store.list_quality_samples(limit=args.history)
+        if args.json:
+            print(json.dumps({"ok": True, "samples": rows}, ensure_ascii=False, indent=2))
+            return 0
+        if not rows:
+            print("还没有质量采样记录。")
+            return 1
+        for row in rows:
+            print(
+                f"{row['ts']}  {row['score']:>3} 分 {row['grade']:<2}  "
+                f"延迟 {_num(row.get('latency_ms'))} ms  抖动 {_num(row.get('jitter_ms'))} ms  "
+                f"丢包 {_num(row.get('loss_pct'))}%  DNS {_num(row.get('dns_ms'))} ms  "
+                f"门户 {_num(row.get('portal_ms'))} ms  外网 {'在线' if row.get('online') else '未放行'}"
+            )
+        return 0
+
+    from ..monitor import Monitor
+
+    monitor = Monitor(store)
+    while True:
+        sample = monitor.sample_quality()
+        if sample is None:
+            print("采样失败，详见事件日志。", file=sys.stderr)
+            return 1
+        if args.json:
+            print(json.dumps(sample, ensure_ascii=False))
+        else:
+            print(
+                f"[{sample['grade']}] 评分 {sample['score']}/100  "
+                f"延迟 {_num(sample.get('latency_ms'))} ms  抖动 {_num(sample.get('jitter_ms'))} ms  "
+                f"丢包 {_num(sample.get('loss_pct'))}%  DNS {_num(sample.get('dns_ms'))} ms  "
+                f"门户 {_num(sample.get('portal_ms'))} ms  外网 {_num(sample.get('canary_ms'))} ms"
+                f"{'' if sample.get('online') else '（未放行）'}"
+            )
+        if not args.watch:
+            break
+        try:
+            time.sleep(max(5, int(args.watch)))
+        except KeyboardInterrupt:
+            break
+    return 0
+
+
+def _num(value: object) -> str:
+    return "—" if value is None else f"{value:g}" if isinstance(value, (int, float)) else str(value)
+
+
+def cmd_speedtest(args: argparse.Namespace) -> int:
+    """多线程并发下载测速（下行 Mbps）。"""
+    stdout_ready()
+    from .. import speedup as speedup_mod
+
+    url = args.url or str(Store().get_setting("speedtest_url", "") or "")
+    if url:
+        result = speedup_mod.speedtest(url=url, streams=args.streams, seconds=args.seconds)
+    else:
+        result = speedup_mod.speedtest_auto(streams=args.streams, seconds=args.seconds)
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    elif result.get("ok"):
+        print(
+            f"下行吞吐 {result['mbps']} Mbps（{result['streams']} 流并发 × {result['seconds']} 秒，"
+            f"共 {result['bytes'] / 1e6:.1f} MB）\n来源: {result['url']}"
+        )
+    else:
+        print("测速失败：" + "; ".join(result.get("errors") or [result.get("error", "未知")]), file=sys.stderr)
+    return 0 if result.get("ok") else 1
+
+
+def cmd_tune(args: argparse.Namespace) -> int:
+    """网速体检（默认）→ --fix 应用优化 → --restore 恢复默认。"""
+    stdout_ready()
+    from .. import speedup as speedup_mod
+
+    if args.restore:
+        saved = ""
+        try:
+            saved = str(Store().get_setting("tune_dns_interface", "") or "")
+        except Exception:  # noqa: BLE001 - 读不到设置时按「只恢复静态 DNS 接口」处理
+            saved = ""
+        results = speedup_mod.restore_defaults(
+            dry_run=args.dry_run, dns_interface=saved, aggressive=bool(args.max)
+        )
+        return _render_fix_results(results, args.json)
+    if args.fix:
+        results = speedup_mod.apply_fixes(
+            include_dns=args.dns, dry_run=args.dry_run, aggressive=bool(args.max)
+        )
+        if args.dns and not args.dry_run:
+            alias = speedup_mod.dns_target_interface()
+            if alias:
+                try:
+                    Store().set_setting("tune_dns_interface", alias)
+                except Exception:  # noqa: BLE001 - 记不住也不影响本次调优
+                    pass
+        return _render_fix_results(results, args.json)
+
+    items = speedup_mod.diagnose()
+    if args.json:
+        print(json.dumps([item.as_dict() for item in items], ensure_ascii=False, indent=2))
+        return 0
+    for item in items:
+        mark = {"ok": "OK  ", "warn": "WARN", "skip": "SKIP", "unknown": "?   "}.get(item.status, item.status)
+        print(f"[{mark}] {item.name}: {item.value}")
+        if item.hint and item.status != "ok":
+            print(f"       → {item.hint}")
+    warn = sum(1 for item in items if item.status == "warn")
+    print(f"共 {len(items)} 项，{warn} 项可优化。应用：python utils/run.py tune --fix（可加 --dns；恢复：--restore）")
+    return 0
+
+
+def _render_fix_results(results: list, as_json: bool) -> int:
+    import json as _json
+
+    if as_json:
+        print(_json.dumps([item.as_dict() for item in results], ensure_ascii=False, indent=2))
+        return 0 if all(item.ok for item in results) else 1
+    for item in results:
+        print(f"[{'OK  ' if item.ok else 'FAIL'}] {item.name}: {item.detail[:120]}")
+    ok = sum(1 for item in results if item.ok)
+    print(f"{ok}/{len(results)} 项成功")
+    return 0 if ok == len(results) else 1
+
+
+def cmd_diagnose(args: argparse.Namespace) -> int:
+    """离线原因分层（只读）；--mtu 追加 RFC 1191 路径 MTU 探测。"""
+    stdout_ready()
+    from .. import diagnose as diagnose_mod
+
+    diag = diagnose_mod.diagnose(
+        getattr(args, "probe_url", "") or "",
+        with_mtu=bool(getattr(args, "mtu", False)),
+        mtu_target=getattr(args, "target", "") or "",
+    )
+    if args.json:
+        print(json.dumps(diag.as_dict(), ensure_ascii=False, indent=2))
+        return 0 if diag.cause == diagnose_mod.CAUSE_ONLINE else 1
+    print(f"结论：{diag.cause} — {diag.summary}")
+    for key, value in diag.evidence.items():
+        print(f"  {key}: {value}")
+    if diag.mtu is not None:
+        print(f"  path_mtu: {diag.mtu}")
+    return 0 if diag.cause == diagnose_mod.CAUSE_ONLINE else 1
