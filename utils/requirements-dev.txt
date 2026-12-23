@@ -1,5 +1,5 @@
 # 开发与测试依赖；运行本体不需要安装这些包。
-pytest>=9.1.1
+pytest>=9.2.0
 pytest-cov>=7.1.0
 # 检测工装（detection/）的 Sigma 规则加载需要；缺了它 test_detection_tooling 会整条 skip
-pyyaml>=6.0
+pyyaml>=6.0.5
