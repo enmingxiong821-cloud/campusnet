@@ -299,8 +299,40 @@ def dns_servers() -> list[dict[str, Any]]:
     return items
 
 
+_VIRTUAL_ADAPTER_HINTS = (
+    "virtual", "vethernet", "hyper-v", "loopback", "tun", "tap", "wintun",
+    "clash", "meta", "vpn", "tailscale", "wireguard", "npcap",
+)
+
+
 def dns_target_interface() -> str:
-    """apply_fixes 改 DNS 时会选的那张网卡：最后一个非 loopback 接口。"""
+    """apply_fixes 改 DNS 时会选的那张网卡：带默认网关、已启用的物理网卡。
+
+    原来取「最后一个非 loopback 接口」，同时存在断开的 WLAN / 虚拟网卡时
+    会选到没在用的那张（实测选中了未连接的 WLAN），DNS 改了也不生效。
+    优先默认路由上的物理网卡，其次任一非 loopback 的默认路由接口，最后才
+    退回旧行为。
+    """
+    if is_windows():
+        rc, out = _run([
+            "powershell", "-NoProfile", "-NonInteractive", "-Command",
+            "Get-NetIPConfiguration | Where-Object { $_.IPv4DefaultGateway -ne $null } "
+            "| ForEach-Object { $_.InterfaceAlias + '|' + $_.InterfaceDescription }",
+        ])
+        if rc == 0:
+            candidates: list[tuple[str, str]] = []
+            for line in out.splitlines():
+                if "|" in line:
+                    alias, desc = line.split("|", 1)
+                    candidates.append((alias.strip(), desc.strip().lower()))
+            for alias, desc in candidates:
+                if alias and "loopback" not in alias.lower() and not any(
+                    hint in desc for hint in _VIRTUAL_ADAPTER_HINTS
+                ):
+                    return alias
+            for alias, _desc in candidates:
+                if alias and "loopback" not in alias.lower():
+                    return alias
     for item in reversed(dns_servers()):
         if item["interface"] and "loopback" not in item["interface"].lower():
             return item["interface"]

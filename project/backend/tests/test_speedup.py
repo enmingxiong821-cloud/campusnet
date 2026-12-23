@@ -734,11 +734,33 @@ def test_restore_dns_skips_auto_interfaces_by_default(monkeypatch: pytest.Monkey
 
 
 def test_dns_target_interface_prefers_last_non_loopback(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sp.platform, "system", lambda: "Linux")
     monkeypatch.setattr(
         sp, "dns_servers", lambda: [
             {"interface": "Loopback Pseudo-Interface 1", "servers": ["127.0.0.1"]},
             {"interface": "WLAN", "servers": ["1.1.1.1"]},
             {"interface": "以太网", "servers": ["2.2.2.2"]},
+        ]
+    )
+    assert sp.dns_target_interface() == "以太网"
+
+
+def test_dns_target_interface_skips_disconnected_and_virtual(monkeypatch: pytest.MonkeyPatch) -> None:
+    """有默认路由的才是真在用的网卡：跳过 TUN 代理，也不选断开的 WLAN。"""
+    monkeypatch.setattr(sp.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(
+        sp,
+        "_run",
+        lambda *a, **k: (
+            0,
+            "FlClash|Meta Tunnel\n以太网|Realtek Gaming 2.5GbE Family Controller\n",
+        ),
+    )
+    monkeypatch.setattr(
+        sp, "dns_servers", lambda: [
+            {"interface": "FlClash", "servers": ["198.18.0.2"]},
+            {"interface": "以太网", "servers": ["210.27.82.101"]},
+            {"interface": "WLAN", "servers": ["210.27.82.102"]},
         ]
     )
     assert sp.dns_target_interface() == "以太网"
