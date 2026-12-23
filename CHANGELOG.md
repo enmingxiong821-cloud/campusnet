@@ -20,6 +20,8 @@
   DNS 恢复改为只动 `--fix --dns` 记录的那张网卡（或当前静态 DNS 的接口），不再清掉其他网卡的静态 DNS。
 
 ### 修复
+- **停止监控不再被质量采样拖住**：`quality.sample(stop=…)` 在 stop 置位后跳过尚未开始的 ping / DNS / HTTP 步骤；
+  Linux 上首轮采样曾超过 `stop()` 的 5 秒等待，`test_start_and_stop_thread` 与 `test_running_loop_flag_cleared_after_loop_exit` 因此变红。
 - **门户地址填整条门户页 URL 时 SRUN 直登必然失败**：`/cgi-bin/get_challenge`、
   `/cgi-bin/srun_portal`、`/cgi-bin/rad_user_info` 的路径被拼在带查询串的地址后面
   （`?ac_id=1&theme=pro/cgi-bin/...`），门户回 HTML，解析报「门户返回的不是合法

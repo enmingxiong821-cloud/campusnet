@@ -402,10 +402,12 @@ class Monitor:
         now = time.monotonic()
         if self._quality_last_at and now - self._quality_last_at < gap:
             return
+        if self._stop.is_set():
+            return
         self._quality_last_at = now
-        self.sample_quality()
+        self.sample_quality(stop=self._stop)
 
-    def sample_quality(self) -> dict[str, Any] | None:
+    def sample_quality(self, stop: Any = None) -> dict[str, Any] | None:
         """采样一次网络质量：入库、更新 last_quality、按阈值写告警事件与通知。
 
         手动调用（POST /api/quality/sample、campusnet quality）不受节流与
@@ -420,6 +422,7 @@ class Monitor:
             sample = quality_mod.sample(
                 portal_url=portal_url,
                 canary_url=probe_url or quality_mod.DEFAULT_CANARY,
+                stop=stop,
             )
             data = sample.as_dict()
             self.store.add_quality_sample(data)

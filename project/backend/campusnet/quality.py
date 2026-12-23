@@ -14,6 +14,7 @@ import platform
 import re
 import socket
 import subprocess
+import threading
 import time
 from dataclasses import asdict, dataclass
 from typing import Any
@@ -256,13 +257,22 @@ def sample(
     *,
     ping_count: int = DEFAULT_PING_COUNT,
     timeout: float = 2.0,
+    stop: threading.Event | None = None,
 ) -> QualitySample:
-    """采样一次并打分。任何一项失败只留空值，不抛异常。"""
-    gateway = default_gateway()
+    """采样一次并打分。任何一项失败只留空值，不抛异常。
+
+    stop 由后台监控传入：stop() 置位后，还没开始的步骤直接跳过。
+    ping / DNS / HTTP 探针在慢机器上一次采样能拖到 5 秒以上，而 stop()
+    只等 5 秒——不理会停止信号的话，用户点「停止」会看到它报没停下来。
+    """
+    def stopped() -> bool:
+        return stop is not None and stop.is_set()
+
+    gateway = "" if stopped() else default_gateway()
     portal_host = ""
     portal_ms: float | None = None
     portal_loss: float | None = None
-    if portal_url:
+    if portal_url and not stopped():
         parts = urlsplit(portal_url.strip())
         if parts.hostname:
             portal_host = parts.hostname
@@ -275,19 +285,24 @@ def sample(
     # 默认网关可能是 VPN / 代理的虚拟网卡（198.18.0.0/15），ping 它永远是
     # 亚毫秒，看不出链路抖动。没有门户时退回默认网关。
     ping_target = portal_host or gateway
-    ping = ping_stats(ping_target, count=ping_count) if ping_target else None
+    ping = ping_stats(ping_target, count=ping_count) if ping_target and not stopped() else None
 
-    dns_ms = dns_lookup_ms()
+    dns_ms = None if stopped() else dns_lookup_ms()
 
     t0 = time.perf_counter()
-    try:
-        pr = probe_mod.probe(canary_url or DEFAULT_CANARY, timeout=timeout)
-        online = bool(pr.online)
-        probe_status = pr.status
-    except Exception as exc:  # noqa: BLE001 - 探针本身不该抛，这里兜底
+    if stopped():
         online = False
-        probe_status = f"error:{type(exc).__name__}"
-    canary_ms = round((time.perf_counter() - t0) * 1000, 2)
+        probe_status = "stopped"
+        canary_ms = None
+    else:
+        try:
+            pr = probe_mod.probe(canary_url or DEFAULT_CANARY, timeout=timeout)
+            online = bool(pr.online)
+            probe_status = pr.status
+        except Exception as exc:  # noqa: BLE001 - 探针本身不该抛，这里兜底
+            online = False
+            probe_status = f"error:{type(exc).__name__}"
+        canary_ms = round((time.perf_counter() - t0) * 1000, 2)
 
     latency_ms = ping["avg_ms"] if ping else None
     jitter_ms = ping["jitter_ms"] if ping else None
