@@ -1,0 +1,17 @@
+# 开发工具配置（ruff / pytest）。后端运行时仍是纯标准库：
+# 这里只配工具，不声明运行依赖，也不改变 `python utils/run.py` 的启动方式。
+
+[tool.ruff]
+target-version = "py310"
+line-length = 120
+extend-exclude = ["_tmp", "build", "dist", "交付文件", "协作记忆"]
+
+[tool.ruff.lint]
+# 只开「大概率是 bug」的规则集；风格类（E501 行宽、命名）交给评审，
+# 不为了过 linter 去重排已经实测过的协议代码。
+select = ["E4", "E7", "E9", "F", "W", "I"]
+
+[tool.pytest.ini_options]
+# 裸 `pytest` 的默认范围。显式传路径时仍然以命令行参数为准。
+testpaths = ["project/backend/tests", "detection", "audit"]
+addopts = "-ra"

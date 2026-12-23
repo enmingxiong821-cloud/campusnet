@@ -1,5 +1,8 @@
 # 校园网自连
 ![CI](https://github.com/enmingxiong821-cloud/campusnet/actions/workflows/ci.yml/badge.svg?branch=main)
+[![Release](https://img.shields.io/github/v/release/enmingxiong821-cloud/campusnet)](https://github.com/enmingxiong821-cloud/campusnet/releases/latest)
+![Python](https://img.shields.io/badge/python-3.10%2B-blue)
+![License](https://img.shields.io/github/license/enmingxiong821-cloud/campusnet)
 
 校园网掉线自动重连。探活发现断网后，自动登录认证门户把网络接回来。
 
@@ -21,6 +24,9 @@
 | 你想要的效果 | 谁来实现 | 怎么做到 |
 |---|---|---|
 | **通电就自动联网**（含校园网认证） | ✅ 本程序 | 注册自启后随系统拉起，探活发现断网就自动登录门户 |
+| **断线自动重连 + 网络质量监控** | ✅ 本程序 | 默认 15 秒探活、掉线后 5 秒即重试；后台每 60 秒采样延迟 / 抖动 / 丢包 / DNS / 门户往返并打分告警 |
+| **本机链路提速** | ✅ 本程序 | 网速体检 → 一键调优（TCP 自动调谐 / RSS / ECN / RSC / 拥塞控制 / 系统节流 / 无线节能 / 可选 DNS）→ 多线程测速；可一键恢复默认 |
+| **隐身与防追踪** | ✅ 本程序 | 出站指纹统一（UA / Client Hints / Sec-Fetch / Accept-Language）、自动化特征抹除、节奏抖动、日志脱敏与临时文件擦除 |
 | **远程关机 / 重启** | ✅ 本程序 | 控制台一键操作（关机、重启），需控制台令牌 |
 | **远程开机**（机器已经彻底断电） | ⚠️ 硬件 | 软件做不到——断电后机器上没有任何程序在运行 |
 | 802.1X / PPPoE / 专有客户端 | ❌ 不做 | 生效层级不同，见[常见问题](#常见问题) |
@@ -149,6 +155,15 @@ docker compose up -d
 等于把入口挂出去。手机要连就用 `docker-compose.tailscale.yml`，走 tailnet
 而不开局域网端口。
 
+**绑到局域网时加 `--tls`**：`python utils/run.py serve --host 0.0.0.0 --tls`，
+没有证书自动在 `database/tls/` 生成 RSA-2048 自签证书（纯标准库，不装 openssl 也能用），
+浏览器首次访问点「继续前往」即可；HTTPS 下登录 Cookie 自动带 `Secure`，
+同网段抓包看不到令牌和 Cookie。也可以 `--tls-cert` / `--tls-key` 指定自己的证书
+（前面有反向代理时，反代加 `X-Forwarded-Proto: https` 同样会带 `Secure`）。
+明文 HTTP 绑非回环地址时启动会打印提醒。Docker 里同理：把 `docker-compose.yml` 里那行
+`command: ["serve", "--host", "0.0.0.0", "--port", "2268", "--tls"]` 取消注释即可，
+证书落在数据卷的 `database/tls/`。
+
 有两件事容器里做不了，需要的话别用容器：
 
 - **远程关机**——容器里 `poweroff` 关掉的是容器，不是宿主机。这个能力用宿主机上的
@@ -172,6 +187,7 @@ python utils/run.py serve
 - 一键检测：掉线自动重连，顶部实时显示每个阶段
 - 事件日志：完整的探活与登录记录
 - 状态徽标：在线 / 掉线 / 登录失败一眼可见
+- 网络页：实时质量评分（延迟 / 抖动 / 丢包 / DNS / 门户）与近 1 小时汇总、网速体检 / 一键提速 / 恢复默认、多线程测速
 
 ### 2. 命令行
 
@@ -219,6 +235,31 @@ python utils/run.py notify
 python utils/run.py cred export --out creds.json
 python utils/run.py cred import --file creds.json
 
+# 网络质量：采样一次 / 看历史 / 每 30 秒持续观察
+python utils/run.py quality
+python utils/run.py quality --history 20
+python utils/run.py quality --watch 30
+
+# 网速体检（只读）→ 一键提速 / 含 DNS / 恢复 Windows 默认
+python utils/run.py tune
+python utils/run.py tune --fix
+python utils/run.py tune --fix --dns
+python utils/run.py tune --fix --max          # 激进档：再关网卡节能与每接口延迟 ACK/Nagle
+python utils/run.py tune --restore
+python utils/run.py tune --restore --max
+
+# 多线程并发测速（下行 Mbps）
+python utils/run.py speedtest
+python utils/run.py speedtest --streams 8 --seconds 6
+
+# 离线原因分层（只读）；--mtu 追加 RFC 1191 路径 MTU 二分探测
+python utils/run.py diagnose --json
+python utils/run.py diagnose --mtu --target 198.18.0.2 --json
+
+# 插件扩展点：列出 / 手动执行（插件目录见 plugins/README.md）
+python utils/run.py plugin list
+python utils/run.py plugin run notify_echo --payload '{"hello":"world"}'
+
 # 启动后台监控
 python utils/run.py serve
 ```
@@ -226,6 +267,68 @@ python utils/run.py serve
 ### 3. 浏览器插件
 
 见 [浏览器插件](#浏览器插件)。
+
+### 4. 网络质量、网速体检与测速
+
+**质量监控**和**提速**是两条独立的线，各自可关、可回退：
+
+| 能力 | 入口 | 做什么 |
+|---|---|---|
+| 质量采样 | 后台默认每 60 秒；`quality`；`POST /api/quality/sample` | 对默认网关 ICMP（无网关退回门户 TCP，再退回外网探针耗时）测延迟 / 抖动 / 丢包，另测 DNS 解析、门户 TCP 建连、外网探针 |
+| 质量评分 | `score_of()` | 满分 100：丢包每 1% 扣 0.6（上限 60，100% 判「断」）、延迟超 10 ms 每 ms 扣 1.5（上限 30）、抖动超 3 ms 每 ms 扣 3（上限 15）、DNS 超 20 ms 扣 0.2/ms（上限 10）、门户超 30 ms 扣 0.25/ms（上限 10）；≥85 优 / ≥70 良 / ≥50 一般 / 其余 差 |
+| 低分告警 | 设置项 `quality_alert_score`（默认 50）、`quality_alert_after`（默认 3 次） | 连续 N 次低于分数线写 warning 事件并可按通知渠道推送（`notify_events` 含 `quality`）；恢复后写 info 事件 |
+| 网速体检 | `tune`；`GET /api/speed` | 物理链路协商速率、无线信号 / 协商速率、TCP 全局参数（自动调谐 / RSS / ECN / 时间戳 / 启发式 / RSC）、TCP 拥塞控制算法（cubic）、`NetworkThrottlingIndex`、`SystemResponsiveness`、`NonBestEffortLimit`、无线网卡节能模式、当前 DNS 与候选 DNS 实测延迟 |
+| 一键提速 | `tune --fix`；`POST /api/speed/fix {confirm:true}` | 应用 netsh / 注册表 / powercfg 可逆设置；`--dns` 额外把承载默认路由的接口首选 / 备用 DNS 换成实测最快的两个公网 DNS；`--max` 激进档再关网卡电源管理、给本机 python 流量加 QoS DSCP 46（EF），并在活动的物理网卡接口上写 `TcpAckFrequency=1` / `TCPNoDelay=1` / `TcpDelAckTicks=0` |
+| 恢复默认 | `tune --restore`；`POST /api/speed/fix {confirm:true, restore:true}` | TCP 参数回 default、删除写过的注册表值、无线节能回 1；DNS 只恢复 `tune --fix --dns` 记录的那张网卡（或当前静态 DNS 的接口），不再把所有网卡一起清成 DHCP；`--max` 同时删除低延迟注册表值并恢复网卡电源管理 |
+| 并发测速 | `speedtest`；`POST /api/speed/test` | 默认 4 流 × 6 秒下载，内置 Cloudflare / OVH / Tele2 三个候选源依次重试；可用 `speedtest_url` 设置或 `--url` 指定 |
+
+能改的是本机协议栈与系统策略；**校园网账号侧的限速软件改不了**——体检里的 `link` 项会在链路只协商到百兆或无线速率过低时点出来。所有修改项都需要管理员权限（Windows），`/api/speed/fix` 强制要求请求体带 `confirm: true`。
+
+```
+GET  /api/quality?limit=60&minutes=60
+POST /api/quality/sample
+GET  /api/speed
+POST /api/speed/test        {"url": "", "streams": 4, "seconds": 6}
+POST /api/speed/fix         {"confirm": true, "dns": false, "restore": false}
+GET  /api/diagnose?mtu=0&mtu_target=   # 离线诊断：网卡/网关/DNS/门户哪层断了；mtu=1 加测路径 MTU
+GET  /api/plugins           # 列出插件与加载错误
+POST /api/plugins/run       {"name": "notify_echo", "payload": {}}
+```
+
+新增设置项：`quality_enabled`、`quality_interval`、`quality_alert_score`、`quality_alert_after`、`speedtest_url`。
+
+### 4.1 会话保持（少重登）
+
+| 能力 | 入口 / 位置 | 做什么 |
+|---|---|---|
+| Cookie 持久化 | `session.py` + `portal_sessions` 表（schema v7） | 登录成功后把门户 Cookie 用 `crypto.obfuscate` 加密落库；下次登录前装回 `CookieJar`，门户会话还在时直接走成功页 |
+| 通用会话复核 | `portal.session_state()` + `monitor._portal_recheck()` | 探活失败时，非 SRUN 门户也会带 Cookie 打开门户页：返回登录表单 → 会话没了；跳成功页 / 显示已认证 → 跳过重复登录（状态记为 UNKNOWN，不误判掉线） |
+| 会话保活 | `session_keepalive`（默认开）、`session_keepalive_interval`（默认 300 秒） | 后台循环在线时周期碰一下门户会话；门户说无会话只记 warning，不把在线判成掉线 |
+| 每日登录上限 | `daily_login_limit`（默认 60，0 关闭） | 单账号每日登录尝试硬上限，达到后跳过登录；`--force-login` 人工放行 |
+
+覆盖的模式：`http`（表单门户）、`drcom`、`ruijie` 会读写 Cookie；`srun` 走 challenge 不依赖 Cookie，但会话复核/保活同样生效。
+
+### 5. 隐身、反检测与隐私脱敏
+
+所有出站请求（门户、探活、SRUN、Dr.COM、锐捷、发现、测速）统一走 `stealth.py` 的指纹层：
+
+| 维度 | 做法 | 设置项 / 开关 |
+|---|---|---|
+| 浏览器指纹 | `stealth_profile` 取 `chrome` / `edge` / `firefox` / `random`；同一组 UA、`Accept-Language`、`Accept-Encoding`（`gzip, deflate`）、`sec-ch-ua`、`Sec-Fetch-*` 保持一致；`random` 在进程内固定一个档位，不会每个请求换脸 | `stealth_profile`（默认 `chrome`） |
+| 浏览器自动化 | Playwright 上下文注入 `locale=zh-CN`、`timezoneId=Asia/Shanghai`、随机视口、`navigator.webdriver` 抹除脚本 | 自动 |
+| 请求节奏 | 监控循环等待时间加 ±15% 抖动，避免固定节拍 | `stealth_jitter_pct`（0–50，默认 15） |
+| 日志脱敏 | 事件、日志、异常里的密码、`{MD5}`/`{SRBX1}` 密文、`passwd=`/`token=` 等键值、`Authorization`/`Cookie` 头、门户 URL 查询串、可选 IPv4/MAC、盘符路径 `C:\Users\xxx` 统一替换为 `[已隐藏]` | `stealth_redact`（默认开） |
+| 网络地址 | 可选把日志里的 IPv4 与 MAC 一并打码 | `stealth_mask_network`（默认关） |
+| 临时文件 | `stealth.wipe_file()` 先覆写再删除（用于一次性凭据/导出文件） | — |
+
+环境变量可覆盖默认值：`CAMPUSNET_STEALTH_PROFILE`、`CAMPUSNET_STEALTH_JITTER`、`CAMPUSNET_STEALTH_REDACT`、`CAMPUSNET_STEALTH_MASK_NETWORK`。
+设置项没写过时用环境变量；写过之后以库里的值为准，保存设置后立即生效，无需重启。
+
+```
+PUT  /api/settings   {"stealth_profile":"firefox","stealth_jitter_pct":15,"stealth_redact":true,"stealth_mask_network":false}
+```
+
+研究底稿与公开来源见 [doc/深度研究-隐身反检测与门户协议.md](doc/深度研究-隐身反检测与门户协议.md)。
 
 ---
 
@@ -350,7 +453,7 @@ XDG autostart、以及没开 systemd 的 WSL 环境，都会被明确标出来�
 | 字段 | 说明 |
 |---|---|
 | 门户地址 | 浏览器打开认证页后的地址 |
-| 登录方式 | `srun` / `http` / `browser` / `manual` |
+| 登录方式 | `srun` / `drcom` / `ruijie` / `http` / `browser` / `manual` |
 
 **字段名留空会自动识别**，识别错了再手工指定。
 
@@ -410,16 +513,17 @@ python utils/run.py portal-report --url http://<门户地址>/eportal/portal/log
 
 | 厂商 | 登录方式 | 密码编码 | 备注 |
 |---|---|---|---|
-| 深澜 SRUN | srun | plain | 页面里没有表单，走 challenge + HMAC-MD5 + xxtea。**不需要装 Playwright**，纯 HTTP 即可 |
-| Dr.COM | http | base64 | 隐藏域 `0MKKey` `user_ip` `user_mac` 必须带 |
+| 深澜 SRUN | srun | plain | 页面里没有表单，走 challenge + HMAC-MD5 + xxtea。**不需要装 Playwright**，纯 HTTP 即可；`info_prefix` / `enc` / `os` / `name` / `double_stack` / `n` / `type` 可在附加字段里按学校覆盖 |
+| Dr.COM 新版 ePortal | drcom | plain | 先 `loadConfig` 取一次性 `rcn`，再 `POST /eportal/portal/login`（JSONP）；`ret_code=2`/「已经在线」算在线；取不到 `rcn` 自动退回旧式表单 `http` |
+| Dr.COM 旧式表单 | http | base64 | 隐藏域 `0MKKey` `user_ip` `user_mac` 必须带 |
 | 深菱 spl | http | plain | 路径含 `/sportal/` |
 | H3C / 新网 | http | plain | |
 | 华为 | browser | base64 | 多有验证码 |
-| 锐捷 | http | plain | |
+| 锐捷 ePortal | ruijie | plain | 从拦截页取 `index.jsp?` 的 `queryString` → `InterFace.do?method=pageInfo` 换 RSA 公钥 → 无填充 RSA(`明文>MAC`) 提交 `method=login`；也可在附加字段直接填 `queryString`；取不到时退回 `http` |
 | 斐讯 Pholus | browser | base64 | 多有验证码 |
 | CAS 单点登录 | browser | plain | 需真浏览器执行 JS |
 
-> `srun` 与 `http` 都是纯 HTTP 实现，只有 `browser` 才需要 Playwright。
+> `srun`、`drcom`、`ruijie` 与 `http` 都是纯 HTTP 实现，只有 `browser` 才需要 Playwright。
 > 门户 URL 里含 `srun_portal_pc` 的会自动识别成 `srun`。
 
 ---
@@ -640,7 +744,10 @@ project/backend/campusnet/
   crypto.py         密码编码与本地混淆
   storage.py        SQLite 存储
   probe.py          探活判定
-  portal.py         表单解析 + HTTP/浏览器登录
+  portal.py         表单解析 + HTTP/浏览器/SRUN/Dr.COM/锐捷登录
+  stealth.py        浏览器指纹、请求头一致性、节奏抖动、日志脱敏与文件擦除
+  drcom.py          Dr.COM 新版 ePortal（rcn 令牌 + JSONP 登录）
+  ruijie.py         锐捷 ePortal（queryString + 公钥 RSA + InterFace.do）
   monitor.py        周期调度与实时进度
   discovery.py      厂商无关的门户自动发现
   server.py         HTTP API + 静态托管
@@ -648,6 +755,8 @@ project/backend/campusnet/
   bootstart.py      开机自启动（Windows/Linux/macOS 三平台载体）
   logging_setup.py  运行日志（按天落盘 + 保留策略 + print 双写）
   doctor.py         一键自检
+  quality.py        网络质量采样与打分（延迟 / 抖动 / 丢包 / DNS / 门户）
+  speedup.py        网速体检、系统调优（可逆）与多线程测速
   cli/              命令行入口（account / net / power / service / system 分主题存放）
 project/frontend/
   index.html        Web 控制台
@@ -662,6 +771,10 @@ project/frontend/
 | `CAMPUSNET_DB` | `database/campusnet.db` | 数据库路径 |
 | `CAMPUSNET_OBF_KEY` | 自动生成 | 密码混淆密钥 |
 | `CAMPUSNET_TRUST_PROXY` | 关 | 服务前面放了反向代理时才设 `1`（见 [SECURITY.md](SECURITY.md)） |
+| `CAMPUSNET_STEALTH_PROFILE` | `random` | 浏览器指纹档位：`chrome` / `edge` / `firefox` / `random` |
+| `CAMPUSNET_STEALTH_JITTER` | `0.15` | 监控节奏抖动比例（0–0.5） |
+| `CAMPUSNET_STEALTH_REDACT` | `1` | 日志/事件脱敏开关 |
+| `CAMPUSNET_STEALTH_MASK_NETWORK` | `0` | 日志里是否连同 IPv4 / MAC 一起打码 |
 | `PYTHONIOENCODING` | — | Linux 下建议设为 `utf-8` |
 
 ### 控制台 API

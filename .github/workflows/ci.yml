@@ -17,6 +17,23 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  lint:
+    name: Ruff 静态检查
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: 安装 ruff（与本地 pyproject 配置配套）
+        run: python -m pip install --upgrade pip ruff==0.17.8
+
+      - name: ruff check
+        run: ruff check project/backend/campusnet utils detection audit
+
   python:
     # 名字里必须带 OS：同一版本在 ubuntu 与 windows 各跑一格，只写版本号会产出两个
     # 同名的检查（main 上实测每个版本都出现两次），而分支保护的必过检查是按名字匹配的，
@@ -41,7 +58,7 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: 安装测试依赖
-        run: python -m pip install --upgrade pip pytest pytest-cov
+        run: python -m pip install --upgrade pip pytest pytest-cov pyyaml
 
       - name: 语法检查
         run: python -m compileall -q project/backend/campusnet utils
@@ -55,7 +72,7 @@ jobs:
         # 两平台跑的是同一批分支，不该有系统差。
         # --junitxml 是给下一步用的：日志要登录才读得到，失败用例名只能靠注解带出来。
         run: >
-          python -m pytest project/backend/tests -q
+          python -m pytest project/backend/tests detection audit -q
           --cov=campusnet --cov-report=term-missing --cov-fail-under=90
           --junitxml=pytest-report.xml
 

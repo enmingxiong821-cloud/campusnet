@@ -1,0 +1,26 @@
+# 打 tag 时 GitHub 自动生成 Release 说明的分类规则。
+# 没有 label 的条目统一落到「其他变更」，不会被丢掉。
+changelog:
+  exclude:
+    labels:
+      - skip-changelog
+    authors:
+      - dependabot
+  categories:
+    - title: 安全
+      labels:
+        - security
+    - title: 新功能
+      labels:
+        - enhancement
+        - feature
+    - title: 修复
+      labels:
+        - bug
+        - fix
+    - title: 文档
+      labels:
+        - documentation
+    - title: 其他变更
+      labels:
+        - "*"

@@ -1,0 +1,15 @@
+# 可选：装了 pre-commit 框架的话 `pre-commit install` 即可。
+# 没装的话按 CONTRIBUTING.md 的方式把 utils/pre-commit 拷进 .git/hooks。
+repos:
+  - repo: local
+    hooks:
+      - id: campusnet-sensitive-scan
+        name: 敏感串与敏感文件名扫描
+        entry: python utils/check_distribution.py --repo .
+        language: system
+        pass_filenames: false
+      - id: campusnet-ruff
+        name: ruff 静态检查
+        entry: python -m ruff check project/backend/campusnet utils detection audit
+        language: system
+        pass_filenames: false
