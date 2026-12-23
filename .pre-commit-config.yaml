@@ -13,3 +13,8 @@ repos:
         entry: python -m ruff check project/backend/campusnet utils detection audit
         language: system
         pass_filenames: false
+      - id: campusnet-profiles-validate
+        name: 厂商规则校验
+        entry: python utils/run.py profiles --validate
+        language: system
+        pass_filenames: false

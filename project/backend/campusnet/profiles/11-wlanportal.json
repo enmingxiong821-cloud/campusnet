@@ -1,0 +1,13 @@
+{
+  "id": "wlanportal",
+  "name": "通用 WLAN 认证",
+  "match_url": ["wlanportal", "wifiportal", "wifi-portal", "wlan/portal"],
+  "match_body": ["wlanportal", "wifiportal"],
+  "login_mode": "http",
+  "password_mode": "plain",
+  "username_fields": ["username", "account", "user"],
+  "password_fields": ["password", "pwd"],
+  "success_markers": ["登录成功", "认证成功"],
+  "failure_markers": ["密码错误", "认证失败"],
+  "note": "自研/小厂 WLAN 认证的通用形态：认不出厂商但页面是标准登录表单时也走纯 HTTP"
+}

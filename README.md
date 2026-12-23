@@ -9,7 +9,7 @@
 提供三种形态，随你挑：**Web 控制台**、**命令行**、**浏览器插件**。
 
 - 纯 Python 标准库运行时，3.10+ 装完就能跑
-- 自动识别 Dr.COM / 深澜 / H3C / 新网 / 华为 / 锐捷 / 斐讯 / CAS 等门户
+- 自动识别 Dr.COM / 深澜 / H3C / 新网 / 华为 / 锐捷 / 斐讯 / CAS / 深信服 / 城市热点 / 通用 WLAN 等门户；未识别但带登录表单的门户也能直接 HTTP 登录
 - 支持 GB2312 / GBK 中文门户（不会解成乱码）
 - 登录过程逐阶段实时反馈，不是干等十几秒的黑盒
 
@@ -522,6 +522,13 @@ python utils/run.py portal-report --url http://<门户地址>/eportal/portal/log
 | 锐捷 ePortal | ruijie | plain | 从拦截页取 `index.jsp?` 的 `queryString` → `InterFace.do?method=pageInfo` 换 RSA 公钥 → 无填充 RSA(`明文>MAC`) 提交 `method=login`；也可在附加字段直接填 `queryString`；取不到时退回 `http` |
 | 斐讯 Pholus | browser | base64 | 多有验证码 |
 | CAS 单点登录 | browser | plain | 需真浏览器执行 JS |
+| 深信服 | http | plain | AC/SSL 上网认证，登录页多在 `/ac/portal`、`/ssl/portal` 下 |
+| 城市热点 | http | plain | 登录页多在 `/hotspot` 下 |
+| 通用 WLAN 认证 | http | plain | 认不出厂商但页面是标准登录表单时的兜底 |
+
+> 没命中任何规则的门户，只要页面上能解析出登录表单（无验证码），发现流程也会建议
+> **HTTP 表单登录**直接提交；只有出现验证码才升级到浏览器登录。外壳页（frameset /
+> iframe / meta refresh / JS 跳转 / 302 重定向）会自动钻一层找真正的登录页。
 
 > `srun`、`drcom`、`ruijie` 与 `http` 都是纯 HTTP 实现，只有 `browser` 才需要 Playwright。
 > 门户 URL 里含 `srun_portal_pc` 的会自动识别成 `srun`。

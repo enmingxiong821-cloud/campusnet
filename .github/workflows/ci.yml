@@ -34,6 +34,13 @@ jobs:
       - name: ruff check
         run: ruff check project/backend/campusnet utils detection audit
 
+      # 厂商规则是纯数据（profiles/*.json），ruff 管不到它。规则写错一个字符
+      # （字段名拼错、match_url 写成数组里套对象）在本地只有手动跑
+      # profiles --validate 才会发现，而发布流程里的校验在 tag 之后。
+      # 在 PR 阶段就拦下：新增一所学校 = 加一条 JSON，这正是最容易写错的路径。
+      - name: 厂商规则校验
+        run: python utils/run.py profiles --validate
+
   python:
     # 名字里必须带 OS：同一版本在 ubuntu 与 windows 各跑一格，只写版本号会产出两个
     # 同名的检查（main 上实测每个版本都出现两次），而分支保护的必过检查是按名字匹配的，

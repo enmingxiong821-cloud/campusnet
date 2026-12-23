@@ -1,0 +1,13 @@
+{
+  "id": "sangfor",
+  "name": "深信服",
+  "match_url": ["/ac/portal", "ac.sangfor", "ssl.sangfor", "portal.sangfor", "sangfor"],
+  "match_body": ["深信服", "sangfor"],
+  "login_mode": "http",
+  "password_mode": "plain",
+  "username_fields": ["username", "account", "user"],
+  "password_fields": ["password", "pwd"],
+  "success_markers": ["登录成功", "认证成功"],
+  "failure_markers": ["密码错误", "认证失败"],
+  "note": "深信服 AC/SSL 上网认证：表单提交为主；带验证码时发现流程会自动升到浏览器登录"
+}

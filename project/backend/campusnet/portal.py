@@ -213,6 +213,113 @@ def pick_login_form(
     return scored[0].classify()
 
 
+# ---------------------------------------------------------------- 嵌套门户
+
+# 很多门户首页只是一个壳：登录表单在 <iframe>/<frame> 里，或者由
+# <meta http-equiv="refresh"> / location.href 跳到带参数的登录页。
+# 只解析首页的 <form> 会在这些门户上直接报「没找到登录表单」。
+# 这里只负责从壳页里找「下一跳候选地址」，抓取由调用方带着同一 CookieJar 做。
+
+_FRAME_SRC_RE = re.compile(
+    r"""<(?:iframe|frame)\b[^>]*\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))""", re.I
+)
+_META_TAG_RE = re.compile(r"<meta\b[^>]*>", re.I)
+_META_REFRESH_URL_RE = re.compile(r"url\s*=\s*([^;]+)", re.I)
+_JS_REDIRECT_RE = re.compile(
+    r"""(?:window\.|document\.|top\.)?location(?:\.href)?\s*=\s*["']([^"']+)["']"""
+    r"""|location\.(?:replace|assign)\(\s*["']([^"']+)["']\s*\)"""
+    r"""|window\.open\(\s*["']([^"']+)["']""",
+    re.I,
+)
+
+NESTED_PAGE_LIMIT = 6
+NESTED_DEPTH = 2
+
+
+def _usable_portal_url(raw: str, base_url: str) -> str:
+    """把壳页里写的相对/绝对地址规整成 http(s) 绝对地址；不可用返回空串。"""
+    raw = html.unescape((raw or "").strip())
+    if not raw or raw.startswith(("#", "javascript:", "about:", "data:", "mailto:")):
+        return ""
+    target = urllib.parse.urljoin(base_url, raw)
+    parts = urllib.parse.urlsplit(target)
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        return ""
+    return urllib.parse.urlunsplit(parts._replace(fragment=""))
+
+
+def portal_frame_urls(
+    page_html: str, base_url: str, limit: int = NESTED_PAGE_LIMIT
+) -> list[str]:
+    """从包装页里找登录页的候选地址（iframe/frame src、meta refresh、JS 跳转）。
+
+    返回去重后的绝对 URL，最多 limit 条；与 base_url 相同的地址不算候选。
+    """
+    found: list[str] = []
+    seen: set[str] = {base_url.split("#", 1)[0]}
+
+    def add(raw: str | None) -> None:
+        target = _usable_portal_url(raw or "", base_url)
+        if target and target not in seen:
+            seen.add(target)
+            found.append(target)
+
+    for match in _FRAME_SRC_RE.finditer(page_html or ""):
+        add(match.group(1) or match.group(2) or match.group(3))
+
+    for tag in _META_TAG_RE.findall(page_html or ""):
+        attrs = _attrs(tag)
+        if attrs.get("http-equiv", "").lower() != "refresh":
+            continue
+        hit = _META_REFRESH_URL_RE.search(attrs.get("content", ""))
+        if hit:
+            add(hit.group(1).strip().strip("'\""))
+
+    for match in _JS_REDIRECT_RE.finditer(page_html or ""):
+        add(match.group(1) or match.group(2) or match.group(3))
+    return found[:limit]
+
+
+def _nested_login_page(
+    opener: urllib.request.OpenerDirector,
+    page_html: str,
+    base_url: str,
+    timeout: float = 10.0,
+) -> tuple[str, str, list[LoginForm], LoginForm, object | None] | None:
+    """首页没有表单时，顺着 iframe / frame / meta refresh / JS 跳转找登录页。
+
+    返回 (页面 URL, HTML, 全部表单, 选中的登录表单, 命中的规则)；找不到返回 None。
+    深度上限 NESTED_DEPTH，抓取页数上限 NESTED_PAGE_LIMIT；Cookie 由同一个
+    opener 的 CookieJar 继续携带，跨页会话不会丢。
+    """
+    from . import profiles as profiles_mod
+
+    seen = {base_url.split("#", 1)[0]}
+    frontier: list[tuple[str, str, int]] = [(base_url, page_html, NESTED_DEPTH)]
+    fetched = 0
+    while frontier and fetched < NESTED_PAGE_LIMIT:
+        url, html_text, depth = frontier.pop(0)
+        if depth <= 0:
+            continue
+        for target in portal_frame_urls(html_text, url):
+            if target in seen:
+                continue
+            seen.add(target)
+            fetched += 1
+            status, sub, sub_final, _hdrs = _fetch(opener, target, referer=url, timeout=timeout)
+            if status == 0 or not sub:
+                continue
+            page_url = sub_final or target
+            forms = parse_forms(sub)
+            profile, _ = profiles_mod.identify(sub, page_url)
+            form = pick_login_form(forms, profile)
+            if form is not None:
+                return page_url, sub, forms, form, profile
+            if depth > 1 and fetched < NESTED_PAGE_LIMIT:
+                frontier.append((page_url, sub, depth - 1))
+    return None
+
+
 # ---------------------------------------------------------------- HTTP 登录
 
 # 进度回调：(阶段名, 人类可读信息)。阶段名用于前端配色与图标。
@@ -325,6 +432,44 @@ def _fetch(
         return 0, "", url, {"error": f"{type(exc).__name__}: {exc}"}
 
 
+def _fetch_follow(
+    opener: urllib.request.OpenerDirector,
+    url: str,
+    *,
+    referer: str = "",
+    timeout: float = 10.0,
+    max_redirects: int = 5,
+) -> tuple[int, str, str, dict[str, str]]:
+    """GET 并跟随 3xx 重定向链（Cookie 随 opener 复用）。
+
+    _fetch 刻意只走一跳：登录提交要保留 302 的 Location 判「跳到成功页还是
+    弹回登录页」。但「打开门户首页」相反——门户常先 302 到带随机 query 的
+    登录页，不跟就跟丢。这里逐跳循环，seen 集合防打转；超限停在最后一跳。
+    """
+    seen = {url}
+    current = url
+    from_ref = referer
+    status, body, final_url, hdrs = _fetch(
+        opener, current, referer=from_ref, timeout=timeout
+    )
+    for _ in range(max_redirects):
+        location = hdrs.get("location", "")
+        if status not in (301, 302, 303, 307, 308) or not location:
+            break
+        nxt = urllib.parse.urljoin(final_url, location)
+        if nxt in seen:
+            break
+        seen.add(nxt)
+        from_ref = final_url
+        current = nxt
+        status, body, final_url, hdrs = _fetch(
+            opener, current, referer=from_ref, timeout=timeout
+        )
+        if status == 0:
+            break
+    return status, body, final_url, hdrs
+
+
 def classify_response(body: str, status: int, final_url: str) -> LoginResult:
     """判断门户返回的是成功、已在线还是失败。"""
     text = html.unescape(body or "")
@@ -433,8 +578,9 @@ def http_login(
     insecure_scheme = insecure or portal.lower().startswith("https")
 
     emit("connect", f"正在连接认证门户 {portal}")
-    status, page, final_url, hdrs = _fetch(
-        _opener(cookies, insecure=insecure_scheme), portal, referer="", timeout=timeout
+    opener = _opener(cookies, insecure=insecure_scheme)
+    status, page, final_url, hdrs = _fetch_follow(
+        opener, portal, referer="", timeout=timeout
     )
     if status == 0:
         # 连接层失败：门户地址不对、网段没通、或服务没起
@@ -449,6 +595,13 @@ def http_login(
     profile, _ = profiles_mod.identify(page, final_url or portal)
     forms = parse_forms(page)
     form = pick_login_form(forms, profile)
+    if form is None:
+        # 首页可能只是壳页（iframe / frame / meta refresh / JS 跳转）：带同一
+        # CookieJar 顺着嵌套页找一次登录表单；全部找不到才按失败报。
+        nested = _nested_login_page(opener, page, final_url or portal, timeout=timeout)
+        if nested is not None:
+            final_url, page, forms, form, profile = nested
+            emit("parse", f"在嵌套页里找到登录表单（{final_url}）")
     if form is None:
         return LoginResult(
             "error",
@@ -874,9 +1027,10 @@ def session_state(
         return None, "未配置门户地址"
     insecure = base.lower().startswith("https")
     cookies = session_mod.load(store, base, account.username)
+    opener = _opener(cookies, insecure=insecure)
     try:
-        status, page, final_url, hdrs = _fetch(
-            _opener(cookies, insecure=insecure), base, referer="", timeout=timeout
+        status, page, final_url, hdrs = _fetch_follow(
+            opener, base, referer="", timeout=timeout
         )
     except Exception as exc:  # noqa: BLE001 - 复核失败不能打断检测
         return None, f"{type(exc).__name__}: {exc}"
@@ -891,6 +1045,8 @@ def session_state(
     profile, _ = profiles_mod.identify(page, final_url or base)
     if pick_login_form(parse_forms(page), profile) is not None:
         return False, "门户仍返回登录表单"
+    if _nested_login_page(opener, page, final_url or base, timeout=timeout) is not None:
+        return False, "门户嵌套页仍返回登录表单"
     low = (page or "").lower()
     for marker in ("登录成功", "认证成功", "已在线", "already online", "already_authenticated"):
         if marker in low:

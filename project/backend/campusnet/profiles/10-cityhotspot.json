@@ -1,0 +1,13 @@
+{
+  "id": "cityhotspot",
+  "name": "城市热点",
+  "match_url": ["/hotspot", "cityoc", "cityhotspot", "city-hotspot"],
+  "match_body": ["城市热点", "cityhotspot"],
+  "login_mode": "http",
+  "password_mode": "plain",
+  "username_fields": ["username", "account", "user"],
+  "password_fields": ["password", "pwd"],
+  "success_markers": ["登录成功", "认证成功"],
+  "failure_markers": ["密码错误", "认证失败"],
+  "note": "城市热点上网认证网关，登录页多在 /hotspot 下，纯 HTTP 表单提交"
+}

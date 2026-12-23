@@ -7,7 +7,6 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
-
 from campusnet import discovery
 
 DRCOM_HTML = """
@@ -44,16 +43,55 @@ CAS_HTML = """
 
 PLAIN_HTML = "<html><head><title>某某校园网</title></head><body>没有表单</body></html>"
 
+# 没命中任何厂商规则、但表单字段明确的典型门户（自研/小厂认证页）
+UNKNOWN_HTML = """
+<html><head><title>校园网用户认证</title></head><body>
+<form action="/login/do" method="post">
+  <input type="text" name="username" value="">
+  <input type="password" name="password" value="">
+  <input type="submit" name="submit" value="登录">
+</form></body></html>
+"""
+
+NESTED_LOGIN_HTML = """
+<html><head><title>内层登录页</title></head><body>
+<form action="/login/do" method="post">
+  <input type="text" name="username" value="">
+  <input type="password" name="password" value="">
+</form></body></html>
+"""
+
+IFRAME_SHELL_HTML = (
+    "<html><head><title>认证跳转中</title></head><body>"
+    '<iframe src="/login" style="width:100%;height:100%"></iframe>'
+    "</body></html>"
+)
+
+META_SHELL_HTML = (
+    "<html><head><title>认证跳转中</title>"
+    '<meta http-equiv="refresh" content="0;url=/login"></head><body>加载中</body></html>'
+)
+
+REDIRECT_SHELL_HTML = "<html><head><title>认证跳转中</title></head><body>跳转</body></html>"
+
 
 class _Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     pages: dict[str, str] = {}
+    redirects: dict[str, str] = {}
 
     def log_message(self, format: str, *args: object) -> None:  # noqa: A002
         return
 
     def do_GET(self) -> None:  # noqa: N802
         path = self.path.split("?")[0]
+        target = self.redirects.get(path)
+        if target:
+            self.send_response(302)
+            self.send_header("Location", target)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
         body = self.pages.get(path)
         if body is None:
             self.send_response(404)
@@ -195,6 +233,9 @@ def test_is_url() -> None:
         (DRCOM_HTML, "", "Dr.COM"),
         (HUAWEI_HTML, "", "华为"),
         (CAS_HTML, "", "水木 / 自建 CAS"),
+        ("<html>深信服上网认证</html>", "", "深信服"),
+        ("<html>城市热点认证</html>", "", "城市热点"),
+        ("<html>WLAN Portal</html>", "http://x/wlanportal/login", "通用 WLAN 认证"),
         ("<html>普通页面</html>", "", "未知厂商"),
     ],
 )
@@ -245,6 +286,26 @@ def test_analyze_page_without_form() -> None:
     assert candidate.extra_fields == {}
 
 
+def test_analyze_unknown_vendor_form_prefers_http() -> None:
+    # 没命中厂商规则，但页面上表单明确：纯 HTTP 直接提交，不推浏览器登录
+    candidate = discovery.analyze_portal("http://10.0.0.1/login/index", UNKNOWN_HTML)
+
+    assert candidate.vendor == "未知厂商"
+    assert candidate.username_field == "username"
+    assert candidate.password_field == "password"
+    assert candidate.suggested_login_mode == "http"
+
+
+def test_analyze_unknown_vendor_captcha_still_browser() -> None:
+    # 验证码是升级到浏览器登录的唯一条件，未知厂商也不例外
+    html_text = UNKNOWN_HTML.replace("<body>", "<body><div>captcha 验证码</div>")
+    candidate = discovery.analyze_portal("http://10.0.0.1/login/index", html_text)
+
+    assert candidate.vendor == "未知厂商"
+    assert candidate.needs_captcha is True
+    assert candidate.suggested_login_mode == "browser"
+
+
 def test_analyze_output_is_serialisable() -> None:
     import json
 
@@ -286,6 +347,69 @@ def test_scan_urls_skips_dead_address(portal_server) -> None:  # noqa: ANN001
 
 def test_scan_urls_ignores_empty_input() -> None:
     assert discovery.scan_urls(["", "http://127.0.0.1:9/x"]) == []
+
+
+# ---------- 外壳页深度抓取 ----------
+
+
+def test_analyze_deep_finds_login_form_through_iframe(portal_server) -> None:  # noqa: ANN001
+    base, handler = portal_server
+    handler.pages["/login"] = NESTED_LOGIN_HTML
+
+    candidate = discovery._analyze_deep(f"{base}/shell", IFRAME_SHELL_HTML, timeout=3.0)
+
+    assert candidate.url == f"{base}/login"
+    assert candidate.username_field == "username"
+    assert candidate.password_field == "password"
+    assert candidate.suggested_login_mode == "http"
+
+
+def test_analyze_deep_follows_meta_refresh(portal_server) -> None:  # noqa: ANN001
+    base, handler = portal_server
+    handler.pages["/login"] = NESTED_LOGIN_HTML
+
+    candidate = discovery._analyze_deep(f"{base}/shell", META_SHELL_HTML, timeout=3.0)
+
+    assert candidate.url == f"{base}/login"
+    assert candidate.username_field == "username"
+
+
+def test_analyze_deep_follows_302_to_login_page(portal_server) -> None:  # noqa: ANN001
+    base, handler = portal_server
+    handler.pages["/login"] = NESTED_LOGIN_HTML
+    handler.redirects["/go"] = "/login"
+
+    candidate = discovery._analyze_deep(
+        f"{base}/go", REDIRECT_SHELL_HTML, timeout=3.0,
+        status=302, headers={"location": "/login"},
+    )
+
+    assert candidate.url == f"{base}/login"
+    assert candidate.username_field == "username"
+
+
+def test_analyze_deep_keeps_shallow_result_when_no_nested_form(portal_server) -> None:  # noqa: ANN001
+    base, handler = portal_server
+    handler.pages["/blank"] = PLAIN_HTML
+
+    candidate = discovery._analyze_deep(f"{base}/shell", IFRAME_SHELL_HTML, timeout=3.0)
+
+    # 找不到内层登录页时原样返回首层结果：没有字段、地址不变，不会更差
+    assert candidate.url == f"{base}/shell"
+    assert candidate.username_field == ""
+
+
+def test_scan_urls_deep_finds_nested_portal(portal_server) -> None:  # noqa: ANN001
+    base, handler = portal_server
+    handler.pages["/shell"] = IFRAME_SHELL_HTML
+    handler.pages["/login"] = NESTED_LOGIN_HTML
+
+    candidates = discovery.scan_urls((f"{base}/shell",))
+
+    assert len(candidates) == 1
+    assert candidates[0].url == f"{base}/login"
+    assert candidates[0].username_field == "username"
+    assert candidates[0].password_field == "password"
 
 
 def test_scan_gateway_uses_candidate_paths(portal_server) -> None:  # noqa: ANN001

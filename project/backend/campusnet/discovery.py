@@ -13,7 +13,7 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 from . import charset as charset_mod
 from . import probe as probe_mod
@@ -43,6 +43,15 @@ PORTAL_PATHS: tuple[str, ...] = (
     "/authserver/login",
     "/nms/login",
     "/cgi-bin/login.cgi",
+    # 深信服 AC/SSL 上网认证
+    "/ac/portal/login",
+    "/ac/portal",
+    "/ssl/portal/login",
+    # 城市热点
+    "/hotspot/login",
+    "/hotspot",
+    # 通用 WLAN/WiFi 认证
+    "/wlan/portal/login",
 )
 
 # 厂商指纹与默认模式现在都由规则文件派生（profiles/ 目录，一个厂商一个 JSON）：
@@ -346,6 +355,104 @@ def analyze_portal(url: str, html_text: str, timeout: float = 6.0) -> PortalCand
     if candidate.needs_captcha:
         # 出现验证码就别指望纯 HTTP 直连了
         candidate.suggested_login_mode = "browser"
+    elif (
+        vendor == "未知厂商"
+        and candidate.username_field
+        and candidate.password_field
+    ):
+        # 没命中任何厂商规则，但页面上有完整登录表单：纯 HTTP 直接提交即可，
+        # 不需要浏览器渲染。只有「有验证码」这一条件才会升级到浏览器登录，
+        # 让"未知厂商但表单明确"的学校不再被默认推到浏览器登录。
+        candidate.suggested_login_mode = "http"
+    return candidate
+
+
+def _analyze_deep(
+    url: str,
+    html_text: str,
+    timeout: float = 6.0,
+    depth: int = 1,
+    status: int = 200,
+    headers: dict[str, str] | None = None,
+) -> PortalCandidate:
+    """外壳页没有表单时，顺着 iframe/frame/meta refresh/JS 跳转再找一层登录页。
+
+    发现流程拿到的往往是门户重定向链上的壳页：首层响应本身是 302、或页内
+    frameset 外壳、meta refresh、window.location 脚本跳一层才到真正的登录页，
+    只看壳页 HTML 会得出「没有登录表单」的结论。这里与 portal.http_login 共用
+    portal.portal_frame_urls 的地址提取，抓取走本模块的 _fetch（直连、自签证书、
+    同一组 stealth 头，且不跟随重定向——302 那一跳单独跟）。
+    深度上限 portal.NESTED_DEPTH、抓取页数上限 portal.NESTED_PAGE_LIMIT；
+    找不到就原样返回首层分析结果，绝不比浅分析更差。
+    """
+    from . import portal as portal_mod
+
+    candidate = analyze_portal(url, html_text, timeout=timeout)
+    if candidate.username_field and candidate.password_field:
+        return candidate
+
+    # 首层响应本身是 302：发现流程拿到的重定向地址，登录页常在重定向链末端。
+    hdrs = headers or {}
+    hopped = 0
+    while (
+        status in (301, 302, 303, 307, 308)
+        and hdrs.get("location")
+        and hopped < 3
+    ):
+        jump = urljoin(url, hdrs["location"])
+        if jump == url:
+            break
+        got = _fetch(jump, timeout=timeout)
+        if got is None:
+            break
+        status, html_text, url, hdrs = got
+        hopped += 1
+    candidate = analyze_portal(url, html_text, timeout=timeout)
+    if candidate.username_field and candidate.password_field:
+        return candidate
+    if depth <= 0:
+        return candidate
+
+    seen = {url.split("#", 1)[0]}
+    frontier: list[tuple[str, str, int]] = [(url, html_text, depth)]
+    fetched = 0
+    while frontier and fetched < portal_mod.NESTED_PAGE_LIMIT:
+        cur_url, body, level = frontier.pop(0)
+        if level <= 0:
+            continue
+        for target in portal_mod.portal_frame_urls(body, cur_url):
+            if target in seen:
+                continue
+            seen.add(target)
+            fetched += 1
+            got = _fetch(target, timeout=timeout)
+            if got is None:
+                continue
+            status, sub_body, sub_url, hdrs = got
+            # 子页若是 302（本模块不跟随重定向），壳页 → 登录页这一跳很常见：
+            # 跟着 Location 追到最终页再解析。sub_url 此时锚在 target 上。
+            hops = 0
+            while (
+                status in (301, 302, 303, 307, 308)
+                and hdrs.get("location")
+                and hops < 3
+            ):
+                jump = urljoin(sub_url, hdrs["location"])
+                if jump in seen:
+                    break
+                seen.add(jump)
+                hops += 1
+                got = _fetch(jump, timeout=timeout)
+                if got is None:
+                    break
+                status, sub_body, sub_url, hdrs = got
+            if not sub_body:
+                continue
+            deep = _analyze_deep(sub_url, sub_body, timeout=timeout, depth=1)
+            if deep.username_field and deep.password_field:
+                return deep
+            if level > 1:
+                frontier.append((sub_url, sub_body, level - 1))
     return candidate
 
 
@@ -393,10 +500,10 @@ def scan_gateway(
             got = _fetch(url, timeout=timeout)
             if got is None:
                 continue
-            status, body, final_url, _ = got
+            status, body, final_url, hdrs = got
             if status >= 400 and not body.strip():
                 continue
-            candidate = analyze_portal(url, body, timeout=timeout)
+            candidate = _analyze_deep(url, body, timeout=timeout, status=status, headers=hdrs)
             candidate.status = status
             found.append(candidate)
             if len(found) >= limit:
@@ -430,8 +537,8 @@ def scan_urls(urls: tuple[str, ...] | list[str], timeout: float = 5.0) -> list[P
         got = _fetch(url, timeout=timeout)
         if got is None:
             continue
-        status, body, final_url, _ = got
-        candidate = analyze_portal(final_url, body, timeout=timeout)
+        status, body, final_url, hdrs = got
+        candidate = _analyze_deep(final_url, body, timeout=timeout, status=status, headers=hdrs)
         candidate.status = status
         out.append(candidate)
     return out
