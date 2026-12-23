@@ -6,9 +6,101 @@
 变更条目取自提交记录。**未发布**一节是 `main` 上已有、尚未打 tag 的内容；
 这里只记「用户能感知到什么变了」，实现细节看对应提交。
 
-## [未发布]
+## [2.3.0] - 2026-12-23
 
 ### 新增
+- **HTTPS 控制台（`serve --tls`）**：纯标准库生成 RSA-2048 自签证书（`selfcert.py`，
+  SAN 含 localhost / 127.0.0.1 / ::1，`database/tls/`），`--tls-cert/--tls-key` 可用自己的证书；
+  HTTPS 直连或反代声明 `X-Forwarded-Proto: https` 时登录 Cookie 自动带 `Secure`；
+  `console --tls` 打开 https 地址；明文 HTTP 绑非回环地址时启动打印提醒。
+- **离线诊断与插件接入 API / 前端**：`GET /api/diagnose`（`?mtu=1` 加测路径 MTU）、
+  `GET /api/plugins`、`POST /api/plugins/run`；控制台「网络」页新增「离线诊断」与「插件」两个面板。
+- **`tune --max` 激进档**：在 `--fix` 基础上关闭活动网卡的电源管理、给活动 IPv4 接口写
+  `TcpAckFrequency=1` / `TCPNoDelay=1` / `TcpDelAckTicks=0`；`--restore --max` 逐项回滚。
+  DNS 恢复改为只动 `--fix --dns` 记录的那张网卡（或当前静态 DNS 的接口），不再清掉其他网卡的静态 DNS。
+
+### 修复
+- **门户地址填整条门户页 URL 时 SRUN 直登必然失败**：`/cgi-bin/get_challenge`、
+  `/cgi-bin/srun_portal`、`/cgi-bin/rad_user_info` 的路径被拼在带查询串的地址后面
+  （`?ac_id=1&theme=pro/cgi-bin/...`），门户回 HTML，解析报「门户返回的不是合法
+  JSON：」。现在接口统一按源站（scheme://host[:port]）拼路径，Referer 才用门户页本身。
+- **开机自启相关测试不再依赖本机真实计划任务状态**：本机装过同名任务后，
+  卸载/「干净机器」几个用例会因为没权限删真实任务而失败；现在把它们固定成
+  「本机没有同名任务」的隔离环境。
+- **500 不再回显异常消息**：只回 `服务器内部错误（异常类型）`，消息里的本机路径/内部细节只进事件日志。
+- **质量评分不再把 HTTP 探针往返当 ICMP 延迟**：只剩外网探针可测时改走单独曲线（>100ms 每 ms 扣 0.15，封顶 15），
+  `latency_ms` 不再被 canary 耗时顶替。
+- **删除遗留常量**：`paths.DEFAULT_USER_AGENT`（Chrome/124，与隐身层 131 不一致）与无人调用的 `ensure_dirs()`；
+  清掉 4 处未用 import。
+- **隐身头补齐 `Accept-Encoding`**：`stealth.headers()` 增加 `Accept-Encoding: gzip, deflate`，不再被自家
+  检测规则（NET-S2-01 / NET-S3-04「浏览器 UA + identity」）命中；`charset.decompress()` 统一解 gzip/deflate，
+  portal / SRUN / Dr.COM / 锐捷的响应读取全部接入，压缩体也能正常解析。
+- **密钥文件损坏不再丢旧密钥**：`~/.campusnet_obf.key` 读不出或长度不对时，把坏文件改名成
+  `obf.key.corrupt-<时间>.bak` 备份后另生成新密钥，程序照常能用、旧 `v2.*` 密文仍有备份可恢复
+  （原来直接覆盖，旧密文永久解不开）；新建改用 `O_EXCL`，`decrypt_blob` 的 `iterations` 限定 1000–10000000。
+- **每日登录上限真正按次计**：重试循环内逐次扣预算，`limit=2` 时一轮最多打 2 次；连续 3 轮
+  `STATE_UNKNOWN` 后切 `retry_interval` 复核；质量告警计数加锁并改一次性标志，不再漏发/双发。
+- **服务端与前端加固**：静态响应加 `X-Frame-Options: SAMEORIGIN`；配对失败计数加锁；前端 401 分支加
+  `!authPending` 守卫，登录提示不再每 10 秒被「会话已失效」顶掉并抢焦点。
+- **跨机器兼容**：快捷方式改用带控制台的 `python.exe`（`pythonw` 下 `stdin/stdout` 为 None 时菜单
+  自动换 `python.exe` 开新窗口）；`net session` 报 2114 时改用 `IsUserAnAdmin()`；`wmic` 被移除时
+  回退 CIM 查主板；启动项 `.cmd` 对 `%` 转义并给所有参数加引号。
+- **CI 门禁**：工作流安装 `pyyaml` 并把 `detection/`、`audit/` 测试纳入 `pytest` 命令（原来缺 PyYAML
+  时检测回放整条 skip）。
+- **插件输出边读边限流**：`plugins.run_plugin` 改 `Popen` + 读线程，超过 64 KiB 即判超限，不再等
+  子进程结束才检查。
+- **macOS 质量采样**：`ping_command` 增加 darwin 分支，`-W` 按毫秒传，不再恒判 100% 丢包。
+- **文档**：`stealth_profile` 默认值改回 `chrome`；检测夹具计数更正；`audit/README.md` 补 `mkdir`。
+- **真实浏览器 JA3 基线**：`detection/network/browser_baseline.json` 换成 2026-12-23 本机抓到的
+  Chrome 159 / Edge 159 / Firefox 162 ClientHello 指纹；`verify_network.py` 新增重复签名 id 校验、
+  每条签名至少一个正例的覆盖率断言，以及基线三档非空断言。
+- **会话保持 / 少重登**：新增 `session.py` 与 `portal_sessions` 表（schema v7），登录成功后的门户
+  Cookie 经 `crypto.obfuscate` 加密落库、下次登录前装回；非 SRUN 门户在探活失败时也会带 Cookie
+  复核会话（`portal.session_state`），门户说已认证就跳过重复登录；新增 `session_keepalive` /
+  `session_keepalive_interval` 设置，后台在线时周期保活，门户说无会话只记 warning 不改在线状态。
+- **离线原因分层与路径 MTU 探测**：新增 `diagnose.py` 与 `diagnose` 命令，把探活失败分为
+  `no_ip` / `link_down` / `gateway_unreachable` / `dns_failure` / `portal_required` /
+  `auth_session_expired` / `captive_unknown` / `probe_unreachable` / `unknown`；
+  `--mtu` 用 RFC 1191 DF 位二分探测 576–1500（Windows `ping -f -l`，Linux `ping -M do -s`）。
+- **插件扩展层**：新增 `plugins.py` 与 `plugins/` 目录，支持 `probe` / `login` / `notify` /
+  `speedtest` 四类插件，`plugin.json` 清单 + `python -I` 子进程隔离 + 超时/输出上限；
+  `probe` 与 `login` 已接入调用链，`plugin list` / `plugin run` 可手动调试；附 `notify_echo` 示例。
+- **每日登录尝试硬上限**：新增 `login_attempts` 表（schema v6）与 `daily_login_limit` 设置
+  （默认 60，0 关闭），达到上限后跳过登录并写 warning 事件，`--force-login` 可人工放行；
+  `prune_login_attempts(keep_days=7)` 清理历史计数。
+- **整合提示词对照文档**：`doc/差距分析与补齐-整合提示词.md`，逐模块列出已有实现、差距、补齐与回滚。
+
+- **隐身与反检测层（`stealth.py`）**：全部出站请求统一走 `chrome` / `edge` / `firefox` /
+  `random` 四档浏览器指纹（UA、`Accept-Language`、`sec-ch-ua`、`Sec-Fetch-*` 一致，
+  `random` 在进程内固定档位）；Playwright 注入 locale / 时区 / 随机视口并抹除
+  `navigator.webdriver`；监控循环等待加 ±15% 抖动；日志 / 事件统一脱敏（密码、
+  `{MD5}`/`{SRBX1}` 密文、`passwd=`/`token=` 等键值、`Authorization`/`Cookie`、
+  门户 URL 查询串，可选 IPv4/MAC，家目录路径替换为 `~`）；提供覆写后删除的
+  `wipe_file()`。设置项 `stealth_profile` / `stealth_jitter_pct` / `stealth_redact` /
+  `stealth_mask_network`，控制台「设置」同步，写入后立即生效。
+- **Dr.COM 新版 ePortal 登录（`login_mode=drcom`）**：`loadConfig` 取一次性 `rcn` →
+  `POST /eportal/portal/login`（JSONP），`ret_code=2`/"已经在线" 视为在线，错误原因
+  映射为可读中文；取不到 `rcn` 自动退回旧式表单 `http`。`profiles/02-drcom.json`
+  默认改为 `drcom`。
+- **锐捷 ePortal 登录（`login_mode=ruijie`）**：从拦截页 `index.jsp?` 取 `queryString`
+  （或读门户地址 / 附加字段 `queryString`）→ `InterFace.do?method=pageInfo` 换 RSA
+  公钥 → 无填充 RSA(`明文>MAC`) 提交 `method=login`，`result == "success"` 判成功；
+  取不到 `queryString` 自动退回 `http`。`profiles/06-ruijie.json` 默认改为 `ruijie`。
+- **SRUN 学校变体参数**：附加字段支持 `info_prefix`（如 `SRBX2`）、`enc`、
+  `os`、`name`、`double_stack`、`n`、`type`，`info` 前缀不再写死 `SRBX1`。
+- **维护研究底稿 `doc/深度研究-隐身反检测与门户协议.md`**：汇总公开协议资料、来源链接与落地点。
+- **隐身层检测工装 `detection/` 与威胁情报报告**：按 S1–S6 六阶段拆解隐身行为并映射 MITRE ATT&CK，提供 17 条 Sigma 规则、8 条归一化 HTTP 签名、Suricata 规则、beacon 间隔 CV 与 TLS JA3 分类；`verify_signatures.py` / `verify_network.py` 离线回放 90 条事件与 40 条请求夹具；报告见 `doc/威胁情报-隐身层技术拆解与检测特征.md`。
+- **网络质量监控**：后台每 60 秒采样延迟 / 抖动 / 丢包 / DNS / 门户往返并折算 0–100 分
+  （优 / 良 / 一般 / 差），连续低于阈值写告警事件并可按 `quality` 分类推送通知；
+  新增 `quality` 命令、`/api/quality` 与 `/api/quality/sample`、`quality_samples` 表
+  （schema v5），控制台新增「网络」页。设置项 `quality_enabled` / `quality_interval` /
+  `quality_alert_score` / `quality_alert_after`。
+- **网速体检、一键提速与并发测速**：新增 `tune`（只读体检 / `--fix` / `--fix --dns` /
+  `--restore`）与 `speedtest` 命令，`/api/speed`、`/api/speed/test`、`/api/speed/fix`；
+  可逆调整 TCP 自动调谐 / RSS / ECN / 时间戳 / 启发式 / RSC、TCP 拥塞控制算法（cubic）、
+  网络节流、系统响应度、QoS 保留带宽、无线网卡节能与 DNS，并用多线程并发下载测下行吞吐
+  （内置多候选源重试）。体检项由 10 项扩展到 13 项。
+- **断线重连更激进**：监控默认间隔 60 秒 → **15 秒**，失败重试间隔 60 秒 → **5 秒**。
 
 - **SRUN 协议直登在真实门户上实测通过**：`check --account <ID> --force-login` 绕过
   「探活已放行」的短路，在不拔网线的条件下走完 challenge → hmd5/info/chksum →
@@ -19,16 +111,6 @@
   DPAPI 保存的账号密码并完成 SRUN 直登。
 - **`audit/` 通用防护能力审计工装**：一份技术类别模板 + 一份目标档案 → 执行检查 →
   落证据 → 出底稿；产品名/任务名/库路径全是占位符，换产品只换 `--target`。
-
-### 修复
-
-- **门户地址填整条门户页 URL 时 SRUN 直登必然失败**：`/cgi-bin/get_challenge`、
-  `/cgi-bin/srun_portal`、`/cgi-bin/rad_user_info` 的路径被拼在带查询串的地址后面
-  （`?ac_id=1&theme=pro/cgi-bin/...`），门户回 HTML，解析报「门户返回的不是合法
-  JSON：」。现在接口统一按源站（scheme://host[:port]）拼路径，Referer 才用门户页本身。
-- **开机自启相关测试不再依赖本机真实计划任务状态**：本机装过同名任务后，
-  卸载/「干净机器」几个用例会因为没权限删真实任务而失败；现在把它们固定成
-  「本机没有同名任务」的隔离环境。
 
 ## [2.2.1] - 2026-10-17
 
