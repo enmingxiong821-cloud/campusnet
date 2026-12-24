@@ -2527,3 +2527,19 @@ def test_tls_server_marks_cookie_secure(store: Store, tmp_path: Path) -> None:  
     head = data.split(b"\r\n\r\n", 1)[0].decode("latin1")
     assert " 200 " in head.splitlines()[0]
     assert "Set-Cookie:" in head and "Secure" in head
+
+
+def test_speed_test_endpoint_bufferbloat_routes(api: _Api, monkeypatch: pytest.MonkeyPatch) -> None:
+    from campusnet import speedup as speedup_mod
+
+    calls: list[dict] = []
+
+    def fake_bloat(urls=None, streams=4, seconds=6.0, multi=False):  # noqa: ANN001, ANN201
+        calls.append({"urls": urls, "streams": streams, "seconds": seconds, "multi": multi})
+        return {"ok": True, "gateway": "10.0.0.1", "idle_ms": 1.0, "loaded_ms": 2.0,
+                "bloat_ms": 1.0, "grade": "A", "speed_mbps": 50.0}
+
+    monkeypatch.setattr(speedup_mod, "bufferbloat", fake_bloat)
+    status, data = call(f"{api}/api/speed/test", "POST", {"bufferbloat": True, "streams": 4, "seconds": 2})
+    assert status == 200 and data["ok"] is True and data["grade"] == "A"
+    assert calls[-1] == {"urls": None, "streams": 4, "seconds": 2.0, "multi": False}

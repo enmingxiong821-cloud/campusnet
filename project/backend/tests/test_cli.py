@@ -654,3 +654,90 @@ def test_speedtest_single_source_prints_one_source(
     out = capsys.readouterr().out
     assert rc == 0
     assert "来源: https://solo" in out and "+" not in out.split("来源: ", 1)[1]
+
+
+def test_tune_elevation_conditions(monkeypatch: pytest.MonkeyPatch) -> None:
+    import argparse
+
+    from campusnet import powerprep
+    from campusnet.cli import net as net_mod
+
+    base = {"fix": True, "restore": False, "dry_run": False, "no_elevate": False}
+    args = argparse.Namespace(**base)
+    monkeypatch.setattr(net_mod.os, "name", "nt")
+    monkeypatch.setattr(powerprep, "_is_admin", lambda: True)
+    assert net_mod._tune_needs_elevation(args) is False
+
+    monkeypatch.setattr(powerprep, "_is_admin", lambda: False)
+    assert net_mod._tune_needs_elevation(args) is True
+    for kw in ({"dry_run": True}, {"no_elevate": True}, {"fix": False}):
+        assert net_mod._tune_needs_elevation(argparse.Namespace(**{**base, **kw})) is False
+    monkeypatch.setattr(net_mod.os, "name", "posix")
+    assert net_mod._tune_needs_elevation(args) is False
+
+
+def test_tune_fix_relaunches_elevated(monkeypatch: pytest.MonkeyPatch) -> None:
+    import argparse
+
+    from campusnet import powerprep
+    from campusnet.cli import net as net_mod
+
+    monkeypatch.setattr(net_mod.os, "name", "nt")
+    monkeypatch.setattr(powerprep, "_is_admin", lambda: False)
+    called: list[int] = []
+    monkeypatch.setattr(net_mod, "_relaunch_tune_elevated", lambda: (called.append(1), 7)[1])
+    args = argparse.Namespace(fix=True, restore=False, dry_run=False, no_elevate=False)
+    rc = net_mod.cmd_tune(args)
+    assert rc == 7 and called == [1]
+
+
+def test_relaunch_tune_elevated_captures_log(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, capsys: pytest.CaptureFixture
+) -> None:  # noqa: ANN001
+    import subprocess as subprocess_mod
+    import sys
+
+    from campusnet.cli import net as net_mod
+
+    log = tmp_path / "campusnet_tune_elevated.log"
+    log.write_text("19/19 项成功\n", encoding="utf-8")
+    monkeypatch.setattr("tempfile.gettempdir", lambda: str(tmp_path))
+    monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/powershell")
+    monkeypatch.setattr(sys, "argv", ["run.py", "tune", "--fix", "--max"])
+    seen: dict = {}
+
+    class _Proc:
+        returncode = 0
+
+    def fake_run(cmd, timeout=None):  # noqa: ANN001, ANN201
+        seen["cmd"] = cmd
+        log.write_text("19/19 项成功\n", encoding="utf-8")  # 模拟提权进程写完日志
+        return _Proc()
+
+    monkeypatch.setattr(subprocess_mod, "run", fake_run)
+    rc = net_mod._relaunch_tune_elevated()
+    out = capsys.readouterr().out
+    assert rc == 0
+    script = seen["cmd"][3]
+    assert "Start-Process -Verb RunAs" in script
+    assert "tune" in script and "--fix" in script
+    assert "19/19 项成功" in out
+
+
+def test_speedtest_bufferbloat_flag_prints_grade(
+    isolated_store: Account, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    from campusnet import speedup as speedup_mod
+
+    seen: dict = {}
+
+    def fake_bloat(urls=None, streams=4, seconds=6.0, multi=False):  # noqa: ANN001, ANN201
+        seen.update(streams=streams, seconds=seconds, multi=multi)
+        return {"ok": True, "idle_ms": 2.0, "loaded_ms": 42.0, "bloat_ms": 40.0, "grade": "C", "speed_mbps": 88.0}
+
+    monkeypatch.setattr(speedup_mod, "bufferbloat", fake_bloat)
+    rc = run(["speedtest", "--bufferbloat", "--streams", "6", "--seconds", "2"], monkeypatch)
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert seen == {"streams": 6, "seconds": 2.0, "multi": False}
+    assert "bufferbloat" in out and "C 级" in out and "+40.0 ms" in out

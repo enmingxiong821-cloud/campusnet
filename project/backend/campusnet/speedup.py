@@ -994,3 +994,88 @@ def speedtest_squeeze(
     out["squeezed"] = True
     out["ramp"] = ramp
     return out
+
+
+# ---------------------------------------------------------------- bufferbloat
+
+BLOAT_GRADES = ((5.0, "A"), (30.0, "B"), (60.0, "C"), (100.0, "D"))
+BLOAT_SECONDS = 5.0
+
+
+def bloat_grade(bloat_ms: float) -> str:
+    """把满载相对空载的延迟增量（ms）分级：A 最好，F 最差。"""
+    for limit, grade in BLOAT_GRADES:
+        if bloat_ms <= limit:
+            return grade
+    return "F"
+
+
+def bufferbloat(
+    urls: tuple[str, ...] | list[str] | None = None,
+    streams: int = DEFAULT_STREAMS,
+    seconds: float = BLOAT_SECONDS,
+    multi: bool = False,
+    gateway: str = "",
+) -> dict[str, Any]:
+    """测 bufferbloat：空载 ping 默认网关 → 边下载边 ping → 算延迟增量。
+
+    下载期间延迟涨得越多，说明链路缓冲越容易被灌满（队友卡、游戏跳 ping
+    的根源）。返回 {ok, idle_ms, loaded_ms, bloat_ms, grade, speed_mbps, ...}；
+    没有默认网关、网关不回 ICMP 或下载源不可用（造不出负载）时 ok=False，
+    不会把负载不足误判成 A 级。
+    """
+    from . import quality as quality_mod
+
+    gw = (gateway or quality_mod.default_gateway() or "").strip()
+    if not gw:
+        return {"ok": False, "error": "没有默认网关，无法测 bufferbloat", "grade": ""}
+    idle = quality_mod.ping_stats(gw, count=4, timeout_ms=1000)
+    if not idle or idle.get("avg_ms") is None:
+        return {"ok": False, "error": f"网关 {gw} 不响应 ICMP", "gateway": gw, "grade": ""}
+    idle_ms = float(idle["avg_ms"])
+
+    holder: dict[str, Any] = {}
+
+    def _download() -> None:
+        if multi:
+            holder["speed"] = speedtest_multi(urls=urls, streams=streams, seconds=seconds)
+        else:
+            holder["speed"] = speedtest_auto(urls=urls, streams=streams, seconds=seconds)
+
+    worker = threading.Thread(target=_download, daemon=True)
+    worker.start()
+    time.sleep(min(1.0, max(0.2, seconds / 3)))
+    loaded = quality_mod.ping_stats(gw, count=max(4, min(10, int(seconds) + 3)), timeout_ms=1000)
+    worker.join(timeout=seconds + 20.0)
+
+    speed = holder.get("speed") or {}
+    if not speed.get("ok"):
+        return {
+            "ok": False,
+            "error": "下载源不可用，未能制造负载",
+            "gateway": gw,
+            "idle_ms": round(idle_ms, 2),
+            "grade": "",
+        }
+    if not loaded or loaded.get("avg_ms") is None:
+        return {
+            "ok": False,
+            "error": "满载期间网关不响应 ICMP",
+            "gateway": gw,
+            "idle_ms": round(idle_ms, 2),
+            "grade": "",
+        }
+    loaded_ms = float(loaded["avg_ms"])
+    bloat = round(max(0.0, loaded_ms - idle_ms), 2)
+    return {
+        "ok": True,
+        "gateway": gw,
+        "idle_ms": round(idle_ms, 2),
+        "loaded_ms": round(loaded_ms, 2),
+        "bloat_ms": bloat,
+        "grade": bloat_grade(bloat),
+        "streams": streams,
+        "seconds": seconds,
+        "speed_mbps": speed.get("mbps", 0.0),
+        "speed_ok": True,
+    }

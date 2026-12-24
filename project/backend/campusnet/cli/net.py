@@ -349,7 +349,14 @@ def cmd_speedtest(args: argparse.Namespace) -> int:
 
     url = args.url or str(Store().get_setting("speedtest_url", "") or "")
     multi = bool(getattr(args, "multi", False))
-    if getattr(args, "max", False):
+    if getattr(args, "bufferbloat", False):
+        result = speedup_mod.bufferbloat(
+            urls=[url] if url else None,
+            streams=args.streams,
+            seconds=args.seconds,
+            multi=multi,
+        )
+    elif getattr(args, "max", False):
         result = speedup_mod.speedtest_squeeze(
             urls=[url] if url else None, seconds=args.seconds, multi=multi
         )
@@ -363,6 +370,11 @@ def cmd_speedtest(args: argparse.Namespace) -> int:
         result = speedup_mod.speedtest_auto(streams=args.streams, seconds=args.seconds)
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
+    elif result.get("ok") and "bloat_ms" in result:
+        print(
+            f"bufferbloat：空载 {result['idle_ms']} ms → 满载 {result['loaded_ms']} ms"
+            f"（+{result['bloat_ms']} ms，{result['grade']} 级；下载 {result['speed_mbps']} Mbps）"
+        )
     elif result.get("ok"):
         urls = list(result.get("urls") or [])
         source = " + ".join(urls) if len(urls) > 1 else result["url"]
@@ -378,10 +390,70 @@ def cmd_speedtest(args: argparse.Namespace) -> int:
     return 0 if result.get("ok") else 1
 
 
+def _tune_needs_elevation(args: argparse.Namespace) -> bool:
+    """tune --fix / --restore 在 Windows 上要管理员；非管理员就该弹 UAC 重跑。"""
+    if os.name != "nt":
+        return False
+    if getattr(args, "no_elevate", False) or getattr(args, "dry_run", False):
+        return False
+    if not (getattr(args, "fix", False) or getattr(args, "restore", False)):
+        return False
+    from ..powerprep import _is_admin
+
+    return not _is_admin()
+
+
+def _relaunch_tune_elevated() -> int:
+    """弹 UAC 用管理员身份重跑当前命令行（tune …），返回子进程退出码。
+
+    提权后的窗口是独立控制台，输出不回到这里；所以让它把 stdout/stderr 写进
+    临时日志，跑完把日志读回来打印——用户在自己终端里照常看到 19/19 的结果。
+    """
+    import shutil
+    import subprocess
+    import tempfile
+    from pathlib import Path
+
+    from ..bootstart import launch_command_line
+    from ..shortcuts import elevate_command_line
+
+    exe = shutil.which("powershell") or shutil.which("pwsh")
+    if not exe:
+        print("找不到 powershell，无法自动提权；请用管理员身份重跑本条命令。", file=sys.stderr)
+        return 1
+    log = Path(tempfile.gettempdir()) / "campusnet_tune_elevated.log"
+    try:
+        log.unlink(missing_ok=True)
+    except OSError:
+        pass
+    inner = launch_command_line(list(sys.argv[1:]), console=True) + f' > "{log}" 2>&1'
+    script = (
+        "$ErrorActionPreference = 'Stop'; try { $p = "
+        + elevate_command_line("/c " + inner)
+        + " -Wait -PassThru; exit $p.ExitCode } catch { exit 1 }"
+    )
+    print("需要管理员权限：正在请求 UAC 提权，并在提权后的窗口里重跑 tune …")
+    try:
+        proc = subprocess.run([exe, "-NoProfile", "-Command", script], timeout=600)
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"提权重跑失败: {exc}", file=sys.stderr)
+        return 1
+    try:
+        text = log.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        text = ""
+    if text.strip():
+        print(text.rstrip())
+    return proc.returncode
+
+
 def cmd_tune(args: argparse.Namespace) -> int:
     """网速体检（默认）→ --fix 应用优化 → --restore 恢复默认。"""
     stdout_ready()
     from .. import speedup as speedup_mod
+
+    if _tune_needs_elevation(args):
+        return _relaunch_tune_elevated()
 
     if args.restore:
         saved = ""

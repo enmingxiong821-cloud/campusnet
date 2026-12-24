@@ -891,3 +891,90 @@ def test_dns_target_interface_skips_disconnected_and_virtual(monkeypatch: pytest
         ]
     )
     assert sp.dns_target_interface() == "以太网"
+
+
+# ---------------------------------------------------------------- bufferbloat
+
+
+def test_bloat_grade_thresholds() -> None:
+    assert sp.bloat_grade(0.0) == "A" and sp.bloat_grade(5.0) == "A"
+    assert sp.bloat_grade(5.1) == "B" and sp.bloat_grade(30.0) == "B"
+    assert sp.bloat_grade(30.1) == "C" and sp.bloat_grade(60.0) == "C"
+    assert sp.bloat_grade(60.1) == "D" and sp.bloat_grade(100.0) == "D"
+    assert sp.bloat_grade(100.1) == "F"
+
+
+def test_bufferbloat_reports_delta_and_grade(monkeypatch: pytest.MonkeyPatch) -> None:
+    from campusnet import quality as quality_mod
+
+    monkeypatch.setattr(sp.time, "sleep", lambda *_a: None)
+    calls: list[dict] = []
+
+    def fake_ping(host, count=4, timeout_ms=1000):  # noqa: ANN001, ANN201
+        calls.append({"host": host, "count": count})
+        avg = 2.0 if len(calls) == 1 else 42.0
+        return {"sent": count, "received": count, "loss_pct": 0.0, "avg_ms": avg}
+
+    monkeypatch.setattr(quality_mod, "default_gateway", lambda: "10.0.0.1")
+    monkeypatch.setattr(quality_mod, "ping_stats", fake_ping)
+    monkeypatch.setattr(
+        sp, "speedtest_auto", lambda urls=None, streams=4, seconds=6.0: {"ok": True, "mbps": 100.0}
+    )
+
+    out = sp.bufferbloat(seconds=1.0)
+    assert out["ok"] is True
+    assert out["gateway"] == "10.0.0.1"
+    assert out["idle_ms"] == 2.0 and out["loaded_ms"] == 42.0
+    assert out["bloat_ms"] == 40.0 and out["grade"] == "C"
+    assert out["speed_mbps"] == 100.0
+    assert [c["host"] for c in calls] == ["10.0.0.1", "10.0.0.1"]
+
+
+def test_bufferbloat_multi_uses_multi_source(monkeypatch: pytest.MonkeyPatch) -> None:
+    from campusnet import quality as quality_mod
+
+    monkeypatch.setattr(sp.time, "sleep", lambda *_a: None)
+    monkeypatch.setattr(quality_mod, "default_gateway", lambda: "10.0.0.1")
+    monkeypatch.setattr(quality_mod, "ping_stats", lambda host, count=4, timeout_ms=1000: {"avg_ms": 1.0})
+    monkeypatch.setattr(
+        sp, "speedtest_multi", lambda urls=None, streams=4, seconds=6.0: {"ok": True, "mbps": 90.0}
+    )
+
+    def boom(*a, **k):  # noqa: ANN002, ANN003, ANN201
+        raise AssertionError("multi=True 不该走单源")
+
+    monkeypatch.setattr(sp, "speedtest_auto", boom)
+    out = sp.bufferbloat(seconds=1.0, multi=True)
+    assert out["ok"] is True and out["grade"] == "A" and out["bloat_ms"] == 0.0
+
+
+def test_bufferbloat_failure_paths(monkeypatch: pytest.MonkeyPatch) -> None:
+    from campusnet import quality as quality_mod
+
+    monkeypatch.setattr(sp.time, "sleep", lambda *_a: None)
+    monkeypatch.setattr(quality_mod, "default_gateway", lambda: "")
+    out = sp.bufferbloat(seconds=1.0)
+    assert out["ok"] is False and "网关" in out["error"]
+
+    monkeypatch.setattr(quality_mod, "default_gateway", lambda: "10.0.0.1")
+    monkeypatch.setattr(quality_mod, "ping_stats", lambda host, count=4, timeout_ms=1000: None)
+    out = sp.bufferbloat(seconds=1.0)
+    assert out["ok"] is False and "ICMP" in out["error"]
+
+    # 网关能 ping 但下载源全挂：不能把「没造出负载」误报成 A 级
+    monkeypatch.setattr(quality_mod, "ping_stats", lambda host, count=4, timeout_ms=1000: {"avg_ms": 1.0})
+    monkeypatch.setattr(sp, "speedtest_auto", lambda **k: {"ok": False, "mbps": 0.0, "errors": ["x"]})
+    out = sp.bufferbloat(seconds=1.0)
+    assert out["ok"] is False and "负载" in out["error"]
+
+    # 下载成功但满载期间网关不回包
+    calls = {"n": 0}
+
+    def ping(host, count=4, timeout_ms=1000):  # noqa: ANN001, ANN201
+        calls["n"] += 1
+        return {"avg_ms": 1.0} if calls["n"] == 1 else None
+
+    monkeypatch.setattr(quality_mod, "ping_stats", ping)
+    monkeypatch.setattr(sp, "speedtest_auto", lambda **k: {"ok": True, "mbps": 50.0})
+    out = sp.bufferbloat(seconds=1.0)
+    assert out["ok"] is False and "ICMP" in out["error"]

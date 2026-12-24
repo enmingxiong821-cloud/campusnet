@@ -327,16 +327,22 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="多源并发聚合：并发流轮询摊到多个镜像，吞吐相加（可与 --max 同用）",
     )
+    p_speedtest.add_argument(
+        "--bufferbloat",
+        action="store_true",
+        help="测 bufferbloat：空载 ping 网关 → 边下载边 ping，给出延迟增量与 A–F 分级",
+    )
     p_speedtest.add_argument("--json", action="store_true", help="输出 JSON")
     p_speedtest.set_defaults(func=cmd_speedtest)
 
     p_tune = sub.add_parser(
         "tune", help="网速体检；--fix 应用系统调优，--restore 一键恢复默认"
     )
-    p_tune.add_argument("--fix", action="store_true", help="应用提速设置（需管理员）")
+    p_tune.add_argument("--fix", action="store_true", help="应用提速设置（需管理员；非管理员会自动弹 UAC 提权重跑）")
     p_tune.add_argument("--dns", action="store_true", help="配合 --fix：同时把 DNS 换成实测最快的公网 DNS")
     p_tune.add_argument("--max", dest="max", action="store_true", help="配合 --fix/--restore：激进档（关网卡节能、关延迟 ACK/Nagle）")
     p_tune.add_argument("--restore", action="store_true", help="恢复 Windows 默认网络设置")
+    p_tune.add_argument("--no-elevate", action="store_true", help="不自动弹 UAC 提权，只在当前权限下执行")
     p_tune.add_argument("--dry-run", action="store_true", help="只打印将执行的命令，不改系统")
     p_tune.add_argument("--json", action="store_true", help="输出 JSON")
     p_tune.set_defaults(func=cmd_tune)
