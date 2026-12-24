@@ -9,6 +9,10 @@
 ## [未发布]
 
 ### 新增
+- **PPPoE 宽带条目自动创建**：`pppoe --create --name 宽带连接 --user 学号 --password 密码` 走
+  `rasapi32`（`RasSetEntryPropertiesW` / `RasSetCredentialsW`）在当前用户电话簿建好
+  PPPoE 条目并保存凭据，不需要管理员、不用先去系统设置手建；`--list` 列条目、`--delete`
+  删除。`pppoe` 拨号与 `login_mode=pppoe` 登录在条目不存在（rasdial 623）时自动先建再拨。
 - **无线 802.1X 凭据自动注入**：`dot1x --wlan SSID --user 学号 --password 密码`（及
   `login_mode=dot1x` + `dot1x_ssid` 的账号）在装完 WPA2-Enterprise 配置后，经
   `wlanapi.WlanSetProfileEapXmlUserData` 写入 PEAP-MSCHAPv2 的 EAP 用户数据，

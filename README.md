@@ -29,7 +29,7 @@
 | **隐身与防追踪** | ✅ 本程序 | 出站指纹统一（UA / Client Hints / Sec-Fetch / Accept-Language）、自动化特征抹除、节奏抖动、日志脱敏与临时文件擦除 |
 | **远程关机 / 重启** | ✅ 本程序 | 控制台一键操作（关机、重启），需控制台令牌 |
 | **远程开机**（机器已经彻底断电） | ⚠️ 硬件 | 软件做不到——断电后机器上没有任何程序在运行 |
-| **802.1X / PPPoE 认证** | ✅ 本程序 | 有线 802.1X 走 `netsh lan`（PEAP-MSCHAPv2 配置 + EAP 凭据 + 重连），无线 WPA2-Enterprise 走 `netsh wlan`；PPPoE 走 `rasdial` 拨号。账号 `login_mode` 填 `dot1x` / `pppoe` 即纳入断线自动重连；专有客户端协议仍需厂商软件 |
+| **802.1X / PPPoE 认证** | ✅ 本程序 | 有线 802.1X 走 `netsh lan`（PEAP-MSCHAPv2 配置 + EAP 凭据 + 重连），无线 WPA2-Enterprise 走 `netsh wlan` + `WlanSetProfileEapXmlUserData` 注入凭据（不再弹账号密码框）；PPPoE 走 `rasdial` 拨号，宽带条目可用 `pppoe --create` 自动建（拨号时条目不存在也会先建再拨）。账号 `login_mode` 填 `dot1x` / `pppoe` 即纳入断线自动重连；专有客户端协议仍需厂商软件 |
 
 > **一句话边界**：本程序保证的是「**系统起来之后，网络一定被接回来**」；
 > 「**机器要不要起来**」不归软件管。
@@ -218,15 +218,18 @@ python utils/run.py discover
 # 有线 / 无线网卡总览；--connect 立即连回已保存的校园网 Wi-Fi
 python utils/run.py wifi
 
-# 802.1X（PEAP-MSCHAPv2）：有线走 netsh lan（装配置 + 写凭据 + 重连），无线 WPA2-Enterprise 走 netsh wlan
+# 802.1X（PEAP-MSCHAPv2）：有线走 netsh lan（装配置 + 写凭据 + 重连），无线 WPA2-Enterprise 走 netsh wlan + 注入 EAP 凭据
 python utils/run.py dot1x --status
 python utils/run.py dot1x --lan 以太网 --user 学号 --password 密码
-python utils/run.py dot1x --wlan eduroam
+python utils/run.py dot1x --wlan eduroam --user 学号 --password 密码
 
-# PPPoE 宽带拨号（rasdial，宽带连接条目先在系统设置里建好）
+# PPPoE 宽带拨号（rasdial）：条目可自动建在当前用户电话簿（per-user，不需要管理员），拨号时不存在也会先建再拨
 python utils/run.py pppoe --status
+python utils/run.py pppoe --create --name 宽带连接 --user 学号 --password 密码
+python utils/run.py pppoe --list
 python utils/run.py pppoe --name 宽带连接 --user 学号 --password 密码
 python utils/run.py pppoe --name 宽带连接 --disconnect
+python utils/run.py pppoe --delete --name 宽带连接
 
 # 一键自检：端口、数据库、令牌权限、开机自启动、探活结果
 python utils/run.py doctor

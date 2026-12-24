@@ -1,9 +1,10 @@
 """PPPoE 宽带拨号：调用 Windows 自带的 rasdial 完成拨号 / 断开 / 状态。
 
 有些校园网（宿舍口、运营商合作宽带）没有 Web 门户，认证在 PPPoE 层：
-账号是学号 / 手机号 + 宽带密码，由系统的宽带连接条目拨出去。本模块不
-新建条目（那一步走「设置 → 网络 → 拨号」建一次），直接对已有条目
-拨号；条目名放在账号附加字段 `pppoe_name`，不填就用账号名。
+账号是学号 / 手机号 + 宽带密码，由系统的宽带连接条目拨出去。条目名放在
+账号附加字段 `pppoe_name`，不填就用账号名。条目本身走 rasapi32 自动创建
+（RasSetEntryPropertiesW / RasSetCredentialsW，per-user 电话簿，不需要管理员），
+拨号时条目不存在会先建再拨，也可以 `pppoe --create` 单独建、`--delete` 删。
 """
 
 from __future__ import annotations
@@ -22,6 +23,16 @@ STATUS_TIMEOUT = 8.0
 # rasdial 自己报「用户名或密码错」时的错误码：再试也是白试，调用方据此收手。
 ERROR_BAD_CREDENTIALS = "691"
 _NO_CONNECTION_MARKERS = ("没有连接", "no connections", "no connection")
+# 条目不存在（错误 623）：此时先自动建条目再拨一次。
+_ENTRY_MISSING_MARKERS = (
+    "623",
+    "电话簿项目",
+    "电话簿条目",
+    "phone book entry",
+    "找不到该连接",
+    "找不到此连接",
+    "could not find the phone book",
+)
 
 
 def _run(args: list[str], timeout: float) -> tuple[bool, str]:
@@ -56,6 +67,30 @@ def dial(name: str, username: str, password: str, timeout: float = DIAL_TIMEOUT)
     return _run(["rasdial", name.strip(), username, password], timeout=timeout)
 
 
+def _entry_missing(output: str) -> bool:
+    low = (output or "").lower()
+    return any(marker in low for marker in _ENTRY_MISSING_MARKERS)
+
+
+def dial_or_create(name: str, username: str, password: str, timeout: float = DIAL_TIMEOUT) -> tuple[bool, str]:
+    """拨号；电话簿里没有该条目（rasdial 623）时先建条目再拨一次。"""
+    ok, err = _windows_only()
+    if not ok:
+        return False, err
+    clean = (name or "").strip()
+    if not clean:
+        return False, "缺少宽带连接名"
+    if not username:
+        return False, "缺少宽带账号"
+    ok, out = dial(clean, username, password)
+    if ok or not _entry_missing(out):
+        return ok, out
+    created, msg = create_entry(clean, username, password)
+    if not created:
+        return False, f"宽带条目不存在，自动创建失败: {msg}"
+    return dial(clean, username, password)
+
+
 def disconnect(name: str, timeout: float = DISCONNECT_TIMEOUT) -> tuple[bool, str]:
     """断开指定宽带连接条目。"""
     ok, err = _windows_only()
@@ -84,3 +119,290 @@ def status(timeout: float = STATUS_TIMEOUT) -> dict[str, Any]:
         return {"ok": False, "connected": False, "raw": err, "error": err}
     ok, out = _run(["rasdial"], timeout=timeout)
     return {"ok": ok, "connected": bool(ok and parse_status(out)), "raw": out}
+
+
+# ---------------------------------------------------------------- 建 / 删宽带条目（rasapi32）
+
+RASEO_PREVIEW_USER_PW = 0x01000000
+RASEO_REQUIRE_MSCHAP2 = 0x20000000
+RASEO_MODEM_LIGHTS = 0x00000100
+RASNP_IP = 0x00000004
+RASCM_USERNAME = 0x00000001
+RASCM_PASSWORD = 0x00000002
+
+_RAS: Any = None
+
+
+def default_phonebook() -> str:
+    """当前用户的 RAS 电话簿路径（%APPDATA%\\Microsoft\\Network\\Connections\\Pbk\\rasphone.pbk）。"""
+    from pathlib import Path
+
+    appdata = os.environ.get("APPDATA", "").strip()
+    base = Path(appdata) if appdata else Path.home() / "AppData" / "Roaming"
+    return str(base / "Microsoft" / "Network" / "Connections" / "Pbk" / "rasphone.pbk")
+
+
+def _load_ras() -> Any:
+    """懒加载 rasapi32 的结构体与函数原型；非 Windows 返回 None。"""
+    global _RAS
+    if _RAS is not None:
+        return _RAS
+    if os.name != "nt":
+        return None
+    import ctypes
+    from ctypes import wintypes
+    from types import SimpleNamespace
+
+    class RASIPADDR(ctypes.Structure):
+        _fields_ = [("a", ctypes.c_ubyte), ("b", ctypes.c_ubyte), ("c", ctypes.c_ubyte), ("d", ctypes.c_ubyte)]
+
+    class GUID(ctypes.Structure):
+        _fields_ = [
+            ("Data1", wintypes.DWORD),
+            ("Data2", wintypes.WORD),
+            ("Data3", wintypes.WORD),
+            ("Data4", ctypes.c_ubyte * 8),
+        ]
+
+    class RASIPV6ADDR(ctypes.Structure):
+        _fields_ = [("bytes", ctypes.c_ubyte * 16)]
+
+    class RASENTRYW(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("dwfOptions", wintypes.DWORD),
+            ("dwCountryID", wintypes.DWORD),
+            ("dwCountryCode", wintypes.DWORD),
+            ("szAreaCode", wintypes.WCHAR * 11),
+            ("szLocalPhoneNumber", wintypes.WCHAR * 129),
+            ("dwAlternateOffset", wintypes.DWORD),
+            ("ipaddr", RASIPADDR),
+            ("ipaddrDns", RASIPADDR),
+            ("ipaddrDnsAlt", RASIPADDR),
+            ("ipaddrWins", RASIPADDR),
+            ("ipaddrWinsAlt", RASIPADDR),
+            ("dwFrameSize", wintypes.DWORD),
+            ("dwfNetProtocols", wintypes.DWORD),
+            ("dwFramingProtocol", wintypes.DWORD),
+            ("szScript", wintypes.WCHAR * 260),
+            ("szAutodialDll", wintypes.WCHAR * 260),
+            ("szAutodialFunc", wintypes.WCHAR * 260),
+            ("szDeviceType", wintypes.WCHAR * 17),
+            ("szDeviceName", wintypes.WCHAR * 129),
+            ("szX25PadType", wintypes.WCHAR * 33),
+            ("szX25Address", wintypes.WCHAR * 201),
+            ("szX25Facilities", wintypes.WCHAR * 201),
+            ("szX25UserData", wintypes.WCHAR * 201),
+            ("dwChannels", wintypes.DWORD),
+            ("dwReserved1", wintypes.DWORD),
+            ("dwReserved2", wintypes.DWORD),
+            ("dwSubEntries", wintypes.DWORD),
+            ("dwDialMode", wintypes.DWORD),
+            ("dwDialExtraPercent", wintypes.DWORD),
+            ("dwDialExtraSampleSeconds", wintypes.DWORD),
+            ("dwHangUpExtraPercent", wintypes.DWORD),
+            ("dwHangUpExtraSampleSeconds", wintypes.DWORD),
+            ("dwIdleDisconnectSeconds", wintypes.DWORD),
+            ("dwType", wintypes.DWORD),
+            ("dwEncryptionType", wintypes.DWORD),
+            ("dwCustomAuthKey", wintypes.DWORD),
+            ("guidId", GUID),
+            ("szCustomDialDll", wintypes.WCHAR * 260),
+            ("dwVpnStrategy", wintypes.DWORD),
+            ("dwfOptions2", wintypes.DWORD),
+            ("dwfOptions3", wintypes.DWORD),
+            ("szDnsSuffix", wintypes.WCHAR * 256),
+            ("dwTcpWindowSize", wintypes.DWORD),
+            ("szPrerequisitePbk", wintypes.WCHAR * 260),
+            ("szPrerequisiteEntry", wintypes.WCHAR * 257),
+            ("dwRedialCount", wintypes.DWORD),
+            ("dwRedialPause", wintypes.DWORD),
+            ("ipv6addrDns", RASIPV6ADDR),
+            ("ipv6addrDnsAlt", RASIPV6ADDR),
+            ("dwIPv4InterfaceMetric", wintypes.DWORD),
+            ("dwIPv6InterfaceMetric", wintypes.DWORD),
+            ("ipv6addr", RASIPV6ADDR),
+            ("dwIPv6PrefixLength", wintypes.DWORD),
+            ("dwNetworkOutageTime", wintypes.DWORD),
+        ]
+
+    class RASDEVINFOW(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("szDeviceType", wintypes.WCHAR * 17),
+            ("szDeviceName", wintypes.WCHAR * 129),
+        ]
+
+    class RASCREDENTIALSW(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("dwMask", wintypes.DWORD),
+            ("szUserName", wintypes.WCHAR * 257),
+            ("szPassword", wintypes.WCHAR * 257),
+            ("szDomain", wintypes.WCHAR * 16),
+        ]
+
+    class RASENTRYNAMEW(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("szEntryName", wintypes.WCHAR * 257),
+            ("dwFlags", wintypes.DWORD),
+        ]
+
+    api = ctypes.WinDLL("rasapi32")
+    api.RasSetEntryPropertiesW.argtypes = [
+        wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+    ]
+    api.RasSetEntryPropertiesW.restype = wintypes.DWORD
+    api.RasSetCredentialsW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.c_void_p, wintypes.BOOL]
+    api.RasSetCredentialsW.restype = wintypes.DWORD
+    api.RasDeleteEntryW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
+    api.RasDeleteEntryW.restype = wintypes.DWORD
+    api.RasEnumDevicesW.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(wintypes.DWORD),
+    ]
+    api.RasEnumDevicesW.restype = wintypes.DWORD
+    api.RasEnumEntriesW.argtypes = [
+        wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.c_void_p,
+        ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(wintypes.DWORD),
+    ]
+    api.RasEnumEntriesW.restype = wintypes.DWORD
+    api.RasGetErrorStringW.argtypes = [wintypes.UINT, wintypes.LPWSTR, wintypes.DWORD]
+    api.RasGetErrorStringW.restype = wintypes.DWORD
+
+    _RAS = SimpleNamespace(
+        ctypes=ctypes,
+        wintypes=wintypes,
+        api=api,
+        RASENTRYW=RASENTRYW,
+        RASDEVINFOW=RASDEVINFOW,
+        RASCREDENTIALSW=RASCREDENTIALSW,
+        RASENTRYNAMEW=RASENTRYNAMEW,
+    )
+    return _RAS
+
+
+def _ras_error_text(ras: Any, code: int) -> str:
+    buf = ras.ctypes.create_unicode_buffer(512)
+    if ras.api.RasGetErrorStringW(code, buf, 512) == 0 and buf.value:
+        return f"{code} {buf.value}"
+    return f"RAS 错误 {code}"
+
+
+def _pppoe_device(ras: Any) -> tuple[str, str]:
+    """枚举 RAS 设备，返回本机 PPPoE 设备的 (类型, 名称)；没有就返回空串。"""
+    ct = ras.ctypes
+    wintypes = ras.wintypes
+    size = wintypes.DWORD(0)
+    count = wintypes.DWORD(0)
+    ras.api.RasEnumDevicesW(None, ct.byref(size), ct.byref(count))
+    if size.value == 0:
+        return "", ""
+    buf = ct.create_string_buffer(size.value)
+    stride = size.value // max(1, count.value)
+    for i in range(count.value):
+        ras.RASDEVINFOW.from_buffer(buf, i * stride).dwSize = stride
+    if ras.api.RasEnumDevicesW(buf, ct.byref(size), ct.byref(count)) != 0:
+        return "", ""
+    for i in range(count.value):
+        slot = ras.RASDEVINFOW.from_buffer(buf, i * stride)
+        if slot.szDeviceType.lower() == "pppoe":
+            return slot.szDeviceType, slot.szDeviceName
+    return "", ""
+
+
+def _ras_create(name: str, username: str, password: str, phonebook: str) -> tuple[bool, str]:
+    ras = _load_ras()
+    if ras is None:
+        return False, "加载 rasapi32 失败（仅支持 Windows）"
+    ct = ras.ctypes
+    dev_type, dev_name = _pppoe_device(ras)
+    if not dev_type:
+        return False, "本机没有 PPPoE 设备（WAN Miniport (PPPOE)）"
+    pbk = (phonebook or default_phonebook()).strip()
+    entry = ras.RASENTRYW()
+    entry.dwSize = ct.sizeof(ras.RASENTRYW)
+    entry.dwfOptions = RASEO_PREVIEW_USER_PW | RASEO_REQUIRE_MSCHAP2 | RASEO_MODEM_LIGHTS
+    entry.dwfNetProtocols = RASNP_IP
+    entry.szDeviceType = dev_type
+    entry.szDeviceName = dev_name
+    rc = ras.api.RasSetEntryPropertiesW(pbk, name, ct.byref(entry), entry.dwSize, None, 0)
+    if rc != 0:
+        return False, f"创建宽带条目失败: {_ras_error_text(ras, rc)}"
+    if username:
+        cred = ras.RASCREDENTIALSW()
+        cred.dwSize = ct.sizeof(ras.RASCREDENTIALSW)
+        cred.dwMask = RASCM_USERNAME | RASCM_PASSWORD
+        cred.szUserName = username
+        cred.szPassword = password
+        rc = ras.api.RasSetCredentialsW(pbk, name, ct.byref(cred), False)
+        if rc != 0:
+            return True, f"条目已创建，但凭据未保存: {_ras_error_text(ras, rc)}"
+        return True, f"已创建宽带条目 {name} 并保存凭据"
+    return True, f"已创建宽带条目 {name}"
+
+
+def create_entry(name: str, username: str = "", password: str = "", phonebook: str = "") -> tuple[bool, str]:
+    """在当前用户电话簿里建一个 PPPoE 宽带条目（不用先去系统设置手建）。
+
+    走 rasapi32：RasSetEntryPropertiesW 写条目（设备 pppoe + MSCHAPv2），
+    RasSetCredentialsW 存账号密码；条目落在 per-user 电话簿，不需要管理员。
+    """
+    ok, err = _windows_only()
+    if not ok:
+        return False, err
+    clean = (name or "").strip()
+    if not clean:
+        return False, "缺少宽带连接名"
+    return _ras_create(clean, username, password, phonebook)
+
+
+def _ras_delete(name: str, phonebook: str) -> tuple[bool, str]:
+    ras = _load_ras()
+    if ras is None:
+        return False, "加载 rasapi32 失败（仅支持 Windows）"
+    pbk = (phonebook or default_phonebook()).strip()
+    rc = ras.api.RasDeleteEntryW(pbk, name)
+    if rc != 0:
+        return False, f"删除宽带条目失败: {_ras_error_text(ras, rc)}"
+    return True, f"已删除宽带条目 {name}"
+
+
+def delete_entry(name: str, phonebook: str = "") -> tuple[bool, str]:
+    """从当前用户电话簿里删除一个宽带条目。"""
+    ok, err = _windows_only()
+    if not ok:
+        return False, err
+    clean = (name or "").strip()
+    if not clean:
+        return False, "缺少宽带连接名"
+    return _ras_delete(clean, phonebook)
+
+
+def _ras_list(phonebook: str) -> list[str]:
+    ras = _load_ras()
+    if ras is None:
+        return []
+    ct = ras.ctypes
+    wintypes = ras.wintypes
+    pbk = phonebook.strip() or default_phonebook()
+    size = wintypes.DWORD(0)
+    count = wintypes.DWORD(0)
+    # 第一次调用返回 ERROR_BUFFER_TOO_SMALL（603）并给出所需缓冲区大小，属正常
+    ras.api.RasEnumEntriesW(None, pbk, None, ct.byref(size), ct.byref(count))
+    if size.value == 0 or count.value == 0:
+        return []
+    buf = ct.create_string_buffer(size.value)
+    stride = size.value // max(1, count.value)
+    for i in range(count.value):
+        ras.RASENTRYNAMEW.from_buffer(buf, i * stride).dwSize = stride
+    if ras.api.RasEnumEntriesW(None, pbk, buf, ct.byref(size), ct.byref(count)) != 0:
+        return []
+    return [ras.RASENTRYNAMEW.from_buffer(buf, i * stride).szEntryName for i in range(count.value)]
+
+
+def list_entries(phonebook: str = "") -> list[str]:
+    """列出电话簿里的宽带连接条目名；非 Windows 或读不到返回空列表。"""
+    if os.name != "nt":
+        return []
+    return _ras_list(phonebook)

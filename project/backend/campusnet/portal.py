@@ -1319,14 +1319,14 @@ def _default_dot1x_interface() -> str:
 
 
 def pppoe_login(account: Account, on_progress: ProgressCallback | None = None) -> LoginResult:
-    """PPPoE 拨号登录：账号密码交给系统 rasdial 拨已有宽带连接条目。"""
+    """PPPoE 拨号登录：账号密码交给系统 rasdial 拨宽带连接条目，条目不存在先自动创建。"""
     emit = on_progress or _noop
     from . import pppoe as pppoe_mod
 
     extra = account.extra_fields or {}
     name = str(extra.get("pppoe_name") or account.name or "campusnet").strip()
     emit("login", f"PPPoE 拨号：{name}")
-    ok, out = pppoe_mod.dial(name, account.username, account.password)
+    ok, out = pppoe_mod.dial_or_create(name, account.username, account.password)
     if not ok:
         emit("fail", f"PPPoE 拨号失败：{out[:200]}")
         return LoginResult(

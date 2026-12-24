@@ -557,10 +557,14 @@ def cmd_dot1x(args: argparse.Namespace) -> int:
 
 
 def cmd_pppoe(args: argparse.Namespace) -> int:
-    """PPPoE 宽带拨号：rasdial 拨号 / --disconnect / --status。"""
+    """PPPoE 宽带拨号：--create 建条目 / 拨号 / --disconnect / --status / --list。"""
     stdout_ready()
     from .. import pppoe as pppoe_mod
 
+    if getattr(args, "list", False):
+        names = pppoe_mod.list_entries()
+        print("\n".join(names) if names else "（电话簿里没有宽带连接条目）")
+        return 0
     if getattr(args, "status", False):
         info = pppoe_mod.status()
         head = "已连接" if info.get("connected") else "没有已连接的宽带连接"
@@ -568,9 +572,13 @@ def cmd_pppoe(args: argparse.Namespace) -> int:
         print(head + (f"\n{raw}" if raw else ""))
         return 0 if info.get("ok") else 1
     name = (args.name or "").strip()
-    if args.disconnect:
+    if getattr(args, "create", False):
+        ok, out = pppoe_mod.create_entry(name, args.user, args.password)
+    elif getattr(args, "delete", False):
+        ok, out = pppoe_mod.delete_entry(name)
+    elif args.disconnect:
         ok, out = pppoe_mod.disconnect(name)
     else:
-        ok, out = pppoe_mod.dial(name, args.user, args.password)
+        ok, out = pppoe_mod.dial_or_create(name, args.user, args.password)
     print(("成功: " if ok else "失败: ") + out)
     return 0 if ok else 1

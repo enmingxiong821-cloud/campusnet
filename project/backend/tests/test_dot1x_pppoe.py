@@ -6,7 +6,6 @@ import os
 import xml.etree.ElementTree as ET
 
 import pytest
-
 from campusnet import cli, dot1x, portal, pppoe
 from campusnet.probe import ProbeResult
 from campusnet.storage import Account
@@ -218,7 +217,7 @@ def test_login_dispatches_to_pppoe(monkeypatch: pytest.MonkeyPatch) -> None:
         return True, "已成功连接"
 
     monkeypatch.setattr(portal, "_plugin_login", lambda *a, **k: None)
-    monkeypatch.setattr(pppoe, "dial", fake_dial)
+    monkeypatch.setattr(pppoe, "dial_or_create", fake_dial)
     monkeypatch.setattr(portal.probe_mod, "probe", lambda url, **_k: _online(url))
     acc = _acc(login_mode="pppoe", extra_fields={"pppoe_name": "校园宽带"})
     result = portal.login(acc)
@@ -228,18 +227,18 @@ def test_login_dispatches_to_pppoe(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_login_pppoe_failure_691_is_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(portal, "_plugin_login", lambda *a, **k: None)
-    monkeypatch.setattr(pppoe, "dial", lambda n, u, p: (False, "错误 691: 因为用户名和/或密码..."))
+    monkeypatch.setattr(pppoe, "dial_or_create", lambda n, u, p: (False, "错误 691: 因为用户名和/或密码..."))
     result = portal.login(_acc(name="宽带", login_mode="pppoe"))
     assert result.ok is False and result.state == "failed" and result.terminal is True
 
-    monkeypatch.setattr(pppoe, "dial", lambda n, u, p: (False, "错误 623: 找不到电话簿条目"))
+    monkeypatch.setattr(pppoe, "dial_or_create", lambda n, u, p: (False, "错误 623: 找不到电话簿条目"))
     result = portal.login(_acc(name="宽带", login_mode="pppoe"))
     assert result.ok is False and result.terminal is False
 
 
 def test_login_pppoe_dialled_but_probe_still_offline(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(portal, "_plugin_login", lambda *a, **k: None)
-    monkeypatch.setattr(pppoe, "dial", lambda n, u, p: (True, "已成功连接"))
+    monkeypatch.setattr(pppoe, "dial_or_create", lambda n, u, p: (True, "已成功连接"))
     monkeypatch.setattr(portal.probe_mod, "probe", lambda url, **_k: _offline(url))
     result = portal.login(_acc(name="宽带", login_mode="pppoe"))
     assert result.state == "success" and "复检未放行" in result.message
@@ -319,7 +318,7 @@ def test_cli_pppoe_status_and_dial(monkeypatch: pytest.MonkeyPatch, capsys: pyte
         seen.update(name=name, user=user, password=password)
         return True, "已成功连接"
 
-    monkeypatch.setattr(pppoe, "dial", fake_dial)
+    monkeypatch.setattr(pppoe, "dial_or_create", fake_dial)
     rc = cli.main(["pppoe", "--name", "宽带", "--user", "学号", "--password", "pw"])
     out = capsys.readouterr().out
     assert rc == 0 and "成功" in out
@@ -456,3 +455,131 @@ def test_connect_wlan_userdata_failure_stops_before_connect(monkeypatch: pytest.
     ok, out = dot1x.connect_wlan("eduroam", username="u", password="p")
     assert ok is False and "87" in out
     assert len(seen) == 1  # 只做了 add profile，没有发起 connect
+
+
+# ---------------------------------------------------------------- PPPoE 条目创建 / 删除 / 列表
+
+
+def test_pppoe_create_entry_validates(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(pppoe, "_windows_only", lambda: (False, "仅支持 Windows"))
+    ok, out = pppoe.create_entry("宽带")
+    assert ok is False and "Windows" in out
+
+    monkeypatch.setattr(pppoe, "_windows_only", lambda: (True, ""))
+    assert pppoe.create_entry("")[0] is False
+    assert pppoe.delete_entry("  ")[0] is False
+
+    seen: dict = {}
+
+    def fake_create(name, username, password, phonebook):  # noqa: ANN001, ANN201
+        seen.update(name=name, username=username, password=password, phonebook=phonebook)
+        return True, "ok"
+
+    monkeypatch.setattr(pppoe, "_ras_create", fake_create)
+    ok, _ = pppoe.create_entry(" 校园宽带 ", "学号", "pw")
+    assert ok is True
+    assert seen == {"name": "校园宽带", "username": "学号", "password": "pw", "phonebook": ""}
+
+
+def test_pppoe_ras_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(pppoe, "_load_ras", lambda: None)
+    ok, out = pppoe._ras_create("宽带", "u", "p", "")
+    assert ok is False and "rasapi32" in out
+    ok, out = pppoe._ras_delete("宽带", "")
+    assert ok is False and "rasapi32" in out
+    assert pppoe._ras_list("") == []
+
+
+def test_pppoe_delete_entry_calls_ras_delete(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(pppoe, "_windows_only", lambda: (True, ""))
+    seen: list[tuple] = []
+    monkeypatch.setattr(
+        pppoe, "_ras_delete", lambda name, pbk: (seen.append((name, pbk)), (True, "已删除"))[1]
+    )
+    ok, _ = pppoe.delete_entry(" 宽带 ", phonebook="x.pbk")
+    assert ok is True and seen == [("宽带", "x.pbk")]
+
+
+def test_default_phonebook_path(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("APPDATA", "C:/Users/x/AppData/Roaming")
+    path = pppoe.default_phonebook().replace("\\", "/")
+    assert path.startswith("C:/Users/x/AppData/Roaming")
+    assert path.endswith("Microsoft/Network/Connections/Pbk/rasphone.pbk")
+
+
+def test_cli_pppoe_create_list_delete(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    monkeypatch.setattr(pppoe, "create_entry", lambda name, user, pw: (True, f"已创建宽带条目 {name}"))
+    rc = cli.main(["pppoe", "--create", "--name", "宽带", "--user", "学号", "--password", "pw"])
+    assert rc == 0 and "已创建宽带条目 宽带" in capsys.readouterr().out
+
+    monkeypatch.setattr(pppoe, "list_entries", lambda: ["宽带", "另一个"])
+    rc = cli.main(["pppoe", "--list"])
+    out = capsys.readouterr().out
+    assert rc == 0 and "宽带" in out and "另一个" in out
+
+    monkeypatch.setattr(pppoe, "list_entries", lambda: [])
+    rc = cli.main(["pppoe", "--list"])
+    assert rc == 0 and "没有宽带连接条目" in capsys.readouterr().out
+
+    monkeypatch.setattr(pppoe, "delete_entry", lambda name: (True, f"已删除宽带条目 {name}"))
+    rc = cli.main(["pppoe", "--delete", "--name", "宽带"])
+    assert rc == 0 and "已删除" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------- 拨号时条目不存在自动创建
+
+
+def test_dial_or_create_creates_when_entry_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+    dials: list[tuple] = []
+    created: list[tuple] = []
+    state = {"attempts": 0}
+
+    def fake_dial(name, username, password):  # noqa: ANN001, ANN201
+        dials.append((name, username, password))
+        state["attempts"] += 1
+        if state["attempts"] == 1:
+            return False, "远程访问错误 623 系统无法为这个连接找到电话簿项目。"
+        return True, "已成功连接"
+
+    def fake_create(name, username, password):  # noqa: ANN001, ANN201
+        created.append((name, username, password))
+        return True, "已创建"
+
+    monkeypatch.setattr(pppoe, "dial", fake_dial)
+    monkeypatch.setattr(pppoe, "create_entry", fake_create)
+    ok, out = pppoe.dial_or_create("校园宽带", "学号", "pw")
+    assert ok is True and "已成功连接" in out
+    assert created == [("校园宽带", "学号", "pw")]
+    assert len(dials) == 2 and dials[1] == ("校园宽带", "学号", "pw")
+
+
+def test_dial_or_create_does_not_create_on_other_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    created: list[tuple] = []
+    monkeypatch.setattr(pppoe, "dial", lambda n, u, p: (False, "错误 691: 用户名或密码错"))
+    monkeypatch.setattr(pppoe, "create_entry", lambda *a: (created.append(a), (True, "x"))[1])
+    ok, out = pppoe.dial_or_create("宽带", "学号", "pw")
+    assert ok is False and "691" in out and created == []
+
+    monkeypatch.setattr(pppoe, "dial", lambda n, u, p: (False, "远程访问错误 623 系统无法为这个连接找到电话簿项目。"))
+    monkeypatch.setattr(pppoe, "create_entry", lambda *a: (False, "本机没有 PPPoE 设备"))
+    ok, out = pppoe.dial_or_create("宽带", "学号", "pw")
+    assert ok is False and "自动创建失败" in out and "PPPoE 设备" in out
+
+    monkeypatch.setattr(pppoe, "_windows_only", lambda: (False, "仅支持 Windows"))
+    assert pppoe.dial_or_create("宽带", "学号", "pw")[0] is False
+
+
+def test_login_pppoe_uses_dial_or_create(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[tuple] = []
+
+    def fake_dial_or_create(name, username, password):  # noqa: ANN001, ANN201
+        seen.append((name, username, password))
+        return True, "已成功连接"
+
+    monkeypatch.setattr(portal, "_plugin_login", lambda *a, **k: None)
+    monkeypatch.setattr(pppoe, "dial_or_create", fake_dial_or_create)
+    monkeypatch.setattr(portal.probe_mod, "probe", lambda url, **_k: _online(url))
+    result = portal.login(_acc(name="宽带", login_mode="pppoe"))
+    assert result.ok and seen == [("宽带", "学号", "pw")]
