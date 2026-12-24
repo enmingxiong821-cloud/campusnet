@@ -841,17 +841,17 @@ def _opener():
     return opener
 
 
-def speedtest(
-    url: str = "",
+def _speedtest_targets(
+    targets: list[str],
     streams: int = DEFAULT_STREAMS,
     seconds: float = DEFAULT_SPEEDTEST_SECONDS,
     timeout: float = 15.0,
 ) -> dict[str, Any]:
-    """多线程并发下载，返回总吞吐 Mbps（bytes*8/elapsed/1e6）。"""
-    target = (url or DEFAULT_SPEEDTEST_URL).strip()
-    parts = urlsplit(target)
-    if parts.scheme.lower() not in ("http", "https"):
-        return {"ok": False, "error": f"只支持 http/https: {target}", "mbps": 0.0}
+    """在给定的测速源集合上跑并发下载；第 idx 条流固定用 targets[idx % len]。
+
+    流到源的分配是轮询：N 条流分给 M 个源，每个源分到 ceil/floor(N/M) 条。
+    每条流独立计数，单条流挂了只在 errors 里记一笔，不影响其它流与总和。
+    """
     streams = max(1, min(int(streams), 16))
     seconds = max(1.0, min(float(seconds), 60.0))
     stop = threading.Event()
@@ -859,6 +859,7 @@ def speedtest(
     errors: list[str] = []
 
     def worker(idx: int) -> None:
+        target = targets[idx % len(targets)]
         try:
             opener = _opener()
             with opener.open(target, timeout=timeout) as resp:
@@ -888,9 +889,44 @@ def speedtest(
         "bytes": total,
         "seconds": round(elapsed, 2),
         "streams": streams,
-        "url": target,
+        "url": targets[0],
+        "urls": list(targets),
         "errors": errors[:3],
     }
+
+
+def speedtest(
+    url: str = "",
+    streams: int = DEFAULT_STREAMS,
+    seconds: float = DEFAULT_SPEEDTEST_SECONDS,
+    timeout: float = 15.0,
+) -> dict[str, Any]:
+    """多线程并发下载，返回总吞吐 Mbps（bytes*8/elapsed/1e6）。"""
+    target = (url or DEFAULT_SPEEDTEST_URL).strip()
+    parts = urlsplit(target)
+    if parts.scheme.lower() not in ("http", "https"):
+        return {"ok": False, "error": f"只支持 http/https: {target}", "mbps": 0.0}
+    return _speedtest_targets([target], streams=streams, seconds=seconds, timeout=timeout)
+
+
+def speedtest_multi(
+    urls: tuple[str, ...] | list[str] | None = None,
+    streams: int = DEFAULT_STREAMS,
+    seconds: float = DEFAULT_SPEEDTEST_SECONDS,
+    timeout: float = 15.0,
+) -> dict[str, Any]:
+    """多源并发聚合测速：并发流轮询摊到多个镜像上，吞吐相加。
+
+    单源测速看不出「对端按连接/按源限速」和「本机链路余量」的区别；把流
+    同时打到多个镜像，测到的总和才是这台机器真正能跑到的下行天花板。
+    urls 缺省用 SPEEDTEST_CANDIDATES（三路镜像）；非 http/https 的源丢掉，
+    全丢光就返回失败。
+    """
+    candidates = [u.strip() for u in (urls or SPEEDTEST_CANDIDATES) if u and u.strip()]
+    valid = [u for u in candidates if urlsplit(u).scheme.lower() in ("http", "https")]
+    if not valid:
+        return {"ok": False, "error": "没有可用的 http/https 测速地址", "mbps": 0.0}
+    return _speedtest_targets(valid, streams=streams, seconds=seconds, timeout=timeout)
 
 
 def speedtest_auto(
@@ -916,19 +952,24 @@ def speedtest_squeeze(
     seconds: float = SQUEEZE_SECONDS,
     schedule: tuple[int, ...] = SQUEEZE_SCHEDULE,
     gain: float = SQUEEZE_GAIN,
+    multi: bool = False,
 ) -> dict[str, Any]:
     """榨干测速：并发流逐档加码（4 → 8 → 16），直到吞吐不再明显上涨。
 
-    每档用 speedtest_auto 跑一遍；下一档相对当前最佳吞吐的增幅 < gain
-    （默认 5%）就停，避免继续加流白耗资源。返回最佳档的完整结果，附
-    ramp 明细（每档 streams / mbps / ok）与 squeezed=True。第一档就
-    失败（所有源都连不上）时直接返回失败结果，不空转后续档位。
+    每档用 speedtest_auto 跑一遍（multi=True 时改用 speedtest_multi，把流
+    摊到全部镜像上）；下一档相对当前最佳吞吐的增幅 < gain（默认 5%）就停，
+    避免继续加流白耗资源。返回最佳档的完整结果，附 ramp 明细（每档
+    streams / mbps / ok）与 squeezed=True。第一档就失败（所有源都连不上）
+    时直接返回失败结果，不空转后续档位。
     """
     ramp: list[dict[str, Any]] = []
     best: dict[str, Any] | None = None
     last: dict[str, Any] = {"ok": False, "mbps": 0.0, "errors": ["没有可用测速地址"]}
     for streams in schedule:
-        result = speedtest_auto(urls=urls, streams=streams, seconds=seconds)
+        if multi:
+            result = speedtest_multi(urls=urls, streams=streams, seconds=seconds)
+        else:
+            result = speedtest_auto(urls=urls, streams=streams, seconds=seconds)
         last = result
         mbps = float(result.get("mbps", 0.0) or 0.0)
         ramp.append(

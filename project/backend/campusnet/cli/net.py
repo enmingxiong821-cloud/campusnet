@@ -348,8 +348,15 @@ def cmd_speedtest(args: argparse.Namespace) -> int:
     from .. import speedup as speedup_mod
 
     url = args.url or str(Store().get_setting("speedtest_url", "") or "")
+    multi = bool(getattr(args, "multi", False))
     if getattr(args, "max", False):
-        result = speedup_mod.speedtest_squeeze(urls=[url] if url else None, seconds=args.seconds)
+        result = speedup_mod.speedtest_squeeze(
+            urls=[url] if url else None, seconds=args.seconds, multi=multi
+        )
+    elif multi:
+        result = speedup_mod.speedtest_multi(
+            urls=[url] if url else None, streams=args.streams, seconds=args.seconds
+        )
     elif url:
         result = speedup_mod.speedtest(url=url, streams=args.streams, seconds=args.seconds)
     else:
@@ -357,9 +364,11 @@ def cmd_speedtest(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
     elif result.get("ok"):
+        urls = list(result.get("urls") or [])
+        source = " + ".join(urls) if len(urls) > 1 else result["url"]
         print(
             f"下行吞吐 {result['mbps']} Mbps（{result['streams']} 流并发 × {result['seconds']} 秒，"
-            f"共 {result['bytes'] / 1e6:.1f} MB）\n来源: {result['url']}"
+            f"共 {result['bytes'] / 1e6:.1f} MB）\n来源: {source}"
         )
         ramp = result.get("ramp") or []
         if ramp:

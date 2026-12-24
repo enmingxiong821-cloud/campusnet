@@ -317,6 +317,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="榨干模式：并发流 4→8→16 逐档加码，直到吞吐不再上涨（单连接被限速时更接近链路天花板）",
     )
+    p_speedtest.add_argument(
+        "--multi",
+        action="store_true",
+        help="多源并发聚合：并发流轮询摊到多个镜像，吞吐相加（可与 --max 同用）",
+    )
     p_speedtest.add_argument("--json", action="store_true", help="输出 JSON")
     p_speedtest.set_defaults(func=cmd_speedtest)
 

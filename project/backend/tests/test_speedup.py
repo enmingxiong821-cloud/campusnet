@@ -645,6 +645,70 @@ def test_speedtest_squeeze_keeps_best_when_later_round_worse(
     assert result["streams"] == 4  # 8 流反而掉速 → 停，最佳仍是 4 流
 
 
+# ---------------------------------------------------------------- 多源并发聚合
+
+
+def test_speedtest_multi_aggregates_across_sources(download_server: str) -> None:
+    other = download_server + "?src=2"
+    result = sp.speedtest_multi(urls=[download_server, other], streams=4, seconds=1.0, timeout=3.0)
+    assert result["ok"] is True
+    assert result["urls"] == [download_server, other]
+    assert result["url"] == download_server
+    assert result["streams"] == 4
+    assert result["bytes"] >= 4 * 256 * 1024
+    assert result["errors"] == []
+
+
+def test_speedtest_multi_filters_bad_schemes_and_empty(monkeypatch: pytest.MonkeyPatch) -> None:
+    bad = sp.speedtest_multi(urls=["ftp://example.com/a", "file:///b"])
+    assert bad["ok"] is False and "http" in bad["error"]
+
+    seen: list[list[str]] = []
+
+    def fake_targets(targets, streams=4, seconds=6.0, timeout=15.0):  # noqa: ANN001, ANN201
+        seen.append(list(targets))
+        return {"ok": True, "mbps": 1.0, "url": targets[0], "urls": list(targets)}
+
+    monkeypatch.setattr(sp, "_speedtest_targets", fake_targets)
+    out = sp.speedtest_multi(urls=["ftp://a", "http://ok/1", " https://ok/2 ", ""], streams=2)
+    assert seen == [["http://ok/1", "https://ok/2"]]
+    assert out["ok"] is True
+
+
+def test_speedtest_multi_defaults_to_candidates(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[list[str]] = []
+
+    def fake_targets(targets, streams=4, seconds=6.0, timeout=15.0):  # noqa: ANN001, ANN201
+        seen.append(list(targets))
+        return {"ok": True, "mbps": 1.0}
+
+    monkeypatch.setattr(sp, "_speedtest_targets", fake_targets)
+    sp.speedtest_multi(streams=2, seconds=1.0)
+    assert seen == [list(sp.SPEEDTEST_CANDIDATES)]
+
+
+def test_speedtest_squeeze_multi_routes_rounds_to_multi(monkeypatch: pytest.MonkeyPatch) -> None:
+    multi_streams: list[int] = []
+
+    def fake_multi(urls=None, streams=4, seconds=6.0):  # noqa: ANN001, ANN201
+        multi_streams.append(streams)
+        return {
+            "ok": True, "mbps": {4: 110.0, 8: 112.0}[streams], "bytes": 1, "seconds": 1.0,
+            "streams": streams, "url": "a", "urls": ["a", "b"],
+        }
+
+    def fail_auto(*a, **k):  # noqa: ANN002, ANN003, ANN201
+        raise AssertionError("multi=True 时不该走单源 speedtest_auto")
+
+    monkeypatch.setattr(sp, "speedtest_multi", fake_multi)
+    monkeypatch.setattr(sp, "speedtest_auto", fail_auto)
+    result = sp.speedtest_squeeze(urls=["a", "b"], seconds=1.0, multi=True)
+
+    assert multi_streams == [4, 8]  # 8 流相对 4 流只 +1.8% < 5% → 停
+    assert result["ok"] is True and result["squeezed"] is True
+    assert result["streams"] == 4 and result["urls"] == ["a", "b"]
+
+
 def test_opener_has_no_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
     # 传的是 ProxyHandler({})：空代理表。urllib 在表为空时不会把 ProxyHandler
     # 放进 handlers 列表，所以「要么没有 ProxyHandler，要么它的代理表是空的」都算直连。

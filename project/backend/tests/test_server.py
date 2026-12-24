@@ -2369,6 +2369,34 @@ def test_speed_test_endpoint_with_and_without_url(api: _Api, monkeypatch: pytest
     assert any(e["stage"] == "speed" for e in events)
 
 
+def test_speed_test_endpoint_multi_and_max_routes(api: _Api, monkeypatch: pytest.MonkeyPatch) -> None:
+    from campusnet import speedup as speedup_mod
+
+    calls: list[dict] = []
+
+    def fake_multi(urls=None, streams=4, seconds=6.0):  # noqa: ANN001, ANN201
+        calls.append({"kind": "multi", "urls": urls, "streams": streams, "seconds": seconds})
+        return {"ok": True, "mbps": 222.0, "bytes": 10, "seconds": seconds, "streams": streams,
+                "url": "m", "urls": ["m"], "errors": []}
+
+    def fake_squeeze(urls=None, seconds=4.0, multi=False):  # noqa: ANN001, ANN201
+        calls.append({"kind": "squeeze", "urls": urls, "seconds": seconds, "multi": multi})
+        return {"ok": True, "mbps": 333.0, "bytes": 10, "seconds": seconds, "streams": 8,
+                "url": "s", "errors": [], "squeezed": True, "ramp": []}
+
+    monkeypatch.setattr(speedup_mod, "speedtest_multi", fake_multi)
+    monkeypatch.setattr(speedup_mod, "speedtest_squeeze", fake_squeeze)
+
+    status, data = call(f"{api}/api/speed/test", "POST", {"multi": True, "streams": 8, "seconds": 2})
+    assert status == 200 and data["ok"] is True and data["mbps"] == 222.0
+    assert calls[-1] == {"kind": "multi", "urls": None, "streams": 8, "seconds": 2.0}
+
+    status, data = call(f"{api}/api/speed/test", "POST", {"max": True, "multi": True, "url": "https://x/y"})
+    assert status == 200 and data["mbps"] == 333.0
+    assert calls[-1]["kind"] == "squeeze" and calls[-1]["multi"] is True
+    assert calls[-1]["urls"] == ["https://x/y"]
+
+
 def test_speed_fix_requires_confirm_and_records_event(api: _Api, monkeypatch: pytest.MonkeyPatch, store: Store) -> None:
     from campusnet import speedup as speedup_mod
 

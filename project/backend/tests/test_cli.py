@@ -610,3 +610,45 @@ def _patch_offline(monkeypatch: pytest.MonkeyPatch) -> None:
         monitor_mod.portal, "login", lambda *a, **k: LoginResult("failed", "密码错误")
     )
     monkeypatch.setattr("time.sleep", lambda *_a: None)
+
+
+def test_speedtest_multi_flag_prints_joined_sources(
+    isolated_store: Account, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    from campusnet import speedup as speedup_mod
+
+    seen: dict = {}
+
+    def fake_multi(urls=None, streams=4, seconds=6.0):  # noqa: ANN001, ANN201
+        seen.update(urls=urls, streams=streams, seconds=seconds)
+        return {
+            "ok": True, "mbps": 250.5, "bytes": 5_000_000, "seconds": 2.0, "streams": streams,
+            "url": "https://a", "urls": ["https://a", "https://b"], "errors": [],
+        }
+
+    monkeypatch.setattr(speedup_mod, "speedtest_multi", fake_multi)
+    rc = run(["speedtest", "--multi", "--streams", "8", "--seconds", "2"], monkeypatch)
+    out = capsys.readouterr().out
+
+    assert rc == 0
+    assert seen == {"urls": None, "streams": 8, "seconds": 2.0}
+    assert "250.5 Mbps" in out
+    assert "https://a + https://b" in out
+
+
+def test_speedtest_single_source_prints_one_source(
+    isolated_store: Account, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    from campusnet import speedup as speedup_mod
+
+    def fake_auto(streams=4, seconds=6.0):  # noqa: ANN001, ANN201
+        return {
+            "ok": True, "mbps": 88.0, "bytes": 1_000_000, "seconds": 2.0, "streams": streams,
+            "url": "https://solo", "errors": [],
+        }
+
+    monkeypatch.setattr(speedup_mod, "speedtest_auto", fake_auto)
+    rc = run(["speedtest", "--seconds", "2"], monkeypatch)
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "来源: https://solo" in out and "+" not in out.split("来源: ", 1)[1]

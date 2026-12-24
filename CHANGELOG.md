@@ -9,6 +9,9 @@
 ## [未发布]
 
 ### 新增
+- **多源并发聚合 `speedtest --multi`**：把并发流轮询摊到 Cloudflare / OVH / Tele2
+  多个镜像上，吞吐相加，用来分辨「对端按源限速」与「本机链路余量」；
+  结果附 `urls` 列表，`/api/speed/test` 传 `multi: true` 同效，可与 `--max` 同用。
 - **榨干模式 `speedtest --max`**：并发流 4 → 8 → 16 逐档加码，每档相对当前
   最佳吞吐涨幅 < 5% 即停（单连接被对端限速时才能摸到本机链路天花板）；
   返回 `ramp` 每档明细与最佳档结果，`/api/speed/test` 传 `max: true` 同效。

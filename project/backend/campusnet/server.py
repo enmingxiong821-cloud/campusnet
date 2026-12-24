@@ -1188,10 +1188,16 @@ def routes_quality(
             raise ApiError(HTTPStatus.BAD_REQUEST, "url 必须是字符串")
         streams = int(_clamped_float(payload.get("streams", 4), 4, 1, 16))
         seconds = _clamped_float(payload.get("seconds", 6), 6.0, 1.0, 30.0)
+        multi = bool(payload.get("multi"))
         if payload.get("max"):
             # 榨干模式：并发流 4→8→16 逐档加码，直到吞吐不再上涨
             result = speedup.speedtest_squeeze(
-                urls=[url.strip()] if url.strip() else None, seconds=seconds
+                urls=[url.strip()] if url.strip() else None, seconds=seconds, multi=multi
+            )
+        elif multi:
+            # 多源并发聚合：流摊到多个镜像，吞吐相加
+            result = speedup.speedtest_multi(
+                urls=[url.strip()] if url.strip() else None, streams=streams, seconds=seconds
             )
         elif url.strip():
             result = speedup.speedtest(url=url.strip(), streams=streams, seconds=seconds)
