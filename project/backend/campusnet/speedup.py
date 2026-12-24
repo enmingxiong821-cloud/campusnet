@@ -42,6 +42,12 @@ SPEEDTEST_CANDIDATES = (
 DEFAULT_SPEEDTEST_SECONDS = 8.0
 DEFAULT_STREAMS = 4
 SPEEDTEST_CHUNK = 65536
+# 榨干模式：并发流逐档加码，直到吞吐增幅 < SQUEEZE_GAIN 或到 16 流上限。
+# 单连接常被对端按连接限速，加流才能摸到本机链路天花板，但一直加只会
+# 白耗流量与 CPU，所以增幅一旦摊平就停。
+SQUEEZE_SCHEDULE = (4, 8, 16)
+SQUEEZE_GAIN = 0.05
+SQUEEZE_SECONDS = 4.0
 
 DNS_CANDIDATES = (
     "223.5.5.5",
@@ -554,6 +560,17 @@ def diagnose() -> list[TuneItem]:
         if rsc:
             items.append(TuneItem("tcp_rsc", "接收段合并 RSC", "ok" if _looks_enabled(rsc) else "warn", rsc or "?",
                                   "网卡侧合并数据包降低 CPU 占用；应启用", True))
+        pacing = _tcp_setting(tcp, "节奏", "pacing")
+        if pacing:
+            pacing_ok = pacing.strip().lower() in ("always", "initialwindow")
+            items.append(TuneItem("tcp_pacing", "TCP 节奏整形（pacing）",
+                                  "ok" if pacing_ok else "warn", pacing,
+                                  "按 pacing 节奏平滑发包，减少突发丢包；激进档（--max）设为 always", True))
+        syn = _tcp_setting(tcp, "syn")
+        if syn:
+            items.append(TuneItem("tcp_synretry", "SYN 重试次数",
+                                  "ok" if syn.strip() == "2" else "warn", syn,
+                                  "默认 4 次；设为 2 掉线/换网后能更快判定失败并重试", True))
 
     supp = tcp_supplemental()
     if supp:
@@ -678,6 +695,16 @@ def apply_fixes(
     if aggressive:
         run_cmd("nic_power", "网卡电源管理 → 禁用（不因省电断网）", _nic_power_command(True))
         run_cmd("qos_priority", "QoS 策略 → 本机 python 流量 DSCP 46（EF）", _qos_policy_command(False))
+        run_cmd(
+            "tcp_pacing",
+            "TCP 节奏整形 → always（按 pacing 平滑发包，减少突发丢包）",
+            ["netsh", "int", "tcp", "set", "global", "pacingprofile=always"],
+        )
+        run_cmd(
+            "tcp_synretry",
+            "SYN 重试次数 → 2（掉线/换网后更快判定失败并重试）",
+            ["netsh", "int", "tcp", "set", "global", "maxsynretransmissions=2"],
+        )
         guids = active_ipv4_interfaces()
         if not guids:
             results.append(FixResult("tcp_low_latency", "关闭延迟 ACK / Nagle", "", False, "没有找到活动的 IPv4 接口"))
@@ -772,6 +799,16 @@ def restore_defaults(
                 results.append(FixResult("tcp_low_latency", f"删除 {value_name}（{guid[:8]}…）", f"reg delete {path}\\{value_name}", ok, detail))
         run_cmd("nic_power", "网卡电源管理 → 恢复默认", _nic_power_command(False))
         run_cmd("qos_priority", "移除 QoS 策略 CampusNet-Priority", _qos_policy_command(True))
+        run_cmd(
+            "tcp_pacing",
+            "TCP 节奏整形 → default",
+            ["netsh", "int", "tcp", "set", "global", "pacingprofile=default"],
+        )
+        run_cmd(
+            "tcp_synretry",
+            "SYN 重试次数 → 4（Windows 默认）",
+            ["netsh", "int", "tcp", "set", "global", "maxsynretransmissions=4"],
+        )
 
     if dns_interface:
         aliases = [dns_interface]
@@ -872,3 +909,47 @@ def speedtest_auto(
             return last
     last["tried"] = tried
     return last
+
+
+def speedtest_squeeze(
+    urls: tuple[str, ...] | list[str] | None = None,
+    seconds: float = SQUEEZE_SECONDS,
+    schedule: tuple[int, ...] = SQUEEZE_SCHEDULE,
+    gain: float = SQUEEZE_GAIN,
+) -> dict[str, Any]:
+    """榨干测速：并发流逐档加码（4 → 8 → 16），直到吞吐不再明显上涨。
+
+    每档用 speedtest_auto 跑一遍；下一档相对当前最佳吞吐的增幅 < gain
+    （默认 5%）就停，避免继续加流白耗资源。返回最佳档的完整结果，附
+    ramp 明细（每档 streams / mbps / ok）与 squeezed=True。第一档就
+    失败（所有源都连不上）时直接返回失败结果，不空转后续档位。
+    """
+    ramp: list[dict[str, Any]] = []
+    best: dict[str, Any] | None = None
+    last: dict[str, Any] = {"ok": False, "mbps": 0.0, "errors": ["没有可用测速地址"]}
+    for streams in schedule:
+        result = speedtest_auto(urls=urls, streams=streams, seconds=seconds)
+        last = result
+        mbps = float(result.get("mbps", 0.0) or 0.0)
+        ramp.append(
+            {
+                "streams": streams,
+                "ok": bool(result.get("ok")),
+                "mbps": mbps,
+                "url": result.get("url", ""),
+            }
+        )
+        if not result.get("ok"):
+            break
+        if best is None:
+            best = result
+            continue
+        prev = float(best.get("mbps", 0.0) or 0.0)
+        if prev <= 0 or (mbps - prev) / prev < gain:
+            break  # 加流不再明显上涨：已经摸到天花板
+        if mbps > prev:
+            best = result
+    out = dict(best if best is not None else last)
+    out["squeezed"] = True
+    out["ramp"] = ramp
+    return out

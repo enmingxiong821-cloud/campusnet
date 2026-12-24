@@ -584,6 +584,67 @@ def test_speedtest_auto_falls_through_candidates(monkeypatch: pytest.MonkeyPatch
     assert "tried" in empty
 
 
+# ---------------------------------------------------------------- 榨干模式（自适应并发）
+
+
+def test_speedtest_squeeze_stops_when_gain_plateaus(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[int] = []
+
+    def fake_auto(urls=None, streams=4, seconds=6.0):  # noqa: ANN001, ANN201
+        seen.append(streams)
+        mbps = {4: 20.0, 8: 60.0, 16: 61.0}[streams]
+        return {
+            "ok": True, "mbps": mbps, "bytes": 1, "seconds": seconds,
+            "streams": streams, "url": "u",
+        }
+
+    monkeypatch.setattr(sp, "speedtest_auto", fake_auto)
+    result = sp.speedtest_squeeze(urls=["u"], seconds=1.0)
+
+    # 8 流相对 4 流 +200%（继续加码）；16 流相对 8 流只 +1.7% < 5% → 停
+    assert seen == [4, 8, 16]
+    assert result["ok"] is True and result["streams"] == 8
+    assert result["squeezed"] is True
+    assert [r["streams"] for r in result["ramp"]] == [4, 8, 16]
+
+
+def test_speedtest_squeeze_stops_early_when_first_round_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[int] = []
+
+    def fake_auto(urls=None, streams=4, seconds=6.0):  # noqa: ANN001, ANN201
+        seen.append(streams)
+        return {"ok": False, "mbps": 0.0, "errors": ["403"]}
+
+    monkeypatch.setattr(sp, "speedtest_auto", fake_auto)
+    result = sp.speedtest_squeeze(urls=["u"], seconds=1.0)
+
+    assert seen == [4]
+    assert result["ok"] is False and result["squeezed"] is True
+    assert result["ramp"][0]["ok"] is False
+
+
+def test_speedtest_squeeze_keeps_best_when_later_round_worse(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[int] = []
+
+    def fake_auto(urls=None, streams=4, seconds=6.0):  # noqa: ANN001, ANN201
+        seen.append(streams)
+        mbps = {4: 50.0, 8: 40.0, 16: 45.0}[streams]
+        return {
+            "ok": True, "mbps": mbps, "bytes": 1, "seconds": 1.0,
+            "streams": streams, "url": "u",
+        }
+
+    monkeypatch.setattr(sp, "speedtest_auto", fake_auto)
+    result = sp.speedtest_squeeze(urls=["u"], seconds=1.0)
+
+    assert seen == [4, 8]
+    assert result["streams"] == 4  # 8 流反而掉速 → 停，最佳仍是 4 流
+
+
 def test_opener_has_no_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
     # 传的是 ProxyHandler({})：空代理表。urllib 在表为空时不会把 ProxyHandler
     # 放进 handlers 列表，所以「要么没有 ProxyHandler，要么它的代理表是空的」都算直连。
@@ -679,6 +740,7 @@ def test_aggressive_apply_dry_run_lists_low_latency_and_nic_power(monkeypatch: p
     results = sp.apply_fixes(aggressive=True, dry_run=True)
     keys = {r.key for r in results}
     assert "nic_power" in keys and "tcp_low_latency" in keys and "qos_priority" in keys
+    assert "tcp_pacing" in keys and "tcp_synretry" in keys
     assert all(r.ok for r in results)
     assert sum(1 for r in results if r.key == "tcp_low_latency") == 6
 
@@ -691,6 +753,7 @@ def test_aggressive_restore_dry_run_lists_registry_deletes(monkeypatch: pytest.M
     deletes = [r for r in results if r.key == "tcp_low_latency"]
     assert len(deletes) == 3 and all("reg delete" in r.command for r in deletes)
     assert any(r.key == "nic_power" for r in results) and any(r.key == "qos_priority" for r in results)
+    assert any(r.key == "tcp_pacing" for r in results) and any(r.key == "tcp_synretry" for r in results)
 
 
 def test_restore_dns_only_touches_recorded_interface(monkeypatch: pytest.MonkeyPatch) -> None:

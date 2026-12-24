@@ -348,7 +348,9 @@ def cmd_speedtest(args: argparse.Namespace) -> int:
     from .. import speedup as speedup_mod
 
     url = args.url or str(Store().get_setting("speedtest_url", "") or "")
-    if url:
+    if getattr(args, "max", False):
+        result = speedup_mod.speedtest_squeeze(urls=[url] if url else None, seconds=args.seconds)
+    elif url:
         result = speedup_mod.speedtest(url=url, streams=args.streams, seconds=args.seconds)
     else:
         result = speedup_mod.speedtest_auto(streams=args.streams, seconds=args.seconds)
@@ -359,6 +361,9 @@ def cmd_speedtest(args: argparse.Namespace) -> int:
             f"下行吞吐 {result['mbps']} Mbps（{result['streams']} 流并发 × {result['seconds']} 秒，"
             f"共 {result['bytes'] / 1e6:.1f} MB）\n来源: {result['url']}"
         )
+        ramp = result.get("ramp") or []
+        if ramp:
+            print("并发阶梯: " + " / ".join(f"{r['streams']} 流={r['mbps']:g}" for r in ramp) + " Mbps")
     else:
         print("测速失败：" + "; ".join(result.get("errors") or [result.get("error", "未知")]), file=sys.stderr)
     return 0 if result.get("ok") else 1

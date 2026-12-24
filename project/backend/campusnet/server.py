@@ -1188,7 +1188,12 @@ def routes_quality(
             raise ApiError(HTTPStatus.BAD_REQUEST, "url 必须是字符串")
         streams = int(_clamped_float(payload.get("streams", 4), 4, 1, 16))
         seconds = _clamped_float(payload.get("seconds", 6), 6.0, 1.0, 30.0)
-        if url.strip():
+        if payload.get("max"):
+            # 榨干模式：并发流 4→8→16 逐档加码，直到吞吐不再上涨
+            result = speedup.speedtest_squeeze(
+                urls=[url.strip()] if url.strip() else None, seconds=seconds
+            )
+        elif url.strip():
             result = speedup.speedtest(url=url.strip(), streams=streams, seconds=seconds)
         else:
             # 没给地址用候选列表（Cloudflare 对超大单请求会 403，留给下一个源）

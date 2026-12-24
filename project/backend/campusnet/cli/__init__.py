@@ -311,6 +311,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_speedtest.add_argument("--url", default="", help="自定义下载源（默认依次尝试内置测速源）")
     p_speedtest.add_argument("--streams", type=int, default=4, help="并发流数（默认 4）")
     p_speedtest.add_argument("--seconds", type=float, default=6.0, help="限时秒数（默认 6）")
+    p_speedtest.add_argument(
+        "--max",
+        dest="max",
+        action="store_true",
+        help="榨干模式：并发流 4→8→16 逐档加码，直到吞吐不再上涨（单连接被限速时更接近链路天花板）",
+    )
     p_speedtest.add_argument("--json", action="store_true", help="输出 JSON")
     p_speedtest.set_defaults(func=cmd_speedtest)
 

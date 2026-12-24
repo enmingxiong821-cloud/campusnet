@@ -6,6 +6,17 @@
 变更条目取自提交记录。**未发布**一节是 `main` 上已有、尚未打 tag 的内容；
 这里只记「用户能感知到什么变了」，实现细节看对应提交。
 
+## [未发布]
+
+### 新增
+- **榨干模式 `speedtest --max`**：并发流 4 → 8 → 16 逐档加码，每档相对当前
+  最佳吞吐涨幅 < 5% 即停（单连接被对端限速时才能摸到本机链路天花板）；
+  返回 `ramp` 每档明细与最佳档结果，`/api/speed/test` 传 `max: true` 同效。
+- **`tune --max` 追加两项可逆 TCP 设置**：`pacingprofile=always`（按 pacing
+  平滑发包，减少突发丢包）与 `maxsynretransmissions=2`（掉线/换网后更快
+  判失败重试）；`tune --restore --max` 一并回 default / 4。`tune` 体检新增
+  「TCP 节奏整形（pacing）」与「SYN 重试次数」两项。
+
 ## [2.4.0] - 2026-12-24
 
 ### 新增
