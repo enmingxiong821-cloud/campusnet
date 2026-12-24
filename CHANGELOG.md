@@ -6,9 +6,16 @@
 变更条目取自提交记录。**未发布**一节是 `main` 上已有、尚未打 tag 的内容；
 这里只记「用户能感知到什么变了」，实现细节看对应提交。
 
-## [未发布]
+## [2.5.0] - 2026-12-24
 
 ### 新增
+- **802.1X 与 PPPoE 接入（不再只做 Web 门户）**：`login_mode` 新增 `dot1x` / `pppoe`，
+  断线重连时由监控自动调用。新增 `dot1x` 命令（`--lan 以太网 --user --password`
+  装有线 PEAP-MSCHAPv2 配置 + EAP 凭据 + 重连；`--wlan SSID` 装无线 WPA2-Enterprise
+  配置并发起连接；`--status` 列有线接口）与 `pppoe` 命令（`--name` 拨号 / `--disconnect`
+  / `--status`）；`add` 新增 `--pppoe-name` / `--dot1x-interface` / `--dot1x-ssid`，
+  且 `pppoe` / `dot1x` 账号可不填 `--portal`。XML 已按 Windows 实际校验过的结构生成
+  （WLAN 写 `authentication=WPA2` + `useOneX=true`；EAP 用户数据按 PEAP-MSCHAPv2 样例）。
 - **多源并发聚合 `speedtest --multi`**：把并发流轮询摊到 Cloudflare / OVH / Tele2
   多个镜像上，吞吐相加，用来分辨「对端按源限速」与「本机链路余量」；
   结果附 `urls` 列表，`/api/speed/test` 传 `multi: true` 同效，可与 `--max` 同用。

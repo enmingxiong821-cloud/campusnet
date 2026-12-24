@@ -1006,6 +1006,10 @@ def login(
         return drcom_login(account, on_progress=on_progress, store=store)
     if mode == "ruijie":
         return ruijie_login(account, on_progress=on_progress, store=store)
+    if mode == "pppoe":
+        return pppoe_login(account, on_progress=on_progress)
+    if mode == "dot1x":
+        return dot1x_login(account, on_progress=on_progress)
     if mode == "manual":
         check = probe_mod.probe(account.probe_url)
         if check.online:
@@ -1300,3 +1304,73 @@ def _guess_ip_by_route(portal_url: str) -> str:
         return ""
     finally:
         sock.close()
+
+
+def _default_dot1x_interface() -> str:
+    """挑一块有线物理网卡当 802.1X 接口：优先名字不像无线的第一块。"""
+    from . import access as access_mod
+
+    items = access_mod.physical_ipv4_addresses()
+    for name, _ip in items:
+        low = name.lower()
+        if "wlan" not in low and "wi-fi" not in low and "无线" not in name:
+            return name
+    return items[0][0] if items else ""
+
+
+def pppoe_login(account: Account, on_progress: ProgressCallback | None = None) -> LoginResult:
+    """PPPoE 拨号登录：账号密码交给系统 rasdial 拨已有宽带连接条目。"""
+    emit = on_progress or _noop
+    from . import pppoe as pppoe_mod
+
+    extra = account.extra_fields or {}
+    name = str(extra.get("pppoe_name") or account.name or "campusnet").strip()
+    emit("login", f"PPPoE 拨号：{name}")
+    ok, out = pppoe_mod.dial(name, account.username, account.password)
+    if not ok:
+        emit("fail", f"PPPoE 拨号失败：{out[:200]}")
+        return LoginResult(
+            "failed",
+            "PPPoE 拨号失败",
+            out[:500],
+            terminal=pppoe_mod.ERROR_BAD_CREDENTIALS in out,
+        )
+    check = probe_mod.probe(account.probe_url)
+    if check.online:
+        emit("done", "PPPoE 已拨通，网络已放行")
+        return LoginResult("success", "PPPoE 已拨通且网络已放行", check.detail)
+    emit("warn", "PPPoE 已拨通，但复检仍未放行")
+    return LoginResult("success", "PPPoE 已拨通，但复检未放行", check.detail)
+
+
+def dot1x_login(account: Account, on_progress: ProgressCallback | None = None) -> LoginResult:
+    """802.1X 登录：让 Windows 自带客户端重走有线 / 无线 802.1X 认证。"""
+    emit = on_progress or _noop
+    from . import dot1x as dot1x_mod
+
+    extra = account.extra_fields or {}
+    kind = str(extra.get("dot1x_kind") or ("wlan" if extra.get("dot1x_ssid") else "lan")).lower()
+    if kind == "wlan":
+        ssid = str(extra.get("dot1x_ssid") or "").strip()
+        emit("login", f"802.1X 无线：{ssid}")
+        ok, out = dot1x_mod.connect_wlan(ssid, profile_name=str(extra.get("dot1x_profile") or ""))
+    else:
+        interface = str(extra.get("dot1x_interface") or "").strip() or _default_dot1x_interface()
+        emit("login", f"802.1X 有线：{interface}")
+        ok, out = dot1x_mod.connect_lan(
+            interface,
+            profile_name=str(extra.get("dot1x_profile") or "campusnet"),
+            username=account.username,
+            password=account.password,
+            domain=str(extra.get("dot1x_domain") or ""),
+            all_users=extra.get("dot1x_allusers") in ("1", "true", "yes", "on"),
+        )
+    if not ok:
+        emit("fail", f"802.1X 失败：{out[:200]}")
+        return LoginResult("failed", "802.1X 认证失败", out[:500])
+    check = probe_mod.probe(account.probe_url)
+    if check.online:
+        emit("done", "802.1X 已认证，网络已放行")
+        return LoginResult("success", "802.1X 已认证且网络已放行", check.detail)
+    emit("warn", "802.1X 已触发，但复检仍未放行")
+    return LoginResult("success", "802.1X 已触发，但复检未放行", check.detail)

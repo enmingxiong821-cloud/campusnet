@@ -78,6 +78,8 @@ def test_parser_exposes_all_commands() -> None:
         "tune",
         "diagnose",
         "plugin",
+        "dot1x",
+        "pppoe",
     }
 
 

@@ -452,3 +452,48 @@ def cmd_diagnose(args: argparse.Namespace) -> int:
     if diag.mtu is not None:
         print(f"  path_mtu: {diag.mtu}")
     return 0 if diag.cause == diagnose_mod.CAUSE_ONLINE else 1
+
+
+def cmd_dot1x(args: argparse.Namespace) -> int:
+    """802.1X 接入：有线走 netsh lan，无线走 netsh wlan（WPA2-Enterprise）。"""
+    stdout_ready()
+    from .. import dot1x as dot1x_mod
+
+    if getattr(args, "status", False):
+        ok, out = dot1x_mod.lan_interfaces()
+        print(out or "（没有有线接口信息）")
+        return 0 if ok else 1
+    if args.wlan:
+        ok, out = dot1x_mod.connect_wlan(args.wlan, profile_name=args.profile)
+    elif args.lan:
+        ok, out = dot1x_mod.connect_lan(
+            args.lan,
+            profile_name=args.profile or "campusnet",
+            username=args.user,
+            password=args.password,
+        )
+    else:
+        print("需要 --lan <接口名> 或 --wlan <SSID>，或 --status 查看接口", file=sys.stderr)
+        return 2
+    print(("已连接: " if ok else "失败: ") + out)
+    return 0 if ok else 1
+
+
+def cmd_pppoe(args: argparse.Namespace) -> int:
+    """PPPoE 宽带拨号：rasdial 拨号 / --disconnect / --status。"""
+    stdout_ready()
+    from .. import pppoe as pppoe_mod
+
+    if getattr(args, "status", False):
+        info = pppoe_mod.status()
+        head = "已连接" if info.get("connected") else "没有已连接的宽带连接"
+        raw = str(info.get("raw") or "").strip()
+        print(head + (f"\n{raw}" if raw else ""))
+        return 0 if info.get("ok") else 1
+    name = (args.name or "").strip()
+    if args.disconnect:
+        ok, out = pppoe_mod.disconnect(name)
+    else:
+        ok, out = pppoe_mod.dial(name, args.user, args.password)
+    print(("成功: " if ok else "失败: ") + out)
+    return 0 if ok else 1

@@ -59,7 +59,7 @@ class Profile:
         if not identifier or not name:
             raise ProfileError("规则必须包含 id 与 name")
         mode = str(data.get("login_mode", "browser")).strip() or "browser"
-        if mode not in ("http", "srun", "browser", "manual", "drcom", "ruijie"):
+        if mode not in ("http", "srun", "browser", "manual", "drcom", "ruijie", "pppoe", "dot1x"):
             raise ProfileError(f"{identifier}: 不支持的 login_mode {mode!r}")
         password_mode = str(data.get("password_mode", "plain")).strip() or "plain"
         if password_mode not in ("plain", "base64", "md5", "md5_base64", "sha256"):

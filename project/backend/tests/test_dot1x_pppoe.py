@@ -1,0 +1,379 @@
+"""802.1X（dot1x.py）+ PPPoE（pppoe.py）与 portal.login 分派测试。"""
+
+from __future__ import annotations
+
+import os
+import xml.etree.ElementTree as ET
+
+import pytest
+
+from campusnet import cli, dot1x, portal, pppoe
+from campusnet.probe import ProbeResult
+from campusnet.storage import Account
+
+
+def _online(url: str = "http://p") -> ProbeResult:
+    return ProbeResult(True, "online", "ok", url)
+
+
+def _offline(url: str = "http://p") -> ProbeResult:
+    return ProbeResult(False, "redirected", "portal", url)
+
+
+# ---------------------------------------------------------------- dot1x XML
+
+
+def test_lan_profile_xml_is_valid_peap_mschapv2() -> None:
+    xml = dot1x.lan_profile_xml()
+    root = ET.fromstring(xml)  # 必须是良构 XML，netsh 才会收
+    assert root.tag.endswith("LANProfile")
+    assert "<OneXEnabled>true</OneXEnabled>" in xml
+    assert "<eapCommon:Type>25</eapCommon:Type>" in xml  # 外层 PEAP
+    assert "<baseEap:Type>26</baseEap:Type>" in xml  # 内层 MSCHAPv2
+    assert dot1x._NS_PEAP_V1 in xml and dot1x._NS_MSCHAPV2 in xml
+
+
+def test_lan_profile_trust_any_switch() -> None:
+    trusting = dot1x.lan_profile_xml(trust_any=True)
+    strict = dot1x.lan_profile_xml(trust_any=False)
+    assert "<msPeap:DisableUserPromptForServerValidation>true</msPeap:DisableUserPromptForServerValidation>" in trusting
+    assert "<msPeap:DisableUserPromptForServerValidation>false</msPeap:DisableUserPromptForServerValidation>" in strict
+
+
+def test_wlan_profile_xml_hex_and_escape() -> None:
+    xml = dot1x.wlan_profile_xml("校园&网")
+    root = ET.fromstring(xml)
+    assert root.tag.endswith("WLANProfile")
+    # netsh 只认 authentication=WPA2 + useOneX=true；写 WPA2-Enterprise 会 0x80001
+    assert "<authentication>WPA2</authentication>" in xml and "<useOneX>true</useOneX>" in xml
+    assert "WPA2-Enterprise" not in xml
+    assert "校园&amp;网" in xml
+    assert "校园&网".encode("utf-8").hex().upper() in xml
+
+
+def test_wlan_profile_rejects_empty_ssid() -> None:
+    with pytest.raises(ValueError):
+        dot1x.wlan_profile_xml("   ")
+
+
+def test_eap_userdata_xml_escapes_credentials() -> None:
+    xml = dot1x.eap_userdata_xml("u<1>", "p&w", domain="d\"m")
+    root = ET.fromstring(xml)
+    assert root.tag.endswith("EapHostUserCredentials")
+    assert "u&lt;1&gt;" in xml
+    assert "p&amp;w" in xml
+    assert "<msChapV2:Username>u&lt;1&gt;</msChapV2:Username>" in xml
+    assert "BaseEapMethodUserCredentials" in xml
+    assert "<baseEap:Type>25</baseEap:Type>" in xml and "<baseEap:Type>26</baseEap:Type>" in xml
+
+
+# ---------------------------------------------------------------- dot1x 执行
+
+
+def test_connect_lan_runs_three_steps_and_cleans_temp(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[list[str]] = []
+    paths: list[str] = []
+
+    def fake_run(args, timeout=15.0):  # noqa: ANN001, ANN201
+        calls.append(list(args))
+        for item in args:
+            if item.startswith("filename="):
+                paths.append(item.split("=", 1)[1])
+        return True, "确定。"
+
+    monkeypatch.setattr(dot1x, "_run_netsh", fake_run)
+    ok, out = dot1x.connect_lan("以太网", username="学号", password="pw")
+    assert ok is True and "重连" in out
+    assert [c[1:3] for c in calls] == [["lan", "add"], ["lan", "set"], ["lan", "reconnect"]]
+    assert calls[0][3] == "profile" and calls[1][3] == "eapuserdata"
+    assert any("interface=以太网" in c for c in calls[0])
+    assert paths[0].endswith("campusnet.xml") and paths[1].endswith("eapuserdata.xml")
+    assert all(not os.path.exists(p) for p in paths)  # 临时目录已删
+    # 凭据 XML 没进命令参数（只走文件）
+    assert all("pw" not in " ".join(c) for c in calls)
+
+
+def test_connect_lan_without_credentials_skips_eapuserdata(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[list[str]] = []
+    monkeypatch.setattr(dot1x, "_run_netsh", lambda args, timeout=15.0: (calls.append(list(args)) or (True, "")))
+    ok, _ = dot1x.connect_lan("以太网")
+    assert ok is True
+    assert [c[1:3] for c in calls] == [["lan", "add"], ["lan", "reconnect"]]
+
+
+def test_connect_lan_stops_when_add_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[list[str]] = []
+
+    def fake_run(args, timeout=15.0):  # noqa: ANN001, ANN201
+        calls.append(list(args))
+        return False, "需要提升"
+
+    monkeypatch.setattr(dot1x, "_run_netsh", fake_run)
+    ok, out = dot1x.connect_lan("以太网", username="u", password="p")
+    assert ok is False and "需要提升" in out
+    assert len(calls) == 1
+
+
+def test_connect_wlan_adds_profile_then_connects(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[list[str]] = []
+
+    def fake_run(args, timeout=15.0):  # noqa: ANN001, ANN201
+        calls.append(list(args))
+        return True, "确定。"
+
+    monkeypatch.setattr(dot1x, "_run_netsh", fake_run)
+    ok, out = dot1x.connect_wlan("eduroam")
+    assert ok is True and "配置已添加" in out
+    assert calls[0][1:4] == ["wlan", "add", "profile"]
+    assert "user=current" in calls[0]
+    assert calls[1][1:] == ["wlan", "connect", "name=eduroam", "ssid=eduroam"]
+
+
+def test_connect_wlan_add_failure_stops(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(dot1x, "_run_netsh", lambda args, timeout=15.0: (False, "拒绝访问"))
+    ok, out = dot1x.connect_wlan("eduroam")
+    assert ok is False and "拒绝访问" in out
+
+
+def test_dot1x_non_windows(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(dot1x.os, "name", "posix")
+    ok, out = dot1x.connect_lan("eth0")
+    assert ok is False and "Windows" in out
+    ok, out = dot1x.connect_wlan("eduroam")
+    assert ok is False and "Windows" in out
+
+
+# ---------------------------------------------------------------- pppoe
+
+
+def test_pppoe_dial_and_disconnect_args(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[list[str]] = []
+
+    def fake_run(args, timeout):  # noqa: ANN001, ANN201
+        seen.append(list(args))
+        return True, "已成功连接"
+
+    monkeypatch.setattr(pppoe, "_run", fake_run)
+    ok, out = pppoe.dial("校园宽带", "学号", "pw")
+    assert ok is True and "已成功连接" in out
+    ok, _ = pppoe.disconnect("校园宽带")
+    assert ok is True
+    assert seen == [
+        ["rasdial", "校园宽带", "学号", "pw"],
+        ["rasdial", "校园宽带", "/disconnect"],
+    ]
+
+
+def test_pppoe_dial_validates_arguments() -> None:
+    ok, out = pppoe.dial("", "u", "p")
+    assert ok is False and "连接名" in out
+    ok, out = pppoe.dial("宽带", "", "p")
+    assert ok is False and "账号" in out
+    ok, out = pppoe.disconnect("")
+    assert ok is False and "连接名" in out
+
+
+def test_pppoe_parse_status_and_status(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert pppoe.parse_status("没有连接。\n命令已完成。") is False
+    assert pppoe.parse_status("No connections") is False
+    assert pppoe.parse_status("") is False
+    assert pppoe.parse_status("已连接\n    名称: 宽带连接") is True
+
+    monkeypatch.setattr(pppoe, "_run", lambda args, timeout: (True, "没有连接。"))
+    info = pppoe.status()
+    assert info["ok"] is True and info["connected"] is False
+
+    monkeypatch.setattr(pppoe, "_run", lambda args, timeout: (True, "已连接\n宽带连接"))
+    info = pppoe.status()
+    assert info["connected"] is True
+
+
+def test_pppoe_non_windows(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(pppoe.os, "name", "posix")
+    assert pppoe.dial("宽带", "u", "p")[0] is False
+    assert pppoe.status()["ok"] is False
+
+
+# ---------------------------------------------------------------- portal.login 分派
+
+
+def _acc(**kw) -> Account:  # noqa: ANN003
+    base = dict(name="测试", portal_url="", probe_url="http://p", username="学号", password="pw")
+    base.update(kw)
+    return Account(**base)
+
+
+def test_login_dispatches_to_pppoe(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: dict = {}
+
+    def fake_dial(name, username, password):  # noqa: ANN001, ANN201
+        calls.update(name=name, username=username, password=password)
+        return True, "已成功连接"
+
+    monkeypatch.setattr(portal, "_plugin_login", lambda *a, **k: None)
+    monkeypatch.setattr(pppoe, "dial", fake_dial)
+    monkeypatch.setattr(portal.probe_mod, "probe", lambda url, **_k: _online(url))
+    acc = _acc(login_mode="pppoe", extra_fields={"pppoe_name": "校园宽带"})
+    result = portal.login(acc)
+    assert result.ok and result.state == "success"
+    assert calls == {"name": "校园宽带", "username": "学号", "password": "pw"}
+
+
+def test_login_pppoe_failure_691_is_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(portal, "_plugin_login", lambda *a, **k: None)
+    monkeypatch.setattr(pppoe, "dial", lambda n, u, p: (False, "错误 691: 因为用户名和/或密码..."))
+    result = portal.login(_acc(name="宽带", login_mode="pppoe"))
+    assert result.ok is False and result.state == "failed" and result.terminal is True
+
+    monkeypatch.setattr(pppoe, "dial", lambda n, u, p: (False, "错误 623: 找不到电话簿条目"))
+    result = portal.login(_acc(name="宽带", login_mode="pppoe"))
+    assert result.ok is False and result.terminal is False
+
+
+def test_login_pppoe_dialled_but_probe_still_offline(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(portal, "_plugin_login", lambda *a, **k: None)
+    monkeypatch.setattr(pppoe, "dial", lambda n, u, p: (True, "已成功连接"))
+    monkeypatch.setattr(portal.probe_mod, "probe", lambda url, **_k: _offline(url))
+    result = portal.login(_acc(name="宽带", login_mode="pppoe"))
+    assert result.state == "success" and "复检未放行" in result.message
+
+
+def test_login_dispatches_to_dot1x_lan(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: dict = {}
+
+    def fake_connect_lan(interface, **kw):  # noqa: ANN001, ANN201
+        calls.update(interface=interface, **kw)
+        return True, "ok"
+
+    monkeypatch.setattr(portal, "_plugin_login", lambda *a, **k: None)
+    monkeypatch.setattr(dot1x, "connect_lan", fake_connect_lan)
+    monkeypatch.setattr(portal.probe_mod, "probe", lambda url, **_k: _online(url))
+    acc = _acc(login_mode="dot1x", extra_fields={"dot1x_interface": "以太网", "dot1x_domain": "corp"})
+    result = portal.login(acc)
+    assert result.ok and result.state == "success"
+    assert calls["interface"] == "以太网"
+    assert calls["username"] == "学号" and calls["password"] == "pw" and calls["domain"] == "corp"
+    assert calls["profile_name"] == "campusnet"
+
+
+def test_login_dot1x_defaults_interface_and_wlan(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(portal, "_plugin_login", lambda *a, **k: None)
+    monkeypatch.setattr(portal.probe_mod, "probe", lambda url, **_k: _online(url))
+    monkeypatch.setattr(portal, "_default_dot1x_interface", lambda: "以太网")
+    seen: list[str] = []
+    monkeypatch.setattr(
+        dot1x, "connect_lan", lambda interface, **kw: (seen.append(interface) or (True, "ok"))
+    )
+    portal.login(_acc(login_mode="dot1x"))
+    assert seen == ["以太网"]
+
+    wlan_seen: list[str] = []
+    monkeypatch.setattr(
+        dot1x, "connect_wlan", lambda ssid, **kw: (wlan_seen.append(ssid) or (True, "ok"))
+    )
+    portal.login(_acc(login_mode="dot1x", extra_fields={"dot1x_ssid": "eduroam"}))
+    assert wlan_seen == ["eduroam"]
+
+
+def test_login_dot1x_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(portal, "_plugin_login", lambda *a, **k: None)
+    monkeypatch.setattr(dot1x, "connect_lan", lambda interface, **kw: (False, "需要提升"))
+    result = portal.login(_acc(login_mode="dot1x", extra_fields={"dot1x_interface": "以太网"}))
+    assert result.ok is False and result.state == "failed" and "需要提升" in result.detail
+
+
+def test_default_dot1x_interface_prefers_wired(monkeypatch: pytest.MonkeyPatch) -> None:
+    from campusnet import access as access_mod
+
+    monkeypatch.setattr(
+        access_mod, "physical_ipv4_addresses", lambda: [("WLAN", "10.0.0.9"), ("以太网", "10.0.0.8")]
+    )
+    assert portal._default_dot1x_interface() == "以太网"
+    monkeypatch.setattr(access_mod, "physical_ipv4_addresses", lambda: [])
+    assert portal._default_dot1x_interface() == ""
+
+
+# ---------------------------------------------------------------- CLI
+
+
+def test_cli_pppoe_status_and_dial(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:
+    monkeypatch.setattr(pppoe, "status", lambda: {"ok": True, "connected": False, "raw": "没有连接。"})
+    rc = cli.main(["pppoe", "--status"])
+    assert rc == 0 and "没有已连接的宽带连接" in capsys.readouterr().out
+
+    seen: dict = {}
+
+    def fake_dial(name, user, password):  # noqa: ANN001, ANN201
+        seen.update(name=name, user=user, password=password)
+        return True, "已成功连接"
+
+    monkeypatch.setattr(pppoe, "dial", fake_dial)
+    rc = cli.main(["pppoe", "--name", "宽带", "--user", "学号", "--password", "pw"])
+    out = capsys.readouterr().out
+    assert rc == 0 and "成功" in out
+    assert seen == {"name": "宽带", "user": "学号", "password": "pw"}
+
+    monkeypatch.setattr(pppoe, "disconnect", lambda name: (True, "已断开"))
+    rc = cli.main(["pppoe", "--name", "宽带", "--disconnect"])
+    assert rc == 0 and "已断开" in capsys.readouterr().out
+
+
+def test_cli_dot1x_status_lan_and_wlan(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:
+    monkeypatch.setattr(dot1x, "lan_interfaces", lambda: (True, "有线接口 以太网"))
+    rc = cli.main(["dot1x", "--status"])
+    assert rc == 0 and "以太网" in capsys.readouterr().out
+
+    seen: dict = {}
+
+    def fake_lan(interface, **kw):  # noqa: ANN001, ANN201
+        seen.update(interface=interface, **kw)
+        return True, "重连: 确定。"
+
+    monkeypatch.setattr(dot1x, "connect_lan", fake_lan)
+    rc = cli.main(["dot1x", "--lan", "以太网", "--user", "学号", "--password", "pw"])
+    assert rc == 0 and "已连接" in capsys.readouterr().out
+    assert seen["interface"] == "以太网" and seen["username"] == "学号" and seen["profile_name"] == "campusnet"
+
+    monkeypatch.setattr(dot1x, "connect_wlan", lambda ssid, **kw: (True, "配置已添加"))
+    rc = cli.main(["dot1x", "--wlan", "eduroam"])
+    assert rc == 0 and "配置已添加" in capsys.readouterr().out
+
+    rc = cli.main(["dot1x"])
+    assert rc == 2
+
+
+def test_cli_add_accepts_link_modes_without_portal(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, capsys: pytest.CaptureFixture
+) -> None:  # noqa: ANN001
+    db = tmp_path / "cli.db"
+    monkeypatch.setenv("CAMPUSNET_DB", str(db))
+    rc = cli.main([
+        "add", "--name", "宿舍宽带", "--login-mode", "pppoe",
+        "--username", "学号", "--password", "pw", "--pppoe-name", "校园宽带",
+    ])
+    assert rc == 0 and "已添加账号" in capsys.readouterr().out
+    from campusnet.storage import Store
+
+    acc = Store(db).list_accounts()[0]
+    assert acc.login_mode == "pppoe" and acc.extra_fields.get("pppoe_name") == "校园宽带"
+
+
+def test_server_payload_accepts_link_modes_without_portal() -> None:
+    from campusnet import server
+
+    acc = server._account_from_payload({
+        "name": "宿舍宽带", "login_mode": "pppoe", "username": "学号", "password": "pw",
+        "extra_fields": {"pppoe_name": "宽带连接"},
+    })
+    assert acc.login_mode == "pppoe" and acc.portal_url == ""
+    assert acc.extra_fields == {"pppoe_name": "宽带连接"}
+
+    acc = server._account_from_payload({
+        "name": "802.1X", "login_mode": "dot1x", "username": "学号", "password": "pw",
+    })
+    assert acc.login_mode == "dot1x"
+
+    with pytest.raises(server.ApiError):
+        server._account_from_payload({"name": "门户", "login_mode": "http", "username": "u", "password": "p"})
+    with pytest.raises(server.ApiError):
+        server._account_from_payload({"name": "坏", "login_mode": "nope", "portal_url": "http://x"})

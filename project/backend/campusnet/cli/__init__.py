@@ -18,7 +18,9 @@ from .net import (
     cmd_diagnose,
     cmd_discover,
     cmd_doctor,
+    cmd_dot1x,
     cmd_portal_report,
+    cmd_pppoe,
     cmd_profiles,
     cmd_quality,
     cmd_speedtest,
@@ -85,8 +87,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_add.add_argument(
         "--login-mode",
         default="http",
-        choices=["http", "browser", "manual", "srun", "drcom", "ruijie"],
-        help="http=表单登录；browser=真浏览器；srun=深澜；drcom=Dr.COM 新版 ePortal；ruijie=锐捷 ePortal；manual=只检测不登录",
+        choices=["http", "browser", "manual", "srun", "drcom", "ruijie", "pppoe", "dot1x"],
+        help="http=表单登录；browser=真浏览器；srun=深澜；drcom=Dr.COM 新版 ePortal；ruijie=锐捷 ePortal；pppoe=rasdial 宽带拨号；dot1x=802.1X 链路认证；manual=只检测不登录",
     )
     p_add.add_argument("--extra", default="", help='附加字段 JSON，如 \'{"upass":"1"}\'')
     p_add.add_argument(
@@ -109,6 +111,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="配合 --wifi-ssid：不在校园网 SSID 上时从已保存的 WLAN 配置自动连回（默认关）",
     )
     p_add.add_argument("--max-retries", type=int, default=3)
+    p_add.add_argument("--pppoe-name", default="", help="login-mode=pppoe 时的 Windows 宽带连接条目名")
+    p_add.add_argument("--dot1x-interface", default="", help="login-mode=dot1x 时的有线接口名（默认自动挑一块）")
+    p_add.add_argument("--dot1x-ssid", default="", help="login-mode=dot1x 时的无线 SSID（WPA2-Enterprise）")
     p_add.add_argument("--disabled", action="store_true")
     p_add.set_defaults(func=cmd_add)
 
@@ -353,6 +358,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_plugin_run.add_argument("--payload", default="{}", help="传给插件的 JSON 对象")
     p_plugin_run.add_argument("--json", action="store_true", help="输出 JSON")
     p_plugin_run.set_defaults(func=cmd_plugin)
+
+    p_dot1x = sub.add_parser("dot1x", help="802.1X 接入：有线 netsh lan / 无线 WPA2-Enterprise")
+    d1 = p_dot1x.add_mutually_exclusive_group()
+    d1.add_argument("--lan", default="", help="有线接口名（如 以太网）：装 PEAP 配置 + 写凭据 + 重连")
+    d1.add_argument("--wlan", default="", help="无线 SSID：装 WPA2-Enterprise 配置并发起连接")
+    d1.add_argument("--status", action="store_true", help="列出有线接口（netsh lan show interfaces）")
+    p_dot1x.add_argument("--profile", default="", help="配置名（有线默认 campusnet；无线默认取 SSID）")
+    p_dot1x.add_argument("--user", default="", help="802.1X 账号（有线必填）")
+    p_dot1x.add_argument("--password", default="", help="802.1X 密码")
+    p_dot1x.set_defaults(func=cmd_dot1x)
+
+    p_pppoe = sub.add_parser("pppoe", help="PPPoE 宽带拨号：rasdial 拨号 / 断开 / 状态")
+    p_pppoe.add_argument("--name", default="", help="Windows 宽带连接条目名")
+    p_pppoe.add_argument("--user", default="", help="宽带账号")
+    p_pppoe.add_argument("--password", default="", help="宽带密码")
+    p_pppoe.add_argument("--disconnect", action="store_true", help="断开该宽带连接")
+    p_pppoe.add_argument("--status", action="store_true", help="查看当前宽带连接状态")
+    p_pppoe.set_defaults(func=cmd_pppoe)
 
     return parser
 

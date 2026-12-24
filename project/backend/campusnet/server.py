@@ -107,20 +107,25 @@ def _account_from_payload(
 
     if not account.name:
         raise ApiError(HTTPStatus.BAD_REQUEST, "账号名称不能为空")
-    if not account.portal_url:
-        raise ApiError(HTTPStatus.BAD_REQUEST, "门户地址不能为空")
-    parsed = urllib.parse.urlsplit(account.portal_url)
-    if parsed.scheme not in ("http", "https"):
+    if account.login_mode not in (
+        "http", "browser", "manual", "srun", "drcom", "ruijie", "pppoe", "dot1x",
+    ):
         raise ApiError(
-            HTTPStatus.BAD_REQUEST, "门户地址必须以 http:// 或 https:// 开头"
+            HTTPStatus.BAD_REQUEST, f"不支持的登录模式: {account.login_mode}"
         )
+    # pppoe / dot1x 不走 Web 门户：portal_url 可以留空；给了仍按 http/https 校验
+    link_mode = account.login_mode in ("pppoe", "dot1x")
+    if not account.portal_url and not link_mode:
+        raise ApiError(HTTPStatus.BAD_REQUEST, "门户地址不能为空")
+    if account.portal_url:
+        parsed = urllib.parse.urlsplit(account.portal_url)
+        if parsed.scheme not in ("http", "https"):
+            raise ApiError(
+                HTTPStatus.BAD_REQUEST, "门户地址必须以 http:// 或 https:// 开头"
+            )
     if account.password_mode not in ("plain", "base64", "md5", "md5_base64", "sha256"):
         raise ApiError(
             HTTPStatus.BAD_REQUEST, f"不支持的密码编码方式: {account.password_mode}"
-        )
-    if account.login_mode not in ("http", "browser", "manual", "srun", "drcom", "ruijie"):
-        raise ApiError(
-            HTTPStatus.BAD_REQUEST, f"不支持的登录模式: {account.login_mode}"
         )
     if not account.password and existing is not None and not payload.get("password"):
         account.password = existing.password

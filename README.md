@@ -29,7 +29,7 @@
 | **隐身与防追踪** | ✅ 本程序 | 出站指纹统一（UA / Client Hints / Sec-Fetch / Accept-Language）、自动化特征抹除、节奏抖动、日志脱敏与临时文件擦除 |
 | **远程关机 / 重启** | ✅ 本程序 | 控制台一键操作（关机、重启），需控制台令牌 |
 | **远程开机**（机器已经彻底断电） | ⚠️ 硬件 | 软件做不到——断电后机器上没有任何程序在运行 |
-| 802.1X / PPPoE / 专有客户端 | ❌ 不做 | 生效层级不同，见[常见问题](#常见问题) |
+| **802.1X / PPPoE 认证** | ✅ 本程序 | 有线 802.1X 走 `netsh lan`（PEAP-MSCHAPv2 配置 + EAP 凭据 + 重连），无线 WPA2-Enterprise 走 `netsh wlan`；PPPoE 走 `rasdial` 拨号。账号 `login_mode` 填 `dot1x` / `pppoe` 即纳入断线自动重连；专有客户端协议仍需厂商软件 |
 
 > **一句话边界**：本程序保证的是「**系统起来之后，网络一定被接回来**」；
 > 「**机器要不要起来**」不归软件管。
@@ -217,6 +217,16 @@ python utils/run.py discover
 
 # 有线 / 无线网卡总览；--connect 立即连回已保存的校园网 Wi-Fi
 python utils/run.py wifi
+
+# 802.1X（PEAP-MSCHAPv2）：有线走 netsh lan（装配置 + 写凭据 + 重连），无线 WPA2-Enterprise 走 netsh wlan
+python utils/run.py dot1x --status
+python utils/run.py dot1x --lan 以太网 --user 学号 --password 密码
+python utils/run.py dot1x --wlan eduroam
+
+# PPPoE 宽带拨号（rasdial，宽带连接条目先在系统设置里建好）
+python utils/run.py pppoe --status
+python utils/run.py pppoe --name 宽带连接 --user 学号 --password 密码
+python utils/run.py pppoe --name 宽带连接 --disconnect
 
 # 一键自检：端口、数据库、令牌权限、开机自启动、探活结果
 python utils/run.py doctor
@@ -501,6 +511,16 @@ python utils/run.py add --name 宿舍 --portal http://10.0.0.1/eportal/portal/lo
 - **无线断线自动连回（可选）**：在「附加字段 JSON」里再加 `"wifi_auto_connect": "1"`，不在校园网 SSID 上（连了热点，或无线没连）时，会从系统已保存的 WLAN 配置里找匹配的连回去；失败也只告警。默认关闭，不开时一个 `netsh connect` 都不会发
 - 手动连回：`python utils/run.py wifi` 看当前 SSID 与每块物理网卡的网关候选，`python utils/run.py wifi --connect CAMPUS` 立即按关键字连回已保存的校园网配置
 
+### 802.1X / PPPoE（没有门户页的校园网）
+
+| 方式 | 入口 | 说明 |
+|---|---|---|
+| 有线 802.1X | `dot1x --lan 以太网 --user 学号 --password 密码`；账号 `login_mode=dot1x` + 附加字段 `dot1x_interface` | 生成 PEAP-MSCHAPv2 的 LANProfile 与 EapHostUserCredentials，依次 `netsh lan add profile` → `set eapuserdata` → `reconnect`。需要管理员权限，且有线自动配置服务在跑（`net start dot3svc`） |
+| 无线 WPA2-Enterprise | `dot1x --wlan SSID`；账号 `login_mode=dot1x` + `dot1x_ssid` | `netsh wlan add profile`（PEAP-MSCHAPv2；XML 里 `authentication=WPA2` + `useOneX=true`）→ `netsh wlan connect`。无线 EAP 凭据由 Windows 首次连接时提示，或已由系统凭据管理器保存 |
+| PPPoE | `pppoe --name 宽带连接 --user 学号 --password 密码`；账号 `login_mode=pppoe` + `pppoe_name` | 对系统已有「宽带连接」条目 `rasdial` 拨号 / `/disconnect` 断开；错误 691（密码错）判终态，本轮不再重试 |
+
+附加字段（`--extra` JSON 或 `add` 的专用参数）：`dot1x_interface`（`--dot1x-interface`）、`dot1x_ssid`（`--dot1x-ssid`）、`dot1x_profile`（默认 `campusnet`）、`dot1x_domain`、`dot1x_allusers`（`"1"` 写所有用户凭据）、`pppoe_name`（`--pppoe-name`）。`login_mode=dot1x/pppoe` 的账号 `--portal` 可以留空。
+
 ### 各厂商参考
 
 **新增一所学校不用改代码**：门户适配规则放在 `project/backend/campusnet/profiles/`，
@@ -729,8 +749,9 @@ Windows 上密码原本走 DPAPI（绑当前用户 + 这台机器），所以**�
   或在命令前加空格（`--password` 前）临时关闭该行为。
 - `cred export` 产出的凭据文件受你设置的口令保护，但它等价于一份明文口令：
   迁移完请删除，不要放进网盘或聊天记录；POSIX 上程序会把文件权限收紧到 0600。
-- 本工具**只做你所在校园网的 Web 门户认证**，不涉及 802.1X 驱动层、
-  不做 MAC 绑定绕过。请在你有权使用的网络环境下使用。
+- 本工具做校园网的 **Web 门户认证**，也覆盖系统自带的 **802.1X**（有线 `netsh lan`、
+  无线 WPA2-Enterprise，`login_mode=dot1x`）与 **PPPoE**（`rasdial`，`login_mode=pppoe`）；
+  专有客户端协议仍需厂商软件，不做 MAC 绑定绕过。请在你有权使用的网络环境下使用。
 
 发现安全问题请开 issue 或直接联系作者。
 

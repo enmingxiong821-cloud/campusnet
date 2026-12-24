@@ -24,16 +24,16 @@ def cmd_add(args: argparse.Namespace) -> int:
 
     # 补回 argparse 层撤掉的必填校验。SystemExit(2) 与 argparse 自身的
     # 参数错误保持同一个退出码，脚本里的 set -e 判断才不会失效。
-    missing = [
-        flag
-        for flag, value in (
-            ("--name", args.name),
-            ("--portal", args.portal),
-            ("--username", args.username),
-            ("--password", args.password),
-        )
-        if not value
+    # pppoe / dot1x 不走 Web 门户：--portal 可以不给
+    link_mode = getattr(args, "login_mode", "http") in ("pppoe", "dot1x")
+    required = [
+        ("--name", args.name),
+        ("--username", args.username),
+        ("--password", args.password),
     ]
+    if not link_mode:
+        required.insert(1, ("--portal", args.portal))
+    missing = [flag for flag, value in required if not value]
     if missing:
         print(
             f"campusnet add: error: the following arguments are required: {', '.join(missing)}",
@@ -57,6 +57,12 @@ def cmd_add(args: argparse.Namespace) -> int:
         extra.setdefault("wifi_ssid", args.wifi_ssid)
     if getattr(args, "wifi_auto_connect", False):
         extra.setdefault("wifi_auto_connect", "1")
+    if getattr(args, "pppoe_name", ""):
+        extra.setdefault("pppoe_name", args.pppoe_name)
+    if getattr(args, "dot1x_interface", ""):
+        extra.setdefault("dot1x_interface", args.dot1x_interface)
+    if getattr(args, "dot1x_ssid", ""):
+        extra.setdefault("dot1x_ssid", args.dot1x_ssid)
 
     account = Account(
         name=args.name,

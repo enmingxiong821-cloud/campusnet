@@ -1,0 +1,361 @@
+"""802.1X 接入：用 Windows 自带的 802.1X 客户端完成链路层认证。
+
+不少校园网（宿舍有线口、eduroam 类无线）没有 Web 门户：认证发生在链路层，
+账号密码直接送进交换机 / AP 背后的 RADIUS。本模块负责两件事：
+
+1. 生成系统需要的两份 XML：配置文件（LANProfile / WLANProfile，PEAP +
+   MSCHAPv2）与 EAP 用户数据（EapHostUserCredentials，只用于有线）。
+2. 调 `netsh lan` / `netsh wlan` 把配置装进系统，再触发重连。
+
+凭据不落盘：XML 只写进临时目录，调用完立刻删；输出里不回显密码。
+"""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+from typing import Any
+from xml.sax.saxutils import escape
+
+from .charset import decode_bytes
+
+CREATE_NO_WINDOW = 0x08000000
+NETSH_TIMEOUT = 15.0
+
+# PEAP 外层 25，内层 MSCHAPv2 26；两个数字是 EAP 方法注册的官方类型号。
+PEAP_TYPE = 25
+MSCHAPV2_TYPE = 26
+
+_NS_EAP_HOST_CONFIG = "http://www.microsoft.com/provisioning/EapHostConfig"
+_NS_EAP_COMMON = "http://www.microsoft.com/provisioning/EapCommon"
+_NS_BASE_EAP_METHOD = "http://www.microsoft.com/provisioning/BaseEapMethodConfig"
+_NS_BASE_EAP = "http://www.microsoft.com/provisioning/BaseEapConnectionPropertiesV1"
+_NS_PEAP_V1 = "http://www.microsoft.com/provisioning/MsPeapConnectionPropertiesV1"
+_NS_MSCHAPV2 = "http://www.microsoft.com/provisioning/MsChapV2ConnectionPropertiesV1"
+_NS_ONE_X = "http://www.microsoft.com/networking/OneX/v1"
+
+
+def _run_netsh(args: list[str], timeout: float = NETSH_TIMEOUT) -> tuple[bool, str]:
+    """跑 netsh 并返回 (成功, 合并输出)。本机系统调用，不走代理。"""
+    kwargs: dict[str, Any] = {}
+    if os.name == "nt":
+        kwargs["creationflags"] = CREATE_NO_WINDOW
+    try:
+        proc = subprocess.run(args, capture_output=True, timeout=timeout, **kwargs)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        return False, f"{type(exc).__name__}: {exc}"
+    out = decode_bytes(proc.stdout or b"")
+    err = decode_bytes(proc.stderr or b"")
+    text = (out + err).strip()
+    if proc.returncode != 0 and any(k in text for k in ("dot3svc", "Wired AutoConfig", "有线自动配置服务")):
+        text += "（提示：先以管理员运行 net start dot3svc 启动有线自动配置服务）"
+    return proc.returncode == 0, text
+
+
+def _eap_config_xml(trust_any: bool = True) -> str:
+    """PEAP（外层 25）+ MSCHAPv2（内层 26）的 EAPConfig 片段。
+
+    结构照抄微软 WPA2-Enterprise with PEAP-MSCHAPv2 样例（前缀 + http://
+    provisioning 命名空间）：Win11 的 netsh 按这套命名空间校验，用默认命名
+    空间或 https:// 会报 0x80001/0x80002 配置文件无效。
+    trust_any=True 时关掉服务器证书校验提示（校园网 RADIUS 常用私签证书）。
+    """
+    disable_prompt = "true" if trust_any else "false"
+    return (
+        "<EAPConfig>"
+        f'<EapHostConfig xmlns="{_NS_EAP_HOST_CONFIG}" xmlns:eapCommon="{_NS_EAP_COMMON}" '
+        f'xmlns:baseEap="{_NS_BASE_EAP_METHOD}">'
+        "<EapMethod>"
+        f"<eapCommon:Type>{PEAP_TYPE}</eapCommon:Type>"
+        "<eapCommon:AuthorId>0</eapCommon:AuthorId>"
+        "</EapMethod>"
+        f'<Config xmlns:baseEap="{_NS_BASE_EAP}" xmlns:msPeap="{_NS_PEAP_V1}" '
+        f'xmlns:msChapV2="{_NS_MSCHAPV2}">'
+        "<baseEap:Eap>"
+        f"<baseEap:Type>{PEAP_TYPE}</baseEap:Type>"
+        "<msPeap:EapType>"
+        "<msPeap:ServerValidation>"
+        f"<msPeap:DisableUserPromptForServerValidation>{disable_prompt}</msPeap:DisableUserPromptForServerValidation>"
+        "<msPeap:TrustedRootCA/>"
+        "</msPeap:ServerValidation>"
+        "<msPeap:FastReconnect>true</msPeap:FastReconnect>"
+        "<msPeap:InnerEapOptional>0</msPeap:InnerEapOptional>"
+        "<baseEap:Eap>"
+        f"<baseEap:Type>{MSCHAPV2_TYPE}</baseEap:Type>"
+        "<msChapV2:EapType>"
+        "<msChapV2:UseWinLogonCredentials>false</msChapV2:UseWinLogonCredentials>"
+        "</msChapV2:EapType>"
+        "</baseEap:Eap>"
+        "<msPeap:EnableQuarantineChecks>false</msPeap:EnableQuarantineChecks>"
+        "<msPeap:RequireCryptoBinding>false</msPeap:RequireCryptoBinding>"
+        "<msPeap:PeapExtensions/>"
+        "</msPeap:EapType>"
+        "</baseEap:Eap>"
+        "</Config>"
+        "</EapHostConfig>"
+        "</EAPConfig>"
+    )
+
+
+def lan_profile_xml(auth_mode: str = "user", trust_any: bool = True) -> str:
+    """有线 802.1X 配置文件（LANProfile v1）。
+
+    没有 <name> 元素：有线配置名取自 XML 文件名，所以落盘时文件名要用
+    期望的配置名（见 _run_with_temp_xml 的 filename 参数）。
+    """
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<LANProfile xmlns="http://www.microsoft.com/networking/LAN/profile/v1">'
+        "<MSM>"
+        "<security>"
+        "<OneXEnforced>false</OneXEnforced>"
+        "<OneXEnabled>true</OneXEnabled>"
+        f'<OneX xmlns="{_NS_ONE_X}">'
+        f"<authMode>{escape(auth_mode)}</authMode>"
+        f"{_eap_config_xml(trust_any=trust_any)}"
+        "</OneX>"
+        "</security>"
+        "</MSM>"
+        "</LANProfile>"
+    )
+
+
+def wlan_profile_xml(
+    ssid: str,
+    connection_mode: str = "auto",
+    auth_mode: str = "user",
+    trust_any: bool = True,
+) -> str:
+    """无线 WPA2-Enterprise 配置文件（WLANProfile v1，PEAP + MSCHAPv2）。
+
+    注意 <authentication> 写的是 WPA2 而不是 WPA2-Enterprise：后者是
+    netsh 界面里的叫法，写进 XML 会被判 0x80001 架构无效；企业模式由
+    <useOneX>true</useOneX> 标志。SSID 同时写 hex 与 name 两份，中文 /
+    特殊字符的 SSID 在部分无线网卡上只认 hex。凭据不在这里——无线 EAP
+    用户数据由系统在首次连接时提示，或已由系统凭据管理器保存。
+    """
+    clean = ssid.strip()
+    if not clean:
+        raise ValueError("SSID 不能为空")
+    name = escape(clean)
+    hex_name = clean.encode("utf-8").hex().upper()
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<WLANProfile xmlns="http://www.microsoft.com/networking/WLAN/profile/v1">'
+        f"<name>{name}</name>"
+        "<SSIDConfig>"
+        f"<SSID><hex>{hex_name}</hex><name>{name}</name></SSID>"
+        "</SSIDConfig>"
+        "<connectionType>ESS</connectionType>"
+        f"<connectionMode>{escape(connection_mode)}</connectionMode>"
+        "<MSM>"
+        "<security>"
+        "<authEncryption>"
+        "<authentication>WPA2</authentication>"
+        "<encryption>AES</encryption>"
+        "<useOneX>true</useOneX>"
+        "</authEncryption>"
+        f'<OneX xmlns="{_NS_ONE_X}">'
+        f"<authMode>{escape(auth_mode)}</authMode>"
+        f"{_eap_config_xml(trust_any=trust_any)}"
+        "</OneX>"
+        "</security>"
+        "</MSM>"
+        "</WLANProfile>"
+    )
+
+
+def eap_userdata_xml(username: str, password: str, domain: str = "") -> str:
+    """EAP 用户数据（EapHostUserCredentials）：PEAP + MSCHAPv2 的账号密码。
+
+    给 `netsh lan set eapuserdata` 用；有线 802.1X 的凭据靠它注入。
+    结构照微软 PEAP MS-CHAPv2 User Properties 样例：外层 EapMethod 写 PEAP
+    (25)，Credentials 里再嵌一层 PEAP → MSCHAPv2 (26) 的 Username / Password。
+    """
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<EapHostUserCredentials xmlns="http://www.microsoft.com/provisioning/EapHostUserCredentials" '
+        'xmlns:eapCommon="http://www.microsoft.com/provisioning/EapCommon" '
+        'xmlns:baseEap="http://www.microsoft.com/provisioning/BaseEapMethodUserCredentials">'
+        "<EapMethod>"
+        f"<eapCommon:Type>{PEAP_TYPE}</eapCommon:Type>"
+        "<eapCommon:AuthorId>0</eapCommon:AuthorId>"
+        "</EapMethod>"
+        '<Credentials xmlns:baseEap="http://www.microsoft.com/provisioning/BaseEapUserPropertiesV1" '
+        'xmlns:MsPeap="http://www.microsoft.com/provisioning/MsPeapUserPropertiesV1" '
+        'xmlns:msChapV2="http://www.microsoft.com/provisioning/MsChapV2UserPropertiesV1">'
+        "<baseEap:Eap>"
+        f"<baseEap:Type>{PEAP_TYPE}</baseEap:Type>"
+        "<MsPeap:EapType>"
+        f"<MsPeap:RoutingIdentity>{escape(username)}</MsPeap:RoutingIdentity>"
+        "<baseEap:Eap>"
+        f"<baseEap:Type>{MSCHAPV2_TYPE}</baseEap:Type>"
+        "<msChapV2:EapType>"
+        f"<msChapV2:Username>{escape(username)}</msChapV2:Username>"
+        f"<msChapV2:Password>{escape(password)}</msChapV2:Password>"
+        f"<msChapV2:LogonDomain>{escape(domain)}</msChapV2:LogonDomain>"
+        "</msChapV2:EapType>"
+        "</baseEap:Eap>"
+        "</MsPeap:EapType>"
+        "</baseEap:Eap>"
+        "</Credentials>"
+        "</EapHostUserCredentials>"
+    )
+
+
+def _windows_only() -> tuple[bool, str]:
+    if os.name != "nt":
+        return False, "802.1X 通过 Windows 自带客户端（netsh lan/wlan）实现，仅支持 Windows"
+    return True, ""
+
+
+def _run_with_temp_xml(
+    xml_text: str,
+    filename: str,
+    build_args: Any,
+    timeout: float = NETSH_TIMEOUT,
+) -> tuple[bool, str]:
+    """把 XML 写进独立临时目录 → 让 build_args(路径) 给出命令 → 跑完删目录。"""
+    tmpdir = tempfile.mkdtemp(prefix="campusnet_dot1x_")
+    path = Path(tmpdir) / filename
+    try:
+        path.write_text(xml_text, encoding="utf-8")
+        return _run_netsh(build_args(str(path)), timeout=timeout)
+    except OSError as exc:
+        return False, f"{type(exc).__name__}: {exc}"
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+
+
+def add_lan_profile(interface: str, profile_name: str = "campusnet") -> tuple[bool, str]:
+    """给指定有线接口装一份 802.1X 配置（PEAP/MSCHAPv2）。"""
+    ok, err = _windows_only()
+    if not ok:
+        return False, err
+    if not interface.strip():
+        return False, "缺少有线接口名（netsh lan show interfaces 可查）"
+    name = (profile_name or "campusnet").strip() or "campusnet"
+    xml_text = lan_profile_xml()
+    return _run_with_temp_xml(
+        xml_text,
+        f"{name}.xml",
+        lambda path: ["netsh", "lan", "add", "profile", f"filename={path}", f"interface={interface}"],
+    )
+
+
+def set_lan_userdata(
+    interface: str,
+    username: str,
+    password: str,
+    domain: str = "",
+    all_users: bool = False,
+) -> tuple[bool, str]:
+    """把 MSCHAPv2 凭据写进有线接口的 EAP 用户数据。"""
+    ok, err = _windows_only()
+    if not ok:
+        return False, err
+    if not username:
+        return False, "缺少 802.1X 账号"
+    xml_text = eap_userdata_xml(username, password, domain)
+    flag = "yes" if all_users else "no"
+    return _run_with_temp_xml(
+        xml_text,
+        "eapuserdata.xml",
+        lambda path: [
+            "netsh",
+            "lan",
+            "set",
+            "eapuserdata",
+            f"filename={path}",
+            f"allusers={flag}",
+            f"interface={interface}",
+        ],
+    )
+
+
+def reconnect_lan(interface: str = "") -> tuple[bool, str]:
+    """让有线接口重新走一遍 802.1X（不指定接口则全部重连）。"""
+    ok, err = _windows_only()
+    if not ok:
+        return False, err
+    args = ["netsh", "lan", "reconnect"]
+    if interface.strip():
+        args.append(f"interface={interface}")
+    return _run_netsh(args)
+
+
+def connect_lan(
+    interface: str,
+    profile_name: str = "campusnet",
+    username: str = "",
+    password: str = "",
+    domain: str = "",
+    all_users: bool = False,
+) -> tuple[bool, str]:
+    """有线 802.1X 一条龙：装配置 →（给了账号就）写凭据 → 重连。
+
+    任何一步失败立刻停：后面的步骤依赖前一步装好的配置。
+    """
+    steps: list[str] = []
+    ok, out = add_lan_profile(interface, profile_name)
+    steps.append(f"添加配置: {out}")
+    if not ok:
+        return False, " | ".join(steps)
+    if username:
+        ok, out = set_lan_userdata(interface, username, password, domain, all_users)
+        steps.append(f"写入凭据: {out}")
+        if not ok:
+            return False, " | ".join(steps)
+    ok, out = reconnect_lan(interface)
+    steps.append(f"重连: {out or '已触发'}")
+    return ok, " | ".join(steps)
+
+
+def connect_wlan(
+    ssid: str,
+    profile_name: str = "",
+    connection_mode: str = "auto",
+    auth_mode: str = "user",
+    trust_any: bool = True,
+) -> tuple[bool, str]:
+    """无线 WPA2-Enterprise：装配置（按 SSID 命名）→ 发起连接。
+
+    无线 EAP 用户数据没有对应的 netsh 入口，账号密码由 Windows 在首次
+    连接时提示输入（或已由组策略 / 系统凭据管理器保存）。
+    """
+    ok, err = _windows_only()
+    if not ok:
+        return False, err
+    clean = (ssid or "").strip()
+    if not clean:
+        return False, "缺少无线 SSID"
+    try:
+        xml_text = wlan_profile_xml(
+            clean,
+            connection_mode=connection_mode,
+            auth_mode=auth_mode,
+            trust_any=trust_any,
+        )
+    except ValueError as exc:
+        return False, str(exc)
+    ok, out = _run_with_temp_xml(
+        xml_text,
+        f"{profile_name or clean}.xml",
+        lambda path: ["netsh", "wlan", "add", "profile", f"filename={path}", "user=current"],
+    )
+    if not ok:
+        return False, f"添加配置失败: {out}"
+    name = profile_name or clean
+    ok, out = _run_netsh(["netsh", "wlan", "connect", f"name={name}", f"ssid={clean}"])
+    return ok, f"配置已添加 | 连接: {out or '已发起'}"
+
+
+def lan_interfaces() -> tuple[bool, str]:
+    """当前有线接口列表（netsh lan show interfaces 原文）。"""
+    ok, err = _windows_only()
+    if not ok:
+        return False, err
+    return _run_netsh(["netsh", "lan", "show", "interfaces"])
