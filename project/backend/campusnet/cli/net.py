@@ -380,7 +380,15 @@ def cmd_speedtest(args: argparse.Namespace) -> int:
         return 0
     url = args.url or str(store.get_setting("speedtest_url", "") or "")
     multi = bool(getattr(args, "multi", False))
-    if getattr(args, "bufferbloat", False):
+    if getattr(args, "per_interface", False):
+        result = speedup_mod.speedtest_interfaces(
+            urls=[url] if url else None, streams=args.streams, seconds=args.seconds
+        )
+    elif getattr(args, "bind", ""):
+        result = speedup_mod.speedtest_bound(
+            args.bind, urls=[url] if url else None, streams=args.streams, seconds=args.seconds
+        )
+    elif getattr(args, "bufferbloat", False):
         result = speedup_mod.bufferbloat(
             urls=[url] if url else None,
             streams=args.streams,
@@ -407,6 +415,17 @@ def cmd_speedtest(args: argparse.Namespace) -> int:
             pass
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
+    elif "interfaces" in result:
+        if not result.get("ok"):
+            print("测速失败：" + str(result.get("error") or "各网卡都没跑出数据"), file=sys.stderr)
+        else:
+            print(f"{'网卡':<12} {'IPv4':<16} {'Mbps':>8}  {'流':>3}  {'秒':>5}  备注")
+            for r in result["interfaces"]:
+                note = "" if r.get("ok") else ("; ".join(r.get("errors") or []) or "无数据")[:60]
+                print(
+                    f"{str(r.get('name') or ''):<12} {str(r.get('ip') or ''):<16} "
+                    f"{float(r.get('mbps') or 0):>8.2f}  {args.streams:>3}  {args.seconds:>5}  {note}"
+                )
     elif result.get("ok") and "bloat_ms" in result:
         print(
             f"bufferbloat：空载 {result['idle_ms']} ms → 满载 {result['loaded_ms']} ms"
@@ -415,6 +434,9 @@ def cmd_speedtest(args: argparse.Namespace) -> int:
     elif result.get("ok"):
         urls = list(result.get("urls") or [])
         source = " + ".join(urls) if len(urls) > 1 else result["url"]
+        bind = result.get("bind") or {}
+        if bind:
+            print(f"绑定 {bind.get('name')}（{bind.get('ip')}）")
         print(
             f"下行吞吐 {result['mbps']} Mbps（{result['streams']} 流并发 × {result['seconds']} 秒，"
             f"共 {result['bytes'] / 1e6:.1f} MB）\n来源: {source}"

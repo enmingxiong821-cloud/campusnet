@@ -1194,7 +1194,16 @@ def routes_quality(
         streams = int(_clamped_float(payload.get("streams", 4), 4, 1, 16))
         seconds = _clamped_float(payload.get("seconds", 6), 6.0, 1.0, 30.0)
         multi = bool(payload.get("multi"))
-        if payload.get("bufferbloat"):
+        bind = str(payload.get("bind") or "").strip()
+        if payload.get("per_interface"):
+            result = speedup.speedtest_interfaces(
+                urls=[url.strip()] if url.strip() else None, streams=streams, seconds=seconds
+            )
+        elif bind:
+            result = speedup.speedtest_bound(
+                bind, urls=[url.strip()] if url.strip() else None, streams=streams, seconds=seconds
+            )
+        elif payload.get("bufferbloat"):
             # bufferbloat：空载 ping 网关 → 边下载边 ping → 延迟增量分级
             result = speedup.bufferbloat(
                 urls=[url.strip()] if url.strip() else None,

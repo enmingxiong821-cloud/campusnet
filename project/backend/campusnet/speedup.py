@@ -15,6 +15,8 @@
 
 from __future__ import annotations
 
+import http.client
+import ipaddress
 import platform
 import re
 import socket
@@ -898,13 +900,42 @@ def restore_defaults(
 # ---------------------------------------------------------------- 测速
 
 
-def _opener():
-    """测速直连：不读 http_proxy（校园网门户是内网地址，代理到不了）。"""
+def _opener(source_ip: str = ""):
+    """测速直连：不读 http_proxy（校园网门户是内网地址，代理到不了）。
+
+    source_ip 非空时把每条连接绑到该本地 IPv4（多网卡时指定走哪块网卡）；
+    只有那块网卡有到目标的链路才连得上，否则 worker 里记错误、这条流不计字节。
+    """
     ctx = tls_mod.portal_context(False)
-    opener = urllib.request.build_opener(
-        urllib.request.ProxyHandler({}),
-        urllib.request.HTTPSHandler(context=ctx),
-    )
+    if not source_ip:
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            urllib.request.HTTPSHandler(context=ctx),
+        )
+    else:
+        class _BoundHTTPConnection(http.client.HTTPConnection):
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                kwargs.setdefault("source_address", (source_ip, 0))
+                super().__init__(*args, **kwargs)
+
+        class _BoundHTTPSConnection(http.client.HTTPSConnection):
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                kwargs.setdefault("source_address", (source_ip, 0))
+                super().__init__(*args, **kwargs)
+
+        class _BoundHTTPHandler(urllib.request.HTTPHandler):
+            def http_open(self, req: urllib.request.Request) -> Any:
+                return self.do_open(_BoundHTTPConnection, req)
+
+        class _BoundHTTPSHandler(urllib.request.HTTPSHandler):
+            def https_open(self, req: urllib.request.Request) -> Any:
+                return self.do_open(_BoundHTTPSConnection, req, context=ctx)
+
+        opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            _BoundHTTPHandler(),
+            _BoundHTTPSHandler(),
+        )
     opener.addheaders = [("User-Agent", stealth.user_agent()), ("Cache-Control", "no-cache")]
     return opener
 
@@ -914,6 +945,7 @@ def _speedtest_targets(
     streams: int = DEFAULT_STREAMS,
     seconds: float = DEFAULT_SPEEDTEST_SECONDS,
     timeout: float = 15.0,
+    source_ip: str = "",
 ) -> dict[str, Any]:
     """在给定的测速源集合上跑并发下载；第 idx 条流固定用 targets[idx % len]。
 
@@ -929,7 +961,7 @@ def _speedtest_targets(
     def worker(idx: int) -> None:
         target = targets[idx % len(targets)]
         try:
-            opener = _opener()
+            opener = _opener(source_ip) if source_ip else _opener()
             with opener.open(target, timeout=timeout) as resp:
                 while not stop.is_set():
                     chunk = resp.read(SPEEDTEST_CHUNK)
@@ -995,6 +1027,87 @@ def speedtest_multi(
     if not valid:
         return {"ok": False, "error": "没有可用的 http/https 测速地址", "mbps": 0.0}
     return _speedtest_targets(valid, streams=streams, seconds=seconds, timeout=timeout)
+
+
+def _resolve_bind(bind: str) -> tuple[str, str]:
+    """把 --bind 的「网卡名或 IPv4」解析成 (名字, IPv4)；找不到返回 ("", "")。"""
+    raw = (bind or "").strip()
+    if not raw:
+        return "", ""
+    try:
+        ipaddress.IPv4Address(raw)
+        return raw, raw
+    except ValueError:
+        pass
+    from . import access as access_mod
+
+    low = raw.lower()
+    adapters = access_mod.physical_ipv4_addresses()
+    for name, ip in adapters:
+        if name.lower() == low:
+            return name, ip
+    for name, ip in adapters:
+        if low in name.lower():
+            return name, ip
+    return "", ""
+
+
+def speedtest_bound(
+    bind: str,
+    urls: tuple[str, ...] | list[str] | None = None,
+    streams: int = DEFAULT_STREAMS,
+    seconds: float = DEFAULT_SPEEDTEST_SECONDS,
+    timeout: float = 15.0,
+) -> dict[str, Any]:
+    """绑定指定网卡（名字或本机 IPv4）的源地址测速，用来指定走哪块网卡。"""
+    name, ip = _resolve_bind(bind)
+    if not ip:
+        return {"ok": False, "error": f"找不到网卡或 IPv4: {bind}", "mbps": 0.0}
+    candidates = [u.strip() for u in (urls or SPEEDTEST_CANDIDATES) if u and u.strip()]
+    valid = [u for u in candidates if urlsplit(u).scheme.lower() in ("http", "https")]
+    if not valid:
+        return {"ok": False, "error": "没有可用的 http/https 测速地址", "mbps": 0.0}
+    result = _speedtest_targets(valid, streams=streams, seconds=seconds, timeout=timeout, source_ip=ip)
+    result["bind"] = {"name": name, "ip": ip}
+    return result
+
+
+def speedtest_interfaces(
+    urls: tuple[str, ...] | list[str] | None = None,
+    streams: int = 2,
+    seconds: float = 3.0,
+    timeout: float = 15.0,
+) -> dict[str, Any]:
+    """每块物理网卡各绑自己的源 IP 测一遍，比较各出口的链路余量。
+
+    返回 {ok, mbps（最佳的那块）, best, interfaces: [{name, ip, ok, mbps, bytes, seconds, errors}]}；
+    某块网卡没有到目标的链路时它那行 ok=False，不影响其它网卡。
+    """
+    from . import access as access_mod
+
+    candidates = [u.strip() for u in (urls or SPEEDTEST_CANDIDATES) if u and u.strip()]
+    valid = [u for u in candidates if urlsplit(u).scheme.lower() in ("http", "https")]
+    if not valid:
+        return {"ok": False, "error": "没有可用的 http/https 测速地址", "mbps": 0.0, "interfaces": []}
+    adapters = access_mod.physical_ipv4_addresses()
+    if not adapters:
+        return {"ok": False, "error": "没有找到活动的物理网卡（IPv4）", "mbps": 0.0, "interfaces": []}
+    rows: list[dict[str, Any]] = []
+    for name, ip in adapters:
+        r = _speedtest_targets(valid, streams=streams, seconds=seconds, timeout=timeout, source_ip=ip)
+        rows.append(
+            {
+                "name": name,
+                "ip": ip,
+                "ok": bool(r.get("ok")),
+                "mbps": r.get("mbps", 0.0),
+                "bytes": r.get("bytes", 0),
+                "seconds": r.get("seconds", 0.0),
+                "errors": list(r.get("errors") or []),
+            }
+        )
+    best = max((r for r in rows if r["ok"]), key=lambda r: r["mbps"], default=None)
+    return {"ok": best is not None, "mbps": best["mbps"] if best else 0.0, "best": best, "interfaces": rows}
 
 
 def speedtest_auto(
@@ -1164,6 +1277,12 @@ def speed_record(result: dict[str, Any]) -> dict[str, Any] | None:
     if "bloat_ms" in result:
         kind = "bufferbloat"
         raw_mbps = result.get("speed_mbps")
+    elif "interfaces" in result:
+        kind = "interfaces"
+        raw_mbps = result.get("mbps")
+    elif result.get("bind"):
+        kind = "bind"
+        raw_mbps = result.get("mbps")
     elif result.get("ramp"):
         kind = "max"
         raw_mbps = result.get("mbps")
@@ -1180,6 +1299,10 @@ def speed_record(result: dict[str, Any]) -> dict[str, Any] | None:
     except (TypeError, ValueError):
         return None
     source = " + ".join(urls) if urls else str(result.get("url") or "")
+    if kind == "bind":
+        source = f"{result['bind'].get('name')} ({result['bind'].get('ip')})"
+    elif kind == "interfaces":
+        source = " / ".join(f"{r.get('name')}={r.get('mbps')}" for r in result.get("interfaces") or [])
     return {
         "kind": kind,
         "mbps": mbps,

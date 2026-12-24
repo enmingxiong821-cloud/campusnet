@@ -333,6 +333,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="测 bufferbloat：空载 ping 网关 → 边下载边 ping，给出延迟增量与 A–F 分级",
     )
     p_speedtest.add_argument("--json", action="store_true", help="输出 JSON")
+    p_speedtest.add_argument("--bind", default="", metavar="网卡|IP", help="把测速绑到指定网卡（名字或本机 IPv4）的源地址上")
+    p_speedtest.add_argument(
+        "--per-interface", action="store_true", help="每块物理网卡各绑源 IP 测一遍，比较各出口吞吐"
+    )
     p_speedtest.add_argument("--history", action="store_true", help="列出最近测速记录（--limit 控制条数）")
     p_speedtest.add_argument("--limit", type=int, default=20, help="--history 显示的条数（默认 20）")
     p_speedtest.add_argument("--clear-history", action="store_true", help="清空测速历史")

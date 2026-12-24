@@ -2412,6 +2412,34 @@ def test_speed_test_endpoint_multi_and_max_routes(api: _Api, monkeypatch: pytest
     assert calls[-1]["urls"] == ["https://x/y"]
 
 
+def test_speed_test_endpoint_bind_and_per_interface(api: _Api, monkeypatch: pytest.MonkeyPatch) -> None:
+    from campusnet import speedup as speedup_mod
+
+    calls: list[dict] = []
+
+    def fake_bound(bind, urls=None, streams=4, seconds=6.0):  # noqa: ANN001, ANN201
+        calls.append({"kind": "bind", "bind": bind, "urls": urls, "streams": streams, "seconds": seconds})
+        return {"ok": True, "mbps": 77.0, "bytes": 10, "seconds": seconds, "streams": streams,
+                "url": "x", "urls": ["x"], "errors": [], "bind": {"name": "以太网", "ip": "10.0.0.2"}}
+
+    def fake_interfaces(urls=None, streams=2, seconds=3.0):  # noqa: ANN001, ANN201
+        calls.append({"kind": "interfaces", "urls": urls, "streams": streams, "seconds": seconds})
+        return {"ok": True, "mbps": 120.0, "best": {"name": "WLAN", "mbps": 120.0},
+                "interfaces": [{"name": "以太网", "ip": "10.0.0.2", "ok": True, "mbps": 50.0,
+                                "errors": []}]}
+
+    monkeypatch.setattr(speedup_mod, "speedtest_bound", fake_bound)
+    monkeypatch.setattr(speedup_mod, "speedtest_interfaces", fake_interfaces)
+
+    status, data = call(f"{api}/api/speed/test", "POST", {"bind": "以太网", "url": "https://x/y", "seconds": 2})
+    assert status == 200 and data["ok"] is True and data["bind"]["ip"] == "10.0.0.2"
+    assert calls[-1] == {"kind": "bind", "bind": "以太网", "urls": ["https://x/y"], "streams": 4, "seconds": 2.0}
+
+    status, data = call(f"{api}/api/speed/test", "POST", {"per_interface": True, "streams": 2, "seconds": 2})
+    assert status == 200 and data["ok"] is True and data["mbps"] == 120.0
+    assert calls[-1] == {"kind": "interfaces", "urls": None, "streams": 2, "seconds": 2.0}
+
+
 def test_speed_history_endpoints(api: _Api, monkeypatch: pytest.MonkeyPatch, store: Store) -> None:
     from campusnet import speedup as speedup_mod
 

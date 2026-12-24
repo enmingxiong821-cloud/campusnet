@@ -791,3 +791,50 @@ def test_speedtest_saves_history_and_lists_it(
 
     rc = run(["speedtest", "--history"], monkeypatch)
     assert rc == 0 and "还没有测速记录" in capsys.readouterr().out
+
+
+def test_speedtest_per_interface_and_bind_printers(
+    isolated_store: Account, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    from campusnet import speedup as speedup_mod
+    from campusnet.storage import Store
+
+    monkeypatch.setattr(
+        speedup_mod,
+        "speedtest_interfaces",
+        lambda urls=None, streams=2, seconds=3.0: {
+            "ok": True, "mbps": 120.0,
+            "best": {"name": "WLAN", "ip": "10.1.0.2", "ok": True, "mbps": 120.0},
+            "interfaces": [
+                {"name": "以太网", "ip": "10.0.0.2", "ok": True, "mbps": 50.0, "errors": []},
+                {"name": "WLAN", "ip": "10.1.0.2", "ok": False, "mbps": 0.0, "errors": ["timed out"]},
+            ],
+        },
+    )
+    rc = run(["speedtest", "--per-interface", "--streams", "2", "--seconds", "1"], monkeypatch)
+    out = capsys.readouterr().out
+    assert rc == 0 and "以太网" in out and "WLAN" in out and "50.00" in out and "timed out" in out
+    rows = Store().list_speed_tests()
+    assert rows[0]["kind"] == "interfaces" and rows[0]["mbps"] == 120.0
+
+    monkeypatch.setattr(
+        speedup_mod, "speedtest_interfaces",
+        lambda urls=None, streams=2, seconds=3.0: {"ok": False, "error": "没有找到活动的物理网卡（IPv4）", "interfaces": []},
+    )
+    rc = run(["speedtest", "--per-interface"], monkeypatch)
+    assert rc == 1 and "测速失败" in capsys.readouterr().err
+
+    monkeypatch.setattr(
+        speedup_mod,
+        "speedtest_bound",
+        lambda bind, urls=None, streams=4, seconds=6.0: {
+            "ok": True, "mbps": 99.0, "bytes": 10, "seconds": 2.0, "streams": streams,
+            "url": "https://a", "urls": ["https://a"], "errors": [],
+            "bind": {"name": "以太网", "ip": "10.0.0.2"},
+        },
+    )
+    rc = run(["speedtest", "--bind", "以太网", "--seconds", "2"], monkeypatch)
+    out = capsys.readouterr().out
+    assert rc == 0 and "绑定 以太网（10.0.0.2）" in out and "99.0 Mbps" in out
+    rows = Store().list_speed_tests()
+    assert rows[0]["kind"] == "bind" and rows[0]["url"] == "以太网 (10.0.0.2)"

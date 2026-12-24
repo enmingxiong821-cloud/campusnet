@@ -1031,3 +1031,94 @@ def test_speed_record_kinds_and_rejects_failed() -> None:
     )
     assert b is not None and b["kind"] == "bufferbloat" and b["mbps"] == 88.0
     assert b["bloat_ms"] == 12.5 and b["grade"] == "B"
+
+
+def test_resolve_bind_ip_name_and_missing(monkeypatch: pytest.MonkeyPatch) -> None:
+    from campusnet import access as access_mod
+
+    monkeypatch.setattr(
+        access_mod, "physical_ipv4_addresses",
+        lambda: [("以太网", "10.0.0.2"), ("WLAN", "10.1.0.2")],
+    )
+    assert sp._resolve_bind("10.0.0.2") == ("10.0.0.2", "10.0.0.2")
+    assert sp._resolve_bind(" 以太网 ") == ("以太网", "10.0.0.2")
+    assert sp._resolve_bind("wlan") == ("WLAN", "10.1.0.2")
+    assert sp._resolve_bind("以太") == ("以太网", "10.0.0.2")
+    assert sp._resolve_bind("不存在的网卡") == ("", "")
+    assert sp._resolve_bind("") == ("", "")
+
+
+def test_speedtest_bound_passes_source_ip(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict = {}
+
+    def fake_targets(targets, streams=4, seconds=6.0, timeout=15.0, source_ip=""):  # noqa: ANN001, ANN201
+        seen.update(targets=targets, streams=streams, seconds=seconds, source_ip=source_ip)
+        return {"ok": True, "mbps": 88.0, "bytes": 10, "seconds": 1.0, "streams": streams,
+                "url": targets[0], "urls": list(targets), "errors": []}
+
+    monkeypatch.setattr(sp, "_speedtest_targets", fake_targets)
+    result = sp.speedtest_bound("10.0.0.2", urls=["https://a/x"], streams=2, seconds=1.0)
+    assert result["ok"] is True and result["mbps"] == 88.0
+    assert result["bind"] == {"name": "10.0.0.2", "ip": "10.0.0.2"}
+    assert seen == {"targets": ["https://a/x"], "streams": 2, "seconds": 1.0, "source_ip": "10.0.0.2"}
+
+    assert sp.speedtest_bound("不存在的网卡")["ok"] is False
+    assert "http" in sp.speedtest_bound("10.0.0.2", urls=["ftp://a"])["error"]
+
+
+def test_speedtest_interfaces_runs_each_adapter_and_picks_best(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from campusnet import access as access_mod
+
+    monkeypatch.setattr(
+        access_mod, "physical_ipv4_addresses",
+        lambda: [("以太网", "10.0.0.2"), ("WLAN", "10.1.0.2")],
+    )
+    by_ip = {
+        "10.0.0.2": {"ok": True, "mbps": 50.0, "bytes": 100, "seconds": 1.0, "errors": []},
+        "10.1.0.2": {"ok": True, "mbps": 120.0, "bytes": 200, "seconds": 1.0, "errors": []},
+    }
+
+    def fake_targets(targets, streams=4, seconds=6.0, timeout=15.0, source_ip=""):  # noqa: ANN001, ANN201
+        return dict(by_ip[source_ip])
+
+    monkeypatch.setattr(sp, "_speedtest_targets", fake_targets)
+    result = sp.speedtest_interfaces(urls=["https://a/x"], streams=2, seconds=1.0)
+    assert result["ok"] is True and result["mbps"] == 120.0
+    assert result["best"]["name"] == "WLAN"
+    assert [(r["name"], r["ip"], r["ok"], r["mbps"]) for r in result["interfaces"]] == [
+        ("以太网", "10.0.0.2", True, 50.0),
+        ("WLAN", "10.1.0.2", True, 120.0),
+    ]
+
+    by_ip["10.0.0.2"] = {"ok": False, "mbps": 0.0, "bytes": 0, "seconds": 1.0, "errors": ["timeout"]}
+    by_ip["10.1.0.2"] = {"ok": False, "mbps": 0.0, "bytes": 0, "seconds": 1.0, "errors": ["refused"]}
+    failed = sp.speedtest_interfaces(urls=["https://a/x"], streams=1, seconds=1.0)
+    assert failed["ok"] is False and failed["best"] is None and len(failed["interfaces"]) == 2
+    assert failed["interfaces"][0]["errors"] == ["timeout"]
+
+    monkeypatch.setattr(access_mod, "physical_ipv4_addresses", lambda: [])
+    assert "物理网卡" in sp.speedtest_interfaces(urls=["https://a/x"])["error"]
+    assert "http" in sp.speedtest_interfaces(urls=["ftp://a"])["error"]
+
+
+def test_speedtest_bound_downloads_via_local_source_address(download_server: str) -> None:
+    result = sp._speedtest_targets(
+        [download_server], streams=1, seconds=1.0, timeout=3.0, source_ip="127.0.0.1"
+    )
+    assert result["ok"] is True and result["bytes"] > 0 and result["errors"] == []
+
+
+def test_speed_record_bind_and_interfaces_kinds() -> None:
+    b = sp.speed_record(
+        {"ok": True, "mbps": 99.0, "urls": ["https://a"], "url": "https://a",
+         "bind": {"name": "以太网", "ip": "10.0.0.2"}}
+    )
+    assert b is not None and b["kind"] == "bind" and b["url"] == "以太网 (10.0.0.2)"
+
+    i = sp.speed_record(
+        {"ok": True, "mbps": 120.0, "interfaces": [
+            {"name": "以太网", "mbps": 50.0}, {"name": "WLAN", "mbps": 120.0}]}
+    )
+    assert i is not None and i["kind"] == "interfaces" and i["url"] == "以太网=50.0 / WLAN=120.0"

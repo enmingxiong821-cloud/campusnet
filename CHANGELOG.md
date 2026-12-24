@@ -9,6 +9,9 @@
 ## [未发布]
 
 ### 新增
+- **多网卡绑定测速**：`speedtest --bind 网卡|IP` 把连接绑到指定网卡的源地址上测速；
+  `--per-interface` 对每块物理网卡各测一遍（默认 2 流 × 3 秒），列出各自吞吐与最佳出口；
+  API `POST /api/speed/test` 新增 `bind` / `per_interface` 字段；历史 kind 记为 `bind` / `interfaces`。
 - **测速历史**：每次成功的 `speedtest`（含 `--multi` / `--max` / `--bufferbloat`）与
   `POST /api/speed/test` 自动记一条到 `speed_tests` 表（时间、类型、Mbps、流数、秒数、来源、
   bufferbloat 增量与分级）；`speedtest --history [--limit N]` 列表查看、`--clear-history` 清空；
