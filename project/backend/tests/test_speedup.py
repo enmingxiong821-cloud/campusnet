@@ -804,7 +804,7 @@ def test_aggressive_apply_dry_run_lists_low_latency_and_nic_power(monkeypatch: p
     results = sp.apply_fixes(aggressive=True, dry_run=True)
     keys = {r.key for r in results}
     assert "nic_power" in keys and "tcp_low_latency" in keys and "qos_priority" in keys
-    assert "tcp_pacing" in keys and "tcp_synretry" in keys
+    assert "tcp_pacing" in keys and "tcp_synretry" in keys and "nic_adv" in keys
     assert all(r.ok for r in results)
     assert sum(1 for r in results if r.key == "tcp_low_latency") == 6
 
@@ -818,6 +818,25 @@ def test_aggressive_restore_dry_run_lists_registry_deletes(monkeypatch: pytest.M
     assert len(deletes) == 3 and all("reg delete" in r.command for r in deletes)
     assert any(r.key == "nic_power" for r in results) and any(r.key == "qos_priority" for r in results)
     assert any(r.key == "tcp_pacing" for r in results) and any(r.key == "tcp_synretry" for r in results)
+    assert any(r.key == "nic_adv" for r in results)
+
+
+def test_nic_adv_script_apply_and_restore() -> None:
+    apply_args = sp._nic_adv_command(True)
+    assert apply_args[0] and apply_args[1:3] == ["-NoProfile", "-NonInteractive"]
+    apply = apply_args[-1]
+    for kw, _ in sp.NIC_ADV_KEYWORDS:
+        assert "'" + kw + "'" in apply
+    assert "Set-NetAdapterAdvancedProperty" in apply and "-NoRestart" in apply
+    assert "Measure-Object -Maximum" in apply  # max 档取驱动候选表最大值
+    assert "DefaultRegistryValue" in apply and "$def*2" in apply  # 没有候选表时取默认×2
+    assert "Get-NetAdapter -Physical" in apply
+
+    restore = sp._nic_adv_command(False)[-1]
+    for kw, _ in sp.NIC_ADV_KEYWORDS:
+        assert "'" + kw + "'" in restore
+    assert "Reset-NetAdapterAdvancedProperty" in restore and "-DisplayName $p.DisplayName" in restore
+    assert "-NoRestart" in restore and "Set-NetAdapterAdvancedProperty" not in restore
 
 
 def test_restore_dns_only_touches_recorded_interface(monkeypatch: pytest.MonkeyPatch) -> None:

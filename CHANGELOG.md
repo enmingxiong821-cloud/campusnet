@@ -9,6 +9,11 @@
 ## [2.6.0] - 2026-12-24
 
 ### 新增
+- **网卡高级属性进 `tune --max`**：按关键词调物理网卡的 `*InterruptModeration` / `*EEE` /
+  `AdvancedEEE` / `EnableGreenEthernet` / `GigaLite` / `PowerSavingMode`（全关）、`*RSS`（开）、
+  `*NumRssQueues` / `*ReceiveBuffers` / `*TransmitBuffers`（取驱动候选表最大值，无候选表时取
+  max(当前, 默认×2)）；驱动没暴露的关键词自动跳过，`tune --restore --max` 用
+  `Reset-NetAdapterAdvancedProperty` 重置回默认，`-NoRestart` 不重启网卡。
 - **PPPoE 宽带条目自动创建**：`pppoe --create --name 宽带连接 --user 学号 --password 密码` 走
   `rasapi32`（`RasSetEntryPropertiesW` / `RasSetCredentialsW`）在当前用户电话簿建好
   PPPoE 条目并保存凭据，不需要管理员、不用先去系统设置手建；`--list` 列条目、`--delete`

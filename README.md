@@ -260,7 +260,7 @@ python utils/run.py quality --watch 30
 python utils/run.py tune
 python utils/run.py tune --fix
 python utils/run.py tune --fix --dns
-python utils/run.py tune --fix --max          # 激进档：再关网卡节能与每接口延迟 ACK/Nagle（非管理员会自动弹 UAC 提权重跑）
+python utils/run.py tune --fix --max          # 激进档：再关网卡节能与每接口延迟 ACK/Nagle、调网卡高级属性（非管理员会自动弹 UAC 提权重跑）
 python utils/run.py tune --restore
 python utils/run.py tune --restore --max
 
@@ -298,8 +298,8 @@ python utils/run.py serve
 | 质量评分 | `score_of()` | 满分 100：丢包每 1% 扣 0.6（上限 60，100% 判「断」）、延迟超 10 ms 每 ms 扣 1.5（上限 30）、抖动超 3 ms 每 ms 扣 3（上限 15）、DNS 超 20 ms 扣 0.2/ms（上限 10）、门户超 30 ms 扣 0.25/ms（上限 10）；≥85 优 / ≥70 良 / ≥50 一般 / 其余 差 |
 | 低分告警 | 设置项 `quality_alert_score`（默认 50）、`quality_alert_after`（默认 3 次） | 连续 N 次低于分数线写 warning 事件并可按通知渠道推送（`notify_events` 含 `quality`）；恢复后写 info 事件 |
 | 网速体检 | `tune`；`GET /api/speed` | 物理链路协商速率、无线信号 / 协商速率、TCP 全局参数（自动调谐 / RSS / ECN / 时间戳 / 启发式 / RSC / 节奏整形 pacing / SYN 重试次数）、TCP 拥塞控制算法（cubic）、`NetworkThrottlingIndex`、`SystemResponsiveness`、`NonBestEffortLimit`、无线网卡节能模式、当前 DNS 与候选 DNS 实测延迟 |
-| 一键提速 | `tune --fix`；`POST /api/speed/fix {confirm:true}` | 应用 netsh / 注册表 / powercfg 可逆设置；`--dns` 额外把承载默认路由的接口首选 / 备用 DNS 换成实测最快的两个公网 DNS；`--max` 激进档再关网卡电源管理、给本机 python 流量加 QoS DSCP 46（EF），并在活动的物理网卡接口上写 `TcpAckFrequency=1` / `TCPNoDelay=1` / `TcpDelAckTicks=0`，同时开 `pacingprofile=always`、`maxsynretransmissions=2` |
-| 恢复默认 | `tune --restore`；`POST /api/speed/fix {confirm:true, restore:true}` | TCP 参数回 default、删除写过的注册表值、无线节能回 1；DNS 只恢复 `tune --fix --dns` 记录的那张网卡（或当前静态 DNS 的接口），不再把所有网卡一起清成 DHCP；`--max` 同时删除低延迟注册表值并恢复网卡电源管理、pacing 与 SYN 重试次数 |
+| 一键提速 | `tune --fix`；`POST /api/speed/fix {confirm:true}` | 应用 netsh / 注册表 / powercfg 可逆设置；`--dns` 额外把承载默认路由的接口首选 / 备用 DNS 换成实测最快的两个公网 DNS；`--max` 激进档再关网卡电源管理、调网卡高级属性（关中断合并 / 节能以太网 / 环保节能 / Power Saving Mode，RSS 队列与收发缓冲区调到驱动允许的上限，驱动没暴露的项自动跳过）、给本机 python 流量加 QoS DSCP 46（EF），并在活动的物理网卡接口上写 `TcpAckFrequency=1` / `TCPNoDelay=1` / `TcpDelAckTicks=0`，同时开 `pacingprofile=always`、`maxsynretransmissions=2` |
+| 恢复默认 | `tune --restore`；`POST /api/speed/fix {confirm:true, restore:true}` | TCP 参数回 default、删除写过的注册表值、无线节能回 1；DNS 只恢复 `tune --fix --dns` 记录的那张网卡（或当前静态 DNS 的接口），不再把所有网卡一起清成 DHCP；`--max` 同时删除低延迟注册表值、把网卡高级属性重置回驱动默认（`Reset-NetAdapterAdvancedProperty`），并恢复网卡电源管理、pacing 与 SYN 重试次数 |
 | 并发测速 | `speedtest`；`POST /api/speed/test` | 默认 4 流 × 6 秒下载，内置 Cloudflare / OVH / Tele2 三个候选源依次重试；可用 `speedtest_url` 设置或 `--url` 指定；`--max`（API 传 `max: true`）为榨干模式——并发流 4→8→16 逐档加码，吞吐增幅 <5% 即停，返回每档梯度与最佳档；`--multi`（API 传 `multi: true`）把并发流轮询摊到全部镜像、吞吐相加，可与 `--max` 同用；`--bufferbloat`（API 传 `bufferbloat: true`）空载 ping 网关 → 边下载边 ping，返回 `idle_ms` / `loaded_ms` / `bloat_ms` / `grade`（A ≤5 ms、B ≤30、C ≤60、D ≤100、F 以上） |
 
 能改的是本机协议栈与系统策略；**校园网账号侧的限速软件改不了**——体检里的 `link` 项会在链路只协商到百兆或无线速率过低时点出来。所有修改项都需要管理员权限（Windows），`/api/speed/fix` 强制要求请求体带 `confirm: true`。

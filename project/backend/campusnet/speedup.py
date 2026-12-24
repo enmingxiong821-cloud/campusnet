@@ -452,6 +452,72 @@ def _qos_policy_command(remove: bool) -> list[str]:
     return [_powershell_exe(), "-NoProfile", "-NonInteractive", "-Command", script]
 
 
+# 网卡高级属性（tune --max）：驱动没暴露的关键词自动跳过，改过的项 --restore 时重置回默认
+NIC_ADV_KEYWORDS: tuple[tuple[str, str], ...] = (
+    ("*InterruptModeration", "0"),   # 关中断合并：少等一次合并窗口，降延迟
+    ("*EEE", "0"),                   # 关节能以太网：避免链路空闲时降功耗再唤醒
+    ("AdvancedEEE", "0"),
+    ("EnableGreenEthernet", "0"),
+    ("GigaLite", "0"),
+    ("PowerSavingMode", "0"),
+    ("*RSS", "1"),                   # 接收端缩放
+    ("*NumRssQueues", "max"),        # RSS 队列数取驱动允许的最大值
+    ("*ReceiveBuffers", "max"),      # 收发缓冲区：驱动没给候选表时取 max(当前, 默认×2)
+    ("*TransmitBuffers", "max"),
+)
+
+
+def _nic_adv_script(apply: bool) -> str:
+    """网卡高级属性的 PowerShell 脚本：apply=True 调性能档，False 重置回驱动默认。"""
+    if apply:
+        pairs = ",".join(f"@('{kw}','{want}')" for kw, want in NIC_ADV_KEYWORDS)
+        return (
+            "$ErrorActionPreference='SilentlyContinue';"
+            f"$targets=@({pairs});"
+            "$changed=0;$skipped=0;$failed=0;"
+            "Get-NetAdapter -Physical | ForEach-Object {"
+            "$name=$_.Name;"
+            "foreach($t in $targets){"
+            "$kw=$t[0];$want=$t[1];"
+            "$p=Get-NetAdapterAdvancedProperty -Name $name -RegistryKeyword $kw -ErrorAction SilentlyContinue;"
+            "if(-not $p){$skipped++;continue};"
+            "$valid=@($p.ValidRegistryValues);"
+            "if($want -eq 'max'){"
+            "$nums=@($valid | Where-Object { $_ -match '^[0-9]+$' } | ForEach-Object { [int]$_ });"
+            "if($nums.Count -gt 0){$want=[string](($nums | Measure-Object -Maximum).Maximum)}"
+            "else{$cur=[int](@($p.RegistryValue)[0]);$def=[int]$p.DefaultRegistryValue;$want=[string]([Math]::Max($cur,$def*2))}"
+            "} elseif($valid.Count -gt 0 -and ($valid -notcontains $want)){$skipped++;continue};"
+            "if(@(@($p.RegistryValue) | Where-Object { $_ -ne $want }).Count -eq 0){continue};"
+            "try{Set-NetAdapterAdvancedProperty -Name $name -RegistryKeyword $kw -RegistryValue $want -NoRestart -ErrorAction Stop; $changed++}"
+            "catch{$failed++}"
+            "}"
+            "};"
+            "Write-Output ('nic_adv changed=' + $changed + ' skipped=' + $skipped + ' failed=' + $failed)"
+        )
+    kws = ",".join(f"'{kw}'" for kw, _ in NIC_ADV_KEYWORDS)
+    return (
+        "$ErrorActionPreference='SilentlyContinue';"
+        f"$kws=@({kws});"
+        "$restored=0;$failed=0;"
+        "Get-NetAdapter -Physical | ForEach-Object {"
+        "$name=$_.Name;"
+        "foreach($kw in $kws){"
+        "$p=Get-NetAdapterAdvancedProperty -Name $name -RegistryKeyword $kw -ErrorAction SilentlyContinue;"
+        "if(-not $p){continue};"
+        "$cur=(@($p.RegistryValue) -join ',');$def=(@($p.DefaultRegistryValue) -join ',');"
+        "if($cur -eq $def){continue};"
+        "try{Reset-NetAdapterAdvancedProperty -Name $name -DisplayName $p.DisplayName -NoRestart -ErrorAction Stop; $restored++}"
+        "catch{$failed++}"
+        "}"
+        "};"
+        "Write-Output ('nic_adv restored=' + $restored + ' failed=' + $failed)"
+    )
+
+
+def _nic_adv_command(apply: bool) -> list[str]:
+    return [_powershell_exe(), "-NoProfile", "-NonInteractive", "-Command", _nic_adv_script(apply)]
+
+
 def build_dns_query(domain: str) -> bytes:
     """构造一个 A 记录的标准 DNS 查询包。"""
     tid = int(time.time() * 1000) & 0xFFFF
@@ -694,6 +760,7 @@ def apply_fixes(
 
     if aggressive:
         run_cmd("nic_power", "网卡电源管理 → 禁用（不因省电断网）", _nic_power_command(True))
+        run_cmd("nic_adv", "网卡高级属性 → 关中断合并/节能，RSS 队列与收发缓冲区调到上限", _nic_adv_command(True))
         run_cmd("qos_priority", "QoS 策略 → 本机 python 流量 DSCP 46（EF）", _qos_policy_command(False))
         run_cmd(
             "tcp_pacing",
@@ -798,6 +865,7 @@ def restore_defaults(
                 ok, detail = _reg_delete(path, value_name)
                 results.append(FixResult("tcp_low_latency", f"删除 {value_name}（{guid[:8]}…）", f"reg delete {path}\\{value_name}", ok, detail))
         run_cmd("nic_power", "网卡电源管理 → 恢复默认", _nic_power_command(False))
+        run_cmd("nic_adv", "网卡高级属性 → 恢复驱动默认", _nic_adv_command(False))
         run_cmd("qos_priority", "移除 QoS 策略 CampusNet-Priority", _qos_policy_command(True))
         run_cmd(
             "tcp_pacing",
