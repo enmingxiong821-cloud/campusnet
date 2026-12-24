@@ -36,6 +36,28 @@ INTERFACES_EN = """Name : Wi-Fi
     Channel : 44
 """
 
+PROFILES_ZH = """接口名称 : WLAN
+
+当前用户配置文件 : OTHER
+
+---------------------------------------------------------------------------
+    所有用户配置文件 : CAMPUS-5G
+    所有用户配置文件 : MyPhone
+    所有用户配置文件 : CAMPUS
+"""
+
+PROFILES_EN = """Profiles on interface Wi-Fi:
+
+Group policy profiles (read only)
+---------------------------------
+    <None>
+
+User profiles
+-------------
+    All User Profile     : CAMPUS
+    All User Profile     : Guest
+"""
+
 
 @pytest.fixture()
 def netsh_calls(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
@@ -188,6 +210,144 @@ def test_connect_to_invokes_netsh(monkeypatch: pytest.MonkeyPatch) -> None:
     assert seen == [["netsh", "wlan", "connect", "name=CAMPUS"]]
 
 
+# ---------- saved_profiles ----------
+
+
+def test_saved_profiles_parses_chinese_output(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(wifi_mod, "_run_netsh", lambda args, timeout=8.0: (True, PROFILES_ZH))
+    assert wifi_mod.saved_profiles() == ["CAMPUS-5G", "MyPhone", "CAMPUS"]
+
+
+def test_saved_profiles_parses_english_output(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(wifi_mod, "_run_netsh", lambda args, timeout=8.0: (True, PROFILES_EN))
+    assert wifi_mod.saved_profiles() == ["CAMPUS", "Guest"]
+
+
+def test_saved_profiles_returns_empty_on_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(wifi_mod, "_run_netsh", lambda args, timeout=8.0: (False, ""))
+    assert wifi_mod.saved_profiles() == []
+
+
+# ---------- connect_campus_wifi ----------
+
+
+def test_connect_campus_wifi_skips_when_already_on_campus(netsh_calls) -> None:  # noqa: ANN001
+    check = wifi_mod.connect_campus_wifi(["CAMPUS"])
+    assert check.ok is True
+    assert check.ssid == "CAMPUS"
+    assert all("connect" not in call for call in netsh_calls)
+
+
+def test_connect_campus_wifi_connects_matching_saved_profile(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state = {"ssid": "MyPhone"}
+    calls: list[list[str]] = []
+
+    def fake(args: list[str], timeout: float = 8.0):
+        calls.append(list(args))
+        if args[:3] == ["netsh", "wlan", "show"] and args[3] == "interfaces":
+            return True, INTERFACES_ZH.replace("CAMPUS", state["ssid"])
+        if args[:3] == ["netsh", "wlan", "show"] and args[3] == "profiles":
+            return True, PROFILES_ZH
+        if args[:3] == ["netsh", "wlan", "connect"]:
+            state["ssid"] = "CAMPUS-5G"
+            return True, "已连接"
+        return False, ""
+
+    monkeypatch.setattr(wifi_mod, "_run_netsh", fake)
+
+    check = wifi_mod.connect_campus_wifi(["CAMPUS"], connect_wait=0)
+
+    assert check.ok is True
+    assert check.ssid == "CAMPUS-5G"
+    assert ["netsh", "wlan", "connect", "name=CAMPUS-5G"] in calls
+
+
+def test_connect_campus_wifi_reports_when_no_saved_profile(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[list[str]] = []
+
+    def fake(args: list[str], timeout: float = 8.0):
+        calls.append(list(args))
+        if args[:3] == ["netsh", "wlan", "show"] and args[3] == "interfaces":
+            return True, INTERFACES_ZH.replace("CAMPUS", "MyPhone")
+        if args[:3] == ["netsh", "wlan", "show"] and args[3] == "profiles":
+            return True, PROFILES_ZH
+        return False, ""
+
+    monkeypatch.setattr(wifi_mod, "_run_netsh", fake)
+
+    check = wifi_mod.connect_campus_wifi(["UNIVERSITY"], connect_wait=0)
+
+    assert check.ok is False
+    assert "UNIVERSITY" in check.detail
+    assert all("connect" not in call for call in calls)
+
+
+def test_connect_campus_wifi_empty_patterns_does_not_touch_netsh(
+    netsh_calls,
+) -> None:  # noqa: ANN001
+    check = wifi_mod.connect_campus_wifi(["", ""])
+    assert check.ok is True
+    assert netsh_calls == []
+
+
+def test_connect_campus_wifi_reports_connect_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake(args: list[str], timeout: float = 8.0):
+        if args[:3] == ["netsh", "wlan", "show"] and args[3] == "interfaces":
+            return True, INTERFACES_ZH.replace("CAMPUS", "MyPhone")
+        if args[:3] == ["netsh", "wlan", "show"] and args[3] == "profiles":
+            return True, PROFILES_ZH
+        return False, "无线接口未启用"
+
+    monkeypatch.setattr(wifi_mod, "_run_netsh", fake)
+
+    check = wifi_mod.connect_campus_wifi(["CAMPUS"], connect_wait=0)
+
+    assert check.ok is False
+    assert "无线接口未启用" in check.detail
+
+
+def test_connect_campus_wifi_reports_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake(args: list[str], timeout: float = 8.0):
+        if args[:3] == ["netsh", "wlan", "show"] and args[3] == "interfaces":
+            return True, INTERFACES_ZH.replace("CAMPUS", "MyPhone")
+        if args[:3] == ["netsh", "wlan", "show"] and args[3] == "profiles":
+            return True, PROFILES_ZH
+        return True, "已发起连接"
+
+    monkeypatch.setattr(wifi_mod, "_run_netsh", fake)
+
+    check = wifi_mod.connect_campus_wifi(["CAMPUS"], connect_wait=0)
+
+    assert check.ok is False
+    assert "未连上" in check.detail
+
+
+def test_cli_wifi_connect_uses_connect_campus_wifi(
+    monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    seen: list[list[str]] = []
+    monkeypatch.setattr(
+        wifi_mod,
+        "connect_campus_wifi",
+        lambda patterns, connect_wait=30.0: (
+            seen.append(list(patterns))
+            or wifi_mod.WifiCheck(True, "已连接校园网（CAMPUS）", "CAMPUS")
+        ),
+    )
+
+    rc = cli_mod.main(["wifi", "--connect", "CAMPUS", "--wait", "5"])
+
+    assert rc == 0
+    assert seen == [["CAMPUS"]]
+    assert "已连接" in capsys.readouterr().out
+
+
 # ---------- CLI 暴露层 ----------
 
 
@@ -254,6 +414,62 @@ def test_wifi_ssid_flag_lands_in_extra_fields(tmp_db: Path) -> None:
 
     acc = Store(tmp_db).list_accounts()[0]
     assert acc.extra_fields["wifi_ssid"] == "CAMPUS"
+
+
+def test_wifi_auto_connect_flag_lands_in_extra_fields(tmp_db: Path) -> None:
+    assert (
+        cli_mod.main(
+            [
+                "add",
+                "--name",
+                "宿舍",
+                "--portal",
+                "http://10.0.0.1/eportal/portal/login",
+                "--wifi-ssid",
+                "CAMPUS",
+                "--wifi-auto-connect",
+                "--username",
+                "20240001",
+                "--password",
+                "campus@2024",
+            ]
+        )
+        == 0
+    )
+    from campusnet.storage import Store
+
+    acc = Store(tmp_db).list_accounts()[0]
+    assert acc.extra_fields["wifi_ssid"] == "CAMPUS"
+    assert acc.extra_fields["wifi_auto_connect"] == "1"
+
+
+def test_cli_wifi_lists_wired_and_wireless_adapters(
+    tmp_db: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    """`run.py wifi`：当前 SSID、物理网卡（有线 + 无线）与网关候选一次看全。"""
+    from campusnet import access as access_mod
+
+    monkeypatch.setattr(
+        wifi_mod, "_run_netsh", lambda args, timeout=8.0: (True, INTERFACES_ZH)
+    )
+    monkeypatch.setattr(
+        access_mod,
+        "local_ipv4_addresses",
+        lambda _platform=None: [
+            ("以太网", "10.128.235.208"),
+            ("WLAN", "10.129.5.7"),
+        ],
+    )
+
+    rc = cli_mod.main(["wifi"])
+    out = capsys.readouterr().out
+
+    assert rc == 0
+    assert "当前 Wi-Fi: CAMPUS" in out
+    assert "以太网" in out and "10.128.235.208" in out
+    assert "WLAN" in out and "10.129.5.7" in out
+    assert "10.129.0.1" in out
+    assert not tmp_db.exists(), "wifi 总览不该创建数据库"
 
 
 def test_explicit_extra_overrides_wifi_ssid_flag(tmp_db: Path) -> None:

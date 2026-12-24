@@ -245,6 +245,28 @@ def test_lan_ip_falls_back_when_enumeration_unavailable(
     assert access.lan_ip() == "10.0.0.7"
 
 
+def test_physical_addresses_keeps_wired_and_wireless(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """有线 + 无线都列出来；虚拟网卡、链路本地地址被滤掉。"""
+    monkeypatch.setattr(
+        access,
+        "local_ipv4_addresses",
+        _addresses(
+            ("Meta Tunnel", "198.18.0.1"),
+            ("vEthernet (WSL)", "172.28.176.1"),
+            ("以太网", "10.128.235.208"),
+            ("WLAN", "10.129.5.7"),
+            ("本地连接* 9", "169.254.68.126"),
+        ),
+    )
+
+    assert access.physical_ipv4_addresses() == [
+        ("以太网", "10.128.235.208"),
+        ("WLAN", "10.129.5.7"),
+    ]
+
+
 def test_exit_ip_returns_sockname(monkeypatch: pytest.MonkeyPatch) -> None:
     class FakeSock:
         def __init__(self, *args, **kwargs):

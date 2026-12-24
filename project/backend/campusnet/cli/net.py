@@ -9,7 +9,9 @@ import re
 import shlex
 import sys
 
+from .. import access as access_mod
 from .. import discovery as discovery_mod
+from .. import wifi as wifi_mod
 from ..monitor import MonitorManager
 from ..paths import stdout_ready
 from ..storage import Store
@@ -102,6 +104,8 @@ def cmd_discover(args: argparse.Namespace) -> int:
     print(f"探活状态: {report['probe_status']} ({report['probe_detail'][:60]})")
     if report["redirect_portal"]:
         print(f"跳转到门户: {report['redirect_portal']}")
+    for item in report.get("interfaces", []):
+        print(f"网卡: {item['name']}  {item['ip']}  → 网关候选 {', '.join(item['gateways'])}")
     if report["gateways"]:
         print(f"候选网关: {', '.join(report['gateways'][:4])}")
 
@@ -162,6 +166,31 @@ def cmd_discover(args: argparse.Namespace) -> int:
     if fields["extra_fields"]:
         extra = json.dumps(fields["extra_fields"], ensure_ascii=False)
         print("  追加：" + _shell_line(["--extra", extra]))
+    return 0
+
+
+def cmd_wifi(args: argparse.Namespace) -> int:
+    """有线/无线网卡总览，或从已保存的 WLAN 配置连回校园网 Wi-Fi。"""
+    stdout_ready()
+    connect = getattr(args, "connect", "") or ""
+    if connect:
+        patterns = [p for p in re.split(r"[,\s]+", connect) if p]
+        check = wifi_mod.connect_campus_wifi(patterns, connect_wait=getattr(args, "wait", 30.0))
+        print(("已连接: " if check.ok else "未连接: ") + check.detail)
+        return 0 if check.ok else 1
+
+    ssid = wifi_mod.current_ssid()
+    print(f"当前 Wi-Fi: {ssid or '(未连接无线网 / 有线连接)'}")
+    adapters = access_mod.physical_ipv4_addresses()
+    if adapters:
+        print("物理网卡（有线 + 无线）:")
+        for name, ip in adapters:
+            gws = discovery_mod.gateway_candidates(ip)
+            print(f"  - {name}: {ip}  网关候选: {', '.join(gws)}")
+    else:
+        print("物理网卡: 未枚举到（枚举命令不可用，或全部是虚拟网卡）")
+    profiles = wifi_mod.saved_profiles()
+    print("已保存的无线配置: " + (", ".join(profiles) if profiles else "（无 / 读取失败）"))
     return 0
 
 

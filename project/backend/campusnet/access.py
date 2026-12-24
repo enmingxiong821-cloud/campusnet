@@ -153,6 +153,20 @@ def local_ipv4_addresses(platform: str | None = None) -> list[tuple[str, str]]:
     return _windows_addresses() if name == "nt" else _posix_addresses()
 
 
+def physical_ipv4_addresses() -> list[tuple[str, str]]:
+    """本机物理网卡（有线 + 无线）的 (名字, IPv4)，已滤掉虚拟网卡与非局域网地址。
+
+    多网卡场景下只取「默认路由出口」会漏掉另一块网卡（有线 + 无线同时在线、
+    或挂着 VPN/TUN）：门户可能落在任一网段的网关后面。这里把每块真网卡都
+    列出来，交给调用方按需取网关候选。
+    """
+    out: list[tuple[str, str]] = []
+    for name, ip in local_ipv4_addresses():
+        if _is_lan_address(ip) and not _is_virtual_name(name):
+            out.append((name, ip))
+    return out
+
+
 def _exit_ip() -> str:
     """默认路由出口上的本机 IPv4（UDP connect 不发包，只让内核查路由表）。
 

@@ -206,9 +206,53 @@ def gateway_candidates(ip: str | None = None) -> list[str]:
     return out
 
 
+def local_ipv4_all() -> list[str]:
+    """本机所有物理网卡（有线 + 无线）的 IPv4，默认路由出口排最前。
+
+    多网卡时只看默认路由出口会漏网段：默认路由走无线、门户却在有线子网，
+    或反过来；挂着 VPN/TUN 时出口地址甚至不是校园网地址。枚举走
+    access.physical_ipv4_addresses（已滤虚拟网卡），拿不到枚举就退回
+    默认出口那一个，行为与旧版一致。
+    """
+    from . import access as access_mod
+
+    try:
+        adapters = access_mod.physical_ipv4_addresses()
+    except Exception:  # noqa: BLE001 - 枚举失败退回默认出口
+        adapters = []
+    exit_ip = local_ipv4() or ""
+    ordered: list[str] = []
+    if exit_ip and any(ip == exit_ip for _name, ip in adapters):
+        ordered.append(exit_ip)
+    for _name, ip in adapters:
+        if ip not in ordered:
+            ordered.append(ip)
+    if not ordered and exit_ip:
+        ordered.append(exit_ip)
+    return ordered
+
+
+def interface_summary() -> list[dict[str, Any]]:
+    """本机每块物理网卡（有线/无线）的 IPv4 与网关候选，供发现报告展示。"""
+    from . import access as access_mod
+
+    try:
+        adapters = access_mod.physical_ipv4_addresses()
+    except Exception:  # noqa: BLE001 - 展示用，取不到就空着
+        return []
+    return [
+        {"name": name, "ip": ip, "gateways": gateway_candidates(ip)}
+        for name, ip in adapters
+    ]
+
+
 def guess_gateways() -> list[str]:
-    """常见网关候选：本机推导 + 经典校园网段，顺序即优先级。"""
-    out: list[str] = list(gateway_candidates())
+    """常见网关候选：本机每块物理网卡（有线 + 无线）推导 + 经典校园网段，顺序即优先级。"""
+    out: list[str] = []
+    for ip in local_ipv4_all():
+        for gw in gateway_candidates(ip):
+            if gw not in out:
+                out.append(gw)
     for extra in ("10.0.0.1", "192.168.1.1", "172.16.0.1", "10.1.1.1", "192.168.0.1"):
         if extra not in out:
             out.append(extra)
@@ -559,6 +603,7 @@ def discover(
         "probe_status": "",
         "redirect_portal": "",
         "gateways": [],
+        "interfaces": interface_summary(),
         "candidates": [],
         "hints": [],
         "probe_candidates": list(PROBE_CANDIDATES),
@@ -603,8 +648,10 @@ def discover(
     if not candidates and include_gateway_scan:
         gateways = guess_gateways()
         report["gateways"] = gateways
+        # 多网卡时每个物理网卡各有 /16 与 /24 两个候选，取前 6 个才覆盖得到
+        # 第二块网卡（有线 + 无线同时在线时，门户可能挂在任意一块的网关后）。
         candidates = scan_all_gateways(
-            gateways[:3], timeout=min(timeout, 3.0), per_gateway_limit=2, total_limit=6
+            gateways[:6], timeout=min(timeout, 3.0), per_gateway_limit=2, total_limit=6
         )
 
     if not candidates:

@@ -23,6 +23,7 @@ from .net import (
     cmd_quality,
     cmd_speedtest,
     cmd_tune,
+    cmd_wifi,
 )
 from .plugin import cmd_plugin
 from .power import cmd_power
@@ -102,6 +103,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="打印当前连接的无线路由名，便于照着填 --wifi-ssid",
     )
+    p_add.add_argument(
+        "--wifi-auto-connect",
+        action="store_true",
+        help="配合 --wifi-ssid：不在校园网 SSID 上时从已保存的 WLAN 配置自动连回（默认关）",
+    )
     p_add.add_argument("--max-retries", type=int, default=3)
     p_add.add_argument("--disabled", action="store_true")
     p_add.set_defaults(func=cmd_add)
@@ -111,6 +117,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_discover.add_argument("--timeout", type=float, default=4.0)
     p_discover.add_argument("--no-scan", action="store_true", help="不扫描网关，只看种子地址")
     p_discover.set_defaults(func=cmd_discover)
+
+    p_wifi = sub.add_parser(
+        "wifi", help="有线/无线网卡总览；--connect 从已保存配置连回校园网 Wi-Fi"
+    )
+    p_wifi.add_argument("--connect", default="", help="按 SSID 关键字从已保存配置里连上（如 CAMPUS）")
+    p_wifi.add_argument("--wait", type=float, default=30.0, help="连接后等待秒数（默认 30）")
+    p_wifi.set_defaults(func=cmd_wifi)
 
     p_list = sub.add_parser("list", help="列出已配置账号")
     p_list.set_defaults(func=cmd_list)

@@ -54,6 +54,7 @@ def test_parser_exposes_all_commands() -> None:
         "serve",
         "add",
         "discover",
+        "wifi",
         "list",
         "check",
         "events",

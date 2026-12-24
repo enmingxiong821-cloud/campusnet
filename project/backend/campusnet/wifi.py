@@ -17,6 +17,7 @@ from __future__ import annotations
 import os
 import re
 import subprocess
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -113,11 +114,77 @@ def ensure_campus_wifi(ssid_patterns: list[str], connect_wait: float = CONNECT_W
 
 
 def connect_to(ssid: str) -> tuple[bool, str]:
-    """切到指定 SSID。
-
-    目前没有任何调用方，是留给手动排障的逃生口（脚本里直接 import 用）。
-    刻意不接进监控主路径：开机瞬间自动 `netsh connect` 会加剧网卡抖动，
-    且企业网常见隐藏 SSID 无法按名连接，副作用大于收益。
-    身份检查保持「只告警不修复」。
-    """
+    """切到指定 SSID（按无线配置名发 `netsh wlan connect`）。"""
     return _run_netsh(["netsh", "wlan", "connect", f"name={ssid}"])
+
+
+def saved_profiles() -> list[str]:
+    """已保存的无线网络配置名（`netsh wlan show profiles`），读不到返回空列表。
+
+    中英文输出字段名不同（「所有用户配置文件」/「All User Profile」），
+    只认冒号后的名字并结合标签判断，不写死整段文案。
+    """
+    ok, out = _run_netsh(["netsh", "wlan", "show", "profiles"])
+    if not ok:
+        return []
+    names: list[str] = []
+    for line in out.splitlines():
+        if ":" not in line:
+            continue
+        label, _, value = line.partition(":")
+        low = label.lower()
+        # 只收「所有用户配置文件」/「All User Profile」清单行；「当前用户配置文件」
+        # 这类摘要行（个别系统版本会打）不是清单项，混进来会被当成可连的配置名。
+        if "所有用户配置文件" not in label and "all user profile" not in low:
+            continue
+        name = value.strip()
+        if name and name not in names:
+            names.append(name)
+    return names
+
+
+def connect_campus_wifi(
+    ssid_patterns: list[str], connect_wait: float = CONNECT_WAIT
+) -> WifiCheck:
+    """当前不在校园网 SSID 上时，从已保存的 WLAN 配置里挑匹配的连过去。
+
+    给「无线断线自动连回」用（monitor 里由 wifi_auto_connect 开关控制，
+    默认关闭，保持开机瞬间不折腾网卡）。流程：已在匹配 SSID 上 → 直接 ok；
+    否则在 saved_profiles() 里找第一个与任一 pattern 包含匹配（大小写不敏感）
+    的配置，`netsh wlan connect name=<配置名>`，然后最多等 connect_wait 秒
+    轮询 current_ssid()。找不到匹配配置或 netsh 失败返回 ok=False，不抛异常。
+    """
+    wanted = [p.strip() for p in ssid_patterns if p and p.strip()]
+    if not wanted:
+        return WifiCheck(True, "未配置 SSID 规则，跳过无线连接")
+
+    current = current_ssid()
+    if current and any(p.lower() in current.lower() for p in wanted):
+        return WifiCheck(True, f"已连接校园网（{current}）", current)
+
+    profiles = saved_profiles()
+    target = next(
+        (name for name in profiles if any(p.lower() in name.lower() for p in wanted)),
+        "",
+    )
+    if not target:
+        return WifiCheck(
+            False,
+            f"已保存的无线配置里没有匹配「{', '.join(wanted)}」的 SSID",
+            current,
+        )
+
+    ok, output = connect_to(target)
+    if not ok:
+        return WifiCheck(False, f"连接无线网「{target}」失败：{output[:80]}", current)
+
+    deadline = time.monotonic() + max(0.0, connect_wait)
+    ssid = current
+    while True:
+        ssid = current_ssid()
+        if ssid and any(p.lower() in ssid.lower() for p in wanted):
+            return WifiCheck(True, f"已连接校园网（{ssid}）", ssid)
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(1.0)
+    return WifiCheck(False, f"已发起连接「{target}」，{connect_wait:.0f} 秒内未连上", ssid)

@@ -53,6 +53,57 @@ def offline_probe(monkeypatch: pytest.MonkeyPatch):
     return state
 
 
+def test_wifi_auto_connect_reconnects_when_configured(
+    store, account, online_probe, monkeypatch
+) -> None:  # noqa: ANN001
+    """配了 wifi_auto_connect：不在校园网 SSID 上时调自动连回。"""
+    from campusnet import wifi as wifi_mod
+
+    calls = {"connect": 0}
+
+    def fake_ensure(wanted):  # noqa: ANN001
+        return wifi_mod.WifiCheck(False, "当前连接的是「MyPhone」", "MyPhone")
+
+    def fake_connect(wanted, connect_wait=30.0):  # noqa: ANN001
+        calls["connect"] += 1
+        return wifi_mod.WifiCheck(True, "已连接校园网（CAMPUS）", "CAMPUS")
+
+    monkeypatch.setattr(wifi_mod, "ensure_campus_wifi", fake_ensure)
+    monkeypatch.setattr(wifi_mod, "connect_campus_wifi", fake_connect)
+    account.extra_fields = {"wifi_ssid": "CAMPUS", "wifi_auto_connect": "1"}
+    acc_id = store.add_account(account)
+
+    Monitor(store, interval=10).check_account(store.get_account(acc_id))
+
+    assert calls["connect"] == 1
+
+
+def test_wifi_auto_connect_is_off_by_default(
+    store, account, online_probe, monkeypatch
+) -> None:  # noqa: ANN001
+    """没配 wifi_auto_connect：只告警，绝不发 netsh connect。"""
+    from campusnet import wifi as wifi_mod
+
+    calls = {"connect": 0}
+
+    def fake_connect(*_a, **_k):  # noqa: ANN001
+        calls["connect"] += 1
+        return wifi_mod.WifiCheck(False, "", "")
+
+    monkeypatch.setattr(
+        wifi_mod,
+        "ensure_campus_wifi",
+        lambda wanted: wifi_mod.WifiCheck(False, "当前连接的是「MyPhone」", "MyPhone"),
+    )
+    monkeypatch.setattr(wifi_mod, "connect_campus_wifi", fake_connect)
+    account.extra_fields = {"wifi_ssid": "CAMPUS"}
+    acc_id = store.add_account(account)
+
+    Monitor(store, interval=10).check_account(store.get_account(acc_id))
+
+    assert calls["connect"] == 0
+
+
 def test_online_account_skips_login(store, account, online_probe, monkeypatch) -> None:  # noqa: ANN001
     acc_id = store.add_account(account)
     called = {"login": 0}

@@ -215,6 +215,9 @@ python utils/run.py events --limit 20
 # 自动发现本网络的门户（掉线状态下最有用）
 python utils/run.py discover
 
+# 有线 / 无线网卡总览；--connect 立即连回已保存的校园网 Wi-Fi
+python utils/run.py wifi
+
 # 一键自检：端口、数据库、令牌权限、开机自启动、探活结果
 python utils/run.py doctor
 
@@ -353,6 +356,10 @@ python utils/run.py discover
 
 它会扫描本机网关的常见门户路径、识别厂商、提取表单字段名，然后打印出可直接复制的一键建号命令：
 
+**有线 + 无线都覆盖**：同时在线时会枚举每块物理网卡（以太网 / WLAN）分别推导网关并逐个扫描，
+默认路由出口那块优先；挂着 VPN / TUN 时也不会拿虚拟网卡的地址去猜网关。发现报告里会逐块
+打印 `网卡: 名称 IP → 网关候选`，哪条链路没扫到一目了然（`python utils/run.py wifi` 可单独看）。
+
 ```
 探活状态: redirected (HTTP 302 -> http://10.0.0.1/eportal/portal/login)
 
@@ -488,6 +495,8 @@ python utils/run.py add --name 宿舍 --portal http://10.0.0.1/eportal/portal/lo
 - **留空即关闭，一个 netsh 都不会发**，有线用户与多网卡环境零影响
 - 有线连接读不到 SSID 时直接放行，不会误判成「不在校园网」
 - **不匹配只告警、不阻断**。热点下认证必然失败，但失败原因该由门户来报；程序提前抛一个含糊的异常只会把真因盖掉。它解决的是「看得见病」——事后能解释为什么程序一直没登录
+- **无线断线自动连回（可选）**：在「附加字段 JSON」里再加 `"wifi_auto_connect": "1"`，不在校园网 SSID 上（连了热点，或无线没连）时，会从系统已保存的 WLAN 配置里找匹配的连回去；失败也只告警。默认关闭，不开时一个 `netsh connect` 都不会发
+- 手动连回：`python utils/run.py wifi` 看当前 SSID 与每块物理网卡的网关候选，`python utils/run.py wifi --connect CAMPUS` 立即按关键字连回已保存的校园网配置
 
 ### 各厂商参考
 

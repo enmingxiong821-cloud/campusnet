@@ -539,13 +539,42 @@ class Monitor:
         配置项放在 extra_fields 里而不是新增字段：Account 的 schema
         已经定型，加字段要动建表与迁移，而 wifi_ssid 天然属于
         「按学校各自不同的零散配置」。
+
+        wifi_auto_connect 打开时（默认关，留空即零影响）：不在校园网
+        SSID 上（连了热点，或无线没连）就从已保存的 WLAN 配置里连回
+        匹配的校园网；失败也只告警，不阻断后续探活/认证。
         """
         patterns = account.extra_fields.get("wifi_ssid") or ""
         wanted = [p for p in re.split(r"[,\s]+", patterns) if p]
         if not wanted:
             return
+        auto_connect = str(
+            account.extra_fields.get("wifi_auto_connect") or ""
+        ).strip().lower() in ("1", "true", "yes", "on")
         try:
             check = wifi_mod.ensure_campus_wifi(wanted)
+            if auto_connect and (not check.ok or not check.ssid):
+                self.emit_progress(
+                    account, "wifi", f"尝试连回校园网 Wi-Fi：{check.detail}"
+                )
+                check = wifi_mod.connect_campus_wifi(wanted)
+                if check.ok:
+                    self.store.add_event(
+                        f"{account.name}: 无线已自动连回 - {check.detail}",
+                        level="info",
+                        stage="wifi",
+                        account_id=account.id,
+                    )
+                    self.emit_progress(account, "wifi", check.detail)
+                    return
+                self.store.add_event(
+                    f"{account.name}: 无线自动连回失败 - {check.detail}",
+                    level="warning",
+                    stage="wifi",
+                    account_id=account.id,
+                )
+                self.emit_progress(account, "warn", check.detail)
+                return
         except Exception as exc:  # noqa: BLE001 - 身份检查失败绝不能打断检测
             self.store.add_event(
                 f"{account.name}: 网络身份检查异常 - {type(exc).__name__}: {exc}",

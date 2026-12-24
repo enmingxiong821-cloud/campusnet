@@ -55,6 +55,8 @@ def cmd_add(args: argparse.Namespace) -> int:
     # 显式 --extra 优先，留给需要同时改多个键的场景。
     if args.wifi_ssid:
         extra.setdefault("wifi_ssid", args.wifi_ssid)
+    if getattr(args, "wifi_auto_connect", False):
+        extra.setdefault("wifi_auto_connect", "1")
 
     account = Account(
         name=args.name,

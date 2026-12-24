@@ -162,6 +162,63 @@ def test_guess_gateways_starts_with_local_gateway() -> None:
     assert len(set(gateways)) == len(gateways)  # 去重
 
 
+def test_local_ipv4_all_covers_wired_and_wireless(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """有线 + 无线都在线时两块网卡都要列出；默认路由出口排最前，虚拟网卡滤掉。"""
+    from campusnet import access
+
+    monkeypatch.setattr(
+        access,
+        "local_ipv4_addresses",
+        lambda _platform=None: [
+            ("Meta Tunnel", "198.18.0.1"),
+            ("vEthernet (WSL)", "172.28.176.1"),
+            ("以太网", "10.128.235.208"),
+            ("WLAN", "10.129.5.7"),
+        ],
+    )
+    monkeypatch.setattr(discovery, "local_ipv4", lambda: "10.129.5.7")
+
+    assert discovery.local_ipv4_all() == ["10.129.5.7", "10.128.235.208"]
+    names = [item["name"] for item in discovery.interface_summary()]
+    assert names == ["以太网", "WLAN"]
+
+
+def test_guess_gateways_covers_every_physical_adapter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """默认路由走有线，无线那块网段的网关也必须在候选里。"""
+    from campusnet import access
+
+    monkeypatch.setattr(
+        access,
+        "local_ipv4_addresses",
+        lambda _platform=None: [
+            ("以太网", "10.128.235.208"),
+            ("WLAN", "10.129.5.7"),
+        ],
+    )
+    monkeypatch.setattr(discovery, "local_ipv4", lambda: "10.128.235.208")
+
+    gateways = discovery.guess_gateways()
+    assert gateways[0] == "10.128.0.1"
+    assert "10.129.0.1" in gateways
+    assert len(set(gateways)) == len(gateways)
+
+
+def test_local_ipv4_all_falls_back_to_default_route(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """网卡枚举不可用时退回默认路由出口，行为不比旧版差。"""
+    from campusnet import access
+
+    monkeypatch.setattr(access, "local_ipv4_addresses", lambda _platform=None: [])
+    monkeypatch.setattr(discovery, "local_ipv4", lambda: "10.110.168.53")
+
+    assert discovery.local_ipv4_all() == ["10.110.168.53"]
+
+
 def test_is_private_ipv4() -> None:
     assert discovery._is_private_ipv4("10.0.0.1") is True
     assert discovery._is_private_ipv4("172.16.0.5") is True
