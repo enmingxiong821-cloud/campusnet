@@ -1118,7 +1118,20 @@ def test_login_endpoint_runs_manual_mode(
     assert data["state"] == "success" and data["message"] == "已放行"
 
 
-def test_monitor_start_stop_and_status(api: _Api) -> None:
+def _fast_monitor(monkeypatch: pytest.MonkeyPatch) -> None:
+    """监控线程别真去探测网络：check_all / 唤醒调度 / 质量采样都换成瞬间返回。
+
+    不然一次探测慢过 stop() 的 5 秒 join，stopped 就会是 False（CI 上偶发）。
+    """
+    from campusnet import monitor as monitor_mod
+
+    monkeypatch.setattr(monitor_mod.Monitor, "check_all", lambda self: [])
+    monkeypatch.setattr(monitor_mod.Monitor, "_dispatch_wake_plans", lambda self: None)
+    monkeypatch.setattr(monitor_mod.Monitor, "sample_quality", lambda self, stop=None: None)
+
+
+def test_monitor_start_stop_and_status(api: _Api, monkeypatch: pytest.MonkeyPatch) -> None:
+    _fast_monitor(monkeypatch)
     status, data = call(f"{api}/api/monitor/start", "POST", {"interval": 300})
     assert status == 200 and data["status"]["interval"] == 300
     assert data["status"]["alive"] is True
@@ -1133,7 +1146,8 @@ def test_monitor_start_stop_and_status(api: _Api) -> None:
     assert status == 200 and data["status"]["alive"] is False
 
 
-def test_monitor_start_is_idempotent(api: _Api) -> None:
+def test_monitor_start_is_idempotent(api: _Api, monkeypatch: pytest.MonkeyPatch) -> None:
+    _fast_monitor(monkeypatch)
     _, first = call(f"{api}/api/monitor/start", "POST", {})
     _, second = call(f"{api}/api/monitor/start", "POST", {})
     assert first["started"] is True
@@ -1771,7 +1785,8 @@ def test_login_with_non_integer_account_id(api: _Api) -> None:
     assert status == 400 and "非法" in data["error"]
 
 
-def test_monitor_start_applies_headless_and_autostart(api: _Api) -> None:
+def test_monitor_start_applies_headless_and_autostart(api: _Api, monkeypatch: pytest.MonkeyPatch) -> None:
+    _fast_monitor(monkeypatch)
     status, data = call(
         f"{api}/api/monitor/start",
         "POST",
