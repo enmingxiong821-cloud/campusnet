@@ -368,7 +368,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_dot1x = sub.add_parser("dot1x", help="802.1X 接入：有线 netsh lan / 无线 WPA2-Enterprise")
     d1 = p_dot1x.add_mutually_exclusive_group()
     d1.add_argument("--lan", default="", help="有线接口名（如 以太网）：装 PEAP 配置 + 写凭据 + 重连")
-    d1.add_argument("--wlan", default="", help="无线 SSID：装 WPA2-Enterprise 配置并发起连接")
+    d1.add_argument("--wlan", default="", help="无线 SSID：装 WPA2-Enterprise 配置 +（给了 --user 就）写 EAP 凭据 + 发起连接")
     d1.add_argument("--status", action="store_true", help="列出有线接口（netsh lan show interfaces）")
     p_dot1x.add_argument("--profile", default="", help="配置名（有线默认 campusnet；无线默认取 SSID）")
     p_dot1x.add_argument("--user", default="", help="802.1X 账号（有线必填）")

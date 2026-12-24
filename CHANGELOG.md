@@ -9,6 +9,10 @@
 ## [未发布]
 
 ### 新增
+- **无线 802.1X 凭据自动注入**：`dot1x --wlan SSID --user 学号 --password 密码`（及
+  `login_mode=dot1x` + `dot1x_ssid` 的账号）在装完 WPA2-Enterprise 配置后，经
+  `wlanapi.WlanSetProfileEapXmlUserData` 写入 PEAP-MSCHAPv2 的 EAP 用户数据，
+  Windows 连接该 SSID 时不再弹账号密码框；`dot1x_allusers="1"` 写所有用户凭据。
 - **`tune --fix/--restore` 自动提权**：Windows 上非管理员直接跑会自己弹 UAC 并以管理员
   身份重跑（提权窗口的输出写进临时日志再回显在原终端）；`--no-elevate` 可关掉这个行为。
 - **`speedtest --bufferbloat`**：空载 ping 默认网关 → 边下载边 ping → 给出空载 / 满载

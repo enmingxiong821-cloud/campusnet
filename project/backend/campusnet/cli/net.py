@@ -536,7 +536,12 @@ def cmd_dot1x(args: argparse.Namespace) -> int:
         print(out or "（没有有线接口信息）")
         return 0 if ok else 1
     if args.wlan:
-        ok, out = dot1x_mod.connect_wlan(args.wlan, profile_name=args.profile)
+        ok, out = dot1x_mod.connect_wlan(
+            args.wlan,
+            profile_name=args.profile,
+            username=args.user,
+            password=args.password,
+        )
     elif args.lan:
         ok, out = dot1x_mod.connect_lan(
             args.lan,

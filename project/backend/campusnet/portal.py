@@ -1353,7 +1353,14 @@ def dot1x_login(account: Account, on_progress: ProgressCallback | None = None) -
     if kind == "wlan":
         ssid = str(extra.get("dot1x_ssid") or "").strip()
         emit("login", f"802.1X 无线：{ssid}")
-        ok, out = dot1x_mod.connect_wlan(ssid, profile_name=str(extra.get("dot1x_profile") or ""))
+        ok, out = dot1x_mod.connect_wlan(
+            ssid,
+            profile_name=str(extra.get("dot1x_profile") or ""),
+            username=account.username,
+            password=account.password,
+            domain=str(extra.get("dot1x_domain") or ""),
+            all_users=extra.get("dot1x_allusers") in ("1", "true", "yes", "on"),
+        )
     else:
         interface = str(extra.get("dot1x_interface") or "").strip() or _default_dot1x_interface()
         emit("login", f"802.1X 有线：{interface}")

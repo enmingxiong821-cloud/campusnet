@@ -517,7 +517,7 @@ python utils/run.py add --name 宿舍 --portal http://10.0.0.1/eportal/portal/lo
 | 方式 | 入口 | 说明 |
 |---|---|---|
 | 有线 802.1X | `dot1x --lan 以太网 --user 学号 --password 密码`；账号 `login_mode=dot1x` + 附加字段 `dot1x_interface` | 生成 PEAP-MSCHAPv2 的 LANProfile 与 EapHostUserCredentials，依次 `netsh lan add profile` → `set eapuserdata` → `reconnect`。需要管理员权限，且有线自动配置服务在跑（`net start dot3svc`） |
-| 无线 WPA2-Enterprise | `dot1x --wlan SSID`；账号 `login_mode=dot1x` + `dot1x_ssid` | `netsh wlan add profile`（PEAP-MSCHAPv2；XML 里 `authentication=WPA2` + `useOneX=true`）→ `netsh wlan connect`。无线 EAP 凭据由 Windows 首次连接时提示，或已由系统凭据管理器保存 |
+| 无线 WPA2-Enterprise | `dot1x --wlan SSID --user 学号 --password 密码`；账号 `login_mode=dot1x` + `dot1x_ssid` | `netsh wlan add profile`（PEAP-MSCHAPv2；XML 里 `authentication=WPA2` + `useOneX=true`）→ 走 `wlanapi.WlanSetProfileEapXmlUserData` 写入 EAP 凭据（netsh 无此入口）→ `netsh wlan connect`。不给账号就跳过写凭据，由 Windows 首次连接时弹窗 |
 | PPPoE | `pppoe --name 宽带连接 --user 学号 --password 密码`；账号 `login_mode=pppoe` + `pppoe_name` | 对系统已有「宽带连接」条目 `rasdial` 拨号 / `/disconnect` 断开；错误 691（密码错）判终态，本轮不再重试 |
 
 附加字段（`--extra` JSON 或 `add` 的专用参数）：`dot1x_interface`（`--dot1x-interface`）、`dot1x_ssid`（`--dot1x-ssid`）、`dot1x_profile`（默认 `campusnet`）、`dot1x_domain`、`dot1x_allusers`（`"1"` 写所有用户凭据）、`pppoe_name`（`--pppoe-name`）。`login_mode=dot1x/pppoe` 的账号 `--portal` 可以留空。

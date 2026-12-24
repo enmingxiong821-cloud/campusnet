@@ -274,12 +274,17 @@ def test_login_dot1x_defaults_interface_and_wlan(monkeypatch: pytest.MonkeyPatch
     portal.login(_acc(login_mode="dot1x"))
     assert seen == ["以太网"]
 
-    wlan_seen: list[str] = []
-    monkeypatch.setattr(
-        dot1x, "connect_wlan", lambda ssid, **kw: (wlan_seen.append(ssid) or (True, "ok"))
-    )
+    wlan_seen: list[tuple] = []
+
+    def fake_wlan(ssid, **kw):  # noqa: ANN001, ANN201
+        wlan_seen.append((ssid, kw))
+        return True, "ok"
+
+    monkeypatch.setattr(dot1x, "connect_wlan", fake_wlan)
     portal.login(_acc(login_mode="dot1x", extra_fields={"dot1x_ssid": "eduroam"}))
-    assert wlan_seen == ["eduroam"]
+    assert wlan_seen[0][0] == "eduroam"
+    # 无线也要把账号密码带进去，才能写 EAP 凭据（不只写配置）
+    assert wlan_seen[0][1]["username"] == "学号" and wlan_seen[0][1]["password"] == "pw"
 
 
 def test_login_dot1x_failure(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -384,3 +389,70 @@ def test_server_payload_accepts_link_modes_without_portal() -> None:
         server._account_from_payload({"name": "门户", "login_mode": "http", "username": "u", "password": "p"})
     with pytest.raises(server.ApiError):
         server._account_from_payload({"name": "坏", "login_mode": "nope", "portal_url": "http://x"})
+
+
+# ---------------------------------------------------------------- 无线 802.1X 凭据注入
+
+
+def test_set_wlan_userdata_validates_and_passes_xml(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(dot1x, "_windows_only", lambda: (False, "仅支持 Windows"))
+    ok, out = dot1x.set_wlan_userdata("p", "u", "pw")
+    assert ok is False and "Windows" in out
+
+    monkeypatch.setattr(dot1x, "_windows_only", lambda: (True, ""))
+    assert dot1x.set_wlan_userdata("", "u", "pw")[0] is False
+    assert dot1x.set_wlan_userdata("p", "", "pw")[0] is False
+
+    seen: dict = {}
+
+    def fake_set(profile, xml, all_users=False):  # noqa: ANN001, ANN201
+        seen.update(profile=profile, xml=xml, all_users=all_users)
+        return True, "ok"
+
+    monkeypatch.setattr(dot1x, "_wlan_set_eap_userdata", fake_set)
+    ok, _ = dot1x.set_wlan_userdata("p", "学号", "pw", domain="corp", all_users=True)
+    assert ok is True
+    assert seen["profile"] == "p" and seen["all_users"] is True
+    assert "<msChapV2:Username>学号</msChapV2:Username>" in seen["xml"]
+    assert "<msChapV2:Password>pw</msChapV2:Password>" in seen["xml"]
+    assert "<msChapV2:LogonDomain>corp</msChapV2:LogonDomain>" in seen["xml"]
+
+
+def test_wlan_set_eap_userdata_non_windows(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(dot1x.os, "name", "posix")
+    ok, out = dot1x._wlan_set_eap_userdata("p", "<x/>")
+    assert ok is False and "Windows" in out
+
+
+def test_connect_wlan_with_credentials_writes_userdata(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[str] = []
+
+    def fake_run(args, timeout=15.0):  # noqa: ANN001, ANN201
+        calls.append(" ".join(args[:3]))
+        return True, "确定。"
+
+    def fake_set(profile, xml, all_users=False):  # noqa: ANN001, ANN201
+        calls.append(f"userdata:{profile}")
+        return True, "已写入"
+
+    monkeypatch.setattr(dot1x, "_run_netsh", fake_run)
+    monkeypatch.setattr(dot1x, "_wlan_set_eap_userdata", fake_set)
+    ok, out = dot1x.connect_wlan("eduroam", username="学号", password="pw")
+    assert ok is True and "写入凭据" in out
+    assert calls == ["netsh wlan add", "userdata:eduroam", "netsh wlan connect"]
+
+
+def test_connect_wlan_userdata_failure_stops_before_connect(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[list[str]] = []
+
+    def fake_run(args, timeout=15.0):  # noqa: ANN001, ANN201
+        seen.append(list(args))
+        return True, "确定。"
+
+    monkeypatch.setattr(dot1x, "_run_netsh", fake_run)
+    monkeypatch.setattr(
+        dot1x, "_wlan_set_eap_userdata", lambda profile, xml, all_users=False: (False, "Win32 错误 87")
+    )
+    ok, out = dot1x.connect_wlan("eduroam", username="u", password="p")
+    assert ok is False and "87" in out
+    assert len(seen) == 1  # 只做了 add profile，没有发起 connect

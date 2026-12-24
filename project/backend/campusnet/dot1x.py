@@ -314,17 +314,144 @@ def connect_lan(
     return ok, " | ".join(steps)
 
 
+WLAN_SET_EAPHOST_DATA_ALL_USERS = 0x00000001
+
+
+def _wlan_set_eap_userdata(profile: str, xml_text: str, all_users: bool = False) -> tuple[bool, str]:
+    """调 wlanapi 的 WlanSetProfileEapXmlUserData，把 EAP 用户数据绑到无线配置。
+
+    netsh wlan 没有写 EAP 凭据的子命令，只能走 WLAN API。返回 (成功, 说明)；
+    失败时带 Win32 错误码（87=XML 不合法，1168=配置不存在，5=权限不足）。
+    """
+    if os.name != "nt":
+        return False, "仅支持 Windows"
+    import ctypes
+    from ctypes import wintypes
+
+    class GUID(ctypes.Structure):
+        _fields_ = [
+            ("Data1", wintypes.DWORD),
+            ("Data2", wintypes.WORD),
+            ("Data3", wintypes.WORD),
+            ("Data4", ctypes.c_ubyte * 8),
+        ]
+
+    class WLAN_INTERFACE_INFO(ctypes.Structure):
+        _fields_ = [
+            ("InterfaceGuid", GUID),
+            ("strInterfaceDescription", wintypes.WCHAR * 256),
+            ("isState", wintypes.DWORD),
+        ]
+
+    class WLAN_INTERFACE_INFO_LIST(ctypes.Structure):
+        _fields_ = [
+            ("dwNumberOfItems", wintypes.DWORD),
+            ("dwIndex", wintypes.DWORD),
+            ("InterfaceInfo", WLAN_INTERFACE_INFO * 1),
+        ]
+
+    try:
+        wlanapi = ctypes.WinDLL("wlanapi")
+    except OSError as exc:
+        return False, f"加载 wlanapi 失败: {exc}"
+
+    wlanapi.WlanOpenHandle.argtypes = [
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(wintypes.HANDLE),
+    ]
+    wlanapi.WlanOpenHandle.restype = wintypes.DWORD
+    wlanapi.WlanCloseHandle.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+    wlanapi.WlanCloseHandle.restype = wintypes.DWORD
+    wlanapi.WlanEnumInterfaces.argtypes = [
+        wintypes.HANDLE,
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.POINTER(WLAN_INTERFACE_INFO_LIST)),
+    ]
+    wlanapi.WlanEnumInterfaces.restype = wintypes.DWORD
+    wlanapi.WlanSetProfileEapXmlUserData.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(GUID),
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.LPCWSTR,
+        ctypes.c_void_p,
+    ]
+    wlanapi.WlanSetProfileEapXmlUserData.restype = wintypes.DWORD
+    wlanapi.WlanFreeMemory.argtypes = [ctypes.c_void_p]
+    wlanapi.WlanFreeMemory.restype = None
+
+    negotiated = wintypes.DWORD()
+    handle = wintypes.HANDLE()
+    rc = wlanapi.WlanOpenHandle(2, None, ctypes.byref(negotiated), ctypes.byref(handle))
+    if rc != 0:
+        return False, f"WlanOpenHandle 失败: Win32 错误 {rc}"
+    try:
+        iface_list = ctypes.POINTER(WLAN_INTERFACE_INFO_LIST)()
+        rc = wlanapi.WlanEnumInterfaces(handle, None, ctypes.byref(iface_list))
+        if rc != 0:
+            return False, f"WlanEnumInterfaces 失败: Win32 错误 {rc}"
+        try:
+            if iface_list.contents.dwNumberOfItems < 1:
+                return False, "没有无线接口"
+            guid = iface_list.contents.InterfaceInfo[0].InterfaceGuid
+            flags = WLAN_SET_EAPHOST_DATA_ALL_USERS if all_users else 0
+            rc = wlanapi.WlanSetProfileEapXmlUserData(
+                handle, ctypes.byref(guid), profile, flags, xml_text, None
+            )
+            if rc != 0:
+                hint = {
+                    5: "（权限不足，试试管理员运行）",
+                    87: "（EAP 用户数据 XML 不合法）",
+                    1168: "（找不到该无线配置）",
+                }.get(rc, "")
+                return False, f"WlanSetProfileEapXmlUserData 失败: Win32 错误 {rc}{hint}"
+            return True, f"已写入 {profile} 的 EAP 用户数据"
+        finally:
+            wlanapi.WlanFreeMemory(iface_list)
+    finally:
+        wlanapi.WlanCloseHandle(handle, None)
+
+
+def set_wlan_userdata(
+    profile_name: str,
+    username: str,
+    password: str,
+    domain: str = "",
+    all_users: bool = False,
+) -> tuple[bool, str]:
+    """把 PEAP-MSCHAPv2 凭据写进无线配置（WlanSetProfileEapXmlUserData）。
+
+    配置必须先存在（connect_wlan 先 add profile 再调这个）；写完 Windows
+    连接该 SSID 时就不再弹账号密码框。
+    """
+    ok, err = _windows_only()
+    if not ok:
+        return False, err
+    name = (profile_name or "").strip()
+    if not name:
+        return False, "缺少无线配置名"
+    if not username:
+        return False, "缺少 802.1X 账号"
+    return _wlan_set_eap_userdata(name, eap_userdata_xml(username, password, domain), all_users)
+
+
 def connect_wlan(
     ssid: str,
     profile_name: str = "",
     connection_mode: str = "auto",
     auth_mode: str = "user",
     trust_any: bool = True,
+    username: str = "",
+    password: str = "",
+    domain: str = "",
+    all_users: bool = False,
 ) -> tuple[bool, str]:
-    """无线 WPA2-Enterprise：装配置（按 SSID 命名）→ 发起连接。
+    """无线 WPA2-Enterprise：装配置（按 SSID 命名）→（给了账号就）写凭据 → 发起连接。
 
-    无线 EAP 用户数据没有对应的 netsh 入口，账号密码由 Windows 在首次
-    连接时提示输入（或已由组策略 / 系统凭据管理器保存）。
+    无线 EAP 凭据 netsh 没有入口，走 wlanapi 的 WlanSetProfileEapXmlUserData；
+    不写的话 Windows 会在首次连接时弹窗要账号密码。
     """
     ok, err = _windows_only()
     if not ok:
@@ -349,8 +476,15 @@ def connect_wlan(
     if not ok:
         return False, f"添加配置失败: {out}"
     name = profile_name or clean
+    steps = ["配置已添加"]
+    if username:
+        ok, out = set_wlan_userdata(name, username, password, domain, all_users)
+        steps.append(f"写入凭据: {out}")
+        if not ok:
+            return False, " | ".join(steps)
     ok, out = _run_netsh(["netsh", "wlan", "connect", f"name={name}", f"ssid={clean}"])
-    return ok, f"配置已添加 | 连接: {out or '已发起'}"
+    steps.append(f"连接: {out or '已发起'}")
+    return ok, " | ".join(steps)
 
 
 def lan_interfaces() -> tuple[bool, str]:
