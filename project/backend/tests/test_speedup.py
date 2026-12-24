@@ -997,3 +997,37 @@ def test_bufferbloat_failure_paths(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(sp, "speedtest_auto", lambda **k: {"ok": True, "mbps": 50.0})
     out = sp.bufferbloat(seconds=1.0)
     assert out["ok"] is False and "ICMP" in out["error"]
+
+
+def test_speed_record_kinds_and_rejects_failed() -> None:
+    assert sp.speed_record({"ok": False, "mbps": 1.0}) is None
+    assert sp.speed_record({"ok": True}) is None
+    assert sp.speed_record({"ok": True, "mbps": "nope"}) is None
+    assert sp.speed_record(None) is None  # type: ignore[arg-type]
+
+    d = sp.speed_record(
+        {"ok": True, "mbps": 123.456, "streams": 8, "seconds": 5.0, "bytes": 99,
+         "url": "https://a", "urls": ["https://a"]}
+    )
+    assert d == {
+        "kind": "download", "mbps": 123.46, "streams": 8, "seconds": 5.0, "bytes": 99,
+        "url": "https://a", "bloat_ms": None, "grade": "",
+    }
+
+    m = sp.speed_record(
+        {"ok": True, "mbps": 200, "urls": ["https://a", "https://b"], "url": "https://a",
+         "streams": 8, "seconds": 5.0}
+    )
+    assert m is not None and m["kind"] == "multi" and m["url"] == "https://a + https://b"
+
+    x = sp.speed_record(
+        {"ok": True, "mbps": 300, "urls": ["https://a"], "url": "https://a",
+         "ramp": [{"streams": 4, "mbps": 200}], "streams": 8, "seconds": 4.0}
+    )
+    assert x is not None and x["kind"] == "max"
+
+    b = sp.speed_record(
+        {"ok": True, "speed_mbps": 88.0, "bloat_ms": 12.5, "grade": "B", "streams": 6, "seconds": 5.0}
+    )
+    assert b is not None and b["kind"] == "bufferbloat" and b["mbps"] == 88.0
+    assert b["bloat_ms"] == 12.5 and b["grade"] == "B"

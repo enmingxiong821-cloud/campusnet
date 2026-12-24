@@ -342,12 +342,43 @@ def _num(value: object) -> str:
     return "—" if value is None else f"{value:g}" if isinstance(value, (int, float)) else str(value)
 
 
+def _print_speed_history(rows: list[dict]) -> None:
+    """把测速历史排成一张表；空历史给一句提示。"""
+    if not rows:
+        print("（还没有测速记录；跑一次 speedtest 会自动记下）")
+        return
+    print(f"{'时间':<19}  {'类型':<11}  {'Mbps':>8}  {'流':>3}  {'秒':>5}  {'延迟增量':<12}  来源")
+    for r in rows:
+        mbps = f"{float(r['mbps']):.2f}" if r.get("mbps") is not None else "-"
+        streams = "" if r.get("streams") is None else str(r.get("streams"))
+        seconds = "" if r.get("seconds") is None else str(r.get("seconds"))
+        if r.get("bloat_ms") is not None:
+            bloat = f"+{float(r['bloat_ms']):.1f}ms {r.get('grade') or ''}".strip()
+        else:
+            bloat = "-"
+        url = str(r.get("url") or "")
+        if len(url) > 44:
+            url = url[:41] + "..."
+        print(
+            f"{str(r.get('ts') or ''):<19}  {str(r.get('kind') or ''):<11}  {mbps:>8}  "
+            f"{streams:>3}  {seconds:>5}  {bloat:<12}  {url}"
+        )
+
+
 def cmd_speedtest(args: argparse.Namespace) -> int:
-    """多线程并发下载测速（下行 Mbps）。"""
+    """多线程并发下载测速（下行 Mbps）；结果自动记入测速历史。"""
     stdout_ready()
     from .. import speedup as speedup_mod
 
-    url = args.url or str(Store().get_setting("speedtest_url", "") or "")
+    store = Store()
+    if getattr(args, "clear_history", False):
+        n = store.clear_speed_tests()
+        print(f"已清除 {n} 条测速记录")
+        return 0
+    if getattr(args, "history", False):
+        _print_speed_history(store.list_speed_tests(limit=getattr(args, "limit", 20) or 20))
+        return 0
+    url = args.url or str(store.get_setting("speedtest_url", "") or "")
     multi = bool(getattr(args, "multi", False))
     if getattr(args, "bufferbloat", False):
         result = speedup_mod.bufferbloat(
@@ -368,6 +399,12 @@ def cmd_speedtest(args: argparse.Namespace) -> int:
         result = speedup_mod.speedtest(url=url, streams=args.streams, seconds=args.seconds)
     else:
         result = speedup_mod.speedtest_auto(streams=args.streams, seconds=args.seconds)
+    record = speedup_mod.speed_record(result)
+    if record:
+        try:
+            store.add_speed_test(record)
+        except Exception:  # 历史写不进去不该打断测速结果输出
+            pass
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
     elif result.get("ok") and "bloat_ms" in result:

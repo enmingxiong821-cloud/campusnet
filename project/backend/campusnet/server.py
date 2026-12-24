@@ -1217,12 +1217,26 @@ def routes_quality(
         else:
             # 没给地址用候选列表（Cloudflare 对超大单请求会 403，留给下一个源）
             result = speedup.speedtest_auto(streams=streams, seconds=seconds)
+        record = speedup.speed_record(result)
+        if record:
+            try:
+                store.add_speed_test(record)
+            except Exception:  # 历史写不进去不该影响测速响应
+                pass
         store.add_event(
             f"测速：{result.get('mbps', 0)} Mbps（{result.get('streams')} 流 × {result.get('seconds')} 秒）",
             level="info",
             stage="speed",
         )
         h._send(HTTPStatus.OK, {"ok": bool(result.get("ok")), **result})
+
+    def speed_history(ctx: dict[str, Any], h: ApiHandler) -> None:
+        query = ctx["query"]
+        limit = int(_clamped_float((query.get("limit") or ["50"])[0], 50, 1, 2000))
+        h._send(HTTPStatus.OK, {"ok": True, "items": store.list_speed_tests(limit=limit)})
+
+    def speed_history_clear(_: dict[str, Any], h: ApiHandler) -> None:
+        h._send(HTTPStatus.OK, {"ok": True, "cleared": store.clear_speed_tests()})
 
     def speed_fix(_: dict[str, Any], h: ApiHandler) -> None:
         payload = h._read_body()
@@ -1299,6 +1313,8 @@ def routes_quality(
         ("GET", "/api/speed"): speed_get,
         ("POST", "/api/speed/test"): speed_test,
         ("POST", "/api/speed/fix"): speed_fix,
+        ("GET", "/api/speed/history"): speed_history,
+        ("POST", "/api/speed/history/clear"): speed_history_clear,
     }
 
 

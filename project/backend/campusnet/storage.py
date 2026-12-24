@@ -677,6 +677,53 @@ class Store:
             )
             return max(0, cur.rowcount or 0)
 
+    def add_speed_test(self, record: dict[str, Any]) -> int:
+        """存一条测速历史；字段来自 speedup.speed_record()。"""
+        with _WRITE_LOCK, self._connection() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO speed_tests
+                    (kind, mbps, streams, seconds, bytes, url, bloat_ms, grade)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(record.get("kind") or "download")[:20],
+                    record.get("mbps"),
+                    record.get("streams"),
+                    record.get("seconds"),
+                    record.get("bytes"),
+                    str(record.get("url") or "")[:500],
+                    record.get("bloat_ms"),
+                    str(record.get("grade") or "")[:8],
+                ),
+            )
+            rowid = cur.lastrowid
+            return int(rowid) if rowid is not None else 0
+
+    def list_speed_tests(self, limit: int = 20) -> list[dict[str, Any]]:
+        """最近的测速记录（按时间倒序）。"""
+        limit = max(1, min(int(limit), 2000))
+        with self._connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM speed_tests ORDER BY id DESC LIMIT ?", (limit,)
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    def clear_speed_tests(self) -> int:
+        with _WRITE_LOCK, self._connection() as conn:
+            cur = conn.execute("DELETE FROM speed_tests")
+            return max(0, cur.rowcount or 0)
+
+    def prune_speed_tests(self, keep: int = 2000) -> int:
+        keep = max(1, int(keep))
+        with _WRITE_LOCK, self._connection() as conn:
+            cur = conn.execute(
+                "DELETE FROM speed_tests WHERE id NOT IN "
+                "(SELECT id FROM speed_tests ORDER BY id DESC LIMIT ?)",
+                (keep,),
+            )
+            return max(0, cur.rowcount or 0)
+
 
 def accounts_to_rows(accounts: Iterable[Account]) -> list[dict[str, Any]]:
     return [a.public() for a in accounts]

@@ -372,3 +372,30 @@ def test_restrict_permissions_swallows_oserror(tmp_db, monkeypatch) -> None:  # 
 
     monkeypatch.setattr(storage_mod.os, "chmod", boom)
     Store(tmp_db)  # 不该抛
+
+
+def test_speed_tests_roundtrip(store: Store) -> None:
+    assert store.list_speed_tests() == []
+    first = store.add_speed_test(
+        {"kind": "download", "mbps": 120.5, "streams": 8, "seconds": 5.0, "bytes": 1000, "url": "https://a"}
+    )
+    second = store.add_speed_test(
+        {"kind": "bufferbloat", "mbps": 88.0, "streams": 4, "seconds": 6.0, "url": "https://b",
+         "bloat_ms": 12.5, "grade": "B"}
+    )
+    assert first > 0 and second > first
+    rows = store.list_speed_tests(limit=10)
+    assert [r["kind"] for r in rows] == ["bufferbloat", "download"]
+    assert rows[0]["mbps"] == 88.0 and rows[0]["bloat_ms"] == 12.5 and rows[0]["grade"] == "B"
+    assert rows[1]["url"] == "https://a" and rows[1]["streams"] == 8 and rows[1]["bytes"] == 1000
+    assert len(store.list_speed_tests(limit=1)) == 1
+
+    for i in range(3):
+        store.add_speed_test({"kind": "download", "mbps": 10.0 + i, "url": "u"})
+    assert store.prune_speed_tests(keep=2) == 3
+    assert len(store.list_speed_tests(limit=100)) == 2
+    assert store.clear_speed_tests() == 2
+    assert store.list_speed_tests() == []
+
+    assert store.add_speed_test({}) > 0
+    assert store.list_speed_tests()[0]["kind"] == "download"

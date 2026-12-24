@@ -98,9 +98,24 @@ CREATE TABLE IF NOT EXISTS portal_sessions (
     updated_at  TEXT NOT NULL DEFAULT (datetime('now','localtime'))
 );
 
+
+CREATE TABLE IF NOT EXISTS speed_tests (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts          TEXT    NOT NULL DEFAULT (datetime('now','localtime')),
+    kind        TEXT    NOT NULL DEFAULT 'download',
+    mbps        REAL,
+    streams     INTEGER,
+    seconds     REAL,
+    bytes       INTEGER,
+    url         TEXT    NOT NULL DEFAULT '',
+    bloat_ms    REAL,
+    grade       TEXT    NOT NULL DEFAULT ''
+);
+
 CREATE INDEX IF NOT EXISTS idx_events_ts     ON events (ts DESC);
 CREATE INDEX IF NOT EXISTS idx_events_acc    ON events (account_id, ts DESC);
 CREATE INDEX IF NOT EXISTS idx_accounts_name ON accounts (name);
 CREATE INDEX IF NOT EXISTS idx_quality_ts    ON quality_samples (ts DESC);
 CREATE INDEX IF NOT EXISTS idx_login_attempts_account_ts ON login_attempts (account_id, ts);
 CREATE INDEX IF NOT EXISTS idx_portal_sessions_updated ON portal_sessions (updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_speed_tests_ts ON speed_tests (ts DESC);

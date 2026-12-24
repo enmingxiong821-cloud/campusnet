@@ -6,6 +6,14 @@
 变更条目取自提交记录。**未发布**一节是 `main` 上已有、尚未打 tag 的内容；
 这里只记「用户能感知到什么变了」，实现细节看对应提交。
 
+## [未发布]
+
+### 新增
+- **测速历史**：每次成功的 `speedtest`（含 `--multi` / `--max` / `--bufferbloat`）与
+  `POST /api/speed/test` 自动记一条到 `speed_tests` 表（时间、类型、Mbps、流数、秒数、来源、
+  bufferbloat 增量与分级）；`speedtest --history [--limit N]` 列表查看、`--clear-history` 清空；
+  API 新增 `GET /api/speed/history` 与 `POST /api/speed/history/clear`。
+
 ## [2.6.0] - 2026-12-24
 
 ### 新增

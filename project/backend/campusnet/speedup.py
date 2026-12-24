@@ -1147,3 +1147,46 @@ def bufferbloat(
         "speed_mbps": speed.get("mbps", 0.0),
         "speed_ok": True,
     }
+
+
+# ---------------------------------------------------------------- 测速历史
+
+
+def speed_record(result: dict[str, Any]) -> dict[str, Any] | None:
+    """把一次测速结果压成一条历史记录；失败或没有吞吐数据返回 None。
+
+    kind 区分 download / multi / max / bufferbloat；bufferbloat 的吞吐在
+    speed_mbps 字段，另记延迟增量 bloat_ms 与分级 grade。
+    """
+    if not isinstance(result, dict) or not result.get("ok"):
+        return None
+    urls = [str(u) for u in (result.get("urls") or []) if u]
+    if "bloat_ms" in result:
+        kind = "bufferbloat"
+        raw_mbps = result.get("speed_mbps")
+    elif result.get("ramp"):
+        kind = "max"
+        raw_mbps = result.get("mbps")
+    elif len(urls) > 1:
+        kind = "multi"
+        raw_mbps = result.get("mbps")
+    else:
+        kind = "download"
+        raw_mbps = result.get("mbps")
+    if raw_mbps is None:
+        return None
+    try:
+        mbps = round(float(raw_mbps), 2)
+    except (TypeError, ValueError):
+        return None
+    source = " + ".join(urls) if urls else str(result.get("url") or "")
+    return {
+        "kind": kind,
+        "mbps": mbps,
+        "streams": result.get("streams"),
+        "seconds": result.get("seconds"),
+        "bytes": result.get("bytes"),
+        "url": source[:500],
+        "bloat_ms": result.get("bloat_ms"),
+        "grade": str(result.get("grade") or ""),
+    }

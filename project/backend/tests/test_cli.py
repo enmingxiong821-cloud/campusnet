@@ -741,3 +741,53 @@ def test_speedtest_bufferbloat_flag_prints_grade(
     assert rc == 0
     assert seen == {"streams": 6, "seconds": 2.0, "multi": False}
     assert "bufferbloat" in out and "C 级" in out and "+40.0 ms" in out
+
+
+def test_speedtest_saves_history_and_lists_it(
+    isolated_store: Account, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    from campusnet import speedup as speedup_mod
+    from campusnet.storage import Store
+
+    monkeypatch.setattr(
+        speedup_mod,
+        "speedtest_auto",
+        lambda streams=4, seconds=6.0: {
+            "ok": True, "mbps": 188.8, "bytes": 10, "seconds": 2.0, "streams": streams,
+            "url": "https://solo", "urls": ["https://solo"], "errors": [],
+        },
+    )
+    rc = run(["speedtest", "--seconds", "2"], monkeypatch)
+    assert rc == 0 and "188.8 Mbps" in capsys.readouterr().out
+
+    rows = Store().list_speed_tests()
+    assert len(rows) == 1 and rows[0]["mbps"] == 188.8 and rows[0]["kind"] == "download"
+
+    rc = run(["speedtest", "--history"], monkeypatch)
+    out = capsys.readouterr().out
+    assert rc == 0 and "188.80" in out and "download" in out and "https://solo" in out
+
+    monkeypatch.setattr(
+        speedup_mod,
+        "bufferbloat",
+        lambda urls=None, streams=4, seconds=6.0, multi=False: {
+            "ok": True, "idle_ms": 2.0, "loaded_ms": 14.5, "bloat_ms": 12.5, "grade": "B",
+            "speed_mbps": 90.0, "streams": 6, "seconds": 2.0,
+        },
+    )
+    rc = run(["speedtest", "--bufferbloat", "--seconds", "2"], monkeypatch)
+    assert rc == 0 and "B 级" in capsys.readouterr().out
+    rows = Store().list_speed_tests()
+    assert len(rows) == 2 and rows[0]["kind"] == "bufferbloat"
+    assert rows[0]["bloat_ms"] == 12.5 and rows[0]["grade"] == "B" and rows[0]["mbps"] == 90.0
+
+    rc = run(["speedtest", "--history", "--limit", "1"], monkeypatch)
+    out = capsys.readouterr().out
+    assert rc == 0 and "+12.5ms B" in out and "download" not in out
+
+    rc = run(["speedtest", "--clear-history"], monkeypatch)
+    assert rc == 0 and "已清除 2 条" in capsys.readouterr().out
+    assert Store().list_speed_tests() == []
+
+    rc = run(["speedtest", "--history"], monkeypatch)
+    assert rc == 0 and "还没有测速记录" in capsys.readouterr().out

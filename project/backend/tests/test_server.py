@@ -2397,6 +2397,32 @@ def test_speed_test_endpoint_multi_and_max_routes(api: _Api, monkeypatch: pytest
     assert calls[-1]["urls"] == ["https://x/y"]
 
 
+def test_speed_history_endpoints(api: _Api, monkeypatch: pytest.MonkeyPatch, store: Store) -> None:
+    from campusnet import speedup as speedup_mod
+
+    monkeypatch.setattr(
+        speedup_mod,
+        "speedtest_auto",
+        lambda streams=4, seconds=6.0: {
+            "ok": True, "mbps": 150.0, "bytes": 1000, "seconds": seconds, "streams": streams,
+            "url": "auto", "errors": [],
+        },
+    )
+    status, data = call(f"{api}/api/speed/test", "POST", {"seconds": 3})
+    assert status == 200 and data["ok"] is True
+
+    status, data = call(f"{api}/api/speed/history?limit=5")
+    assert status == 200 and data["ok"] is True
+    items = data["items"]
+    assert len(items) == 1 and items[0]["mbps"] == 150.0 and items[0]["kind"] == "download"
+    assert items[0]["url"] == "auto"
+
+    status, data = call(f"{api}/api/speed/history/clear", "POST", {})
+    assert status == 200 and data["cleared"] == 1
+    status, data = call(f"{api}/api/speed/history")
+    assert status == 200 and data["items"] == []
+
+
 def test_speed_fix_requires_confirm_and_records_event(api: _Api, monkeypatch: pytest.MonkeyPatch, store: Store) -> None:
     from campusnet import speedup as speedup_mod
 
