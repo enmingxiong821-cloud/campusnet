@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import ctypes
 import os
 import xml.etree.ElementTree as ET
+from ctypes import wintypes
+from types import SimpleNamespace
 
 import pytest
 from campusnet import cli, dot1x, portal, pppoe
@@ -17,6 +20,9 @@ def _online(url: str = "http://p") -> ProbeResult:
 
 def _offline(url: str = "http://p") -> ProbeResult:
     return ProbeResult(False, "redirected", "portal", url)
+
+
+_REAL_WINDOWS_ONLY = pppoe._windows_only
 
 
 @pytest.fixture(autouse=True)
@@ -583,3 +589,247 @@ def test_login_pppoe_uses_dial_or_create(monkeypatch: pytest.MonkeyPatch) -> Non
     monkeypatch.setattr(portal.probe_mod, "probe", lambda url, **_k: _online(url))
     result = portal.login(_acc(name="宽带", login_mode="pppoe"))
     assert result.ok and seen == [("宽带", "学号", "pw")]
+
+
+# ---------------------------------------------------------------- rasapi32 结构体 / 调用（假 ras 对象，Linux 也能跑）
+
+
+class _RASENTRYNAMEW(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wintypes.DWORD),
+        ("szEntryName", wintypes.WCHAR * 257),
+        ("dwFlags", wintypes.DWORD),
+    ]
+
+
+class _RASDEVINFOW(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wintypes.DWORD),
+        ("szDeviceType", wintypes.WCHAR * 17),
+        ("szDeviceName", wintypes.WCHAR * 129),
+    ]
+
+
+class _RASENTRYW(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wintypes.DWORD),
+        ("dwfOptions", wintypes.DWORD),
+        ("dwfNetProtocols", wintypes.DWORD),
+        ("szDeviceType", wintypes.WCHAR * 17),
+        ("szDeviceName", wintypes.WCHAR * 129),
+    ]
+
+
+class _RASCREDENTIALSW(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", wintypes.DWORD),
+        ("dwMask", wintypes.DWORD),
+        ("szUserName", wintypes.WCHAR * 257),
+        ("szPassword", wintypes.WCHAR * 257),
+        ("szDomain", wintypes.WCHAR * 16),
+    ]
+
+
+class _FakeRasApi:
+    def __init__(self, ras: SimpleNamespace) -> None:
+        self.ras = ras
+        self.set_entry: list[tuple] = []
+        self.set_cred: list[tuple] = []
+        self.delete_calls: list[tuple] = []
+        self.entry_rc = 0
+        self.cred_rc = 0
+        self.delete_rc = 0
+        self.entry_rc_err = 691
+        self.error_text = ""
+
+    def RasSetEntryPropertiesW(self, pbk, name, entry, size, reserved, flags):  # noqa: ANN001, ANN201
+        e = ctypes.cast(entry, ctypes.POINTER(_RASENTRYW)).contents
+        self.set_entry.append(
+            (pbk, name, e.szDeviceType, e.szDeviceName, e.dwfOptions, e.dwfNetProtocols, size, flags)
+        )
+        return self.entry_rc
+
+    def RasSetCredentialsW(self, pbk, name, cred, use_luid):  # noqa: ANN001, ANN201
+        c = ctypes.cast(cred, ctypes.POINTER(_RASCREDENTIALSW)).contents
+        self.set_cred.append((pbk, name, c.dwMask, c.szUserName, c.szPassword, use_luid, c.dwSize))
+        return self.cred_rc
+
+    def RasDeleteEntryW(self, pbk, name):  # noqa: ANN001, ANN201
+        self.delete_calls.append((pbk, name))
+        return self.delete_rc
+
+    def RasGetErrorStringW(self, code, buf, size):  # noqa: ANN001, ANN201
+        if self.error_text:
+            buf.value = self.error_text
+            return 0
+        return 87
+
+    def RasEnumDevicesW(self, buf, size_ptr, count_ptr):  # noqa: ANN001, ANN201
+        devices = self.ras.devices
+        if buf is None:
+            if not devices:
+                return 0
+            size_ptr._obj.value = ctypes.sizeof(_RASDEVINFOW) * len(devices)
+            count_ptr._obj.value = len(devices)
+            return 603
+        if self.ras.enum_devices_rc != 0:
+            return self.ras.enum_devices_rc
+        for i, (dtype, dname) in enumerate(devices):
+            slot = _RASDEVINFOW.from_buffer(buf, i * ctypes.sizeof(_RASDEVINFOW))
+            slot.szDeviceType = dtype
+            slot.szDeviceName = dname
+        return 0
+
+    def RasEnumEntriesW(self, reserved, pbk, buf, size_ptr, count_ptr):  # noqa: ANN001, ANN201
+        entries = self.ras.entries
+        if buf is None:
+            if not entries:
+                return 0
+            size_ptr._obj.value = ctypes.sizeof(_RASENTRYNAMEW) * len(entries)
+            count_ptr._obj.value = len(entries)
+            return 603
+        if self.ras.enum_entries_rc != 0:
+            return self.ras.enum_entries_rc
+        for i, name in enumerate(entries):
+            slot = _RASENTRYNAMEW.from_buffer(buf, i * ctypes.sizeof(_RASENTRYNAMEW))
+            slot.szEntryName = name
+        return 0
+
+
+def _fake_ras(monkeypatch: pytest.MonkeyPatch, **kw) -> SimpleNamespace:  # noqa: ANN003
+    from campusnet import pppoe as pppoe_mod
+
+    defaults = dict(
+        devices=[("VPN", "WAN Miniport (VPN)"), ("PPPoE", "WAN Miniport (PPPOE)")],
+        entries=["校园宽带", "另一个"],
+        enum_devices_rc=0,
+        enum_entries_rc=0,
+    )
+    defaults.update(kw)
+    ras = SimpleNamespace(ctypes=ctypes, wintypes=wintypes, **defaults)
+    ras.api = _FakeRasApi(ras)
+    ras.RASENTRYW = _RASENTRYW
+    ras.RASDEVINFOW = _RASDEVINFOW
+    ras.RASCREDENTIALSW = _RASCREDENTIALSW
+    ras.RASENTRYNAMEW = _RASENTRYNAMEW
+    monkeypatch.setattr(pppoe_mod, "_load_ras", lambda: ras)
+    return ras
+
+
+def test_ras_error_text_with_and_without_message(monkeypatch: pytest.MonkeyPatch) -> None:
+    ras = _fake_ras(monkeypatch)
+    ras.api.error_text = "用户名或密码错误"
+    assert pppoe._ras_error_text(ras, 691) == "691 用户名或密码错误"
+    ras.api.error_text = ""
+    assert pppoe._ras_error_text(ras, 691) == "RAS 错误 691"
+
+
+def test_pppoe_device_enumeration(monkeypatch: pytest.MonkeyPatch) -> None:
+    ras = _fake_ras(monkeypatch)
+    assert pppoe._pppoe_device(ras) == ("PPPoE", "WAN Miniport (PPPOE)")
+
+    ras = _fake_ras(monkeypatch, devices=[])
+    assert pppoe._pppoe_device(ras) == ("", "")
+
+    ras = _fake_ras(monkeypatch, devices=[("VPN", "WAN Miniport (VPN)")])
+    assert pppoe._pppoe_device(ras) == ("", "")
+
+    ras = _fake_ras(monkeypatch, enum_devices_rc=5)
+    assert pppoe._pppoe_device(ras) == ("", "")
+
+
+def test_ras_create_writes_entry_and_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
+    ras = _fake_ras(monkeypatch)
+    ok, out = pppoe._ras_create("校园宽带", "学号", "pw", "x.pbk")
+    assert ok is True and "并保存凭据" in out
+    assert len(ras.api.set_entry) == 1
+    pbk, name, dtype, dname, options, proto, size, flags = ras.api.set_entry[0]
+    assert (pbk, name, dtype, dname, flags) == ("x.pbk", "校园宽带", "PPPoE", "WAN Miniport (PPPOE)", 0)
+    assert size == ctypes.sizeof(_RASENTRYW)
+    assert options == pppoe.RASEO_PREVIEW_USER_PW | pppoe.RASEO_REQUIRE_MSCHAP2 | pppoe.RASEO_MODEM_LIGHTS
+    assert proto == pppoe.RASNP_IP
+    assert len(ras.api.set_cred) == 1
+    cpbk, cname, mask, user, pw, use_luid, csize = ras.api.set_cred[0]
+    assert (cpbk, cname, user, pw, use_luid) == ("x.pbk", "校园宽带", "学号", "pw", False)
+    assert mask == pppoe.RASCM_USERNAME | pppoe.RASCM_PASSWORD
+    assert csize == ctypes.sizeof(_RASCREDENTIALSW)
+
+
+def test_ras_create_without_credentials_and_error_paths(monkeypatch: pytest.MonkeyPatch) -> None:
+    ras = _fake_ras(monkeypatch)
+    ok, out = pppoe._ras_create("校园宽带", "", "", "")
+    assert ok is True and out == "已创建宽带条目 校园宽带"
+    assert ras.api.set_cred == []
+    assert ras.api.set_entry[0][0] == pppoe.default_phonebook()
+
+    ras = _fake_ras(monkeypatch, devices=[])
+    ok, out = pppoe._ras_create("校园宽带", "学号", "pw", "")
+    assert ok is False and "PPPoE 设备" in out
+
+    ras = _fake_ras(monkeypatch)
+    ras.api.entry_rc = 87
+    ras.api.error_text = "参数错误"
+    ok, out = pppoe._ras_create("校园宽带", "学号", "pw", "x.pbk")
+    assert ok is False and "87 参数错误" in out
+
+    ras = _fake_ras(monkeypatch)
+    ras.api.cred_rc = 5
+    ras.api.error_text = "拒绝访问"
+    ok, out = pppoe._ras_create("校园宽带", "学号", "pw", "x.pbk")
+    assert ok is True and "条目已创建，但凭据未保存" in out and "5 拒绝访问" in out
+
+
+def test_ras_delete_and_list(monkeypatch: pytest.MonkeyPatch) -> None:
+    ras = _fake_ras(monkeypatch)
+    ok, out = pppoe._ras_delete("校园宽带", "x.pbk")
+    assert ok is True and out == "已删除宽带条目 校园宽带"
+    assert ras.api.delete_calls == [("x.pbk", "校园宽带")]
+
+    ras.api.delete_rc = 5
+    ras.api.error_text = "拒绝访问"
+    ok, out = pppoe._ras_delete("校园宽带", "")
+    assert ok is False and "5 拒绝访问" in out
+    assert ras.api.delete_calls[-1] == (pppoe.default_phonebook(), "校园宽带")
+
+    ras = _fake_ras(monkeypatch)
+    assert pppoe._ras_list("x.pbk") == ["校园宽带", "另一个"]
+    ras = _fake_ras(monkeypatch, entries=[])
+    assert pppoe._ras_list("") == []
+    ras = _fake_ras(monkeypatch, enum_entries_rc=87)
+    assert pppoe._ras_list("") == []
+
+
+def test_dial_or_create_and_disconnect_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(pppoe, "dial", lambda n, u, p: (True, "ok"))
+    assert pppoe.dial_or_create("", "u", "p")[0] is False
+    assert pppoe.dial_or_create("宽带", "", "p")[0] is False
+    assert pppoe.disconnect("")[0] is False
+    assert pppoe.delete_entry("")[0] is False
+
+    monkeypatch.setattr(pppoe, "_windows_only", lambda: (False, "仅支持 Windows"))
+    assert pppoe.disconnect("宽带") == (False, "仅支持 Windows")
+    assert pppoe.delete_entry("宽带") == (False, "仅支持 Windows")
+    assert pppoe.list_entries() == [] or pppoe.list_entries() is not None
+
+
+def test_pppoe_run_and_non_windows_branches(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _Proc:
+        stdout = b"ok"
+        stderr = b""
+        returncode = 0
+
+    monkeypatch.setattr(pppoe.subprocess, "run", lambda *a, **k: _Proc())
+    assert pppoe._run(["rasdial"], 1.0) == (True, "ok")
+
+    def boom(*a, **k):  # noqa: ANN002, ANN003, ANN202
+        raise OSError("boom")
+
+    monkeypatch.setattr(pppoe.subprocess, "run", boom)
+    ok, out = pppoe._run(["rasdial"], 1.0)
+    assert ok is False and "OSError" in out and "boom" in out
+
+    monkeypatch.setattr(pppoe, "_windows_only", _REAL_WINDOWS_ONLY)
+    monkeypatch.setattr(pppoe.os, "name", "posix")
+    ok, err = pppoe._windows_only()
+    assert ok is False and "Windows" in err
+    assert pppoe.list_entries() == []

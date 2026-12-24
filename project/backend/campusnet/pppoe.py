@@ -142,7 +142,7 @@ def default_phonebook() -> str:
     return str(base / "Microsoft" / "Network" / "Connections" / "Pbk" / "rasphone.pbk")
 
 
-def _load_ras() -> Any:
+def _load_ras() -> Any:  # pragma: no cover - 只在 Windows 上能加载 rasapi32
     """懒加载 rasapi32 的结构体与函数原型；非 Windows 返回 None。"""
     global _RAS
     if _RAS is not None:
