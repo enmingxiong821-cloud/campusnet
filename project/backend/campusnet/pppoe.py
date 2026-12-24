@@ -38,10 +38,17 @@ def _run(args: list[str], timeout: float) -> tuple[bool, str]:
     return proc.returncode == 0, (out + err).strip()
 
 
-def dial(name: str, username: str, password: str, timeout: float = DIAL_TIMEOUT) -> tuple[bool, str]:
-    """用已建好的宽带连接条目拨号。"""
+def _windows_only() -> tuple[bool, str]:
     if os.name != "nt":
         return False, "PPPoE 通过 Windows rasdial 拨号，仅支持 Windows"
+    return True, ""
+
+
+def dial(name: str, username: str, password: str, timeout: float = DIAL_TIMEOUT) -> tuple[bool, str]:
+    """用已建好的宽带连接条目拨号。"""
+    ok, err = _windows_only()
+    if not ok:
+        return False, err
     if not name.strip():
         return False, "缺少宽带连接名"
     if not username:
@@ -51,8 +58,9 @@ def dial(name: str, username: str, password: str, timeout: float = DIAL_TIMEOUT)
 
 def disconnect(name: str, timeout: float = DISCONNECT_TIMEOUT) -> tuple[bool, str]:
     """断开指定宽带连接条目。"""
-    if os.name != "nt":
-        return False, "PPPoE 通过 Windows rasdial 拨号，仅支持 Windows"
+    ok, err = _windows_only()
+    if not ok:
+        return False, err
     if not name.strip():
         return False, "缺少宽带连接名"
     return _run(["rasdial", name.strip(), "/disconnect"], timeout=timeout)
@@ -71,7 +79,8 @@ def parse_status(output: str) -> bool:
 
 def status(timeout: float = STATUS_TIMEOUT) -> dict[str, Any]:
     """当前是否有已连上的宽带连接（附 rasdial 原文）。"""
-    if os.name != "nt":
-        return {"ok": False, "connected": False, "raw": "仅支持 Windows", "error": "仅支持 Windows"}
+    ok, err = _windows_only()
+    if not ok:
+        return {"ok": False, "connected": False, "raw": err, "error": err}
     ok, out = _run(["rasdial"], timeout=timeout)
     return {"ok": ok, "connected": bool(ok and parse_status(out)), "raw": out}

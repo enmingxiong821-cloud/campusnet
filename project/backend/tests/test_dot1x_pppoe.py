@@ -20,6 +20,13 @@ def _offline(url: str = "http://p") -> ProbeResult:
     return ProbeResult(False, "redirected", "portal", url)
 
 
+@pytest.fixture(autouse=True)
+def _pretend_windows(monkeypatch: pytest.MonkeyPatch) -> None:
+    """测试在 Linux CI 上也跑：把平台判断钉成 Windows，免得 _windows_only 短路。"""
+    monkeypatch.setattr(dot1x, "_windows_only", lambda: (True, ""))
+    monkeypatch.setattr(pppoe, "_windows_only", lambda: (True, ""))
+
+
 # ---------------------------------------------------------------- dot1x XML
 
 
@@ -136,7 +143,7 @@ def test_connect_wlan_add_failure_stops(monkeypatch: pytest.MonkeyPatch) -> None
 
 
 def test_dot1x_non_windows(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(dot1x.os, "name", "posix")
+    monkeypatch.setattr(dot1x, "_windows_only", lambda: (False, "仅支持 Windows"))
     ok, out = dot1x.connect_lan("eth0")
     assert ok is False and "Windows" in out
     ok, out = dot1x.connect_wlan("eduroam")
@@ -189,7 +196,7 @@ def test_pppoe_parse_status_and_status(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_pppoe_non_windows(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(pppoe.os, "name", "posix")
+    monkeypatch.setattr(pppoe, "_windows_only", lambda: (False, "仅支持 Windows"))
     assert pppoe.dial("宽带", "u", "p")[0] is False
     assert pppoe.status()["ok"] is False
 
