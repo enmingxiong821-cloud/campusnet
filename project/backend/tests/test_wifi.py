@@ -498,3 +498,111 @@ def test_explicit_extra_overrides_wifi_ssid_flag(tmp_db: Path) -> None:
 
     acc = Store(tmp_db).list_accounts()[0]
     assert acc.extra_fields["wifi_ssid"] == "CAMPUS"
+
+# ---------- 扫描与 AP 优选 ----------
+
+NETWORKS_EN = """Interface name : Wi-Fi
+
+There are 2 networks currently visible.
+
+SSID 1 : CAMPUS
+    Network type            : Infrastructure
+    Authentication          : WPA2-Enterprise
+    Encryption              : CCMP
+    BSSID 1                 : 8c:85:90:11:22:33
+         Signal             : 92%
+         Radio type         : 802.11ac
+         Band               : 5 GHz
+         Channel            : 36
+    BSSID 2                 : 8c:85:90:44:55:66
+         Signal             : 70%
+         Radio type         : 802.11n
+         Band               : 2.4 GHz
+         Channel            : 6
+
+SSID 2 : MyPhone
+    Authentication          : WPA2-Personal
+    Encryption              : CCMP
+    BSSID 1                 : 12:34:56:78:9a:bc
+         Signal             : 99%
+         Band               : 2.4 GHz
+         Channel            : 11
+"""
+
+NETWORKS_ZH = """接口名称 : WLAN
+
+SSID 1 : 校园网
+    网络类型 : 基础结构
+    身份验证 : WPA2-企业
+    加密 : CCMP
+    BSSID 1 : AA-BB-CC-DD-EE-FF
+         信号 : 81%
+         无线电类型 : 802.11ax
+         频带 : 5 GHz
+         信道 : 44
+"""
+
+
+def test_parse_networks_english_multiple_bssids() -> None:
+    aps = wifi_mod.parse_networks(NETWORKS_EN)
+    assert len(aps) == 3
+    first = aps[0]
+    assert first.ssid == "CAMPUS" and first.bssid == "8C:85:90:11:22:33"
+    assert first.signal == 92 and first.band == "5 GHz" and first.channel == "36"
+    assert first.auth == "WPA2-Enterprise" and first.secure is True
+    assert aps[1].signal == 70 and aps[1].band == "2.4 GHz"
+
+
+def test_parse_networks_chinese_and_bssid_dashes() -> None:
+    aps = wifi_mod.parse_networks(NETWORKS_ZH)
+    assert len(aps) == 1
+    assert aps[0].ssid == "校园网" and aps[0].bssid == "AA:BB:CC:DD:EE:FF"
+    assert aps[0].signal == 81 and aps[0].channel == "44"
+
+
+def test_rank_aps_prefers_5g_on_tie() -> None:
+    aps = [
+        wifi_mod.AccessPoint("CAMPUS", "a", signal=80, band="2.4 GHz"),
+        wifi_mod.AccessPoint("CAMPUS", "b", signal=80, band="5 GHz"),
+        wifi_mod.AccessPoint("OTHER", "c", signal=99, band="5 GHz"),
+    ]
+    ranked = wifi_mod.rank_aps(aps, ["CAMPUS"])
+    assert [ap.bssid for ap in ranked] == ["b", "a"]
+
+
+def test_connect_best_picks_strongest_saved(monkeypatch: pytest.MonkeyPatch) -> None:
+    aps = [
+        wifi_mod.AccessPoint("CAMPUS-2G", "a", signal=70, band="2.4 GHz"),
+        wifi_mod.AccessPoint("CAMPUS-5G", "b", signal=88, band="5 GHz"),
+    ]
+    state = {"ssid": "MyPhone"}
+    monkeypatch.setattr(wifi_mod, "scan", lambda interface="": aps)
+    monkeypatch.setattr(wifi_mod, "saved_profiles", lambda: ["CAMPUS-2G", "CAMPUS-5G"])
+    monkeypatch.setattr(wifi_mod, "current_ssid", lambda: state["ssid"])
+    calls: list[str] = []
+
+    def fake_connect(name: str) -> tuple[bool, str]:
+        calls.append(name)
+        state["ssid"] = name
+        return True, "ok"
+
+    monkeypatch.setattr(wifi_mod, "connect_to", fake_connect)
+    check = wifi_mod.connect_best(["CAMPUS"], connect_wait=0)
+    assert check.ok is True and check.ssid == "CAMPUS-5G"
+    assert calls == ["CAMPUS-5G"]
+
+
+def test_cli_wifi_scan_json(monkeypatch: pytest.MonkeyPatch, capsys) -> None:  # noqa: ANN001
+    aps = [
+        wifi_mod.AccessPoint("CAMPUS", "AA:BB:CC:DD:EE:FF", signal=90, band="5 GHz", channel="44"),
+    ]
+    monkeypatch.setattr(wifi_mod, "scan", lambda interface="": aps)
+    monkeypatch.setattr(wifi_mod, "current_ssid", lambda: "MyPhone")
+    monkeypatch.setattr(wifi_mod, "saved_profiles", lambda: ["CAMPUS"])
+    rc = cli_mod.main(["wifi", "--scan", "--json"])
+    assert rc == 0
+    import json
+
+    data = json.loads(capsys.readouterr().out)
+    assert data["access_points"][0]["ssid"] == "CAMPUS"
+    assert data["current_ssid"] == "MyPhone"

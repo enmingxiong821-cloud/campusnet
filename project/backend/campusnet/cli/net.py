@@ -250,12 +250,51 @@ def cmd_discover(args: argparse.Namespace) -> int:
 
 
 def cmd_wifi(args: argparse.Namespace) -> int:
-    """有线/无线网卡总览，或从已保存的 WLAN 配置连回校园网 Wi-Fi。"""
+    """有线/无线网卡总览、AP 扫描，或连信号最好的校园网 AP。"""
     stdout_ready()
+    min_signal = max(0, min(100, int(getattr(args, "min_signal", 0) or 0)))
+    prefer_5g = not bool(getattr(args, "no_prefer_5g", False))
+
+    if getattr(args, "scan", False):
+        aps = wifi_mod.scan()
+        ranked = wifi_mod.rank_aps(aps, [], min_signal=min_signal, prefer_5g=prefer_5g)
+        if getattr(args, "json", False):
+            print(json.dumps(
+                {
+                    "current_ssid": wifi_mod.current_ssid(),
+                    "saved_profiles": wifi_mod.saved_profiles(),
+                    "access_points": [ap.as_dict() for ap in ranked],
+                },
+                ensure_ascii=False, indent=2,
+            ))
+            return 0 if ranked else 1
+        if not ranked:
+            print("未扫描到 AP（无线网卡关闭 / 非 Windows / netsh 失败）。")
+            return 1
+        print(f"{'SSID':<24} {'BSSID':<18} {'信号':>5} {'频段':<8} {'信道':>5}  认证")
+        for ap in ranked:
+            print(
+                f"{ap.ssid[:24]:<24} {ap.bssid:<18} {ap.signal:>4}% {ap.band[:8]:<8} "
+                f"{ap.channel:>5}  {ap.auth}"
+            )
+        return 0
+
+    best = getattr(args, "best", "") or ""
     connect = getattr(args, "connect", "") or ""
-    if connect:
-        patterns = [p for p in re.split(r"[,\s]+", connect) if p]
-        check = wifi_mod.connect_campus_wifi(patterns, connect_wait=getattr(args, "wait", 30.0))
+    if best or connect:
+        patterns = [p for p in re.split(r"[,\s]+", best or connect) if p]
+        if best:
+            check = wifi_mod.connect_best(
+                patterns,
+                connect_wait=getattr(args, "wait", 30.0),
+                min_signal=min_signal,
+                prefer_5g=prefer_5g,
+            )
+        else:
+            # --connect 保留旧语义：从已保存配置里连回（内部已改为优先挑信号最好的 AP）。
+            check = wifi_mod.connect_campus_wifi(
+                patterns, connect_wait=getattr(args, "wait", 30.0)
+            )
         print(("已连接: " if check.ok else "未连接: ") + check.detail)
         return 0 if check.ok else 1
 
@@ -270,6 +309,16 @@ def cmd_wifi(args: argparse.Namespace) -> int:
     else:
         print("物理网卡: 未枚举到（枚举命令不可用，或全部是虚拟网卡）")
     profiles = wifi_mod.saved_profiles()
+    if getattr(args, "json", False):
+        print(json.dumps(
+            {
+                "current_ssid": ssid,
+                "adapters": [{"name": name, "ip": ip} for name, ip in adapters],
+                "saved_profiles": profiles,
+            },
+            ensure_ascii=False, indent=2,
+        ))
+        return 0
     print("已保存的无线配置: " + (", ".join(profiles) if profiles else "（无 / 读取失败）"))
     return 0
 

@@ -9,6 +9,10 @@
 ## [未发布]
 
 ### 新增
+- **无线 AP 扫描与优选 `wifi --scan/--best`**：解析 `netsh wlan show networks mode=bssid`（中英文标签），
+  列出 SSID / BSSID / 信号 / 频段 / 信道 / 认证；`--best` 按信号与 5GHz 加权挑最佳已保存 AP 连接，
+  `wifi --connect` 也改为优先挑信号最好的已保存 AP；API `GET /api/wifi/scan`、`POST /api/wifi/connect`；
+  控制台网络页「无线 AP」面板；测试新增 12 项。
 - **出口/NAT 体检 `egress`**：标准库 STUN Binding（XOR-MAPPED-ADDRESS）+ 同一 socket 多服务器映射比较，
   判定 endpoint-independent / address-port-dependent / 多出口；UDP 被拦时退回 HTTPS（Cloudflare trace / ipify /
   ifconfig）取公网 IP。CLI `egress [--json]`、API `GET /api/egress`、控制台网络页「出口/NAT」面板；

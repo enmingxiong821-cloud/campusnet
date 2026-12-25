@@ -448,6 +448,32 @@ def test_versioned_path_is_an_alias(api: _Api) -> None:
     assert data["accounts"] == plain["accounts"]
 
 
+def test_wifi_scan_and_connect_routes(api: _Api, monkeypatch: pytest.MonkeyPatch) -> None:
+    from campusnet import wifi as wifi_mod
+
+    ap = wifi_mod.AccessPoint("CAMPUS", "AA:BB:CC:DD:EE:FF", signal=88, band="5 GHz", channel="44")
+    monkeypatch.setattr(server_mod.wifi_mod, "scan", lambda interface="": [ap])
+    monkeypatch.setattr(server_mod.wifi_mod, "current_ssid", lambda: "MyPhone")
+    monkeypatch.setattr(server_mod.wifi_mod, "saved_profiles", lambda: ["CAMPUS"])
+    status, data = call(f"{api}/api/wifi/scan")
+    assert status == 200 and data["access_points"][0]["ssid"] == "CAMPUS"
+
+    seen: list[list[str]] = []
+    monkeypatch.setattr(
+        server_mod.wifi_mod,
+        "connect_best",
+        lambda patterns, **kw: (
+            seen.append(list(patterns))
+            or wifi_mod.WifiCheck(True, "已连接", "CAMPUS")
+        ),
+    )
+    status, data = call(f"{api}/api/wifi/connect", "POST", {"ssid": "CAMPUS"})
+    assert status == 200 and data["ok"] is True and data["ssid"] == "CAMPUS"
+    assert seen == [["CAMPUS"]]
+    status, data = call(f"{api}/api/wifi/connect", "POST", {})
+    assert status == 400
+
+
 def test_egress_route(api: _Api, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         server_mod.egress_mod,

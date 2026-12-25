@@ -67,6 +67,8 @@ _SUMMARIES: dict[tuple[str, str], str] = {
     ("GET", "/api/speed/history"): "测速历史（?limit= 控制条数）",
     ("POST", "/api/speed/history/clear"): "清空测速历史",
     ("GET", "/api/egress"): "出口体检（公网 IPv4 / STUN 映射 / NAT 行为）",
+    ("GET", "/api/wifi/scan"): "扫描附近无线 AP（SSID / BSSID / 信号 / 频段 / 认证）",
+    ("POST", "/api/wifi/connect"): "连接指定 SSID 或按信号挑选最佳已保存 AP",
     ("GET", "/api/ipv6"): "IPv6 体检（本地地址 / 默认出口 / 连通性）",
     ("GET", "/api/diagnose"): "离线诊断：网卡 / 网关 / DNS / 门户哪一层断了（可选 ?mtu=1 测路径 MTU）",
     ("GET", "/api/plugins"): "列出已发现的外挂插件与加载错误",

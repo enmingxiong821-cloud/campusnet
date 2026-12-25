@@ -30,6 +30,7 @@ from . import ipv6 as ipv6_mod
 from . import logout as logout_mod
 from . import plugins as plugins_mod
 from . import probe as probe_mod
+from . import wifi as wifi_mod
 from .auth import ApiAuth
 from .lockfile import SingleInstance
 from .monitor import MonitorManager
@@ -1258,6 +1259,44 @@ def routes_auth(auth: ApiAuth | None) -> dict[tuple[str, str], Handler]:
     }
 
 
+def routes_wifi() -> dict[tuple[str, str], Handler]:
+    """无线 AP 扫描与按信号连接（Windows netsh；其它平台返回空/不支持）。"""
+
+    def scan(_: dict[str, Any], h: ApiHandler) -> None:
+        aps = wifi_mod.scan()
+        ranked = wifi_mod.rank_aps(aps, [])
+        h._send(
+            HTTPStatus.OK,
+            {
+                "ok": True,
+                "current_ssid": wifi_mod.current_ssid(),
+                "saved_profiles": wifi_mod.saved_profiles(),
+                "access_points": [ap.as_dict() for ap in ranked],
+            },
+        )
+
+    def connect(ctx: dict[str, Any], h: ApiHandler) -> None:
+        payload = h._read_body()
+        ssid = str(payload.get("ssid") or "").strip()
+        patterns = payload.get("patterns")
+        if ssid:
+            wanted = [ssid]
+        elif isinstance(patterns, list) and patterns:
+            wanted = [str(item).strip() for item in patterns if str(item).strip()]
+        else:
+            raise ApiError(HTTPStatus.BAD_REQUEST, "需要 ssid 或 patterns")
+        check = wifi_mod.connect_best(wanted)
+        h._send(
+            HTTPStatus.OK,
+            {"ok": check.ok, "detail": check.detail, "ssid": check.ssid},
+        )
+
+    return {
+        ("GET", "/api/wifi/scan"): scan,
+        ("POST", "/api/wifi/connect"): connect,
+    }
+
+
 def routes_quality(
     store: Store, manager: MonitorManager
 ) -> dict[tuple[str, str], Handler]:
@@ -1505,6 +1544,7 @@ def build_handler(
         routes_wake(store),
         routes_pair(store, auth),
         routes_quality(store, manager),
+        routes_wifi(),
         routes_auth(auth),
     ):
         routes.update(group)

@@ -208,7 +208,7 @@ python utils/run.py serve
 - 一键检测：掉线自动重连，顶部实时显示每个阶段
 - 事件日志：完整的探活与登录记录
 - 状态徽标：在线 / 掉线 / 登录失败一眼可见
-- 网络页：实时质量评分（延迟 / 抖动 / 丢包 / DNS / 门户）与近 1 小时汇总、网速体检 / 一键提速 / 恢复默认、多线程测速（可勾「逐网卡」「IPv6」或填「绑定网卡名或 IP」）、测速历史表（刷新 / 清空）、IPv6 体检面板（地址、默认出口、探测延迟，可顺带 IPv6 测速）、出口/NAT 检测面板（公网 IP、STUN 映射、NAT 类型）、离线诊断与插件列表
+- 网络页：实时质量评分（延迟 / 抖动 / 丢包 / DNS / 门户）与近 1 小时汇总、网速体检 / 一键提速 / 恢复默认、多线程测速（可勾「逐网卡」「IPv6」或填「绑定网卡名或 IP」）、测速历史表（刷新 / 清空）、IPv6 体检面板（地址、默认出口、探测延迟，可顺带 IPv6 测速）、出口/NAT 检测面板（公网 IP、STUN 映射、NAT 类型）、无线 AP 扫描面板（按信号排序、一键连接已保存 AP）、离线诊断与插件列表
 - 账号页：账号行可直接「下线」（调用对应门户注销接口，并暂停自动重连 10 分钟）或「恢复」自动重连；暂停期间状态显示「已下线（暂停重连）」与截止时间
 
 ### 2. 命令行
@@ -243,8 +243,11 @@ python utils/run.py events --limit 20
 # 自动发现本网络的门户（掉线状态下最有用）
 python utils/run.py discover
 
-# 有线 / 无线网卡总览；--connect 立即连回已保存的校园网 Wi-Fi
+# 有线 / 无线网卡总览；--scan 扫描附近 AP；--best/--connect 连信号最好的已保存校园网 AP
 python utils/run.py wifi
+python utils/run.py wifi --scan
+python utils/run.py wifi --best CAMPUS
+python utils/run.py wifi --scan --json
 
 # IPv6 体检：本地地址 / 默认出口 / 连通性；--speed 再强制走 IPv6 测一次速
 python utils/run.py ipv6
@@ -349,6 +352,7 @@ python utils/run.py serve
 | 一键提速 | `tune --fix`；`POST /api/speed/fix {confirm:true}` | 应用 netsh / 注册表 / powercfg 可逆设置；`--dns` 额外把承载默认路由的接口首选 / 备用 DNS 换成实测最快的两个公网 DNS；`--max` 激进档再关网卡电源管理、调网卡高级属性（关中断合并 / 节能以太网 / 环保节能 / Power Saving Mode，RSS 队列与收发缓冲区调到驱动允许的上限，驱动没暴露的项自动跳过）、给本机 python 流量加 QoS DSCP 46（EF），并在活动的物理网卡接口上写 `TcpAckFrequency=1` / `TCPNoDelay=1` / `TcpDelAckTicks=0`，同时开 `pacingprofile=always`、`maxsynretransmissions=2` |
 | 恢复默认 | `tune --restore`；`POST /api/speed/fix {confirm:true, restore:true}` | TCP 参数回 default、删除写过的注册表值、无线节能回 1；DNS 只恢复 `tune --fix --dns` 记录的那张网卡（或当前静态 DNS 的接口），不再把所有网卡一起清成 DHCP；`--max` 同时删除低延迟注册表值、把网卡高级属性重置回驱动默认（`Reset-NetAdapterAdvancedProperty`），并恢复网卡电源管理、pacing 与 SYN 重试次数 |
 | 主动注销 | `logout`；`POST /api/accounts/{id}/logout` | 按 `login_mode` 调门户注销：SRUN `action=logout` + `rad_user_info` 复核、Dr.COM `/portal/logout`、锐捷 `InterFace.do?method=logout`、通用 HTTP 门户自动找「注销 / 下线 / logout」链接或表单、PPPoE `rasdial /disconnect`、无线 802.1X `netsh wlan disconnect`；注销后用探活确认是否真离线。默认暂停自动重连 600 秒（API 传 `pause_seconds`），`--resume` / `POST /api/accounts/{id}/resume` 立即恢复；`GET /api/accounts` 返回 `paused_until` / `pause_remaining` |
+| 无线 AP | `wifi --scan`；`wifi --best/--connect`；`GET /api/wifi/scan`；`POST /api/wifi/connect` | 解析 `netsh wlan show networks mode=bssid`（中英文标签），列出 SSID / BSSID / 信号 / 频段 / 信道 / 认证；同一 SSID 多 BSSID 逐个列；`--best` 按信号 + 5GHz 加权挑最佳**已保存** AP 连接；`--min-signal` 过滤弱信号，`--no-prefer-5g` 关闭 5G 加权 |
 | 出口体检 | `egress`；`GET /api/egress` | 本地出口 IPv4、HTTPS 公网 IP（Cloudflare trace / ipify 回退）、STUN Binding 拿到 NAT 映射；同一 socket 问多个 STUN 服务器，映射一致判 `endpoint-independent`（打洞成功率高），同 IP 不同端口判 `address/port-dependent`（对称 NAT），不同 IP 判多出口；UDP 被拦时仍给出 HTTP 公网 IP。`--json` 输出结构化结果 |
 | IPv6 体检 | `ipv6`；`ipv6 --speed`；`GET /api/ipv6` | 列出本机可用 IPv6 地址（`Get-NetIPAddress`，滤掉链路本地 / 回环 / 组播）、对 IPv6 字面量 UDP connect 找默认出口源地址、对 Cloudflare / Google / Quad9 的 IPv6 地址做 TCP 握手计时；任一探测通即 `ok`，并给出延迟最低的目标；`--speed` 再走 `speedtest_ipv6` 强制 IPv6 测速 |
 | 并发测速 | `speedtest`；`POST /api/speed/test` | 默认 4 流 × 6 秒下载，内置 Cloudflare / OVH / Tele2 三个候选源依次重试；可用 `speedtest_url` 设置或 `--url` 指定；`--max`（API 传 `max: true`）为榨干模式——并发流 4→8→16 逐档加码，吞吐增幅 <5% 即停，返回每档梯度与最佳档；`--multi`（API 传 `multi: true`）把并发流轮询摊到全部镜像、吞吐相加，可与 `--max` 同用；`--bufferbloat`（API 传 `bufferbloat: true`）空载 ping 网关 → 边下载边 ping，返回 `idle_ms` / `loaded_ms` / `bloat_ms` / `grade`（A ≤5 ms、B ≤30、C ≤60、D ≤100、F 以上）；`--upload`（API 传 `upload: true`）每条流一条 keep-alive 连接、每轮 POST 16 MiB 到 Cloudflare `__up`，测上行吞吐；`--both`（API 传 `both: true`）先下行再上行（API 的 `both`/`upload` 不使用 `url`：下行可带 `url`，上行固定用默认上传端点；CLI 的 `--upload --url` 才把 `--url` 当上传端点），历史拆成两条记录（kind `upload` / `download`）；`--ipv6`（API 传 `ipv6: true`）只解析 AAAA、强制走 IPv6 连接测速（本机没有 IPv6 路由时报错而不是静默回落 IPv4，历史 kind 记 `ipv6`）；`--bind 网卡|IP`（API 传 `bind`）把每条连接绑到该网卡的源地址上测速，`--per-interface`（API 传 `per_interface: true`）对每块物理网卡各测一遍并给出最佳出口（只有该网卡有到目标的链路时才能测出数据，否则那行记错误）；每次成功测速（含 API）自动写入 `speed_tests` 表，`speedtest --history [--limit N]` / `GET /api/speed/history` 查看，`--clear-history` / `POST /api/speed/history/clear` 清空 |

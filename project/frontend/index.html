@@ -381,6 +381,15 @@
 
       <div class="panel-body" style="border-top:1px solid var(--line)">
         <div class="row" style="align-items:center">
+          <strong>无线 AP</strong>
+          <button class="ghost" id="btnWifiScan">扫描附近网络</button>
+          <span class="hint" style="margin:0" id="wifiScanHint">按信号排序，可一键连接已保存的校园网 AP（Windows）</span>
+        </div>
+        <div id="wifiScanResult" style="margin-top:8px"></div>
+      </div>
+
+      <div class="panel-body" style="border-top:1px solid var(--line)">
+        <div class="row" style="align-items:center">
           <strong>出口 / NAT</strong>
           <button class="ghost" id="btnEgressCheck">检测出口</button>
           <span class="hint" style="margin:0" id="egressHint">公网 IPv4、STUN 映射与 NAT 类型（判断 P2P 打洞可行性）</span>
@@ -1833,6 +1842,56 @@ function renderEgress(st) {
   $('egressResult').innerHTML = html;
 }
 
+function renderWifiScan(data) {
+  const aps = data.access_points || [];
+  const current = data.current_ssid || '';
+  const saved = new Set((data.saved_profiles || []).map(x => String(x).toLowerCase()));
+  let html = `<div class="hint" style="margin-bottom:6px">当前：${esc(current || '未连接无线')} · 已保存配置 ${saved.size} 个</div>`;
+  if (!aps.length) {
+    html += '<div class="hint">未扫描到 AP（无线网卡关闭 / 非 Windows / netsh 失败）。</div>';
+    $('wifiScanResult').innerHTML = html;
+    return;
+  }
+  html += `<table><thead><tr><th>SSID</th><th>BSSID</th><th>信号</th><th>频段</th><th>信道</th><th>认证</th><th style="text-align:right">操作</th></tr></thead><tbody>${
+    aps.map(ap => {
+      const canConnect = saved.has(String(ap.ssid).toLowerCase());
+      return `<tr>
+        <td><strong>${esc(ap.ssid)}</strong>${ap.ssid === current ? ' <span class="badge s-online">当前</span>' : ''}</td>
+        <td class="mono">${esc(ap.bssid)}</td>
+        <td>${ap.signal}%</td><td>${esc(ap.band)}</td><td>${esc(ap.channel)}</td><td>${esc(ap.auth)}</td>
+        <td style="text-align:right">${canConnect
+          ? `<button class="ghost" data-wifi="${esc(ap.ssid)}">连接</button>`
+          : '<span class="hint">未保存</span>'}</td>
+      </tr>`;
+    }).join('')
+  }</tbody></table>`;
+  $('wifiScanResult').innerHTML = html;
+  $('wifiScanResult').querySelectorAll('button[data-wifi]').forEach(b => {
+    b.onclick = () => connectWifi(b.dataset.wifi, b);
+  });
+}
+
+async function loadWifiScan() {
+  await once($('btnWifiScan'), async () => {
+    $('wifiScanHint').textContent = '正在扫描附近 AP…';
+    try {
+      const r = await api('/api/wifi/scan', { timeout: 30000 });
+      renderWifiScan(r);
+      $('wifiScanHint').textContent = (r.access_points || []).length
+        ? `扫描到 ${r.access_points.length} 个 BSSID`
+        : '未扫描到 AP';
+    } catch (e) { $('wifiScanHint').textContent = '扫描失败：' + e.message; toast('扫描 AP 失败：' + e.message, 'err'); }
+  });
+}
+
+async function connectWifi(ssid, btn) {
+  await once(btn, async () => {
+    const r = await api('/api/wifi/connect', { method:'POST', body:{ ssid }, timeout:0 });
+    toast(`无线：${r.detail}`, r.ok ? 'ok' : 'err');
+    if (r.ok) { await loadWifiScan(); await refresh(); }
+  });
+}
+
 async function runEgressCheck() {
   await once($('btnEgressCheck'), async () => {
     $('egressHint').textContent = '检测出口中…（STUN + HTTP，最多约 10 秒）';
@@ -1895,6 +1954,7 @@ $('btnSpeedHistoryRefresh').onclick = loadSpeedHistory;
 $('btnSpeedHistoryClear').onclick = clearSpeedHistory;
 $('btnIpv6Check').onclick = runIpv6Check;
 $('btnEgressCheck').onclick = runEgressCheck;
+$('btnWifiScan').onclick = loadWifiScan;
 if ($('chkSpeedPerIface') && $('inpSpeedBind')) {
   $('chkSpeedPerIface').onchange = () => { $('inpSpeedBind').disabled = $('chkSpeedPerIface').checked; };
 }

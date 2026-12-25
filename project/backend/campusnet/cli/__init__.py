@@ -128,9 +128,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_discover.set_defaults(func=cmd_discover)
 
     p_wifi = sub.add_parser(
-        "wifi", help="有线/无线网卡总览；--connect 从已保存配置连回校园网 Wi-Fi"
+        "wifi", help="有线/无线网卡总览；--scan 扫描 AP；--best/--connect 连信号最好的校园网 AP"
     )
-    p_wifi.add_argument("--connect", default="", help="按 SSID 关键字从已保存配置里连上（如 CAMPUS）")
+    p_wifi.add_argument("--connect", default="", help="按 SSID 关键字连接已保存配置（如 CAMPUS；会优先挑信号最好的 AP）")
+    p_wifi.add_argument("--best", default="", help="扫描并按信号选最佳已保存 AP 连接（SSID 关键字，逗号/空格分隔）")
+    p_wifi.add_argument("--scan", action="store_true", help="扫描附近 AP（SSID / BSSID / 信号 / 频段 / 信道 / 认证）")
+    p_wifi.add_argument("--min-signal", type=int, default=0, help="连接/列表的最低信号百分比（默认 0）")
+    p_wifi.add_argument("--no-prefer-5g", action="store_true", help="同信号时不优先 5GHz")
+    p_wifi.add_argument("--json", action="store_true", help="输出 JSON")
     p_wifi.add_argument("--wait", type=float, default=30.0, help="连接后等待秒数（默认 30）")
     p_wifi.set_defaults(func=cmd_wifi)
 

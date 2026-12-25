@@ -37,6 +37,37 @@ class WifiCheck:
     ssid: str = ""
 
 
+@dataclass
+class AccessPoint:
+    """一次扫描到的一个 BSSID（同一 SSID 可能有多个 AP）。"""
+
+    ssid: str
+    bssid: str
+    signal: int = 0
+    band: str = ""
+    channel: str = ""
+    radio: str = ""
+    auth: str = ""
+    encryption: str = ""
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "ssid": self.ssid,
+            "bssid": self.bssid,
+            "signal": self.signal,
+            "band": self.band,
+            "channel": self.channel,
+            "radio": self.radio,
+            "auth": self.auth,
+            "encryption": self.encryption,
+        }
+
+    @property
+    def secure(self) -> bool:
+        low = f"{self.auth} {self.encryption}".lower()
+        return not any(token in low for token in ("开放", "open", "none", "无"))
+
+
 def _run_netsh(args: list[str], timeout: float = NETSH_TIMEOUT) -> tuple[bool, str]:
     """跑 netsh 并返回 (成功, 合并输出)。
 
@@ -163,10 +194,9 @@ def connect_campus_wifi(
         return WifiCheck(True, f"已连接校园网（{current}）", current)
 
     profiles = saved_profiles()
-    target = next(
-        (name for name in profiles if any(p.lower() in name.lower() for p in wanted)),
-        "",
-    )
+    # 同一 SSID 常有 2.4G/5G 多个 BSSID：先扫描一次挑信号最好的已保存 AP，
+    # 扫描不可用时退回「第一个匹配配置」，保持旧行为。
+    target = _best_saved_ssid(wanted, profiles)
     if not target:
         return WifiCheck(
             False,
@@ -183,6 +213,197 @@ def connect_campus_wifi(
     while True:
         ssid = current_ssid()
         if ssid and any(p.lower() in ssid.lower() for p in wanted):
+            return WifiCheck(True, f"已连接校园网（{ssid}）", ssid)
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(1.0)
+    return WifiCheck(False, f"已发起连接「{target}」，{connect_wait:.0f} 秒内未连上", ssid)
+
+
+# ---------------------------------------------------------------- 扫描与 AP 优选
+
+_SSID_LINE = re.compile(r"^\s*SSID\s+\d+\s*[:：]\s*(.*?)\s*$", re.I)
+_BSSID_LINE = re.compile(
+    r"^\s*BSSID\s+\d+\s*[:：]\s*([0-9A-Fa-f]{2}(?:[:-][0-9A-Fa-f]{2}){5})", re.I
+)
+_FIELD_LINE = re.compile(r"^\s*([^:：]+?)\s*[:：]\s*(.*?)\s*$")
+_FIELD_KEYS = {
+    "信号": "signal",
+    "信号强度": "signal",
+    "signal": "signal",
+    "频带": "band",
+    "band": "band",
+    "信道": "channel",
+    "channel": "channel",
+    "无线电类型": "radio",
+    "radio type": "radio",
+    "身份验证": "auth",
+    "认证": "auth",
+    "authentication": "auth",
+    "加密": "encryption",
+    "encryption": "encryption",
+}
+
+
+def parse_networks(text: str) -> list[AccessPoint]:
+    """解析 `netsh wlan show networks mode=bssid`，兼容中英文标签。
+
+    一个 SSID 下可能有多个 BSSID；每个 BSSID 单独成项，信号/频带/信道各自
+    跟随最近的 BSSID 行。标签按冒号前的文字识别，不写死整段本地化文案。
+    """
+    aps: list[AccessPoint] = []
+    ssid = ""
+    pending_auth = ""
+    pending_encryption = ""
+    current: AccessPoint | None = None
+    for line in (text or "").splitlines():
+        match = _SSID_LINE.match(line)
+        if match:
+            ssid = match.group(1).strip()
+            pending_auth = ""
+            pending_encryption = ""
+            current = None
+            continue
+        match = _BSSID_LINE.match(line)
+        if match:
+            bssid = match.group(1).upper().replace("-", ":")
+            current = AccessPoint(
+                ssid=ssid,
+                bssid=bssid,
+                auth=pending_auth,
+                encryption=pending_encryption,
+            )
+            aps.append(current)
+            continue
+        match = _FIELD_LINE.match(line)
+        if not match:
+            continue
+        key = _FIELD_KEYS.get(match.group(1).strip().lower())
+        if key is None:
+            continue
+        value = match.group(2).strip()
+        if current is None:
+            # 认证/加密是 SSID 级字段，出现在第一个 BSSID 之前；先攒着，
+            # 等 BSSID 行建对象时带上。
+            if key == "auth":
+                pending_auth = value
+            elif key == "encryption":
+                pending_encryption = value
+            continue
+        if key == "signal":
+            digits = re.search(r"\d+", value)
+            current.signal = max(0, min(100, int(digits.group(0)))) if digits else 0
+        elif key == "band":
+            current.band = value
+        elif key == "channel":
+            current.channel = value
+        elif key == "radio":
+            current.radio = value
+        elif key == "auth":
+            current.auth = value
+        elif key == "encryption":
+            current.encryption = value
+    return aps
+
+
+def scan(interface: str = "") -> list[AccessPoint]:
+    """扫描附近 AP；非 Windows 或无线关闭时返回空列表。"""
+    if os.name != "nt":
+        return []
+    args = ["netsh", "wlan", "show", "networks", "mode=bssid"]
+    if interface.strip():
+        args.append(f"interface={interface.strip()}")
+    ok, out = _run_netsh(args, timeout=12.0)
+    return parse_networks(out) if ok else []
+
+
+def _matches(ssid: str, patterns: list[str]) -> bool:
+    return any(pattern.lower() in (ssid or "").lower() for pattern in patterns)
+
+
+def rank_aps(
+    aps: list[AccessPoint],
+    patterns: list[str],
+    min_signal: int = 0,
+    prefer_5g: bool = True,
+) -> list[AccessPoint]:
+    """按信号强度排序；5GHz 给一点加权（同信号下优先 5GHz）。"""
+    wanted = [p.strip() for p in patterns if p and p.strip()]
+    filtered = [
+        ap
+        for ap in aps
+        if ap.ssid
+        and (not wanted or _matches(ap.ssid, wanted))
+        and ap.signal >= max(0, min(100, int(min_signal)))
+    ]
+    def score(ap: AccessPoint) -> int:
+        bonus = 5 if prefer_5g and "5" in (ap.band or "") else 0
+        return ap.signal * 10 + bonus
+    return sorted(filtered, key=score, reverse=True)
+
+
+def best_ap(
+    patterns: list[str],
+    min_signal: int = 0,
+    prefer_5g: bool = True,
+    interface: str = "",
+) -> AccessPoint | None:
+    ranked = rank_aps(scan(interface), patterns, min_signal=min_signal, prefer_5g=prefer_5g)
+    return ranked[0] if ranked else None
+
+
+def _best_saved_ssid(wanted: list[str], profiles: list[str]) -> str:
+    """在「已保存配置」范围内挑信号最好的 SSID；扫描不到就退回首个匹配配置。"""
+    names = {name.lower() for name in profiles}
+    ranked = [
+        ap
+        for ap in rank_aps(scan(), wanted)
+        if ap.ssid.lower() in names
+    ]
+    if ranked:
+        return ranked[0].ssid
+    return next(
+        (name for name in profiles if _matches(name, wanted)),
+        "",
+    )
+
+
+def connect_best(
+    patterns: list[str],
+    connect_wait: float = CONNECT_WAIT,
+    min_signal: int = 0,
+    prefer_5g: bool = True,
+) -> WifiCheck:
+    """扫描后连到信号最好的已保存 AP；没有扫描结果时退回旧逻辑。"""
+    wanted = [p.strip() for p in patterns if p and p.strip()]
+    if not wanted:
+        return WifiCheck(True, "未配置 SSID 规则，跳过无线连接")
+    current = current_ssid()
+    if current and _matches(current, wanted):
+        return WifiCheck(True, f"已连接校园网（{current}）", current)
+    profiles = saved_profiles()
+    if not profiles:
+        return WifiCheck(False, "没有已保存的无线配置，无法自动连接", current)
+    ranked = [
+        ap for ap in rank_aps(scan(), wanted, min_signal=min_signal, prefer_5g=prefer_5g)
+        if ap.ssid.lower() in {p.lower() for p in profiles}
+    ]
+    target = (
+        ranked[0].ssid
+        if ranked
+        else next((name for name in profiles if _matches(name, wanted)), "")
+    )
+    if not target:
+        return WifiCheck(False, f"已保存的无线配置里没有匹配「{', '.join(wanted)}」的 SSID", current)
+    profile = next((name for name in profiles if name.lower() == target.lower()), target)
+    ok, output = connect_to(profile)
+    if not ok:
+        return WifiCheck(False, f"连接无线网「{target}」失败：{output[:80]}", current)
+    deadline = time.monotonic() + max(0.0, connect_wait)
+    ssid = current
+    while True:
+        ssid = current_ssid()
+        if ssid and _matches(ssid, wanted):
             return WifiCheck(True, f"已连接校园网（{ssid}）", ssid)
         if time.monotonic() >= deadline:
             break
