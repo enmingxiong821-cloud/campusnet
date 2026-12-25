@@ -1058,6 +1058,20 @@ def session_state(
     return None, "门户页面无法判读（既无登录表单也无成功标记）"
 
 
+def _srun_username(account: Account) -> str:
+    """SRUN 账号可带运营商后缀：附加字段 `user_type` 或 `domain`，如 cmcc。
+
+    门户登录页会把 `学号@cmcc` 填进账号框；抓包时 @ 后面的部分就是它。
+    账号里已经显式写了 @ 的不再追加，避免变成 `a@b@cmcc`。
+    """
+    username = (account.username or "").strip()
+    extra = account.extra_fields or {}
+    suffix = str(extra.get("user_type") or extra.get("domain") or "").strip().lstrip("@")
+    if suffix and "@" not in username:
+        return f"{username}@{suffix}"
+    return username
+
+
 def srun_config_for(
     account: Account,
     timeout: float = 10.0,
@@ -1095,7 +1109,7 @@ def srun_config_for(
     )
     return srun_mod.SrunConfig(
         base_url=base,
-        username=account.username,
+        username=_srun_username(account),
         password=account.password,
         ip=ip,
         ac_id=ac_id,

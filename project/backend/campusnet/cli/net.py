@@ -400,23 +400,7 @@ def cmd_egress(args: argparse.Namespace) -> int:
     return 0 if report.get("ok") else 1
 
 
-def cmd_usage(args: argparse.Namespace) -> int:
-    """会话用量：已用流量 / 在线时长 / 余额（SRUN rad_user_info，免凭据）。"""
-    stdout_ready()
-    from .. import usage as usage_mod
-
-    result = usage_mod.collect_all(
-        Store(),
-        account_id=int(getattr(args, "account", 0) or 0),
-        timeout=float(getattr(args, "timeout", 6.0) or 6.0),
-    )
-    if getattr(args, "json", False):
-        print(json.dumps(result, ensure_ascii=False, indent=2))
-        return 0 if result.get("ok") else 1
-    items = result.get("items") or []
-    if not items:
-        print(result.get("error") or "没有已配置账号。")
-        return 1 if result.get("error") else 0
+def _print_usage_items(items: list[dict]) -> None:
     for item in items:
         name = item.get("account_name") or f"#{item.get('account_id', '?')}"
         if not item.get("ok"):
@@ -440,6 +424,55 @@ def cmd_usage(args: argparse.Namespace) -> int:
         if item.get("online_ip"):
             user = item.get("user_name") or ""
             print(f"      IP {item['online_ip']}" + (f" / {user}" if user else ""))
+
+
+def cmd_usage(args: argparse.Namespace) -> int:
+    """会话用量：查询 / 采样入库 / 历史（SRUN rad_user_info，免凭据）。"""
+    stdout_ready()
+    from .. import usage as usage_mod
+
+    store = Store()
+    account_id = int(getattr(args, "account", 0) or 0)
+    if getattr(args, "history", False):
+        data = usage_mod.history(
+            store, account_id=account_id, limit=int(getattr(args, "limit", 20) or 20)
+        )
+        if getattr(args, "json", False):
+            print(json.dumps(data, ensure_ascii=False, indent=2))
+            return 0
+        rows = data.get("items") or []
+        if not rows:
+            print("还没有用量采样。先跑 `campusnet usage --save`。")
+            return 0
+        print("时间                  账号            已用流量      在线时长    余额")
+        for row in rows:
+            balance = row.get("user_balance")
+            print(
+                f"{str(row.get('ts') or ''):<20} "
+                f"{str(row.get('account_name') or '#' + str(row.get('account_id'))):<14} "
+                f"{row.get('used_human') or '—':<13} "
+                f"{row.get('online_human') or '—':<11} "
+                f"{balance if balance is not None else '—'}"
+            )
+        return 0
+
+    timeout = float(getattr(args, "timeout", 6.0) or 6.0)
+    if getattr(args, "save", False):
+        result = usage_mod.sample(store, account_id=account_id, timeout=timeout)
+    else:
+        result = usage_mod.collect_all(store, account_id=account_id, timeout=timeout)
+    if getattr(args, "json", False):
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0 if result.get("ok") else 1
+    items = result.get("items") or []
+    if not items:
+        print(result.get("error") or "没有已配置账号。")
+        return 1 if result.get("error") else 0
+    _print_usage_items(items)
+    if "saved" in result:
+        print(f"已保存 {result['saved']} 条采样。")
+    for alert in result.get("alerts") or []:
+        print(f"[告警] {alert.get('account_name', '')}: {alert.get('message', '')}")
     return 0 if result.get("ok") else 1
 
 

@@ -9,11 +9,16 @@
 ## [未发布]
 
 ### 新增
-- **会话用量 `usage`**：SRUN 门户 `rad_user_info` 免凭据读取本机会话的已用流量（`sum_bytes`）、
-  在线时长（`sum_seconds`）、在线设备数与余额原始值（`user_balance` / `wallet_balance`，各校
-  单位不同不做换算）；CLI `usage [--account ID] [--json]`、API `GET /api/usage`、控制台网络页
-  「会话用量」面板；其他登录方式明确提示没有通用用量接口。测试 `test_usage.py` 6 项 +
-  `srun.session_info` 3 项。
+- **会话用量 `usage` + 趋势/阈值告警**：SRUN 门户 `rad_user_info` 免凭据读取本机会话的已用流量
+  （`sum_bytes`）、在线时长（`sum_seconds`）、在线设备数与余额原始值（`user_balance` /
+  `wallet_balance`，各校单位不同不做换算）；CLI `usage [--account ID] [--json]`、API
+  `GET /api/usage`、控制台网络页「会话用量」面板；`--save` / `POST /api/usage/sample` 写入
+  `usage_samples`（schema v8），`usage_alert_balance` / `usage_alert_used_gb` 只在跨阈值时写
+  warning 事件并走通知；`--history` / `GET /api/usage/history` 看最近采样，`max_usage_samples`
+  控制保留条数；其他登录方式明确提示没有通用用量接口。
+- **SRUN 运营商后缀**：附加字段 `user_type`（或 `domain`）自动拼成 `学号@cmcc`；账号里已显式
+  带 `@` 的不重复追加；CLI `add --user-type cmcc`。测试：`test_usage.py` 10 项 +
+  `srun.session_info` 3 项 + 存储 1 项 + CLI 3 项 + API 路由 3 项。
 
 ## [2.9.0] - 2026-12-25
 

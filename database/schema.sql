@@ -112,6 +112,19 @@ CREATE TABLE IF NOT EXISTS speed_tests (
     grade       TEXT    NOT NULL DEFAULT ''
 );
 
+
+CREATE TABLE IF NOT EXISTS usage_samples (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id     INTEGER NOT NULL,
+    ts             TEXT    NOT NULL DEFAULT (datetime('now','localtime')),
+    online         INTEGER NOT NULL DEFAULT 0,
+    sum_bytes      INTEGER,
+    sum_seconds    INTEGER,
+    user_balance   INTEGER,
+    wallet_balance INTEGER,
+    devices        INTEGER
+);
+
 CREATE INDEX IF NOT EXISTS idx_events_ts     ON events (ts DESC);
 CREATE INDEX IF NOT EXISTS idx_events_acc    ON events (account_id, ts DESC);
 CREATE INDEX IF NOT EXISTS idx_accounts_name ON accounts (name);
@@ -119,3 +132,4 @@ CREATE INDEX IF NOT EXISTS idx_quality_ts    ON quality_samples (ts DESC);
 CREATE INDEX IF NOT EXISTS idx_login_attempts_account_ts ON login_attempts (account_id, ts);
 CREATE INDEX IF NOT EXISTS idx_portal_sessions_updated ON portal_sessions (updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_speed_tests_ts ON speed_tests (ts DESC);
+CREATE INDEX IF NOT EXISTS idx_usage_samples_account_id ON usage_samples (account_id, id DESC);

@@ -1182,3 +1182,55 @@ def test_usage_command_text_and_unsupported(
     out = capsys.readouterr().out
     assert rc == 1
     assert "[!!]" in out and "没有通用用量接口" in out
+
+
+def test_usage_save_and_history(
+    monkeypatch: pytest.MonkeyPatch, capsys, isolated_store: Account
+) -> None:  # noqa: ANN001
+    from campusnet import usage as usage_mod
+
+    monkeypatch.setattr(
+        usage_mod,
+        "sample",
+        lambda store, account_id=0, timeout=6.0: {
+            "ok": True,
+            "saved": 1,
+            "alerts": [{"account_name": "模拟账号", "message": "余额 5 已低于阈值 10"}],
+            "items": [
+                {
+                    "account_id": 1,
+                    "account_name": "模拟账号",
+                    "ok": True,
+                    "online": True,
+                    "used_human": "1.00 GB",
+                    "online_human": "2m 0s",
+                }
+            ],
+        },
+    )
+    rc = run(["usage", "--save"], monkeypatch)
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "已保存 1 条采样" in out and "[告警]" in out
+
+    monkeypatch.setattr(
+        usage_mod,
+        "history",
+        lambda store, account_id=0, limit=20: {
+            "ok": True,
+            "items": [
+                {
+                    "ts": "2026-12-25 12:00:00",
+                    "account_id": 1,
+                    "account_name": "模拟账号",
+                    "used_human": "1.00 GB",
+                    "online_human": "2m 0s",
+                    "user_balance": 5,
+                }
+            ],
+        },
+    )
+    rc = run(["usage", "--history"], monkeypatch)
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "已用流量" in out and "1.00 GB" in out

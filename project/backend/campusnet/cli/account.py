@@ -58,6 +58,8 @@ def cmd_add(args: argparse.Namespace) -> int:
     # wifi_ssid 走 extra_fields 而不是 Account 新字段：
     # schema 已定型，加字段要动建表与迁移，而 SSID 本就是零散配置。
     # 显式 --extra 优先，留给需要同时改多个键的场景。
+    if getattr(args, "user_type", ""):
+        extra.setdefault("user_type", args.user_type)
     if args.wifi_ssid:
         extra.setdefault("wifi_ssid", args.wifi_ssid)
     if getattr(args, "wifi_auto_connect", False):

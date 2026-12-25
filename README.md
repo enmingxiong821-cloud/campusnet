@@ -222,6 +222,11 @@ python utils/run.py add \
   --password 你的密码 \
   --password-mode base64
 
+# SRUN 门户要运营商后缀时（登录页账号框是 学号@cmcc 这种）
+python utils/run.py add --name 宿舍 --login-mode srun \
+  --portal http://10.0.0.55/srun_portal_pc?ac_id=8 \
+  --username 20240001 --password 你的密码 --user-type cmcc
+
 # 先看当前连的是不是校园网（不建账号）
 python utils/run.py add --show-ssid
 
@@ -261,6 +266,8 @@ python utils/run.py egress --json
 python utils/run.py usage
 python utils/run.py usage --account 1
 python utils/run.py usage --json
+python utils/run.py usage --save      # 采样入库；跨阈值时写 warning 事件并走通知
+python utils/run.py usage --history  # 最近采样（--limit 50 调整条数）
 
 # 双网卡主备：列出出口、逐个探测、按接口度量切换默认路由（切换需管理员）
 python utils/run.py failover --status
@@ -364,7 +371,7 @@ python utils/run.py serve
 | 一键提速 | `tune --fix`；`POST /api/speed/fix {confirm:true}` | 应用 netsh / 注册表 / powercfg 可逆设置；`--dns` 额外把承载默认路由的接口首选 / 备用 DNS 换成实测最快的两个公网 DNS；`--max` 激进档再关网卡电源管理、调网卡高级属性（关中断合并 / 节能以太网 / 环保节能 / Power Saving Mode，RSS 队列与收发缓冲区调到驱动允许的上限，驱动没暴露的项自动跳过）、给本机 python 流量加 QoS DSCP 46（EF），并在活动的物理网卡接口上写 `TcpAckFrequency=1` / `TCPNoDelay=1` / `TcpDelAckTicks=0`，同时开 `pacingprofile=always`、`maxsynretransmissions=2` |
 | 恢复默认 | `tune --restore`；`POST /api/speed/fix {confirm:true, restore:true}` | TCP 参数回 default、删除写过的注册表值、无线节能回 1；DNS 只恢复 `tune --fix --dns` 记录的那张网卡（或当前静态 DNS 的接口），不再把所有网卡一起清成 DHCP；`--max` 同时删除低延迟注册表值、把网卡高级属性重置回驱动默认（`Reset-NetAdapterAdvancedProperty`），并恢复网卡电源管理、pacing 与 SYN 重试次数 |
 | 主动注销 | `logout`；`POST /api/accounts/{id}/logout` | 按 `login_mode` 调门户注销：SRUN `action=logout` + `rad_user_info` 复核、Dr.COM `/portal/logout`、锐捷 `InterFace.do?method=logout`、通用 HTTP 门户自动找「注销 / 下线 / logout」链接或表单、PPPoE `rasdial /disconnect`、无线 802.1X `netsh wlan disconnect`；注销后用探活确认是否真离线。默认暂停自动重连 600 秒（API 传 `pause_seconds`），`--resume` / `POST /api/accounts/{id}/resume` 立即恢复；`GET /api/accounts` 返回 `paused_until` / `pause_remaining` |
-| 会话用量 | `usage`；`GET /api/usage` | SRUN 门户 `rad_user_info` 免凭据读取本机会话：已用流量（`sum_bytes`）、在线时长（`sum_seconds`）、在线设备数、余额原始值（`user_balance` / `wallet_balance`，各校单位不同不换算）；`--account` 指定账号、`--json` 结构化输出；其他登录方式明确返回「没有通用用量接口」 |
+| 会话用量 | `usage`；`GET /api/usage`；`POST /api/usage/sample`；`GET /api/usage/history` | SRUN 门户 `rad_user_info` 免凭据读取本机会话：已用流量（`sum_bytes`）、在线时长（`sum_seconds`）、在线设备数、余额原始值（`user_balance` / `wallet_balance`，各校单位不同不换算）；`--account` 指定账号、`--json` 结构化输出；`--save` 采样入库，`usage_alert_balance`（余额原始值）/ `usage_alert_used_gb`（已用 GB）只在跨阈值时写 warning 事件并走通知；`--history` / `GET /api/usage/history` 看最近采样，`max_usage_samples` 控制保留条数；其他登录方式明确返回「没有通用用量接口」 |
 | 双网卡主备 | `failover`；`GET /api/failover`；`POST /api/failover/switch`；`POST /api/failover/restore` | 列出有 IPv4 默认网关的物理出口（VPN/TUN 默认排除）；`--probe` 绑到各网卡源地址做 TCP 探测；`--switch 网卡|IP` 把目标接口度量压到 1、其它网关网卡抬到 50；`--auto --primary/--backup` 按探测结果自动选主/备；切换前保存原度量，`--restore` 写回。改度量需管理员；只影响新连接 |
 | 无线 AP | `wifi --scan`；`wifi --best/--connect`；`GET /api/wifi/scan`；`POST /api/wifi/connect` | 解析 `netsh wlan show networks mode=bssid`（中英文标签），列出 SSID / BSSID / 信号 / 频段 / 信道 / 认证；同一 SSID 多 BSSID 逐个列；`--best` 按信号 + 5GHz 加权挑最佳**已保存** AP 连接；`--min-signal` 过滤弱信号，`--no-prefer-5g` 关闭 5G 加权 |
 | 出口体检 | `egress`；`GET /api/egress` | 本地出口 IPv4、HTTPS 公网 IP（Cloudflare trace / ipify 回退）、STUN Binding 拿到 NAT 映射；同一 socket 问多个 STUN 服务器，映射一致判 `endpoint-independent`（打洞成功率高），同 IP 不同端口判 `address/port-dependent`（对称 NAT），不同 IP 判多出口；UDP 被拦时仍给出 HTTP 公网 IP。`--json` 输出结构化结果 |

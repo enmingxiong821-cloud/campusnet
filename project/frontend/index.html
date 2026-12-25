@@ -411,9 +411,11 @@
         <div class="row" style="align-items:center">
           <strong>会话用量</strong>
           <button class="ghost" id="btnUsageCheck">查询</button>
+          <button class="ghost" id="btnUsageSample">采样入库</button>
           <span class="hint" style="margin:0" id="usageHint">已用流量 / 在线时长 / 余额（SRUN 门户，免凭据）</span>
         </div>
         <div id="usageResult" style="margin-top:8px"><div class="hint">点「查询」读取门户的当前会话。</div></div>
+        <div id="usageHistory" style="margin-top:8px"><div class="hint">采样记录会按时间倒序显示在这里。</div></div>
       </div>
 
       <div class="panel-body" style="border-top:1px solid var(--line)">
@@ -2000,12 +2002,51 @@ function renderUsage(items, error) {
   $('usageResult').innerHTML = `<table><thead><tr><th>账号</th><th>已用流量</th><th>在线时长</th><th>余额（原始值）</th></tr></thead><tbody>${rows}</tbody></table>`;
 }
 
+function renderUsageHistory(items) {
+  if (!items || !items.length) {
+    $('usageHistory').innerHTML = '<div class="hint">还没有采样记录，点「采样入库」存一条。</div>';
+    return;
+  }
+  const rows = items.map(r => `<tr>
+    <td class="mono">${esc(String(r.ts || ''))}</td>
+    <td>${esc(r.account_name || '#' + r.account_id)}</td>
+    <td>${esc(r.used_human || '—')}</td>
+    <td>${esc(r.online_human || '—')}</td>
+    <td>${r.user_balance == null ? '—' : esc(String(r.user_balance))}</td>
+  </tr>`).join('');
+  $('usageHistory').innerHTML = `<table><thead><tr><th>时间</th><th>账号</th><th>已用</th><th>在线</th><th>余额</th></tr></thead><tbody>${rows}</tbody></table>`;
+}
+
+async function loadUsageHistory() {
+  try {
+    const r = await api('/api/usage/history?limit=10', { timeout: 15000 });
+    renderUsageHistory(r.history || []);
+  } catch (e) {
+    $('usageHistory').innerHTML = `<div class="hint">历史读取失败：${esc(e.message)}</div>`;
+  }
+}
+
+async function runUsageSample() {
+  await once($('btnUsageSample'), async () => {
+    $('usageHint').textContent = '查询并写入采样…';
+    try {
+      const r = await api('/api/usage/sample', { method: 'POST', body: {}, timeout: 30000 });
+      renderUsage(r.usage || [], r.error || '');
+      await loadUsageHistory();
+      const alerts = r.alerts || [];
+      $('usageHint').textContent = `已保存 ${r.saved || 0} 条采样` + (alerts.length ? `，${alerts.length} 条告警` : '');
+      if (alerts.length) toast(alerts[0].message, 'err');
+    } catch (e) { $('usageHint').textContent = '采样失败：' + e.message; toast('用量采样失败：' + e.message, 'err'); }
+  });
+}
+
 async function runUsageCheck() {
   await once($('btnUsageCheck'), async () => {
     $('usageHint').textContent = '查询门户会话…';
     try {
       const r = await api('/api/usage', { timeout: 30000 });
       renderUsage(r.usage || [], r.error || '');
+      await loadUsageHistory();
       $('usageHint').textContent = (r.usage || []).length ? '查询完成' : (r.error || '没有已配置账号');
     } catch (e) { $('usageHint').textContent = '查询失败：' + e.message; toast('用量查询失败：' + e.message, 'err'); }
   });
@@ -2062,6 +2103,7 @@ $('btnSpeedHistoryClear').onclick = clearSpeedHistory;
 $('btnIpv6Check').onclick = runIpv6Check;
 $('btnEgressCheck').onclick = runEgressCheck;
 $('btnUsageCheck').onclick = runUsageCheck;
+$('btnUsageSample').onclick = runUsageSample;
 $('btnWifiScan').onclick = loadWifiScan;
 $('btnFailoverStatus').onclick = loadFailover;
 $('btnFailoverRestore').onclick = restoreFailover;

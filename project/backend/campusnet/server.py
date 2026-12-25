@@ -1531,6 +1531,29 @@ def routes_quality(
             },
         )
 
+    def usage_sample(_: dict[str, Any], h: ApiHandler) -> None:
+        payload = h._read_body()
+        account_id = int(_clamped_float(payload.get("account", 0), 0, 0, 10**9))
+        timeout = _clamped_float(payload.get("timeout", 6.0), 6.0, 1.0, 20.0)
+        result = usage_mod.sample(store, account_id=account_id, timeout=timeout)
+        h._send(
+            HTTPStatus.OK,
+            {
+                "ok": bool(result.get("ok")),
+                "usage": result.get("items") or [],
+                "alerts": result.get("alerts") or [],
+                "saved": result.get("saved", 0),
+                "error": result.get("error", ""),
+            },
+        )
+
+    def usage_history(ctx: dict[str, Any], h: ApiHandler) -> None:
+        query = ctx["query"]
+        account_id = int(_clamped_float((query.get("account") or ["0"])[0], 0, 0, 10**9))
+        limit = int(_clamped_float((query.get("limit") or ["20"])[0], 20, 1, 2000))
+        data = usage_mod.history(store, account_id=account_id, limit=limit)
+        h._send(HTTPStatus.OK, {"ok": True, "history": data.get("items") or []})
+
     def ipv6_get(_: dict[str, Any], h: ApiHandler) -> None:
         h._send(HTTPStatus.OK, {"ok": True, "status": ipv6_mod.status()})
 
@@ -1613,6 +1636,8 @@ def routes_quality(
         ("POST", "/api/speed/history/clear"): speed_history_clear,
         ("GET", "/api/egress"): egress_get,
         ("GET", "/api/usage"): usage_get,
+        ("POST", "/api/usage/sample"): usage_sample,
+        ("GET", "/api/usage/history"): usage_history,
         ("GET", "/api/ipv6"): ipv6_get,
     }
 

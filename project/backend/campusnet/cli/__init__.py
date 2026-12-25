@@ -98,6 +98,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_add.add_argument("--extra", default="", help='附加字段 JSON，如 \'{"upass":"1"}\'')
     p_add.add_argument(
+        "--user-type",
+        default="",
+        help="SRUN 运营商后缀（如 cmcc/ctcc/cucc），等价于 --extra '{\"user_type\":\"...\"}'",
+    )
+    p_add.add_argument(
         "--wifi-ssid",
         default="",
         help=(
@@ -166,6 +171,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_usage.add_argument("--account", type=int, default=0, help="指定账号 ID，省略则查全部")
     p_usage.add_argument("--timeout", type=float, default=6.0, help="门户查询超时秒数（默认 6）")
+    p_usage.add_argument(
+        "--save", action="store_true", help="查询并写入采样表，跨阈值时写告警事件"
+    )
+    p_usage.add_argument("--history", action="store_true", help="查看历史采样（不联网）")
+    p_usage.add_argument("--limit", type=int, default=20, help="历史条数（默认 20）")
     p_usage.add_argument("--json", action="store_true", help="输出 JSON")
     p_usage.set_defaults(func=cmd_usage)
 

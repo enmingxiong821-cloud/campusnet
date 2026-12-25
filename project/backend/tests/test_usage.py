@@ -115,3 +115,74 @@ def test_collect_all_missing_and_all(monkeypatch: pytest.MonkeyPatch, tmp_path) 
 
     missing = usage.collect_all(store, account_id=999)
     assert missing["ok"] is False and "不存在" in missing["error"]
+
+
+def test_evaluate_alerts_only_on_crossing(store: Store) -> None:
+    store.set_setting("usage_alert_balance", 10)
+    store.set_setting("usage_alert_used_gb", 1)
+    item = {"ok": True, "online": True, "user_balance": 5, "sum_bytes": int(1.5 * 1024**3)}
+    alerts = usage.evaluate_alerts(store, item)
+    assert {a["kind"] for a in alerts} == {"balance", "used"}
+
+    same = usage.evaluate_alerts(
+        store, item, {"user_balance": 5, "sum_bytes": item["sum_bytes"]}
+    )
+    assert same == []
+
+    crossed = usage.evaluate_alerts(store, item, {"user_balance": 50, "sum_bytes": 0})
+    assert len(crossed) == 2
+    assert usage.evaluate_alerts(store, {**item, "online": False}) == []
+
+
+def test_thresholds_defaults_and_bad_values(store: Store) -> None:
+    assert usage.thresholds(store) == {"balance": 0, "used_bytes": 0}
+    store.set_setting("usage_alert_balance", "bad")
+    store.set_setting("usage_alert_used_gb", "2.5")
+    assert usage.thresholds(store) == {
+        "balance": 0,
+        "used_bytes": int(2.5 * 1024**3),
+    }
+
+
+def test_sample_saves_and_writes_alert(store: Store, monkeypatch: pytest.MonkeyPatch) -> None:
+    aid = store.add_account(_account(name="A"))
+    store.set_setting("usage_alert_balance", 10)
+    monkeypatch.setattr(
+        usage,
+        "collect_all",
+        lambda store, account_id=0, timeout=6.0: {
+            "ok": True,
+            "items": [
+                {
+                    "account_id": aid,
+                    "account_name": "A",
+                    "ok": True,
+                    "supported": True,
+                    "online": True,
+                    "user_balance": 5,
+                    "sum_bytes": 100,
+                    "devices": 1,
+                }
+            ],
+        },
+    )
+    result = usage.sample(store)
+    assert result["saved"] == 1
+    assert result["alerts"][0]["kind"] == "balance"
+    latest = store.latest_usage_sample(aid)
+    assert latest is not None and latest["user_balance"] == 5
+    events = store.list_events(limit=5)
+    assert any("用量告警" in event["message"] for event in events)
+
+
+def test_history_enriches_rows(store: Store) -> None:
+    account_id = store.add_account(_account(name="A"))
+    store.add_usage_sample(
+        account_id,
+        {"online": True, "sum_bytes": 5 * 1024**3, "sum_seconds": 3660, "user_balance": 5},
+    )
+    data = usage.history(store, limit=5)
+    row = data["items"][0]
+    assert row["account_name"] == "A"
+    assert row["used_human"] == "5.00 GB"
+    assert row["online_human"] == "1h 1m"

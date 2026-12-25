@@ -22,6 +22,32 @@ from campusnet.storage import (
 )
 
 
+def test_usage_samples_roundtrip_and_prune(store: Store, account: Account) -> None:
+    account_id = store.add_account(account)
+    first = store.add_usage_sample(
+        account_id,
+        {
+            "online": True,
+            "sum_bytes": 100,
+            "sum_seconds": 60,
+            "user_balance": 5,
+            "wallet_balance": None,
+            "devices": 2,
+        },
+    )
+    assert first > 0
+    store.add_usage_sample(account_id, {"online": False})
+    latest = store.latest_usage_sample(account_id)
+    assert latest is not None and latest["online"] == 0 and latest["sum_bytes"] is None
+    rows = store.list_usage_samples(account_id, limit=10)
+    assert len(rows) == 2 and rows[0]["online"] == 0
+
+    store.add_usage_sample(account_id + 1, {"online": True})
+    removed = store.prune_usage_samples(keep=1)
+    assert removed >= 1
+    assert len(store.list_usage_samples(limit=10)) == 1
+
+
 def test_add_and_get_account(store: Store, account: Account) -> None:
     new_id = store.add_account(account)
     assert new_id > 0

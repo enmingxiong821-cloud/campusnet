@@ -35,6 +35,7 @@ PRUNE_LOG_INTERVAL = 300.0
 # login_attempts 每次登录尝试一行）的裁剪配置；此前 prune_* 三个函数定义了却没被调用。
 DEFAULT_MAX_QUALITY_SAMPLES = 2000
 DEFAULT_MAX_SPEED_TESTS = 2000
+DEFAULT_MAX_USAGE_SAMPLES = 2000
 DEFAULT_LOGIN_ATTEMPTS_KEEP_DAYS = 7
 # 辅助表裁剪的节流间隔：不必每轮（15 秒）都跑三条 DELETE
 AUX_PRUNE_INTERVAL = 3600.0
@@ -1203,6 +1204,7 @@ class Monitor:
         for fn, key, default in (
             (self.store.prune_quality_samples, "max_quality_samples", DEFAULT_MAX_QUALITY_SAMPLES),
             (self.store.prune_speed_tests, "max_speed_tests", DEFAULT_MAX_SPEED_TESTS),
+            (self.store.prune_usage_samples, "max_usage_samples", DEFAULT_MAX_USAGE_SAMPLES),
             (self.store.prune_login_attempts, "login_attempts_keep_days", DEFAULT_LOGIN_ATTEMPTS_KEEP_DAYS),
         ):
             try:

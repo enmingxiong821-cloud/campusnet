@@ -2885,3 +2885,30 @@ def test_speed_test_endpoint_bufferbloat_routes(api: _Api, monkeypatch: pytest.M
     status, data = call(f"{api}/api/speed/test", "POST", {"bufferbloat": True, "streams": 4, "seconds": 2})
     assert status == 200 and data["ok"] is True and data["grade"] == "A"
     assert calls[-1] == {"urls": None, "streams": 4, "seconds": 2.0, "multi": False}
+
+
+def test_usage_sample_and_history_routes(api: _Api, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        server_mod.usage_mod,
+        "sample",
+        lambda store, account_id=0, timeout=6.0: {
+            "ok": True,
+            "items": [{"account_name": "模拟账号", "ok": True}],
+            "alerts": [{"kind": "balance", "message": "余额低"}],
+            "saved": 1,
+        },
+    )
+    status, data = call(f"{api}/api/usage/sample", "POST", {})
+    assert status == 200 and data["saved"] == 1
+    assert data["alerts"][0]["kind"] == "balance"
+
+    monkeypatch.setattr(
+        server_mod.usage_mod,
+        "history",
+        lambda store, account_id=0, limit=20: {
+            "ok": True,
+            "items": [{"ts": "2026-12-25 12:00:00", "used_human": "1.00 GB"}],
+        },
+    )
+    status, data = call(f"{api}/api/usage/history?limit=5")
+    assert status == 200 and data["history"][0]["used_human"] == "1.00 GB"

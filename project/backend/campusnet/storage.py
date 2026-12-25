@@ -17,7 +17,7 @@ from .paths import SCHEMA_PATH
 from .paths import db_path as db_path_default
 
 _WRITE_LOCK = threading.Lock()
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 STATE_UNKNOWN = "unknown"
 STATE_ONLINE = "online"
@@ -251,6 +251,8 @@ class Store:
                 raise RuntimeError("数据库结构脚本包含未结束的 SQL")
             if version < 2:
                 self._migrate_v2(conn)
+            if version < 8:
+                self._migrate_v8(conn)
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
     @staticmethod
@@ -259,6 +261,29 @@ class Store:
         columns = {row[1] for row in conn.execute("PRAGMA table_info(accounts)")}
         if "last_ok_at" not in columns:
             conn.execute("ALTER TABLE accounts ADD COLUMN last_ok_at TEXT")
+
+    @staticmethod
+    def _migrate_v8(conn: sqlite3.Connection) -> None:
+        """会话用量采样表：SRUN rad_user_info 的历史曲线与阈值告警。"""
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS usage_samples (
+                id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                account_id    INTEGER NOT NULL,
+                ts            TEXT    NOT NULL DEFAULT (datetime('now','localtime')),
+                online        INTEGER NOT NULL DEFAULT 0,
+                sum_bytes     INTEGER,
+                sum_seconds   INTEGER,
+                user_balance  INTEGER,
+                wallet_balance INTEGER,
+                devices       INTEGER
+            )
+            """
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_usage_samples_account_id "
+            "ON usage_samples (account_id, id DESC)"
+        )
 
     # ---------- accounts ----------
     def list_accounts(self, enabled_only: bool = False) -> list[Account]:
@@ -723,6 +748,55 @@ class Store:
             cur = conn.execute(
                 "DELETE FROM speed_tests WHERE id NOT IN "
                 "(SELECT id FROM speed_tests ORDER BY id DESC LIMIT ?)",
+                (keep,),
+            )
+            return max(0, cur.rowcount or 0)
+
+    # ---------- usage samples ----------
+    def add_usage_sample(self, account_id: int, sample: dict[str, Any]) -> int:
+        """存一条会话用量采样；缺失字段保留 NULL，不伪造 0。"""
+        with _WRITE_LOCK, self._connection() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO usage_samples
+                    (account_id, online, sum_bytes, sum_seconds,
+                     user_balance, wallet_balance, devices)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    int(account_id),
+                    1 if sample.get("online") else 0,
+                    sample.get("sum_bytes"),
+                    sample.get("sum_seconds"),
+                    sample.get("user_balance"),
+                    sample.get("wallet_balance"),
+                    int(sample.get("devices") or 0),
+                ),
+            )
+            return int(cur.lastrowid or 0)
+
+    def list_usage_samples(self, account_id: int = 0, limit: int = 50) -> list[dict[str, Any]]:
+        limit = max(1, min(int(limit), 2000))
+        sql = "SELECT * FROM usage_samples"
+        args: list[Any] = []
+        if account_id:
+            sql += " WHERE account_id = ?"
+            args.append(int(account_id))
+        sql += " ORDER BY id DESC LIMIT ?"
+        args.append(limit)
+        with self._connection() as conn:
+            return [dict(row) for row in conn.execute(sql, tuple(args))]
+
+    def latest_usage_sample(self, account_id: int) -> dict[str, Any] | None:
+        rows = self.list_usage_samples(account_id=account_id, limit=1)
+        return rows[0] if rows else None
+
+    def prune_usage_samples(self, keep: int = 2000) -> int:
+        keep = max(1, int(keep))
+        with _WRITE_LOCK, self._connection() as conn:
+            cur = conn.execute(
+                "DELETE FROM usage_samples WHERE id NOT IN "
+                "(SELECT id FROM usage_samples ORDER BY id DESC LIMIT ?)",
                 (keep,),
             )
             return max(0, cur.rowcount or 0)

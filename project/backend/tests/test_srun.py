@@ -989,6 +989,29 @@ def test_srun_config_for_follows_portal_scheme(portal_url: str, expected: bool) 
     assert portal.srun_config_for(acc).insecure is expected
 
 
+def test_srun_config_appends_operator_suffix() -> None:
+    """运营商后缀：user_type / domain，已带 @ 的不重复追加。"""
+    from campusnet import portal
+    from campusnet.storage import Account
+
+    acc = Account(
+        name="x",
+        portal_url="http://10.0.0.55/srun_portal_pc",
+        username="20240001",
+        password="p",
+        login_mode="srun",
+        extra_fields={"user_type": "@cmcc"},
+    )
+    assert portal.srun_config_for(acc).username == "20240001@cmcc"
+
+    acc.extra_fields = {"domain": "ctcc"}
+    assert portal.srun_config_for(acc).username == "20240001@ctcc"
+
+    acc.extra_fields = {}
+    acc.username = "20240001@cucc"
+    assert portal.srun_config_for(acc).username == "20240001@cucc"
+
+
 def test_srun_config_for_recheck_does_not_guess_ip(monkeypatch: pytest.MonkeyPatch) -> None:
     """会话复核不能为 ip 多打一次请求：rad_user_info 的参数表里没有 ip。"""
     from campusnet import portal
