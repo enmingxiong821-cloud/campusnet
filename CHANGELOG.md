@@ -6,7 +6,7 @@
 变更条目取自提交记录。**未发布**一节是 `main` 上已有、尚未打 tag 的内容；
 这里只记「用户能感知到什么变了」，实现细节看对应提交。
 
-## [未发布]
+## [2.6.0] - 2026-12-25
 
 ### 新增
 - **多网卡绑定测速**：`speedtest --bind 网卡|IP` 把连接绑到指定网卡的源地址上测速；
@@ -17,9 +17,6 @@
   bufferbloat 增量与分级）；`speedtest --history [--limit N]` 列表查看、`--clear-history` 清空；
   API 新增 `GET /api/speed/history` 与 `POST /api/speed/history/clear`。
 
-## [2.6.0] - 2026-12-24
-
-### 新增
 - **网卡高级属性进 `tune --max`**：按关键词调物理网卡的 `*InterruptModeration` / `*EEE` /
   `AdvancedEEE` / `EnableGreenEthernet` / `GigaLite` / `PowerSavingMode`（全关）、`*RSS`（开）、
   `*NumRssQueues` / `*ReceiveBuffers` / `*TransmitBuffers`（取驱动候选表最大值，无候选表时取
