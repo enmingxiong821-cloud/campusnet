@@ -57,6 +57,7 @@ def test_parser_exposes_all_commands() -> None:
         "wifi",
         "ipv6",
         "egress",
+        "usage",
         "failover",
         "repair",
         "list",
@@ -1124,3 +1125,60 @@ def test_power_relay_requires_token(monkeypatch: pytest.MonkeyPatch, capsys) -> 
     rc = cli.main(["power", "relay"])
     assert rc == 2
     assert "令牌" in capsys.readouterr().err
+
+
+def test_usage_command_json(
+    monkeypatch: pytest.MonkeyPatch, capsys, isolated_store: Account
+) -> None:  # noqa: ANN001
+    from campusnet import usage as usage_mod
+
+    monkeypatch.setattr(
+        usage_mod,
+        "collect_all",
+        lambda store, account_id=0, timeout=6.0: {
+            "ok": True,
+            "items": [
+                {
+                    "account_id": 1,
+                    "account_name": "模拟账号",
+                    "ok": True,
+                    "online": True,
+                    "used_human": "1.00 GB",
+                    "online_human": "2m 0s",
+                    "devices": 1,
+                    "user_balance": 5,
+                }
+            ],
+        },
+    )
+    rc = run(["usage", "--json"], monkeypatch)
+    assert rc == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["items"][0]["used_human"] == "1.00 GB"
+
+
+def test_usage_command_text_and_unsupported(
+    monkeypatch: pytest.MonkeyPatch, capsys, isolated_store: Account
+) -> None:  # noqa: ANN001
+    from campusnet import usage as usage_mod
+
+    monkeypatch.setattr(
+        usage_mod,
+        "collect_all",
+        lambda store, account_id=0, timeout=6.0: {
+            "ok": False,
+            "items": [
+                {
+                    "account_id": 1,
+                    "account_name": "模拟账号",
+                    "ok": False,
+                    "supported": False,
+                    "message": "登录方式 http 没有通用用量接口",
+                }
+            ],
+        },
+    )
+    rc = run(["usage"], monkeypatch)
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert "[!!]" in out and "没有通用用量接口" in out

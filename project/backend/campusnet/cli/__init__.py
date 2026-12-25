@@ -30,6 +30,7 @@ from .net import (
     cmd_repair,
     cmd_speedtest,
     cmd_tune,
+    cmd_usage,
     cmd_wifi,
 )
 from .plugin import cmd_plugin
@@ -159,6 +160,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="自定义 STUN 服务器（可重复；默认 Cloudflare/Google/Nextcloud）",
     )
     p_egress.set_defaults(func=cmd_egress)
+
+    p_usage = sub.add_parser(
+        "usage", help="会话用量：已用流量 / 在线时长 / 余额（SRUN，免凭据）"
+    )
+    p_usage.add_argument("--account", type=int, default=0, help="指定账号 ID，省略则查全部")
+    p_usage.add_argument("--timeout", type=float, default=6.0, help="门户查询超时秒数（默认 6）")
+    p_usage.add_argument("--json", action="store_true", help="输出 JSON")
+    p_usage.set_defaults(func=cmd_usage)
 
     p_failover = sub.add_parser(
         "failover", help="双网卡主备：查看出口、探测、按接口度量切换默认路由"

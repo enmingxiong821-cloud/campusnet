@@ -31,6 +31,7 @@ from . import ipv6 as ipv6_mod
 from . import logout as logout_mod
 from . import plugins as plugins_mod
 from . import probe as probe_mod
+from . import usage as usage_mod
 from . import wifi as wifi_mod
 from .auth import ApiAuth
 from .lockfile import SingleInstance
@@ -1516,6 +1517,20 @@ def routes_quality(
         timeout = _clamped_float((ctx["query"].get("timeout") or ["1.5"])[0], 1.5, 0.5, 5.0)
         h._send(HTTPStatus.OK, {"ok": True, "egress": egress_mod.status(timeout=timeout)})
 
+    def usage_get(ctx: dict[str, Any], h: ApiHandler) -> None:
+        query = ctx["query"]
+        account_id = int(_clamped_float((query.get("account") or ["0"])[0], 0, 0, 10**9))
+        timeout = _clamped_float((query.get("timeout") or ["6"])[0], 6.0, 1.0, 20.0)
+        result = usage_mod.collect_all(store, account_id=account_id, timeout=timeout)
+        h._send(
+            HTTPStatus.OK,
+            {
+                "ok": bool(result.get("ok")),
+                "usage": result.get("items") or [],
+                "error": result.get("error", ""),
+            },
+        )
+
     def ipv6_get(_: dict[str, Any], h: ApiHandler) -> None:
         h._send(HTTPStatus.OK, {"ok": True, "status": ipv6_mod.status()})
 
@@ -1597,6 +1612,7 @@ def routes_quality(
         ("GET", "/api/speed/history"): speed_history,
         ("POST", "/api/speed/history/clear"): speed_history_clear,
         ("GET", "/api/egress"): egress_get,
+        ("GET", "/api/usage"): usage_get,
         ("GET", "/api/ipv6"): ipv6_get,
     }
 

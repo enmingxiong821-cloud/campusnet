@@ -747,6 +747,49 @@ def auth_state(config: SrunConfig) -> tuple[bool | None, str]:
     return None, f"门户响应无法判读（{res or error}）"
 
 
+def _optional_int(data: dict[str, Any], key: str) -> int | None:
+    """字段缺失或解析不了返回 None；负值归 0。"""
+    if key not in data or data.get(key) is None:
+        return None
+    try:
+        return max(0, int(str(data.get(key)).strip() or "0"))
+    except (TypeError, ValueError):
+        return None
+
+
+def session_info(config: SrunConfig) -> dict[str, Any]:
+    """读取本机会话的用量字段（rad_user_info，免凭据）。
+
+    字段名按 Portal.js 的约定：`sum_bytes` / `sum_seconds` 是已用字节与
+    在线秒数，`user_balance` / `wallet_balance` 是余额（门户原始单位，
+    不做换算——各校单位不一致，换错比不换更糟）。`online=False` 表示
+    门户在线表里没有本机会话；接口不可达或响应不是 JSON 时抛 SrunError。
+    """
+    referer = config.referer
+    ts = int(time.time() * 1000)
+    data = _get(
+        _opener(config.insecure),
+        f"{config.origin}{AUTH_STATE_PATH}",
+        {"callback": f"jQuery{ts}", "_": str(ts)},
+        referer,
+        config.timeout,
+    )
+    name = str(data.get("user_name") or "").strip()
+    devices = _positive_int(data.get("online_device_total"))
+    info: dict[str, Any] = {
+        "online": bool(name) or devices > 0,
+        "user_name": name,
+        "online_ip": str(data.get("online_ip") or ""),
+        "client_ip": str(data.get("client_ip") or ""),
+        "devices": devices,
+    }
+    for key in ("sum_bytes", "sum_seconds", "user_balance", "wallet_balance"):
+        value = _optional_int(data, key)
+        if value is not None:
+            info[key] = value
+    return info
+
+
 def is_srun_portal(url: str) -> bool:
     """地址看起来像 SRUN 门户。"""
     low = (url or "").lower()

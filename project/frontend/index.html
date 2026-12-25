@@ -409,6 +409,15 @@
 
       <div class="panel-body" style="border-top:1px solid var(--line)">
         <div class="row" style="align-items:center">
+          <strong>会话用量</strong>
+          <button class="ghost" id="btnUsageCheck">查询</button>
+          <span class="hint" style="margin:0" id="usageHint">已用流量 / 在线时长 / 余额（SRUN 门户，免凭据）</span>
+        </div>
+        <div id="usageResult" style="margin-top:8px"><div class="hint">点「查询」读取门户的当前会话。</div></div>
+      </div>
+
+      <div class="panel-body" style="border-top:1px solid var(--line)">
+        <div class="row" style="align-items:center">
           <strong>离线诊断</strong>
           <span class="hint" style="margin:0" id="diagHint">断网时跑一次，判断卡在网卡、网关、DNS 还是门户</span>
           <label class="hint" style="margin:0;display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="chkDiagMtu"> 测路径 MTU</label>
@@ -1971,6 +1980,37 @@ async function runEgressCheck() {
   });
 }
 
+function renderUsage(items, error) {
+  if (!items || !items.length) {
+    $('usageResult').innerHTML = `<div class="hint">${esc(error || '没有可查询的账号')}</div>`;
+    return;
+  }
+  const rows = items.map(it => {
+    if (!it.ok) {
+      return `<tr><td>${esc(it.account_name || '')}</td><td colspan="3" class="hint">${esc(it.error || it.message || '查询失败')}</td></tr>`;
+    }
+    const balance = it.user_balance != null ? it.user_balance : (it.wallet_balance != null ? it.wallet_balance : null);
+    return `<tr>
+      <td><strong>${esc(it.account_name || '')}</strong>${it.online ? '' : ' <span class="badge s-warn">无本机会话</span>'}</td>
+      <td>${esc(it.used_human || '—')}</td>
+      <td>${esc(it.online_human || '—')}</td>
+      <td>${balance == null ? '—' : esc(String(balance))}</td>
+    </tr>`;
+  }).join('');
+  $('usageResult').innerHTML = `<table><thead><tr><th>账号</th><th>已用流量</th><th>在线时长</th><th>余额（原始值）</th></tr></thead><tbody>${rows}</tbody></table>`;
+}
+
+async function runUsageCheck() {
+  await once($('btnUsageCheck'), async () => {
+    $('usageHint').textContent = '查询门户会话…';
+    try {
+      const r = await api('/api/usage', { timeout: 30000 });
+      renderUsage(r.usage || [], r.error || '');
+      $('usageHint').textContent = (r.usage || []).length ? '查询完成' : (r.error || '没有已配置账号');
+    } catch (e) { $('usageHint').textContent = '查询失败：' + e.message; toast('用量查询失败：' + e.message, 'err'); }
+  });
+}
+
 async function runIpv6Check() {
   await once($('btnIpv6Check'), async () => {
     $('ipv6Hint').textContent = 'IPv6 体检中…';
@@ -2021,6 +2061,7 @@ $('btnSpeedHistoryRefresh').onclick = loadSpeedHistory;
 $('btnSpeedHistoryClear').onclick = clearSpeedHistory;
 $('btnIpv6Check').onclick = runIpv6Check;
 $('btnEgressCheck').onclick = runEgressCheck;
+$('btnUsageCheck').onclick = runUsageCheck;
 $('btnWifiScan').onclick = loadWifiScan;
 $('btnFailoverStatus').onclick = loadFailover;
 $('btnFailoverRestore').onclick = restoreFailover;

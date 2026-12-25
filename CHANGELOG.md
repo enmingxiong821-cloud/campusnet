@@ -6,6 +6,15 @@
 变更条目取自提交记录。**未发布**一节是 `main` 上已有、尚未打 tag 的内容；
 这里只记「用户能感知到什么变了」，实现细节看对应提交。
 
+## [未发布]
+
+### 新增
+- **会话用量 `usage`**：SRUN 门户 `rad_user_info` 免凭据读取本机会话的已用流量（`sum_bytes`）、
+  在线时长（`sum_seconds`）、在线设备数与余额原始值（`user_balance` / `wallet_balance`，各校
+  单位不同不做换算）；CLI `usage [--account ID] [--json]`、API `GET /api/usage`、控制台网络页
+  「会话用量」面板；其他登录方式明确提示没有通用用量接口。测试 `test_usage.py` 6 项 +
+  `srun.session_info` 3 项。
+
 ## [2.9.0] - 2026-12-25
 
 ### 新增

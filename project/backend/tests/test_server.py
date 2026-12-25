@@ -522,6 +522,20 @@ def test_egress_route(api: _Api, monkeypatch: pytest.MonkeyPatch) -> None:
     assert data["egress"]["public_ip"] == "203.0.113.1"
 
 
+def test_usage_route(api: _Api, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        server_mod.usage_mod,
+        "collect_all",
+        lambda store, account_id=0, timeout=6.0: {
+            "ok": True,
+            "items": [{"account_name": "模拟账号", "ok": True, "online": True, "used_human": "1.00 GB"}],
+        },
+    )
+    status, data = call(f"{api}/api/usage?account=1")
+    assert status == 200 and data["ok"] is True
+    assert data["usage"][0]["used_human"] == "1.00 GB"
+
+
 def test_html_response_has_csp(api: _Api) -> None:
     import urllib.request
 

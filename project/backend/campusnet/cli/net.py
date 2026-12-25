@@ -400,6 +400,49 @@ def cmd_egress(args: argparse.Namespace) -> int:
     return 0 if report.get("ok") else 1
 
 
+def cmd_usage(args: argparse.Namespace) -> int:
+    """会话用量：已用流量 / 在线时长 / 余额（SRUN rad_user_info，免凭据）。"""
+    stdout_ready()
+    from .. import usage as usage_mod
+
+    result = usage_mod.collect_all(
+        Store(),
+        account_id=int(getattr(args, "account", 0) or 0),
+        timeout=float(getattr(args, "timeout", 6.0) or 6.0),
+    )
+    if getattr(args, "json", False):
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0 if result.get("ok") else 1
+    items = result.get("items") or []
+    if not items:
+        print(result.get("error") or "没有已配置账号。")
+        return 1 if result.get("error") else 0
+    for item in items:
+        name = item.get("account_name") or f"#{item.get('account_id', '?')}"
+        if not item.get("ok"):
+            print(f"[!!] {name}: {item.get('error') or item.get('message') or '查询失败'}")
+            continue
+        parts: list[str] = []
+        if item.get("used_human"):
+            parts.append(f"已用 {item['used_human']}")
+        if item.get("online_human"):
+            parts.append(f"在线 {item['online_human']}")
+        if item.get("devices"):
+            parts.append(f"{item['devices']} 台设备")
+        if item.get("user_balance") is not None:
+            parts.append(f"余额 {item['user_balance']}")
+        if item.get("wallet_balance") is not None:
+            parts.append(f"钱包 {item['wallet_balance']}")
+        if not item.get("online"):
+            parts.append("门户无本机会话")
+        mark = "OK" if item.get("online") else "--"
+        print(f"[{mark}] {name}: " + " · ".join(parts or ["门户未返回用量字段"]))
+        if item.get("online_ip"):
+            user = item.get("user_name") or ""
+            print(f"      IP {item['online_ip']}" + (f" / {user}" if user else ""))
+    return 0 if result.get("ok") else 1
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
     """一键自检：本地状态 +（默认）真实探活，用于人在外面排查。"""
     stdout_ready()

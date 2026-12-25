@@ -896,6 +896,64 @@ def test_auth_state_returns_none_on_network_error(monkeypatch: pytest.MonkeyPatc
     assert "boom" in detail
 
 
+def test_session_info_parses_usage_fields(monkeypatch: pytest.MonkeyPatch) -> None:
+    """rad_user_info 的用量字段：字符串数字也要能吃进来。"""
+    from campusnet import srun
+
+    payload = {
+        "res": "ok",
+        "error": "ok",
+        "user_name": "synthetic_user",
+        "online_ip": "10.110.3.4",
+        "client_ip": "10.110.3.4",
+        "online_device_total": "2",
+        "sum_bytes": "5368709120",
+        "sum_seconds": 3660,
+        "user_balance": 1234,
+        "wallet_balance": "0",
+    }
+    monkeypatch.setattr(srun, "_get", lambda *a, **k: dict(payload))
+    cfg = SrunConfig(base_url="http://10.0.0.1", username="u", password="p", ip="1.1.1.1")
+    info = srun.session_info(cfg)
+    assert info["online"] is True
+    assert info["devices"] == 2
+    assert info["sum_bytes"] == 5368709120
+    assert info["sum_seconds"] == 3660
+    assert info["user_balance"] == 1234
+    assert info["wallet_balance"] == 0
+
+
+def test_session_info_offline_and_bad_numbers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """无会话时字段缺失/非法值不能硬塞 0。"""
+    from campusnet import srun
+
+    payload = {
+        "error": "not_online_error",
+        "online_ip": "10.110.3.4",
+        "user_name": "",
+        "online_device_total": "0",
+        "sum_bytes": "bad",
+    }
+    monkeypatch.setattr(srun, "_get", lambda *a, **k: dict(payload))
+    cfg = SrunConfig(base_url="http://10.0.0.1", username="u", password="p", ip="1.1.1.1")
+    info = srun.session_info(cfg)
+    assert info["online"] is False
+    assert "sum_bytes" not in info
+    assert info["online_ip"] == "10.110.3.4"
+
+
+def test_session_info_raises_on_network_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    from campusnet import srun
+
+    def boom(*_a, **_k):
+        raise SrunError("timeout")
+
+    monkeypatch.setattr(srun, "_get", boom)
+    cfg = SrunConfig(base_url="http://10.0.0.1", username="u", password="p", ip="1.1.1.1")
+    with pytest.raises(SrunError):
+        srun.session_info(cfg)
+
+
 @pytest.mark.parametrize(
     "raw,expected",
     [("0", 0), (0, 0), ("", 0), (None, 0), ("abc", 0), ("2", 2), (2, 2), (-1, 0)],
