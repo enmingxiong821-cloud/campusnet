@@ -677,13 +677,28 @@ class Monitor:
         强制走一遍真实登录，用于在不拔网线的条件下验证门户登录链路
         （CLI 的 check --force-login）。
         """
-        if not force_login:
+        try:
+            from . import logout as logout_mod
+        except Exception:  # noqa: BLE001 - 暂停表模块坏了按未暂停处理
+            logout_mod = None  # type: ignore[assignment]
+        if force_login and logout_mod is not None:
+            # --force-login 是「我现在就要重连」的人工指令：暂停必须一并解除，
+            # 否则登录成功了监控仍会跳过这个账号，界面也继续显示「已下线」。
+            try:
+                if logout_mod.clear_pause(self.store, account.id):
+                    self.store.add_event(
+                        f"{account.name}: --force-login 清除手动下线暂停",
+                        level="info",
+                        stage="logout",
+                        account_id=account.id,
+                    )
+            except Exception:  # noqa: BLE001
+                pass
+        elif not force_login and logout_mod is not None:
             # 手动注销后的暂停期：不探活、不重登、不发通知。
             # 放在这里而不是 _check_account：后者会写 offline 状态、发掉线通知，
             # 而「用户主动下线」不是故障。
             try:
-                from . import logout as logout_mod
-
                 remaining = logout_mod.pause_remaining(self.store, account.id)
             except Exception:  # noqa: BLE001 - 暂停表坏了按未暂停处理
                 remaining = 0
@@ -916,7 +931,14 @@ class Monitor:
         network_confirmed = False
         last = portal.LoginResult("failed", "未执行登录", "")
         aborted = False
-        for attempt in range(1, max(1, account.max_retries) + 1):
+        # 导入的凭据文件/手工改库可能塞进一个巨大或非整数的 max_retries：
+        # 不夹取的话一轮检测能发几千次登录请求（还把门户锁号风险拉满），
+        # 重试退避最长 8 秒，看起来就是「卡在重试里不动」。
+        try:
+            max_retries = max(1, min(int(account.max_retries or 3), 20))
+        except (TypeError, ValueError):
+            max_retries = 3
+        for attempt in range(1, max_retries + 1):
             if self._stop.is_set():
                 # 只在后台循环里才响应停止指令。
                 # 手动点「立即检测」时监控本来就没开，
@@ -940,7 +962,7 @@ class Monitor:
                     break
                 remaining_budget -= 1
             attempts = attempt
-            total = max(1, account.max_retries)
+            total = max_retries
             self.emit_progress(account, "retry", f"第 {attempt}/{total} 次尝试登录")
 
             def _progress(stage: str, message: str, _acc: Account = account) -> None:
@@ -973,7 +995,7 @@ class Monitor:
                     )
                     break
 
-            if attempt < max(1, account.max_retries):
+            if attempt < max_retries:
                 wait = min(3 * attempt, 8)
                 self.emit_progress(account, "wait", f"{wait} 秒后重试")
                 # 用 _stop.wait 而不是 time.sleep：这是重试退避，最长 8 秒，

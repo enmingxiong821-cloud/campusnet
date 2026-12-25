@@ -383,9 +383,11 @@ def test_monitor_skips_paused_account(store: Store, monkeypatch: pytest.MonkeyPa
     assert outcome.online is False
 
 
-def test_monitor_force_login_bypasses_pause(store: Store, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_monitor_force_login_bypasses_and_clears_pause(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
     account = _make_account(store)
-    monkeypatch.setattr(logout, "pause_remaining", lambda s, aid: 120)
+    logout.set_pause(store, account.id, 120)
     monitor = Monitor(store)
     called: list[bool] = []
 
@@ -407,3 +409,173 @@ def test_monitor_force_login_bypasses_pause(store: Store, monkeypatch: pytest.Mo
     outcome = monitor.check_account(account, force_login=True)
     assert outcome.online is True
     assert called == [True]
+    # 强制登录后暂停解除，下一轮监控才会真的重连
+    assert logout.paused_until(store, account.id) == 0.0
+
+
+# ---------------------------------------------------------------- 错误路径
+
+
+def test_pause_helpers_handle_none_store_and_bad_ids(store: Store) -> None:
+    assert logout.paused_until(None, 1) == 0.0
+    assert logout.set_pause(None, 1, 60) == 0.0
+    assert logout.clear_pause(None, 1) is False
+    assert logout.paused_until(store, "bad") == 0.0  # type: ignore[arg-type]
+    assert logout.set_pause(store, "bad", 60) == 0.0  # type: ignore[arg-type]
+    assert logout.clear_pause(store, "bad") is False  # type: ignore[arg-type]
+
+
+def test_read_pauses_survives_store_error() -> None:
+    class BadStore:
+        def get_setting(self, key, default=None):  # noqa: ANN001, ANN202
+            raise RuntimeError("boom")
+
+        def set_setting(self, key, value):  # noqa: ANN001, ANN202
+            raise RuntimeError("boom")
+
+    assert logout.paused_until(BadStore(), 1) == 0.0
+    assert logout.set_pause(BadStore(), 1, 60) == 0.0
+
+
+def test_logout_srun_rejected_and_auth_state_error(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    account = _make_account(store, login_mode="srun")
+    monkeypatch.setattr(
+        portal, "srun_config_for", lambda *a, **k: SimpleNamespace(ac_id="1", ip="10.0.0.9")
+    )
+    monkeypatch.setattr(srun, "srun_logout", lambda cfg, on_progress=None: (False, "门户拒绝"))
+    monkeypatch.setattr(probe, "probe_configured", lambda url: _probe(True))
+    result = logout.logout_account(account, store=store, pause_seconds=0)
+    assert result["state"] == logout.STATE_FAILED and result["ok"] is False
+
+    monkeypatch.setattr(srun, "srun_logout", lambda cfg, on_progress=None: (True, "已注销"))
+
+    def boom(cfg):
+        raise RuntimeError("复核炸了")
+
+    monkeypatch.setattr(srun, "auth_state", boom)
+    result = logout.logout_account(account, store=store, pause_seconds=0)
+    assert result["state"] == logout.STATE_SUCCESS
+    assert "会话复核失败" in result["detail"]
+
+
+def test_logout_missing_portal_urls(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(probe, "probe_configured", lambda url: _probe(False))
+    for mode in ("drcom", "ruijie", "http"):
+        account = Account(name=mode, portal_url="", username="u", login_mode=mode)
+        result = logout.logout_account(account, store=None, pause_seconds=0)
+        assert result["state"] in (logout.STATE_ERROR, logout.STATE_OFFLINE_ALREADY)
+        assert result["ok"]
+
+
+def test_logout_pppoe_failure_and_dot1x_windows_error(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pppoe = _make_account(store, login_mode="pppoe", extra_fields={"pppoe_name": "campus"})
+    monkeypatch.setattr("campusnet.logout.pppoe_mod.disconnect", lambda name: (False, "rasdial 失败"))
+    monkeypatch.setattr(probe, "probe_configured", lambda url: _probe(True))
+    result = logout.logout_account(pppoe, store=store, pause_seconds=0)
+    assert result["state"] == logout.STATE_FAILED
+
+    dot1x_acc = _make_account(
+        store, login_mode="dot1x", extra_fields={"dot1x_kind": "wlan", "dot1x_ssid": "CAMPUS"}
+    )
+    monkeypatch.setattr("campusnet.logout.wifi_mod.current_ssid", lambda: "CAMPUS")
+    monkeypatch.setattr("campusnet.logout.dot1x_mod.disconnect_wlan", lambda: (False, "仅 Windows"))
+    result = logout.logout_account(dot1x_acc, store=store, pause_seconds=0)
+    assert result["state"] == logout.STATE_FAILED
+
+
+def test_find_logout_targets_skips_javascript_and_builds_get_form() -> None:
+    page = """
+    <a href="javascript:void(0)">注销</a>
+    <a href="#logout">退出登录</a>
+    <form action="/leave" method="get">
+      <input type="hidden" name="action" value="logout">
+    </form>
+    """
+    targets = logout._find_logout_targets(page, "http://10.0.0.1/")
+    assert targets
+    url, method, body, _label = targets[0]
+    assert url.startswith("http://10.0.0.1/leave?")
+    assert method == "GET" and body is None
+    assert "action=logout" in url
+
+
+def test_looks_logged_out_detects_login_page() -> None:
+    page = '<form action="/login"><input name="user"><input type="password" name="p"></form>'
+    assert logout._looks_logged_out(200, page, "http://10.0.0.1/login") is True
+    assert logout._looks_logged_out(200, "<html>还在</html>", "http://10.0.0.1/home") is False
+
+
+def test_logout_generic_network_and_no_success(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    account = _make_account(store, login_mode="http")
+    monkeypatch.setattr(portal, "_opener", lambda cookies, insecure=False: object())
+    monkeypatch.setattr(probe, "probe_configured", lambda url: _probe(True))
+    monkeypatch.setattr(
+        portal, "_fetch_follow", lambda opener, url, timeout=8.0: (0, "", url, {"error": "拒绝"})
+    )
+    result = logout.logout_account(account, store=store, pause_seconds=0)
+    assert result["state"] == logout.STATE_ERROR
+    assert "连不上门户" in result["message"]
+
+    monkeypatch.setattr(
+        portal,
+        "_fetch_follow",
+        lambda opener, url, timeout=8.0: (200, '<a href="/bye">注销</a>', url, {}),
+    )
+    monkeypatch.setattr(
+        portal, "_fetch", lambda opener, url, **kw: (0, "", url, {"error": "超时"})
+    )
+    result = logout.logout_account(account, store=store, pause_seconds=0)
+    assert result["state"] == logout.STATE_FAILED
+
+
+def test_logout_account_unknown_mode_and_verify_error(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    account = _make_account(store, login_mode="telepathy")
+    result = logout.logout_account(account, store=store, pause_seconds=0, verify=False)
+    assert result["state"] == logout.STATE_UNSUPPORTED
+    assert result["verified"] is None
+
+    monkeypatch.setattr(probe, "probe_configured", lambda url: (_ for _ in ()).throw(RuntimeError("x")))
+    result = logout.logout_account(account, store=store, pause_seconds=0)
+    assert result["verified"] is None
+
+
+def test_drcom_logout_get_fallback_and_all_fail(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[str] = []
+
+    def fallback(opener, url, **kwargs):
+        calls.append(kwargs.get("method", "GET"))
+        if len(calls) == 1:
+            return 405, "no"
+        return 200, 'dr1003({"result":0,"msg":"未登录"})'
+
+    monkeypatch.setattr(drcom, "_request", fallback)
+    state, message, _ = drcom.logout("http://10.0.0.1/eportal", "u", ip="1.2.3.4")
+    assert state == "offline" and calls[1] == "GET"
+
+    calls.clear()
+
+    def fail(opener, url, **kwargs):
+        calls.append(kwargs.get("method", "GET"))
+        return 200, 'dr1003({"result":0,"msg":"失败"})'
+
+    monkeypatch.setattr(drcom, "_request", fail)
+    state, message, _ = drcom.logout("http://10.0.0.1/eportal", "u", ip="1.2.3.4")
+    assert state == "failed" and len(calls) == 2
+
+
+def test_ruijie_logout_without_qs_and_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ruijie, "query_string_from_portal", lambda url: "")
+    monkeypatch.setattr(ruijie, "probe_query_string", lambda url, timeout=6.0: "")
+    monkeypatch.setattr(
+        ruijie, "_request", lambda opener, url, **kw: (200, '{"result":"fail","message":"未登录"}', {})
+    )
+    state, message, detail = ruijie.logout("http://10.0.0.2/eportal")
+    assert state == "offline" and "qs=no" in detail

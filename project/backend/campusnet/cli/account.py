@@ -41,14 +41,19 @@ def cmd_add(args: argparse.Namespace) -> int:
         )
         raise SystemExit(2)
 
-    store = Store()
     extra: dict[str, str] = {}
     if args.extra:
         try:
-            extra = json.loads(args.extra)
+            parsed = json.loads(args.extra)
         except json.JSONDecodeError as exc:
             print(f"--extra 不是合法 JSON: {exc}", file=sys.stderr)
             return 2
+        if not isinstance(parsed, dict):
+            # 之前直接 json.loads 后 setdefault：传 `[]` / `"x"` 会 AttributeError
+            # 甩一整段 traceback，用户看不出是自己参数写错了。
+            print("--extra 必须是 JSON 对象，例如 '{\"upass\":\"1\"}'", file=sys.stderr)
+            return 2
+        extra = {str(key): str(value) for key, value in parsed.items()}
 
     # wifi_ssid 走 extra_fields 而不是 Account 新字段：
     # schema 已定型，加字段要动建表与迁移，而 SSID 本就是零散配置。
@@ -64,6 +69,8 @@ def cmd_add(args: argparse.Namespace) -> int:
     if getattr(args, "dot1x_ssid", ""):
         extra.setdefault("dot1x_ssid", args.dot1x_ssid)
 
+    # Store() 放在所有参数校验之后：--extra 写错不该先在磁盘上落一个空库。
+    store = Store()
     account = Account(
         name=args.name,
         portal_url=args.portal,

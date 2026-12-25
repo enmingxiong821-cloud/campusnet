@@ -1096,8 +1096,9 @@ def test_login_endpoint_reports_missing_account(api: _Api) -> None:
 
 
 def test_login_endpoint_runs_manual_mode(
-    api: _Api, monkeypatch: pytest.MonkeyPatch
+    api: _Api, store: Store, monkeypatch: pytest.MonkeyPatch
 ) -> None:  # noqa: ANN001
+    from campusnet import logout as logout_mod
     from campusnet.portal import LoginResult
 
     monkeypatch.setattr(
@@ -1115,9 +1116,12 @@ def test_login_endpoint_runs_manual_mode(
             "password": "p",
         },
     )
+    # 暂停中手动登录 = 用户现在就要联网，暂停必须被清掉
+    logout_mod.set_pause(store, created["id"], 300)
     status, data = call(f"{api}/api/accounts/{created['id']}/login", "POST", {})
     assert status == 200
     assert data["state"] == "success" and data["message"] == "已放行"
+    assert logout_mod.paused_until(store, created["id"]) == 0.0
 
 
 def _fast_monitor(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2731,6 +2735,43 @@ def test_accounts_list_exposes_pause_fields(api: _Api, store: Store) -> None:
     assert status == 200
     row = next(a for a in data["accounts"] if a["id"] == created["id"])
     assert row["paused_until"] > 0 and row["pause_remaining"] > 0
+
+
+def test_account_payload_validates_retries_enabled_and_probe(api: _Api) -> None:
+    base = {"name": "校验", "portal_url": "http://10.0.0.1/login"}
+    for body, needle in (
+        ({**base, "max_retries": "abc"}, "max_retries"),
+        ({**base, "max_retries": 0}, "1–20"),
+        ({**base, "max_retries": 21}, "1–20"),
+        ({**base, "enabled": "false"}, "enabled"),
+        ({**base, "probe_url": "file:///etc/passwd"}, "探活地址"),
+    ):
+        status, data = call(f"{api}/api/accounts", "POST", body)
+        assert status == 400, body
+        assert needle in data["error"], (body, data)
+
+    status, data = call(f"{api}/api/accounts", "POST", {**base, "enabled": 0, "max_retries": 2})
+    assert status == 201 and data["account"]["enabled"] is False
+    assert data["account"]["max_retries"] == 2
+
+
+def test_logout_endpoint_bad_account_ids(api: _Api) -> None:
+    status, data = call(f"{api}/api/accounts/abc/logout", "POST", {})
+    assert status == 400 and "非法" in data["error"]
+    status, data = call(f"{api}/api/accounts/999/logout", "POST", {})
+    assert status == 404 and "不存在" in data["error"]
+
+
+def test_resume_endpoint_missing_and_not_paused(api: _Api, store: Store) -> None:
+    status, data = call(f"{api}/api/accounts/999/resume", "POST", {})
+    assert status == 404
+    created = call(
+        f"{api}/api/accounts",
+        "POST",
+        {"name": "恢复测试2", "portal_url": "http://10.0.0.1/login"},
+    )[1]
+    status, data = call(f"{api}/api/accounts/{created['id']}/resume", "POST", {})
+    assert status == 200 and data["resumed"] is False
 
 
 def test_speed_test_endpoint_bufferbloat_routes(api: _Api, monkeypatch: pytest.MonkeyPatch) -> None:

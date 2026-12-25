@@ -167,6 +167,51 @@ def test_logout_command_requires_disambiguation(
     assert rc == 2
 
 
+def test_logout_all_skips_disabled_and_reports_json(
+    isolated_store, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:  # noqa: ANN001
+    from campusnet import logout
+    from campusnet.storage import Account, Store
+
+    store = Store()
+    store.add_account(
+        Account(name="停用", portal_url="http://b", username="u2", password="p", enabled=False)
+    )
+    ids: list[int] = []
+
+    def fake(account, store=None, pause_seconds=600, on_progress=None):  # noqa: ANN001, ANN202
+        ids.append(account.id)
+        return {
+            "ok": True, "state": "success", "message": "已注销", "detail": "",
+            "verified": True, "online": False, "pause_seconds": pause_seconds,
+            "pause_until": 0.0, "elapsed": 0.01,
+        }
+
+    monkeypatch.setattr(logout, "logout_account", fake)
+    rc = run(["logout", "--all", "--json", "--pause", "0"], monkeypatch)
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True and len(payload["results"]) == 1
+    assert ids and ids[0] != 0
+
+
+def test_logout_missing_and_ambiguous_accounts(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, capsys
+) -> None:  # noqa: ANN001
+    from campusnet.storage import Store
+
+    monkeypatch.setenv("CAMPUSNET_DB", str(tmp_path / "empty.db"))
+    assert run(["logout"], monkeypatch) == 2
+    assert "还没有配置账号" in capsys.readouterr().err
+
+    store = Store()
+    from campusnet.storage import Account
+
+    store.add_account(Account(name="a", portal_url="http://a", username="u", password="p"))
+    assert run(["logout", "--account", "999"], monkeypatch) == 2
+    assert "不存在" in capsys.readouterr().err
+
+
 def test_no_command_exits_nonzero() -> None:
     with pytest.raises(SystemExit) as exc:
         cli.main([])
@@ -287,6 +332,16 @@ def test_add_rejects_bad_json(capsys: pytest.CaptureFixture) -> None:
     )
     assert code == 2
     assert "JSON" in capsys.readouterr().err
+
+    code = cli.main(
+        [
+            "add", "--name", "x", "--portal", "http://a",
+            "--username", "u", "--password", "p",
+            "--extra", "[]",
+        ]
+    )
+    assert code == 2
+    assert "JSON 对象" in capsys.readouterr().err
 
 
 def test_add_disabled_account(isolated_store) -> None:  # noqa: ANN001

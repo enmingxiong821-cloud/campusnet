@@ -1097,3 +1097,13 @@ def test_srun_config_for_takes_ac_id_from_portal_url() -> None:
 
     plain = Account(name="x", portal_url="http://10.0.0.1/srun_portal_pc", username="u", password="p")
     assert portal.srun_config_for(plain).ac_id == srun.DEFAULT_AC_ID
+
+
+def test_logout_rejects_fail_res_even_with_empty_error(monkeypatch) -> None:  # noqa: ANN001
+    """门户明确回 res=fail、error 为空时不能判成功。"""
+    from campusnet.srun import SrunConfig
+
+    cfg = SrunConfig(base_url="http://10.0.0.1/srun_portal_pc", username="u", password="p", ip="1.2.3.4")
+    monkeypatch.setattr("campusnet.srun._get", lambda *a, **k: {"res": "fail", "error": ""})
+    ok, reason = srun.srun_logout(cfg)
+    assert ok is False and "拒绝" in reason

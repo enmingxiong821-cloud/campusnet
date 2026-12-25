@@ -99,9 +99,23 @@ def _account_from_payload(
         password_mode=str(take("password_mode", base.password_mode) or "plain"),
         login_mode=str(take("login_mode", base.login_mode) or "http"),
         submit_button=str(take("submit_button", base.submit_button)).strip(),
-        max_retries=int(take("max_retries", base.max_retries) or 3),
-        enabled=bool(take("enabled", base.enabled)),
+        max_retries=base.max_retries,
+        enabled=base.enabled,
     )
+    raw_retries = take("max_retries", base.max_retries)
+    try:
+        account.max_retries = int(raw_retries if raw_retries is not None else 3)
+    except (TypeError, ValueError):
+        raise ApiError(HTTPStatus.BAD_REQUEST, "max_retries 必须是整数") from None
+    if not 1 <= account.max_retries <= 20:
+        raise ApiError(HTTPStatus.BAD_REQUEST, "max_retries 应在 1–20 之间")
+    raw_enabled = take("enabled", base.enabled)
+    if isinstance(raw_enabled, bool):
+        account.enabled = raw_enabled
+    elif raw_enabled in (0, 1):
+        account.enabled = bool(raw_enabled)
+    else:
+        raise ApiError(HTTPStatus.BAD_REQUEST, "enabled 必须是 true/false")
     extra = take("extra_fields", base.extra_fields) or {}
     account.extra_fields = (
         {str(k): str(v) for k, v in extra.items()} if isinstance(extra, dict) else {}
@@ -124,6 +138,12 @@ def _account_from_payload(
         if parsed.scheme not in ("http", "https"):
             raise ApiError(
                 HTTPStatus.BAD_REQUEST, "门户地址必须以 http:// 或 https:// 开头"
+            )
+    if account.probe_url:
+        probe_parts = urllib.parse.urlsplit(account.probe_url)
+        if probe_parts.scheme not in ("http", "https") or not probe_parts.netloc:
+            raise ApiError(
+                HTTPStatus.BAD_REQUEST, "探活地址必须是 http(s):// 开头的绝对地址"
             )
     if account.password_mode not in ("plain", "base64", "md5", "md5_base64", "sha256"):
         raise ApiError(
@@ -326,12 +346,14 @@ def routes_accounts(
         item = account.public()
         # 暂停信息不落账号表（那是用户配置），每次从 settings 里算：
         # 前端据此把「下线」按钮换成「恢复」，不必自己记时间。
+        # 只读一次暂停表：paused_until 与 pause_remaining 同源，读两次就多一次
+        # SQLite 连接，账号多时每 10 秒轮询要白开几十个连接。
         try:
-            item["paused_until"] = logout_mod.paused_until(store, account.id)
-            item["pause_remaining"] = logout_mod.pause_remaining(store, account.id)
+            until = logout_mod.paused_until(store, account.id)
         except Exception:  # noqa: BLE001
-            item["paused_until"] = 0.0
-            item["pause_remaining"] = 0
+            until = 0.0
+        item["paused_until"] = until
+        item["pause_remaining"] = max(0, int(until - time.time())) if until else 0
         return item
 
     def list_accounts(_: dict[str, Any], h: ApiHandler) -> None:
@@ -475,6 +497,15 @@ def routes_actions(
         account = store.get_account(account_id)
         if account is None:
             raise ApiError(HTTPStatus.NOT_FOUND, f"账号 {account_id} 不存在")
+        # 手动登录 = 用户现在就要联网：把之前的「下线暂停」清掉，
+        # 否则登录成功后监控仍然跳过它，界面也一直挂着「已下线」。
+        if logout_mod.clear_pause(store, account_id):
+            store.add_event(
+                f"手动登录 {account.name}，清除手动下线暂停",
+                level="info",
+                stage="logout",
+                account_id=account_id,
+            )
         monitor = manager.ensure(store)
         # 手动登录也吐进度：浏览器模式下可能要等十几秒，不能让前端干等
         result = portal.login(

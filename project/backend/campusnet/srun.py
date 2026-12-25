@@ -668,7 +668,17 @@ def srun_logout(config: SrunConfig, on_progress=None) -> tuple[bool, str]:
     except SrunError as exc:
         emit("fail", str(exc))
         return False, str(exc)
-    ok = str(data.get("res", "")).lower() == "ok" or data.get("error") in ("", "ok")
+    # `error` 为空不代表成功：门户可能用 {"res":"fail","error":""} 明确拒绝。
+    # 只有 res 明确为 ok，或 res 缺失且 error 为 ok/空（老门户只回 error）才算成功；
+    # res 有值但不是 ok 时，error 再空也不能翻案。
+    res = str(data.get("res", "")).strip().lower()
+    error = str(data.get("error", "")).strip().lower()
+    if res == "ok":
+        ok = True
+    elif res:
+        ok = False
+    else:
+        ok = error in ("", "ok")
     emit("done" if ok else "fail", "已注销" if ok else "门户拒绝注销")
     return ok, "已注销" if ok else "门户拒绝注销"
 

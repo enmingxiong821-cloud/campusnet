@@ -26,6 +26,7 @@ from __future__ import annotations
 import html
 import json
 import re
+import threading
 import time
 import urllib.parse
 from typing import Any, Callable
@@ -55,6 +56,10 @@ STATE_UNSUPPORTED = "unsupported"
 STATE_ERROR = "error"
 
 _OK_STATES = (STATE_SUCCESS, STATE_OFFLINE_ALREADY)
+
+# 暂停表是「读—改—写」，两个并发注销/恢复会互相覆盖（后写的把先写的账号抹掉）。
+# Store 只保证单条 SQL 串行，管不到这个 JSON 字段的复合更新，所以在这里加锁。
+_PAUSE_LOCK = threading.RLock()
 
 
 # ---------------------------------------------------------------- 暂停表
@@ -86,10 +91,15 @@ def _read_pauses(store: Any) -> dict[str, float]:
     return out
 
 
-def _write_pauses(store: Any, pauses: dict[str, float]) -> None:
+def _write_pauses(store: Any, pauses: dict[str, float]) -> bool:
+    """写回暂停表；写不进去返回 False（调用方按「没暂停」处理）。"""
     if store is None:
-        return
-    store.set_setting(PAUSE_SETTING_KEY, pauses)
+        return False
+    try:
+        store.set_setting(PAUSE_SETTING_KEY, pauses)
+        return True
+    except Exception:  # noqa: BLE001 - 暂停是尽力而为，不能把注销/恢复拖成异常
+        return False
 
 
 def paused_until(store: Any, account_id: int) -> float:
@@ -98,40 +108,45 @@ def paused_until(store: Any, account_id: int) -> float:
         key = str(int(account_id))
     except (TypeError, ValueError):
         return 0.0
-    return float(_read_pauses(store).get(key, 0.0) or 0.0)
+    with _PAUSE_LOCK:
+        return float(_read_pauses(store).get(key, 0.0) or 0.0)
 
 
 def set_pause(store: Any, account_id: int, seconds: int) -> float:
     """写入暂停；seconds<=0 等价于清除。返回截止时间（0 表示未暂停）。"""
+    if store is None:
+        return 0.0
     try:
         key = str(int(account_id))
     except (TypeError, ValueError):
         return 0.0
     seconds = max(0, min(MAX_PAUSE_SECONDS, int(seconds or 0)))
     now = time.time()
-    pauses = {k: v for k, v in _read_pauses(store).items() if v > now}
-    if seconds <= 0:
-        pauses.pop(key, None)
-        _write_pauses(store, pauses)
-        return 0.0
-    until = now + seconds
-    pauses[key] = until
-    _write_pauses(store, pauses)
-    return until
+    with _PAUSE_LOCK:
+        pauses = {k: v for k, v in _read_pauses(store).items() if v > now}
+        if seconds <= 0:
+            pauses.pop(key, None)
+            _write_pauses(store, pauses)
+            return 0.0
+        until = now + seconds
+        pauses[key] = until
+        return until if _write_pauses(store, pauses) else 0.0
 
 
 def clear_pause(store: Any, account_id: int) -> bool:
     """清除暂停；之前确实处于暂停中才返回 True。"""
+    if store is None:
+        return False
     try:
         key = str(int(account_id))
     except (TypeError, ValueError):
         return False
-    pauses = _read_pauses(store)
-    if key not in pauses:
-        return False
-    pauses.pop(key, None)
-    _write_pauses(store, pauses)
-    return True
+    with _PAUSE_LOCK:
+        pauses = _read_pauses(store)
+        if key not in pauses:
+            return False
+        pauses.pop(key, None)
+        return _write_pauses(store, pauses)
 
 
 def pause_remaining(store: Any, account_id: int) -> int:

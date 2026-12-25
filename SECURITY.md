@@ -19,9 +19,11 @@
 - 默认仅监听本机回环地址。非回环监听应保留令牌认证，不建议直接映射公网端口。
 - 写请求与**有副作用的 GET**（`/api/probe`、`/api/discover`、`/api/detect-portal`、
   `/api/doctor/power`）一样要过跨来源校验。跨站页面读到读不到响应都不重要：`<img src=…>`
-  就能让本机去扫网段、跑 `powercfg`。只有 `/healthz`、`/api/health`、`/api/auth/status`
-  三条无副作用的探活/状态接口放行跨站，因为它们要供 Docker `HEALTHCHECK`、扩展存活探测和
-  控制台启动探测使用。
+  就能让本机去扫网段、跑 `powercfg`。跨站放行的只有 6 条：`/healthz`、`/api/health`、
+  `/api/auth/status` 三条无副作用的探活/状态接口（Docker `HEALTHCHECK`、扩展存活探测、
+  控制台启动探测要用）；`/api/auth/login`、`/api/auth/logout`、`/api/pair/claim` 三条
+  认证入口（分别要求有效令牌、只清本机会话 Cookie、要求一次性配对码）。除此之外的
+  `/api/` 一律过同源校验。
 - 免令牌模式（服务绑回环）下，`/api/` 只接受 Host 指向回环地址的请求。这是防 DNS
   重绑定：攻击者把自己控制的域名解析到 `127.0.0.1`，浏览器就会认为「页面」与「被访问
   的服务」同源，Origin 与 Host 天然相等，同源校验形同虚设，该页面即可读取

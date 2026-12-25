@@ -1057,8 +1057,9 @@ function accountSig() {
     a.id, a.name, a.username, a.last_state,
     a.last_checked_at, a.last_ok_at,
     a.login_mode, a.password_mode, a.portal_url,
-    // 暂停截止时间只按秒取整：同一秒内的轮询不该触发整表重建
-    a.paused_until ? Math.ceil(a.paused_until) : 0,
+    // 只把「当前是否暂停」放进签名：截止时间本身不变，过期时布尔值翻转，
+    // 下一次轮询才会重建 DOM、把「恢复」按钮换回「下线」。
+    a.paused_until && a.paused_until > Date.now() / 1000 ? 1 : 0,
   ].join('\u0001')).join('\u0002');
 }
 

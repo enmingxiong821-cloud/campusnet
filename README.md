@@ -287,7 +287,7 @@ python utils/run.py speedtest --per-interface  # 每块物理网卡各绑源 IP 
 python utils/run.py speedtest --ipv6        # 强制走 IPv6（只解析 AAAA）测速
 python utils/run.py speedtest --upload      # 测上行（POST 灌数据到 Cloudflare __up 端点）
 python utils/run.py speedtest --both        # 先测下行再测上行
-python utils/run.py speedtest --history 20   # 最近 20 条测速历史（每次测速成功自动记一条）
+python utils/run.py speedtest --history --limit 20   # 最近 20 条测速历史（每次测速成功自动记一条）
 python utils/run.py speedtest --clear-history
 
 # 离线原因分层（只读）；--mtu 追加 RFC 1191 路径 MTU 二分探测

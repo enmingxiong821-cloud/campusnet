@@ -106,9 +106,19 @@ class _DailySink:
             return self._stream
         self.close()
         self.directory.mkdir(parents=True, exist_ok=True)
-        self._stream = open(
-            self.current_path(), "a", encoding="utf-8", buffering=1
-        )
+        path = self.current_path()
+        if os.name == "posix":
+            # 日志里可能出现门户地址、内网 IP、账号名（stealth.scrub 会脱敏口令
+            # 与令牌，但不是所有字段都能脱）。与数据库/令牌文件同一口径收紧到
+            # 0600，同机其他用户读不到。
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            self._stream = os.fdopen(fd, "a", encoding="utf-8", buffering=1)
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
+        else:
+            self._stream = open(path, "a", encoding="utf-8", buffering=1)
         self._day = day
         self.prune()
         return self._stream
