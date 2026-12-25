@@ -6,7 +6,7 @@
 变更条目取自提交记录。**未发布**一节是 `main` 上已有、尚未打 tag 的内容；
 这里只记「用户能感知到什么变了」，实现细节看对应提交。
 
-## [未发布]
+## [2.8.0] - 2026-12-25
 
 ### 修复
 - **数据库只增表自动裁剪**：`quality_samples` / `speed_tests` / `login_attempts` 的 prune 函数此前
@@ -968,7 +968,8 @@ GHCR 多架构镜像、四平台单文件分发）、**远程开关机**（前�
 - 开源发布准备（README / LICENSE / CI / Release）、自测指南、
   端口冲突应对说明，以及「提交目标为 `origin/main`」的入库约定。
 
-[未发布]: https://github.com/enmingxiong821-cloud/campusnet/compare/v2.7.0...HEAD
+[未发布]: https://github.com/enmingxiong821-cloud/campusnet/compare/v2.8.0...HEAD
+[2.8.0]: https://github.com/enmingxiong821-cloud/campusnet/compare/v2.7.0...v2.8.0
 [2.7.0]: https://github.com/enmingxiong821-cloud/campusnet/compare/v2.6.0...v2.7.0
 [2.6.0]: https://github.com/enmingxiong821-cloud/campusnet/compare/v2.5.0...v2.6.0
 [2.5.0]: https://github.com/enmingxiong821-cloud/campusnet/compare/v2.4.0...v2.5.0
