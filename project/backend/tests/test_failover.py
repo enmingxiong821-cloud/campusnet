@@ -1,0 +1,249 @@
+"""双网卡主备：解析、探测、选择、度量切换与恢复（全部 mock，不动系统）。"""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from campusnet import failover
+from campusnet.storage import Store
+
+
+def _adapter(name="以太网", ip="10.0.0.2", gateway="10.0.0.1", index=3, metric=25, virtual=False):
+    return failover.Adapter(
+        name=name, ip=ip, gateway=gateway, index=index, metric=metric,
+        status="Up", is_virtual=virtual,
+    )
+
+
+def test_from_items_ignores_bad_ip() -> None:
+    items = [
+        {"Name": "以太网", "IP": "10.0.0.2", "Gateway": "10.0.0.1", "Index": 3, "Metric": 25},
+        {"Name": "坏网卡", "IP": "not-an-ip"},
+    ]
+    found = failover._from_items(items)
+    assert len(found) == 1 and found[0].name == "以太网" and found[0].index == 3
+
+
+def test_adapters_filters_virtual(monkeypatch: pytest.MonkeyPatch) -> None:
+    items = [
+        {"Name": "以太网", "IP": "10.0.0.2", "Gateway": "10.0.0.1", "Index": 3, "Metric": 25},
+        {"Name": "Tailscale", "IP": "100.64.0.2", "Gateway": "", "Index": 9, "Metric": 5},
+    ]
+    monkeypatch.setattr(failover, "_powershell_json", lambda *a, **k: items)
+    monkeypatch.setattr(failover, "_is_virtual", lambda name: "tailscale" in name.lower())
+    assert [a.name for a in failover.adapters()] == ["以太网"]
+    assert [a.name for a in failover.adapters(include_virtual=True)] == ["以太网", "Tailscale"]
+
+
+def test_probe_adapter_against_local_listener() -> None:
+    import socket
+
+    server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    server.bind(("127.0.0.1", 0))
+    server.listen(1)
+    port = server.getsockname()[1]
+    item = _adapter(ip="127.0.0.1")
+    result = failover.probe_adapter(item, host="127.0.0.1", port=port, timeout=1)
+    server.close()
+    assert result["ok"] is True and result["latency_ms"] >= 0
+
+
+def test_select_prefers_primary_then_backup(monkeypatch: pytest.MonkeyPatch) -> None:
+    primary = _adapter("以太网", index=1)
+    backup = _adapter("WLAN", "10.0.0.3", index=2)
+    monkeypatch.setattr(failover, "adapters", lambda include_virtual=False: [primary, backup])
+    health = {"primary": True, "backup": True}
+
+    def fake_probe(item, host="", port=443, timeout=2.0):  # noqa: ANN001
+        return {"ok": health["primary"] if item is primary else health["backup"]}
+
+    monkeypatch.setattr(failover, "probe_adapter", fake_probe)
+    chosen, reason = failover.select("以太网", "WLAN")
+    assert chosen is primary and "主用" in reason
+
+    health["primary"] = False
+    chosen, reason = failover.select("以太网", "WLAN")
+    assert chosen is backup and "备用" in reason
+
+    health["backup"] = False
+    chosen, reason = failover.select("以太网", "WLAN")
+    assert chosen is None and "都不通" in reason
+
+
+def test_switch_to_dry_run_and_restore(store: Store, monkeypatch: pytest.MonkeyPatch) -> None:
+    primary = _adapter("以太网", index=1, metric=25)
+    backup = _adapter("WLAN", "10.0.0.3", index=2, metric=30)
+    virtual = _adapter("Tailscale", "100.64.0.2", "", index=9, metric=5, virtual=True)
+
+    def fake_adapters(include_virtual=False):  # noqa: ANN001
+        return [primary, backup, virtual] if include_virtual else [primary, backup]
+
+    monkeypatch.setattr(failover, "adapters", fake_adapters)
+    result = failover.switch_to(primary, store, dry_run=True)
+    assert result["ok"] is True and result["commands"]
+    assert "ifIndex" not in " ".join(result["commands"])
+    assert "metric=1" in result["commands"][0]
+    assert any("metric=50" in c for c in result["commands"][1:])
+    assert all("9" not in c.split() for c in result["commands"])  # 虚拟网卡未动
+
+    monkeypatch.setattr(
+        failover, "_apply_metric", lambda adapter, metric, dry_run=False: f"cmd {metric}"
+    )
+    result = failover.switch_to(primary, store, dry_run=False, metric=1)
+    assert store.get_setting(failover.METRICS_KEY)
+    restored = failover.restore(store, dry_run=True)
+    assert restored["restored"]
+
+
+def test_apply_metric_requires_index(monkeypatch: pytest.MonkeyPatch) -> None:
+    with pytest.raises(failover.FailoverError):
+        failover._apply_metric(_adapter(index=0), 1, dry_run=True)
+
+
+def test_cli_failover_status_json(monkeypatch: pytest.MonkeyPatch, capsys) -> None:  # noqa: ANN001
+    from campusnet import cli
+
+    monkeypatch.setattr(
+        failover,
+        "status",
+        lambda **kwargs: {"ok": True, "adapters": [{"name": "以太网", "ip": "10.0.0.2"}], "target": "x"},
+    )
+    rc = cli.main(["failover", "--status", "--json"])
+    assert rc == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["adapters"][0]["name"] == "以太网"
+
+
+def test_run_failure_and_powershell_json_fallbacks(monkeypatch: pytest.MonkeyPatch) -> None:
+    def boom(*a, **k):
+        raise OSError("no")
+
+    monkeypatch.setattr(failover.subprocess, "run", boom)
+    ok, text = failover._run(["x"])
+    assert ok is False and "OSError" in text
+
+    monkeypatch.setattr(failover, "_run", lambda *a, **k: (True, "not json"))
+    assert failover._powershell_json("x") is None
+    monkeypatch.setattr(failover, "_run", lambda *a, **k: (False, ""))
+    assert failover._powershell_json("x") is None
+
+
+def test_from_items_skips_non_dict_and_ipv6() -> None:
+    found = failover._from_items(
+        [None, {"Name": "x", "IP": "::1"}, {"Name": "ok", "IP": "10.0.0.2"}]
+    )
+    assert [a.name for a in found] == ["ok"]
+
+
+def test_posix_adapters_parsing(monkeypatch: pytest.MonkeyPatch) -> None:
+    outputs = [
+        "2: eth0    inet 10.0.0.2/24 brd 10.0.0.255 scope global eth0",
+        "default via 10.0.0.1 dev eth0 proto dhcp metric 100",
+    ]
+
+    def fake_run(args, timeout=15.0):  # noqa: ANN001
+        return True, outputs.pop(0)
+
+    monkeypatch.setattr(failover, "_run", fake_run)
+    items = failover._posix_adapters()
+    assert items and items[0].name == "eth0" and items[0].gateway == "10.0.0.1"
+
+
+def test_adapters_single_dict_and_status(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        failover,
+        "_powershell_json",
+        lambda *a, **k: {"Name": "以太网", "IP": "10.0.0.2", "Gateway": "10.0.0.1", "Index": 3, "Metric": 25},
+    )
+    monkeypatch.setattr(failover, "_is_virtual", lambda name: False)
+    items = failover.adapters()
+    assert len(items) == 1 and items[0].name == "以太网"
+
+    monkeypatch.setattr(failover, "probe_adapter", lambda *a, **k: {"ok": True, "latency_ms": 1.0})
+    report = failover.status(probe=True, target="bad-target")
+    assert report["adapters"][0]["health"]["ok"] is True
+    assert report["target"] == "bad-target"
+
+
+def test_match_by_ip_and_substring() -> None:
+    items = [_adapter("以太网", "10.0.0.2"), _adapter("WLAN", "10.0.0.3", index=2)]
+    assert failover._match(items, "10.0.0.3").name == "WLAN"
+    assert failover._match(items, "wl").name == "WLAN"
+    assert failover._match(items, "") is None
+
+
+def test_select_no_adapters_and_healthy_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(failover, "adapters", lambda include_virtual=False: [])
+    assert failover.select() == (None, "没有可用的 IPv4 出口")
+
+    a = _adapter("A", index=1)
+    b = _adapter("B", "10.0.0.3", index=2)
+    monkeypatch.setattr(failover, "adapters", lambda include_virtual=False: [a, b])
+    monkeypatch.setattr(
+        failover, "probe_adapter", lambda item, **k: {"ok": item is b}
+    )
+    chosen, reason = failover.select("A", "B")
+    assert chosen is b and "备用" in reason
+
+
+def test_apply_metric_admin_and_generic_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    item = _adapter(index=1)
+    monkeypatch.setattr(failover, "_run", lambda *a, **k: (False, "请求的操作需要提升"))
+    with pytest.raises(failover.FailoverError) as exc:
+        failover._apply_metric(item, 1)
+    assert exc.value.needs_admin is True
+
+    monkeypatch.setattr(failover, "_run", lambda *a, **k: (False, "别的错误"))
+    with pytest.raises(failover.FailoverError) as exc:
+        failover._apply_metric(item, 1)
+    assert exc.value.needs_admin is False
+
+
+def test_load_saved_dirty_and_store_error(store: Store, monkeypatch: pytest.MonkeyPatch) -> None:
+    store.set_setting(failover.METRICS_KEY, {"1": "bad", "2": 50})
+    assert failover._load_saved(store) == {"2": 50}
+
+    class Bad:
+        def get_setting(self, *a, **k):  # noqa: ANN002, ANN003
+            raise RuntimeError("x")
+
+    assert failover._load_saved(Bad()) == {}
+    assert failover.restore(Store(), dry_run=True)["restored"] == []
+
+
+def test_restore_skips_missing_adapter(store: Store, monkeypatch: pytest.MonkeyPatch) -> None:
+    store.set_setting(failover.METRICS_KEY, {"99": 25})
+    monkeypatch.setattr(failover, "adapters", lambda include_virtual=True: [])
+    result = failover.restore(store, dry_run=True)
+    assert result["restored"] == []
+    assert store.get_setting(failover.METRICS_KEY)  # dry-run 不清记录
+
+
+def test_probe_adapter_dns_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail(*a, **k):  # noqa: ANN002, ANN003
+        raise OSError("dns")
+
+    monkeypatch.setattr(failover.socket, "getaddrinfo", fail)
+    result = failover.probe_adapter(_adapter(), host="bad")
+    assert result["ok"] is False and "解析" in result["error"]
+
+
+def test_cli_failover_dry_run_and_auto_requires_pattern(
+    monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:  # noqa: ANN001
+    from campusnet import cli
+
+    item = _adapter("以太网", index=1)
+    monkeypatch.setattr(failover, "adapters", lambda include_virtual=True: [item])
+    monkeypatch.setattr(
+        failover,
+        "switch_to",
+        lambda target, store, **kw: {"ok": True, "target": target.name, "commands": ["cmd"]},
+    )
+    rc = cli.main(["failover", "--switch", "以太网", "--dry-run"])
+    assert rc == 0 and "cmd" in capsys.readouterr().out
+
+    rc = cli.main(["failover", "--auto", "--dry-run"])
+    assert rc == 2

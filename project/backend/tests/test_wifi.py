@@ -606,3 +606,44 @@ def test_cli_wifi_scan_json(monkeypatch: pytest.MonkeyPatch, capsys) -> None:  #
     data = json.loads(capsys.readouterr().out)
     assert data["access_points"][0]["ssid"] == "CAMPUS"
     assert data["current_ssid"] == "MyPhone"
+
+
+def test_rank_min_signal_and_best_ap(monkeypatch: pytest.MonkeyPatch) -> None:
+    aps = [
+        wifi_mod.AccessPoint("CAMPUS", "a", signal=10, band="5 GHz"),
+        wifi_mod.AccessPoint("CAMPUS", "b", signal=80, band="2.4 GHz"),
+    ]
+    assert [ap.bssid for ap in wifi_mod.rank_aps(aps, ["CAMPUS"], min_signal=50)] == ["b"]
+    monkeypatch.setattr(wifi_mod, "scan", lambda interface="": aps)
+    assert wifi_mod.best_ap(["CAMPUS"], min_signal=50).bssid == "b"
+    assert wifi_mod.best_ap(["NOPE"]) is None
+
+
+def test_connect_best_no_profiles_and_no_target(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(wifi_mod, "current_ssid", lambda: "MyPhone")
+    monkeypatch.setattr(wifi_mod, "scan", lambda interface="": [])
+    monkeypatch.setattr(wifi_mod, "saved_profiles", lambda: [])
+    assert wifi_mod.connect_best(["CAMPUS"]).ok is False
+
+    monkeypatch.setattr(wifi_mod, "saved_profiles", lambda: ["Other"])
+    check = wifi_mod.connect_best(["CAMPUS"])
+    assert check.ok is False and "没有匹配" in check.detail
+
+
+def test_scan_returns_empty_on_non_windows_and_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(wifi_mod.os, "name", "posix")
+    assert wifi_mod.scan() == []
+    monkeypatch.setattr(wifi_mod.os, "name", "nt")
+    monkeypatch.setattr(wifi_mod, "_run_netsh", lambda *a, **k: (False, ""))
+    assert wifi_mod.scan() == []
+
+
+def test_cli_wifi_scan_empty(monkeypatch: pytest.MonkeyPatch, capsys) -> None:  # noqa: ANN001
+    from campusnet import cli as cli_mod2
+
+    monkeypatch.setattr(wifi_mod, "scan", lambda interface="": [])
+    monkeypatch.setattr(wifi_mod, "current_ssid", lambda: "")
+    monkeypatch.setattr(wifi_mod, "saved_profiles", lambda: [])
+    rc = cli_mod2.main(["wifi", "--scan"])
+    assert rc == 1
+    assert "未扫描到 AP" in capsys.readouterr().out

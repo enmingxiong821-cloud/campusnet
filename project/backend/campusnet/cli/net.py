@@ -863,6 +863,108 @@ def cmd_repair(args: argparse.Namespace) -> int:
     return 0 if ok == len(results) else 1
 
 
+def _failover_needs_elevation(args: argparse.Namespace) -> bool:
+    if os.name != "nt" or getattr(args, "dry_run", False) or getattr(args, "no_elevate", False):
+        return False
+    if not (getattr(args, "switch", "") or getattr(args, "auto", False) or getattr(args, "restore", False)):
+        return False
+    from ..powerprep import _is_admin
+
+    return not _is_admin()
+
+
+def cmd_failover(args: argparse.Namespace) -> int:
+    """双网卡主备：查看出口、探测、按度量切换 / 恢复。"""
+    stdout_ready()
+    if _failover_needs_elevation(args):
+        return _relaunch_elevated("campusnet_failover_elevated.log", "failover")
+    from .. import failover as failover_mod
+
+    store = Store()
+    target_spec = getattr(args, "target", "1.1.1.1:443") or "1.1.1.1:443"
+    include_virtual = bool(getattr(args, "all", False))
+    try:
+        if getattr(args, "restore", False):
+            result = failover_mod.restore(store, dry_run=args.dry_run)
+            if args.json:
+                print(json.dumps(result, ensure_ascii=False, indent=2))
+            else:
+                if result.get("restored"):
+                    for command in result["restored"]:
+                        print(("[dry-run] " if args.dry_run else "") + command)
+                else:
+                    print(result.get("message") or "没有需要恢复的度量记录")
+            return 0
+        if getattr(args, "switch", "") or getattr(args, "auto", False):
+            if args.auto:
+                if not args.primary and not args.backup:
+                    print("--auto 至少需要 --primary 或 --backup 之一", file=sys.stderr)
+                    return 2
+                chosen, reason = failover_mod.select(
+                    args.primary, args.backup, target=target_spec, include_virtual=include_virtual
+                )
+                if chosen is None:
+                    print(f"没有可切换的出口：{reason}", file=sys.stderr)
+                    return 1
+            else:
+                items = failover_mod.adapters(include_virtual=True)
+                chosen = next(
+                    (item for item in items if item.name == args.switch or item.ip == args.switch),
+                    None,
+                ) or next(
+                    (item for item in items if args.switch.lower() in item.name.lower()),
+                    None,
+                )
+                reason = f"指定 {args.switch}"
+                if chosen is None:
+                    print(f"找不到出口 {args.switch!r}（用 failover --status 看列表）", file=sys.stderr)
+                    return 1
+            result = failover_mod.switch_to(
+                chosen,
+                store,
+                dry_run=args.dry_run,
+                demote_others=not getattr(args, "no_demote", False),
+                include_virtual=include_virtual,
+            )
+            result["reason"] = reason
+            if args.json:
+                print(json.dumps(result, ensure_ascii=False, indent=2))
+            else:
+                print(("[dry-run] " if args.dry_run else "") + f"切到 {chosen.name}（{chosen.ip}）：{reason}")
+                for command in result.get("commands") or []:
+                    print(("[dry-run] " if args.dry_run else "") + command)
+                print("提示：度量只影响新连接；切换后已有连接需要重连。")
+            return 0
+    except failover_mod.FailoverError as exc:
+        print(("需要管理员： " if exc.needs_admin else "失败： ") + str(exc), file=sys.stderr)
+        if exc.needs_admin:
+            print("可用管理员终端重跑，或加 --dry-run 先看命令。", file=sys.stderr)
+        return 1
+
+    report = failover_mod.status(
+        probe=bool(getattr(args, "probe", False)),
+        target=target_spec,
+        include_virtual=include_virtual,
+    )
+    if args.json:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0
+    for item in report["adapters"]:
+        health = item.get("health") or {}
+        mark = "OK  " if health.get("ok") else ("FAIL" if health else "-   ")
+        latency = f"{health['latency_ms']} ms" if health.get("latency_ms") is not None else ""
+        gateway = item.get("gateway") or "无网关"
+        virtual = "（虚拟）" if item.get("is_virtual") else ""
+        print(
+            f"[{mark}] {item['name']}{virtual}  {item['ip']}  gw={gateway}  "
+            f"ifIndex={item['index']}  metric={item['metric']}  {latency}"
+        )
+    if not report["adapters"]:
+        print("没有可用的 IPv4 出口。")
+        return 1
+    return 0
+
+
 def cmd_diagnose(args: argparse.Namespace) -> int:
     """离线原因分层（只读）；--mtu 追加 RFC 1191 路径 MTU 探测。"""
     stdout_ready()

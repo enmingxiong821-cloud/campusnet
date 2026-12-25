@@ -381,6 +381,16 @@
 
       <div class="panel-body" style="border-top:1px solid var(--line)">
         <div class="row" style="align-items:center">
+          <strong>双网卡主备</strong>
+          <button class="ghost" id="btnFailoverStatus">检测出口</button>
+          <button class="ghost" id="btnFailoverRestore">恢复度量</button>
+          <span class="hint" style="margin:0" id="failoverHint">按接口度量切换默认路由（切换需管理员）</span>
+        </div>
+        <div id="failoverResult" style="margin-top:8px"></div>
+      </div>
+
+      <div class="panel-body" style="border-top:1px solid var(--line)">
+        <div class="row" style="align-items:center">
           <strong>无线 AP</strong>
           <button class="ghost" id="btnWifiScan">扫描附近网络</button>
           <span class="hint" style="margin:0" id="wifiScanHint">按信号排序，可一键连接已保存的校园网 AP（Windows）</span>
@@ -1842,6 +1852,63 @@ function renderEgress(st) {
   $('egressResult').innerHTML = html;
 }
 
+function renderFailover(data) {
+  const adapters = data.adapters || [];
+  if (!adapters.length) {
+    $('failoverResult').innerHTML = '<div class="hint">没有可用的 IPv4 出口。</div>';
+    return;
+  }
+  let html = `<table><thead><tr><th>网卡</th><th>IPv4</th><th>网关</th><th>ifIndex</th><th>度量</th><th>探测</th><th style="text-align:right">操作</th></tr></thead><tbody>${
+    adapters.map(a => {
+      const h = a.health || {};
+      const health = h.ok ? `<span class="badge s-online">${h.latency_ms} ms</span>` : (h.error ? '<span class="badge s-warn">不通</span>' : '<span class="hint">未探测</span>');
+      return `<tr>
+        <td><strong>${esc(a.name)}</strong>${a.is_virtual ? ' <span class="badge s-unknown">虚拟</span>' : ''}</td>
+        <td class="mono">${esc(a.ip)}</td><td class="mono">${esc(a.gateway || '—')}</td>
+        <td>${a.index}</td><td>${a.metric}</td><td>${health}</td>
+        <td style="text-align:right"><button class="ghost" data-failover="${esc(a.name)}">切到此出口</button></td>
+      </tr>`;
+    }).join('')
+  }</tbody></table>`;
+  $('failoverResult').innerHTML = html;
+  $('failoverResult').querySelectorAll('button[data-failover]').forEach(b => {
+    b.onclick = () => switchFailover(b.dataset.failover, b);
+  });
+}
+
+async function loadFailover() {
+  await once($('btnFailoverStatus'), async () => {
+    $('failoverHint').textContent = '正在探测各出口…';
+    try {
+      const r = await api('/api/failover?probe=1', { timeout: 30000 });
+      renderFailover(r.failover || {});
+      $('failoverHint').textContent = '出口探测完成；切换会修改接口度量（需管理员）';
+    } catch (e) { $('failoverHint').textContent = '检测失败：' + e.message; toast('出口检测失败：' + e.message, 'err'); }
+  });
+}
+
+async function switchFailover(name, btn) {
+  if (!confirm(`把默认出口切到「${name}」？会修改接口度量，需要管理员权限。`)) return;
+  await once(btn, async () => {
+    try {
+      const r = await api('/api/failover/switch', { method:'POST', body:{ adapter:name, confirm:true }, timeout:0 });
+      toast(`已切到 ${r.result?.target || name}`, 'ok');
+      await loadFailover();
+    } catch (e) { toast('切换失败：' + e.message, 'err'); }
+  });
+}
+
+async function restoreFailover() {
+  if (!confirm('恢复切换前的接口度量？')) return;
+  await once($('btnFailoverRestore'), async () => {
+    try {
+      const r = await api('/api/failover/restore', { method:'POST', body:{ confirm:true }, timeout:0 });
+      toast((r.result?.restored || []).length ? '已恢复接口度量' : '没有需要恢复的记录', 'ok');
+      await loadFailover();
+    } catch (e) { toast('恢复失败：' + e.message, 'err'); }
+  });
+}
+
 function renderWifiScan(data) {
   const aps = data.access_points || [];
   const current = data.current_ssid || '';
@@ -1955,6 +2022,8 @@ $('btnSpeedHistoryClear').onclick = clearSpeedHistory;
 $('btnIpv6Check').onclick = runIpv6Check;
 $('btnEgressCheck').onclick = runEgressCheck;
 $('btnWifiScan').onclick = loadWifiScan;
+$('btnFailoverStatus').onclick = loadFailover;
+$('btnFailoverRestore').onclick = restoreFailover;
 if ($('chkSpeedPerIface') && $('inpSpeedBind')) {
   $('chkSpeedPerIface').onchange = () => { $('inpSpeedBind').disabled = $('chkSpeedPerIface').checked; };
 }

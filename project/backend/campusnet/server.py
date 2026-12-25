@@ -26,6 +26,7 @@ from . import (
 )
 from . import diagnose as diagnose_mod
 from . import egress as egress_mod
+from . import failover as failover_mod
 from . import ipv6 as ipv6_mod
 from . import logout as logout_mod
 from . import plugins as plugins_mod
@@ -1259,6 +1260,80 @@ def routes_auth(auth: ApiAuth | None) -> dict[tuple[str, str], Handler]:
     }
 
 
+def routes_failover(store: Store) -> dict[tuple[str, str], Handler]:
+    """双网卡主备：状态、切换、恢复（切换需要管理员）。"""
+
+    def _handle_error(exc: failover_mod.FailoverError) -> None:
+        raise ApiError(
+            HTTPStatus.FORBIDDEN if exc.needs_admin else HTTPStatus.BAD_REQUEST,
+            str(exc),
+        )
+
+    def status_(ctx: dict[str, Any], h: ApiHandler) -> None:
+        query = ctx["query"]
+        target = (query.get("target") or [failover_mod.DEFAULT_PROBE_TARGET])[0]
+        report = failover_mod.status(
+            probe=(query.get("probe") or ["0"])[0] not in ("0", "false", "no"),
+            target=target,
+            include_virtual=(query.get("all") or ["0"])[0] not in ("0", "false", "no"),
+        )
+        h._send(HTTPStatus.OK, {"ok": True, "failover": report})
+
+    def switch_(ctx: dict[str, Any], h: ApiHandler) -> None:
+        payload = h._read_body()
+        if not payload.get("confirm") and not payload.get("dry_run"):
+            raise ApiError(HTTPStatus.BAD_REQUEST, "切换默认出口需要 confirm=true")
+        target_spec = str(payload.get("target") or failover_mod.DEFAULT_PROBE_TARGET)
+        include_virtual = bool(payload.get("all"))
+        try:
+            if payload.get("auto"):
+                chosen, reason = failover_mod.select(
+                    str(payload.get("primary") or ""),
+                    str(payload.get("backup") or ""),
+                    target=target_spec,
+                    include_virtual=include_virtual,
+                )
+            else:
+                wanted = str(payload.get("adapter") or "").strip()
+                items = failover_mod.adapters(include_virtual=True)
+                chosen = next(
+                    (item for item in items if item.name == wanted or item.ip == wanted),
+                    None,
+                ) or next(
+                    (item for item in items if wanted and wanted.lower() in item.name.lower()),
+                    None,
+                )
+                reason = f"指定 {wanted}"
+            if chosen is None:
+                raise ApiError(HTTPStatus.NOT_FOUND, "没有匹配的出口网卡")
+            result = failover_mod.switch_to(
+                chosen,
+                store,
+                dry_run=bool(payload.get("dry_run")),
+                include_virtual=include_virtual,
+            )
+        except failover_mod.FailoverError as exc:
+            _handle_error(exc)
+        result["reason"] = reason
+        h._send(HTTPStatus.OK, {"ok": True, "result": result})
+
+    def restore_(ctx: dict[str, Any], h: ApiHandler) -> None:
+        payload = h._read_body()
+        if not payload.get("confirm") and not payload.get("dry_run"):
+            raise ApiError(HTTPStatus.BAD_REQUEST, "恢复度量需要 confirm=true")
+        try:
+            result = failover_mod.restore(store, dry_run=bool(payload.get("dry_run")))
+        except failover_mod.FailoverError as exc:
+            _handle_error(exc)
+        h._send(HTTPStatus.OK, {"ok": True, "result": result})
+
+    return {
+        ("GET", "/api/failover"): status_,
+        ("POST", "/api/failover/switch"): switch_,
+        ("POST", "/api/failover/restore"): restore_,
+    }
+
+
 def routes_wifi() -> dict[tuple[str, str], Handler]:
     """无线 AP 扫描与按信号连接（Windows netsh；其它平台返回空/不支持）。"""
 
@@ -1545,6 +1620,7 @@ def build_handler(
         routes_pair(store, auth),
         routes_quality(store, manager),
         routes_wifi(),
+        routes_failover(store),
         routes_auth(auth),
     ):
         routes.update(group)

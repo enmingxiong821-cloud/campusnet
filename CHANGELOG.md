@@ -9,6 +9,10 @@
 ## [未发布]
 
 ### 新增
+- **双网卡主备 `failover`**：列出物理出口与接口度量，`--probe` 绑源地址 TCP 探测；`--switch` 把目标
+  接口度量压到 1、其它网关网卡抬到 50（VPN/TUN 默认不动）；`--auto --primary/--backup` 自动选主备；
+  切换前保存原度量，`--restore` 写回；需管理员，只影响新连接。API `GET /api/failover`、
+  `POST /api/failover/switch|restore`；控制台网络页「双网卡主备」面板；测试 `test_failover.py` 8 项。
 - **无线 AP 扫描与优选 `wifi --scan/--best`**：解析 `netsh wlan show networks mode=bssid`（中英文标签），
   列出 SSID / BSSID / 信号 / 频段 / 信道 / 认证；`--best` 按信号与 5GHz 加权挑最佳已保存 AP 连接，
   `wifi --connect` 也改为优先挑信号最好的已保存 AP；API `GET /api/wifi/scan`、`POST /api/wifi/connect`；

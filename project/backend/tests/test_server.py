@@ -474,6 +474,43 @@ def test_wifi_scan_and_connect_routes(api: _Api, monkeypatch: pytest.MonkeyPatch
     assert status == 400
 
 
+def test_failover_switch_and_restore_routes(api: _Api, monkeypatch: pytest.MonkeyPatch) -> None:
+    from campusnet import failover as failover_mod
+
+    item = failover_mod.Adapter("以太网", "10.0.0.2", gateway="10.0.0.1", index=3, metric=25)
+    monkeypatch.setattr(server_mod.failover_mod, "adapters", lambda include_virtual=True: [item])
+    monkeypatch.setattr(
+        server_mod.failover_mod,
+        "switch_to",
+        lambda target, store, **kw: {"ok": True, "target": target.name, "commands": ["cmd"]},
+    )
+    status, data = call(
+        f"{api}/api/failover/switch", "POST", {"adapter": "以太网", "confirm": True}
+    )
+    assert status == 200 and data["result"]["target"] == "以太网"
+
+    monkeypatch.setattr(
+        server_mod.failover_mod,
+        "restore",
+        lambda store, dry_run=False: {"ok": True, "restored": ["cmd"], "dry_run": dry_run},
+    )
+    status, data = call(f"{api}/api/failover/restore", "POST", {"confirm": True})
+    assert status == 200 and data["result"]["restored"] == ["cmd"]
+
+
+def test_failover_routes(api: _Api, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        server_mod.failover_mod,
+        "status",
+        lambda **kwargs: {"ok": True, "adapters": [{"name": "以太网", "ip": "10.0.0.2"}]},
+    )
+    status, data = call(f"{api}/api/failover")
+    assert status == 200 and data["failover"]["adapters"][0]["name"] == "以太网"
+
+    status, data = call(f"{api}/api/failover/switch", "POST", {"adapter": "以太网"})
+    assert status == 400 and "confirm" in data["error"]
+
+
 def test_egress_route(api: _Api, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         server_mod.egress_mod,

@@ -20,6 +20,7 @@ from .net import (
     cmd_doctor,
     cmd_dot1x,
     cmd_egress,
+    cmd_failover,
     cmd_ipv6,
     cmd_logout,
     cmd_portal_report,
@@ -158,6 +159,25 @@ def build_parser() -> argparse.ArgumentParser:
         help="自定义 STUN 服务器（可重复；默认 Cloudflare/Google/Nextcloud）",
     )
     p_egress.set_defaults(func=cmd_egress)
+
+    p_failover = sub.add_parser(
+        "failover", help="双网卡主备：查看出口、探测、按接口度量切换默认路由"
+    )
+    fo = p_failover.add_mutually_exclusive_group()
+    fo.add_argument("--status", action="store_true", help="只查看出口（默认行为）")
+    fo.add_argument("--switch", default="", metavar="网卡|IP", help="切到指定网卡（名称或本机 IPv4）")
+    fo.add_argument("--auto", action="store_true", help="按 --primary/--backup 探测结果自动选主/备")
+    fo.add_argument("--restore", action="store_true", help="按切换前保存的度量恢复")
+    p_failover.add_argument("--primary", default="", help="自动模式的主用网卡名关键字")
+    p_failover.add_argument("--backup", default="", help="自动模式的备用网卡名关键字")
+    p_failover.add_argument("--probe", action="store_true", help="状态模式：逐个绑定源 IP 做 TCP 探测")
+    p_failover.add_argument("--target", default="www.baidu.com:443", metavar="HOST:PORT", help="探测目标")
+    p_failover.add_argument("--all", action="store_true", help="包含虚拟网卡（VPN/TUN）")
+    p_failover.add_argument("--no-demote", action="store_true", help="切换时只降目标度量，不抬高其它网卡")
+    p_failover.add_argument("--dry-run", action="store_true", help="只打印将执行的 netsh 命令")
+    p_failover.add_argument("--no-elevate", action="store_true", help="不自动弹 UAC 提权")
+    p_failover.add_argument("--json", action="store_true", help="输出 JSON")
+    p_failover.set_defaults(func=cmd_failover)
 
     p_ipv6 = sub.add_parser("ipv6", help="IPv6 体检：本地地址 / 出口 / 连通性；--speed 强制走 IPv6 测速")
     p_ipv6.add_argument("--speed", action="store_true", help="再强制走 IPv6 测一次速（结果记入测速历史）")

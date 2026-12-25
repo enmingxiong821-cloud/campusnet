@@ -208,7 +208,7 @@ python utils/run.py serve
 - 一键检测：掉线自动重连，顶部实时显示每个阶段
 - 事件日志：完整的探活与登录记录
 - 状态徽标：在线 / 掉线 / 登录失败一眼可见
-- 网络页：实时质量评分（延迟 / 抖动 / 丢包 / DNS / 门户）与近 1 小时汇总、网速体检 / 一键提速 / 恢复默认、多线程测速（可勾「逐网卡」「IPv6」或填「绑定网卡名或 IP」）、测速历史表（刷新 / 清空）、IPv6 体检面板（地址、默认出口、探测延迟，可顺带 IPv6 测速）、出口/NAT 检测面板（公网 IP、STUN 映射、NAT 类型）、无线 AP 扫描面板（按信号排序、一键连接已保存 AP）、离线诊断与插件列表
+- 网络页：实时质量评分（延迟 / 抖动 / 丢包 / DNS / 门户）与近 1 小时汇总、网速体检 / 一键提速 / 恢复默认、多线程测速（可勾「逐网卡」「IPv6」或填「绑定网卡名或 IP」）、测速历史表（刷新 / 清空）、IPv6 体检面板（地址、默认出口、探测延迟，可顺带 IPv6 测速）、出口/NAT 检测面板（公网 IP、STUN 映射、NAT 类型）、无线 AP 扫描面板（按信号排序、一键连接已保存 AP）、双网卡主备面板（出口探测、一键切换/恢复）、离线诊断与插件列表
 - 账号页：账号行可直接「下线」（调用对应门户注销接口，并暂停自动重连 10 分钟）或「恢复」自动重连；暂停期间状态显示「已下线（暂停重连）」与截止时间
 
 ### 2. 命令行
@@ -256,6 +256,13 @@ python utils/run.py ipv6 --speed
 # 出口体检：公网 IPv4 / STUN 映射 / NAT 映射行为（P2P 打洞可行性）
 python utils/run.py egress
 python utils/run.py egress --json
+
+# 双网卡主备：列出出口、逐个探测、按接口度量切换默认路由（切换需管理员）
+python utils/run.py failover --status
+python utils/run.py failover --status --probe
+python utils/run.py failover --switch 以太网 --dry-run
+python utils/run.py failover --auto --primary 以太网 --backup WLAN
+python utils/run.py failover --restore
 
 # 802.1X（PEAP-MSCHAPv2）：有线走 netsh lan（装配置 + 写凭据 + 重连），无线 WPA2-Enterprise 走 netsh wlan + 注入 EAP 凭据
 python utils/run.py dot1x --status
@@ -352,6 +359,7 @@ python utils/run.py serve
 | 一键提速 | `tune --fix`；`POST /api/speed/fix {confirm:true}` | 应用 netsh / 注册表 / powercfg 可逆设置；`--dns` 额外把承载默认路由的接口首选 / 备用 DNS 换成实测最快的两个公网 DNS；`--max` 激进档再关网卡电源管理、调网卡高级属性（关中断合并 / 节能以太网 / 环保节能 / Power Saving Mode，RSS 队列与收发缓冲区调到驱动允许的上限，驱动没暴露的项自动跳过）、给本机 python 流量加 QoS DSCP 46（EF），并在活动的物理网卡接口上写 `TcpAckFrequency=1` / `TCPNoDelay=1` / `TcpDelAckTicks=0`，同时开 `pacingprofile=always`、`maxsynretransmissions=2` |
 | 恢复默认 | `tune --restore`；`POST /api/speed/fix {confirm:true, restore:true}` | TCP 参数回 default、删除写过的注册表值、无线节能回 1；DNS 只恢复 `tune --fix --dns` 记录的那张网卡（或当前静态 DNS 的接口），不再把所有网卡一起清成 DHCP；`--max` 同时删除低延迟注册表值、把网卡高级属性重置回驱动默认（`Reset-NetAdapterAdvancedProperty`），并恢复网卡电源管理、pacing 与 SYN 重试次数 |
 | 主动注销 | `logout`；`POST /api/accounts/{id}/logout` | 按 `login_mode` 调门户注销：SRUN `action=logout` + `rad_user_info` 复核、Dr.COM `/portal/logout`、锐捷 `InterFace.do?method=logout`、通用 HTTP 门户自动找「注销 / 下线 / logout」链接或表单、PPPoE `rasdial /disconnect`、无线 802.1X `netsh wlan disconnect`；注销后用探活确认是否真离线。默认暂停自动重连 600 秒（API 传 `pause_seconds`），`--resume` / `POST /api/accounts/{id}/resume` 立即恢复；`GET /api/accounts` 返回 `paused_until` / `pause_remaining` |
+| 双网卡主备 | `failover`；`GET /api/failover`；`POST /api/failover/switch`；`POST /api/failover/restore` | 列出有 IPv4 默认网关的物理出口（VPN/TUN 默认排除）；`--probe` 绑到各网卡源地址做 TCP 探测；`--switch 网卡|IP` 把目标接口度量压到 1、其它网关网卡抬到 50；`--auto --primary/--backup` 按探测结果自动选主/备；切换前保存原度量，`--restore` 写回。改度量需管理员；只影响新连接 |
 | 无线 AP | `wifi --scan`；`wifi --best/--connect`；`GET /api/wifi/scan`；`POST /api/wifi/connect` | 解析 `netsh wlan show networks mode=bssid`（中英文标签），列出 SSID / BSSID / 信号 / 频段 / 信道 / 认证；同一 SSID 多 BSSID 逐个列；`--best` 按信号 + 5GHz 加权挑最佳**已保存** AP 连接；`--min-signal` 过滤弱信号，`--no-prefer-5g` 关闭 5G 加权 |
 | 出口体检 | `egress`；`GET /api/egress` | 本地出口 IPv4、HTTPS 公网 IP（Cloudflare trace / ipify 回退）、STUN Binding 拿到 NAT 映射；同一 socket 问多个 STUN 服务器，映射一致判 `endpoint-independent`（打洞成功率高），同 IP 不同端口判 `address/port-dependent`（对称 NAT），不同 IP 判多出口；UDP 被拦时仍给出 HTTP 公网 IP。`--json` 输出结构化结果 |
 | IPv6 体检 | `ipv6`；`ipv6 --speed`；`GET /api/ipv6` | 列出本机可用 IPv6 地址（`Get-NetIPAddress`，滤掉链路本地 / 回环 / 组播）、对 IPv6 字面量 UDP connect 找默认出口源地址、对 Cloudflare / Google / Quad9 的 IPv6 地址做 TCP 握手计时；任一探测通即 `ok`，并给出延迟最低的目标；`--speed` 再走 `speedtest_ipv6` 强制 IPv6 测速 |

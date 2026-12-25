@@ -129,3 +129,129 @@ def test_cli_egress_json(monkeypatch: pytest.MonkeyPatch, capsys) -> None:  # no
     assert rc == 0
     text = capsys.readouterr().out
     assert "203.0.113.1" in text
+
+
+def _xor6_attr(ip: str, port: int, txid: bytes) -> bytes:
+    raw = socket.inet_pton(socket.AF_INET6, ip)
+    mask = struct.pack("!I", MAGIC) + txid
+    xip = bytes(a ^ b for a, b in zip(raw, mask))
+    value = b"\x00\x02" + struct.pack("!H", port ^ (MAGIC >> 16)) + xip
+    return struct.pack("!HH", 0x0020, len(value)) + value
+
+
+def test_parse_ipv6_xor_mapped() -> None:
+    txid = b"abcdefghijkl"
+    attr = _xor6_attr("2001:db8::1", 40000, txid)
+    data = struct.pack("!HHI", 0x0101, len(attr), MAGIC) + txid + attr
+    assert egress.parse_binding_response(data, txid) == {"ip": "2001:db8::1", "port": 40000}
+
+
+def test_decode_mapped_rejects_short_and_unknown_family() -> None:
+    assert egress._decode_mapped(b"\x00\x09\x00\x01", b"0" * 12, True) is None
+    assert egress._decode_mapped(b"\x00\x03\x00\x01\x01\x02\x03\x04", b"0" * 12, True) is None
+
+
+def test_error_response_with_code() -> None:
+    txid = b"123456789012"
+    value = b"\x00\x00\x04\x04"  # class 4, number 4 -> 404
+    attr = struct.pack("!HH", 0x0009, len(value)) + value
+    data = struct.pack("!HHI", 0x0111, len(attr), MAGIC) + txid + attr
+    with pytest.raises(egress.EgressError) as exc:
+        egress.parse_binding_response(data, txid)
+    assert "404" in str(exc.value)
+
+
+def test_parse_public_ip_invalid_raises() -> None:
+    with pytest.raises(egress.EgressError):
+        egress._parse_public_ip("nothing here", "u")
+
+
+def test_public_ip_http_falls_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[str] = []
+
+    def fake_get(url: str, timeout: float = 5.0) -> str:
+        calls.append(url)
+        if len(calls) == 1:
+            return "nope"
+        return '{"ip":"203.0.113.9"}'
+
+    monkeypatch.setattr(egress, "_http_get", fake_get)
+    result = egress.public_ip_http()
+    assert result["ip"] == "203.0.113.9" and len(calls) == 2
+
+
+def test_public_ip_http_all_fail(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(egress, "_http_get", lambda *a, **k: "nope")
+    with pytest.raises(egress.EgressError):
+        egress.public_ip_http()
+
+
+def test_http_get_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Opener:
+        def open(self, request, timeout=5.0):  # noqa: ANN001
+            raise OSError("blocked")
+
+    monkeypatch.setattr(egress.urllib.request, "build_opener", lambda *a, **k: Opener())
+    with pytest.raises(egress.EgressError):
+        egress._http_get("https://example.test")
+
+
+def test_local_ipv4_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Sock:
+        def settimeout(self, value):  # noqa: ANN001
+            pass
+
+        def connect(self, addr):  # noqa: ANN001
+            raise OSError("no route")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(egress.socket, "socket", lambda *a, **k: Sock())
+    assert egress._local_ipv4() == ""
+
+
+def test_stun_exchange_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Sock:
+        def settimeout(self, value):  # noqa: ANN001
+            pass
+
+        def sendto(self, data, addr):  # noqa: ANN001
+            pass
+
+        def recvfrom(self, size):  # noqa: ANN001
+            raise socket.timeout()
+
+    monkeypatch.setattr(egress, "_resolve", lambda host, port: (socket.AF_INET, ("1.2.3.4", port)))
+    with pytest.raises(egress.EgressError) as exc:
+        egress.stun_exchange(Sock(), "x", 3478)
+    assert "超时" in str(exc.value)
+
+
+def test_nat_mapping_single_and_blocked(monkeypatch: pytest.MonkeyPatch) -> None:
+    seq = [{"ip": "1.1.1.1", "port": 1, "server": "a", "latency_ms": 1.0}]
+
+    def one(sock, host, port, timeout=1.5):
+        if seq:
+            return seq.pop()
+        raise egress.EgressError("blocked")
+
+    monkeypatch.setattr(egress, "stun_exchange", one)
+    result = egress.nat_mapping([("a", 1), ("b", 2)])
+    assert result["behavior"] == "single-server-only" and len(result["errors"]) == 1
+
+    monkeypatch.setattr(egress, "stun_exchange", lambda *a, **k: (_ for _ in ()).throw(egress.EgressError("x")))
+    assert egress.nat_mapping([("a", 1)])["behavior"] == "blocked"
+
+
+def test_status_all_sources_fail(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(egress, "_local_ipv4", lambda: "10.0.0.2")
+    monkeypatch.setattr(
+        egress, "nat_mapping", lambda *a, **k: {"behavior": "blocked", "mapped": [], "errors": ["x"]}
+    )
+    monkeypatch.setattr(
+        egress, "public_ip_http", lambda **k: (_ for _ in ()).throw(egress.EgressError("http down"))
+    )
+    report = egress.status()
+    assert report["ok"] is False and report["public_ip"] == ""
+    assert "http down" in report["http_error"]
