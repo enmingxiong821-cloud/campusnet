@@ -352,8 +352,29 @@
         <div class="row" style="align-items:center">
           <strong>并发测速</strong>
           <button class="ghost" id="btnSpeedTest">开始测速</button>
+          <label class="hint" style="margin:0;display:inline-flex;align-items:center;gap:4px" title="每块物理网卡各绑自己的源 IP 测一遍"><input type="checkbox" id="chkSpeedPerIface"> 逐网卡</label>
+          <label class="hint" style="margin:0;display:inline-flex;align-items:center;gap:4px" title="只解析 AAAA，强制走 IPv6 连接"><input type="checkbox" id="chkSpeedIpv6"> IPv6</label>
+          <input id="inpSpeedBind" class="mono" placeholder="绑定网卡名或 IP（可空）" style="width:190px">
           <span class="hint" style="margin:0" id="speedTestResult">多线程并发下载，测当前链路的下行吞吐（约 6 秒）</span>
         </div>
+        <div id="speedTestDetail" style="margin-top:8px"></div>
+        <div class="row" style="align-items:center;margin-top:12px">
+          <strong style="font-size:13px">测速历史</strong>
+          <button class="ghost" id="btnSpeedHistoryRefresh">刷新</button>
+          <button class="ghost danger" id="btnSpeedHistoryClear">清空</button>
+          <span class="hint" style="margin:0" id="speedHistoryHint"></span>
+        </div>
+        <div id="speedHistory" style="margin-top:8px"><div class="hint">加载中…</div></div>
+      </div>
+
+      <div class="panel-body" style="border-top:1px solid var(--line)">
+        <div class="row" style="align-items:center">
+          <strong>IPv6 体检</strong>
+          <button class="ghost" id="btnIpv6Check">开始体检</button>
+          <label class="hint" style="margin:0;display:inline-flex;align-items:center;gap:4px" title="体检完再强制走 IPv6 测一次速（记入测速历史）"><input type="checkbox" id="chkIpv6Speed"> 顺便 IPv6 测速</label>
+          <span class="hint" style="margin:0" id="ipv6Hint">检查本机 IPv6 地址、默认出口与连通性</span>
+        </div>
+        <div id="ipv6Result" style="margin-top:8px"></div>
       </div>
 
       <div class="panel-body" style="border-top:1px solid var(--line)">
@@ -720,7 +741,12 @@ async function api(path, opts = {}) {
   if (res.status === 401 && authRequired && !authPending && !path.startsWith('/api/auth/') && !path.startsWith('/api/pair/')) {
     showAuth('会话已失效，请重新输入控制台令牌');
   }
-  if (!res.ok || data.ok === false) throw new Error(data.error || `HTTP ${res.status}`);
+  if (!res.ok || data.ok === false) {
+    // 测速接口失败时给的是 errors 数组（每条流的异常）而不是 error 字符串；
+    // 不带出来就会退化成「HTTP 200」，用户看不懂。
+    const detail = data.error || (Array.isArray(data.errors) && data.errors.length ? data.errors.join('; ') : '');
+    throw new Error(detail || `HTTP ${res.status}`);
+  }
   return data;
 }
 
@@ -1621,17 +1647,133 @@ async function speedFix(restore) {
   });
 }
 
+const SPEED_KIND_LABEL = {
+  download: '下载', multi: '多源', max: '榨干', bufferbloat: '缓冲延迟',
+  bind: '绑定网卡', interfaces: '逐网卡', ipv6: 'IPv6',
+};
+
+function renderSpeedHistory(items) {
+  const rows = items || [];
+  $('speedHistoryHint').textContent = rows.length ? `最近 ${rows.length} 条` : '';
+  if (!rows.length) { $('speedHistory').innerHTML = '<div class="empty">还没有测速记录；跑一次测速会自动记下。</div>'; return; }
+  $('speedHistory').innerHTML = `<table><thead><tr><th>时间</th><th>类型</th><th>下行 Mbps</th><th>流 × 秒</th><th>延迟增量</th><th>来源</th></tr></thead><tbody>${
+    rows.map(r => `<tr>
+      <td class="mono">${esc(r.ts || '')}</td>
+      <td>${esc(SPEED_KIND_LABEL[r.kind] || r.kind || '')}</td>
+      <td class="mono">${r.mbps == null ? '—' : Number(r.mbps).toFixed(2)}</td>
+      <td class="mono">${r.streams == null ? '—' : esc(r.streams)} × ${r.seconds == null ? '—' : esc(r.seconds)}</td>
+      <td class="mono">${r.bloat_ms == null ? '—' : `+${Number(r.bloat_ms).toFixed(1)} ms ${esc(r.grade || '')}`}</td>
+      <td class="hint" style="margin:0">${esc(r.url || '')}</td>
+    </tr>`).join('')}</tbody></table>`;
+}
+
+async function loadSpeedHistory() {
+  try {
+    const d = await api('/api/speed/history?limit=20');
+    renderSpeedHistory(d.items);
+  } catch (e) {
+    $('speedHistory').innerHTML = `<div class="hint">读取历史失败：${esc(e.message)}</div>`;
+  }
+}
+
+async function clearSpeedHistory() {
+  if (!confirm('清空全部测速历史？')) return;
+  await once($('btnSpeedHistoryClear'), async () => {
+    try {
+      const r = await api('/api/speed/history/clear', { method: 'POST', body: {} });
+      toast(`已清空 ${r.cleared} 条测速记录`, 'ok');
+      await loadSpeedHistory();
+    } catch (e) { toast('清空失败：' + e.message, 'err'); }
+  });
+}
+
 async function runSpeedTest() {
   await once($('btnSpeedTest'), async () => {
-    $('speedTestResult').textContent = '测速中…（多流并发下载，约 6 秒）';
+    const per = Boolean($('chkSpeedPerIface') && $('chkSpeedPerIface').checked);
+    const v6 = Boolean($('chkSpeedIpv6') && $('chkSpeedIpv6').checked);
+    const bind = (($('inpSpeedBind') && $('inpSpeedBind').value) || '').trim();
+    const body = {};
+    if (per) body.per_interface = true;
+    else if (v6) body.ipv6 = true;
+    else if (bind) body.bind = bind;
+    // 后端的判定顺序是 ipv6 → per_interface → bind → bufferbloat → max → multi → url → auto，
+    // 这里按「逐网卡 > IPv6 > 绑定」只发一个，避免两个开关同时勾上时结果跟界面预期不一致。
+    const busy = per ? '逐网卡测速中…（每块物理网卡各 2 流 × 3 秒）'
+      : v6 ? 'IPv6 测速中…（只解析 AAAA，约 6 秒）'
+      : bind ? `绑定 ${bind} 测速中…（约 6 秒）`
+      : '测速中…（多流并发下载，约 6 秒）';
+    $('speedTestResult').textContent = busy;
+    $('speedTestDetail').innerHTML = '';
     try {
-      const r = await api('/api/speed/test', { method: 'POST', body: {}, timeout: 90000 });
-      if (r.ok) {
-        $('speedTestResult').textContent = `下行吞吐 ${r.mbps} Mbps（${r.streams} 流并发 × ${r.seconds} 秒，共 ${(r.bytes / 1e6).toFixed(1)} MB）`;
+      const r = await api('/api/speed/test', { method: 'POST', body, timeout: 180000 });
+      if (r.interfaces) {
+        if (r.ok) {
+          const best = r.best || {};
+          $('speedTestResult').textContent = `最佳出口 ${best.name || ''}（${best.ip || ''}）：${best.mbps} Mbps`;
+        } else {
+          $('speedTestResult').textContent = '逐网卡测速失败：' + (r.error || '各网卡都没跑出数据');
+        }
+        $('speedTestDetail').innerHTML = `<table><thead><tr><th>网卡</th><th>IPv4</th><th>Mbps</th><th>备注</th></tr></thead><tbody>${
+          (r.interfaces || []).map(x => `<tr>
+            <td>${esc(x.name || '')}</td>
+            <td class="mono">${esc(x.ip || '')}</td>
+            <td class="mono">${x.ok ? Number(x.mbps).toFixed(2) : '—'}</td>
+            <td class="hint" style="margin:0">${esc(x.ok ? '' : ((x.errors || []).join('; ') || '无数据'))}</td>
+          </tr>`).join('')}</tbody></table>`;
+      } else if (r.ok) {
+        const prefix = r.bind ? `绑定 ${r.bind.name}（${r.bind.ip}）· ` : r.ipv6 ? 'IPv6 · ' : '';
+        const urls = r.urls || [];
+        const src = urls.length > 1 ? urls.join(' + ') : (r.url || '');
+        $('speedTestResult').textContent = `${prefix}下行吞吐 ${r.mbps} Mbps（${r.streams} 流并发 × ${r.seconds} 秒，共 ${(r.bytes / 1e6).toFixed(1)} MB）`;
+        $('speedTestDetail').innerHTML = src ? `<div class="hint" style="margin:0">来源: ${esc(src)}</div>` : '';
       } else {
         $('speedTestResult').textContent = '测速失败：' + ((r.errors && r.errors.length ? r.errors.join('; ') : r.error) || '未知原因');
       }
+      await loadSpeedHistory();
     } catch (e) { $('speedTestResult').textContent = '测速失败：' + e.message; }
+  });
+}
+
+function renderIpv6(st) {
+  const addrs = st.addresses || [];
+  const probes = st.probes || [];
+  let html = `<div class="row" style="align-items:center;gap:8px;margin-bottom:6px">
+      <span class="badge ${st.ok ? 's-online' : 's-warn'}">${st.ok ? 'IPv6 可用' : 'IPv6 不通'}</span>
+      <span class="hint" style="margin:0">出口源地址：${esc(st.exit_ip || '无（没有 IPv6 默认路由）')}</span>
+    </div>`;
+  if (addrs.length) {
+    html += `<table><thead><tr><th>网卡</th><th>IPv6 地址</th><th>来源</th></tr></thead><tbody>${
+      addrs.map(a => `<tr><td>${esc(a.interface || '')}</td><td class="mono">${esc(a.address || '')}</td><td class="hint" style="margin:0">${esc(a.origin || '')}</td></tr>`).join('')
+    }</tbody></table>`;
+  } else {
+    html += '<div class="hint">没有拿到可用的全局 IPv6 地址。</div>';
+  }
+  html += `<table style="margin-top:8px"><thead><tr><th>探测目标</th><th>地址</th><th>TCP 握手</th></tr></thead><tbody>${
+    probes.map(p => `<tr><td>${esc(p.name || '')}</td><td class="mono">[${esc(p.host || '')}]:${esc(p.port || '')}</td><td class="mono">${p.latency_ms == null ? '不通' : Number(p.latency_ms).toFixed(1) + ' ms'}</td></tr>`).join('')
+  }</tbody></table>`;
+  if (st.speed) {
+    html += st.speed.ok
+      ? `<div class="hint" style="margin-top:8px">IPv6 下行吞吐 ${st.speed.mbps} Mbps（${st.speed.streams} 流 × ${st.speed.seconds} 秒）</div>`
+      : `<div class="hint" style="margin-top:8px">IPv6 测速失败：${esc((st.speed.errors || []).join('; ') || st.speed.error || '未知原因')}</div>`;
+  }
+  $('ipv6Result').innerHTML = html;
+}
+
+async function runIpv6Check() {
+  await once($('btnIpv6Check'), async () => {
+    $('ipv6Hint').textContent = 'IPv6 体检中…';
+    try {
+      const r = await api('/api/ipv6', { timeout: 60000 });
+      const st = r.status || {};
+      if ($('chkIpv6Speed') && $('chkIpv6Speed').checked) {
+        $('ipv6Hint').textContent = '正在走 IPv6 测速…（约 6 秒）';
+        try { st.speed = await api('/api/speed/test', { method: 'POST', body: { ipv6: true }, timeout: 180000 }); }
+        catch (e) { st.speed = { ok: false, error: e.message }; }
+        await loadSpeedHistory();
+      }
+      renderIpv6(st);
+      $('ipv6Hint').textContent = st.ok ? 'IPv6 可用' : 'IPv6 不通（未拿到全局地址或探测全超时）';
+    } catch (e) { $('ipv6Hint').textContent = '体检失败：' + e.message; toast('IPv6 体检失败：' + e.message, 'err'); }
   });
 }
 
@@ -1646,7 +1788,7 @@ document.querySelectorAll('.tab').forEach(t => t.onclick = () => {
     $('tab-' + k).hidden = k !== t.dataset.tab;
   });
   if (t.dataset.tab === 'events') loadEvents();
-  if (t.dataset.tab === 'net') { loadQuality(); loadSpeed(); loadPlugins(); }
+  if (t.dataset.tab === 'net') { loadQuality(); loadSpeed(); loadSpeedHistory(); loadPlugins(); }
   if (t.dataset.tab === 'power') loadPower();
   if (t.dataset.tab === 'settings') { loadSettings(); loadBootstart(); }
 });
@@ -1663,6 +1805,12 @@ $('btnSpeedRefresh').onclick = loadSpeed;
 $('btnSpeedFix').onclick = () => speedFix(false);
 $('btnSpeedRestore').onclick = () => speedFix(true);
 $('btnSpeedTest').onclick = runSpeedTest;
+$('btnSpeedHistoryRefresh').onclick = loadSpeedHistory;
+$('btnSpeedHistoryClear').onclick = clearSpeedHistory;
+$('btnIpv6Check').onclick = runIpv6Check;
+if ($('chkSpeedPerIface') && $('inpSpeedBind')) {
+  $('chkSpeedPerIface').onchange = () => { $('inpSpeedBind').disabled = $('chkSpeedPerIface').checked; };
+}
 $('btnDiagnose').onclick = runDiagnose;
 $('btnPluginsRefresh').onclick = loadPlugins;
 $('evtAccount').onchange = () => loadEvents(true);
