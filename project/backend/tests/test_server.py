@@ -2493,6 +2493,9 @@ def test_speed_test_upload_and_both_routes(api: _Api, monkeypatch: pytest.Monkey
     assert [c["kind"] for c in calls[-2:]] == ["auto", "upload"]
     kinds = [r["kind"] for r in store.list_speed_tests(limit=10)]
     assert "download" in kinds and "upload" in kinds
+    speed_events = [e["message"] for e in store.list_events(limit=20) if e["stage"] == "speed"]
+    assert speed_events and not any("None" in m for m in speed_events)
+    assert any("下行 88.0 Mbps / 上行 66.0 Mbps" in m for m in speed_events)
 
 
 def test_speed_history_endpoints(api: _Api, monkeypatch: pytest.MonkeyPatch, store: Store) -> None:

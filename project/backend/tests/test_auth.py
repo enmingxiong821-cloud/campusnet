@@ -113,6 +113,17 @@ def test_authentication_headers_and_expiring_session(tmp_path, monkeypatch) -> N
         assert session not in auth._sessions
 
 
+def test_expired_sessions_are_pruned_when_issuing_new_one(tmp_path, monkeypatch) -> None:  # noqa: ANN001
+    auth = ApiAuth(tmp_path / "token", token="a" * 32)
+    with monkeypatch.context() as patch:
+        patch.setattr(auth_mod.time, "time", lambda: 1000.0)
+        first = auth.login("a" * 32)
+        assert first is not None
+        patch.setattr(auth_mod.time, "time", lambda: 1000.0 + auth_mod.SESSION_TTL + 1)
+        second = auth.issue_session()
+        assert first not in auth._sessions and second in auth._sessions
+
+
 def test_malformed_cookie_does_not_authorize(tmp_path, monkeypatch) -> None:  # noqa: ANN001
     auth = ApiAuth(tmp_path / "token", token="a" * 32)
     assert not auth.authenticated({"Cookie": 'campusnet_session="unterminated'})

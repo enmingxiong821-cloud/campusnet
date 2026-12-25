@@ -104,7 +104,7 @@ function renderEvents(events) {
     return;
   }
   box.innerHTML = events.slice(0, 20).map(e =>
-    `<li class="${e.level}"><span class="t">${fmtTime(e.ts)}</span><span>${escapeHtml(e.message)}</span></li>`
+    `<li class="${escapeHtml(e.level)}"><span class="t">${fmtTime(e.ts)}</span><span>${escapeHtml(e.message)}</span></li>`
   ).join('');
 }
 

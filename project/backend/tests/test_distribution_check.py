@@ -35,6 +35,33 @@ def test_distribution_scan_reports_synthetic_values(tmp_path, content, rule):
     assert rule in scanner.scan_file(tmp_path, relative)
 
 
+@pytest.mark.parametrize(
+    "content",
+    [r"C:\Users\alice\Desktop\campusnet", "C:/Users/Bob/AppData/Roaming/x", r"cd C:\Users\张三\桌面"],
+)
+def test_distribution_scan_reports_local_user_path(tmp_path, content):
+    relative = Path("doc.md")
+    (tmp_path / relative).write_text(content, encoding="utf-8")
+    assert "疑似本机用户路径" in scanner.scan_file(tmp_path, relative)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        r"C:\Users\<user>\Desktop\campusnet",
+        r"cd %USERPROFILE%\Desktop\campusnet",
+        r"$env:USERPROFILE\Desktop",
+        r"C:\Users\xxx\Desktop",
+        "/Users/campusnet",
+        r"campusnet\\docs\\Users\\readme",
+    ],
+)
+def test_distribution_scan_ignores_placeholder_user_paths(tmp_path, content):
+    relative = Path("doc.md")
+    (tmp_path / relative).write_text(content, encoding="utf-8")
+    assert scanner.scan_file(tmp_path, relative) == []
+
+
 def test_distribution_scan_ignores_nonliteral_code(tmp_path):
     relative = Path("module.py")
     (tmp_path / relative).write_text(

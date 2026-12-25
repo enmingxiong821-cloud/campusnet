@@ -1255,11 +1255,25 @@ def routes_quality(
                 store.add_speed_test(record)
             except Exception:  # 历史写不进去不该影响测速响应
                 pass
-        store.add_event(
-            f"测速：{result.get('mbps', 0)} Mbps（{result.get('streams')} 流 × {result.get('seconds')} 秒）",
-            level="info",
-            stage="speed",
-        )
+        if result.get("both"):
+            store.add_event(
+                f"测速：下行 {result.get('mbps', 0)} Mbps / 上行 {result.get('upload_mbps', 0)} Mbps"
+                f"（{streams} 流 × {seconds} 秒）",
+                level="info",
+                stage="speed",
+            )
+        elif "interfaces" in result:
+            store.add_event(
+                f"测速：逐网卡最佳 {result.get('mbps', 0)} Mbps（{len(result.get('interfaces') or [])} 块网卡）",
+                level="info",
+                stage="speed",
+            )
+        else:
+            store.add_event(
+                f"测速：{result.get('mbps', 0)} Mbps（{result.get('streams')} 流 × {result.get('seconds')} 秒）",
+                level="info",
+                stage="speed",
+            )
         h._send(HTTPStatus.OK, {"ok": bool(result.get("ok")), **result})
 
     def speed_history(ctx: dict[str, Any], h: ApiHandler) -> None:

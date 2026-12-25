@@ -1088,7 +1088,7 @@ function renderAccounts() {
     <tr>
       <td><strong>${esc(a.name)}</strong><div class="hint mono">${esc(a.username)}</div></td>
       <td>
-        <span class="badge s-${a.last_state}">${a.last_state === 'unknown' && !a.last_checked_at ? '未检测' : STATE_TEXT[a.last_state] || a.last_state}</span>
+        <span class="badge s-${esc(a.last_state)}">${a.last_state === 'unknown' && !a.last_checked_at ? '未检测' : STATE_TEXT[a.last_state] || esc(a.last_state)}</span>
         ${acctTime(a) ? `<div class="sub-time">${esc(acctTime(a))}</div>` : ''}
       </td>
       <td class="mono" style="color:var(--txt-dim)">${esc(a.login_mode)} / ${esc(a.password_mode)}</td>
@@ -1170,7 +1170,7 @@ async function loadEvents(force = false) {
     box.innerHTML = `<table><thead><tr><th>时间</th><th>级别</th><th>阶段</th><th>信息</th></tr></thead><tbody>${
       shown.map(e => `<tr>
         <td class="mono" style="color:var(--txt-mute);white-space:nowrap">${esc(e.ts)}</td>
-        <td class="e-${e.level}">${esc(e.level)}</td>
+        <td class="e-${esc(e.level)}">${esc(e.level)}</td>
         <td style="color:var(--txt-dim)">${esc(e.stage || '—')}</td>
         <td>${esc(e.message)}</td></tr>`).join('')
     }</tbody></table>`;

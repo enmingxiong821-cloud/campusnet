@@ -69,6 +69,12 @@ ENV_CREDENTIAL = re.compile(
 CHINESE_CREDENTIAL = re.compile(
     r"(?:密码|口令|令牌)\s*[:：=]\s*(['\"])([^'\"\r\n]{6,})\1"
 )
+#: 本机绝对用户目录（C:\Users\<真实用户名>\… 或 C:/Users/…）。占位写法
+#: （<user>、%USERPROFILE%、$env:USERPROFILE、{user}、xxx、user、name）不算。
+#: 2026-12-25 复核发现 doc/自测指南.md（随发布包分发）与 audit/* 里留着开发机用户名。
+LOCAL_USER_PATH = re.compile(
+    r"(?i)[a-z]:[\\/]+Users[\\/]+(?!<|\$|%|\{|xxx\b|user\b|username\b|name\b|yourname\b)[A-Za-z0-9._\-\u4e00-\u9fff]{2,}"
+)
 
 
 #: 会进发布包的顶层文件，逐条对应 .github/workflows/release.yml 的收集步骤。
@@ -168,6 +174,8 @@ def scan_file(
         rules.append("疑似学号")
     if PHONE_NUMBER.search(text):
         rules.append("疑似手机号")
+    if LOCAL_USER_PATH.search(text):
+        rules.append("疑似本机用户路径")
     for index, pattern in enumerate(local or [], start=1):
         # 只报编号不报内容：清单里的值本身就是敏感的，不能进 CI 日志。
         if pattern.search(text):

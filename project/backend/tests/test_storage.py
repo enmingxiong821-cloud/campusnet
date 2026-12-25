@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import sqlite3
 import stat
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -230,10 +231,21 @@ def test_store_operations_close_connections(
             conn.execute("SELECT 1")
 
 
+@contextmanager
+def _sqlite(path):
+    """`with sqlite3.connect(...)` 只管提交/回滚、不关连接（会出 ResourceWarning）；这里补上 close。"""
+    conn = sqlite3.connect(path)
+    try:
+        with conn:
+            yield conn
+    finally:
+        conn.close()
+
+
 def _legacy_database(path):
     schema = storage_mod.SCHEMA_PATH.read_text(encoding="utf-8")
     schema = schema.replace("    last_ok_at        TEXT,\n", "")
-    with sqlite3.connect(path) as conn:
+    with _sqlite(path) as conn:
         conn.executescript(schema)
         conn.execute("INSERT INTO settings VALUES ('legacy', '42')")
         conn.execute(
@@ -249,7 +261,7 @@ def test_legacy_schema_migrates_without_data_loss(tmp_path):
     assert migrated.get_setting("legacy") == 42
     assert migrated.list_accounts()[0].last_ok_at is None
     assert Store(path).list_accounts()[0].name == "legacy"
-    with sqlite3.connect(path) as conn:
+    with _sqlite(path) as conn:
         assert (
             conn.execute("PRAGMA user_version").fetchone()[0]
             == storage_mod.SCHEMA_VERSION
@@ -271,7 +283,7 @@ def test_migration_failure_rolls_back_schema_and_version(tmp_path, monkeypatch):
     monkeypatch.setattr(Store, "_migrate_v2", staticmethod(fail))
     with pytest.raises(RuntimeError, match="injected"):
         Store(path)
-    with sqlite3.connect(path) as conn:
+    with _sqlite(path) as conn:
         assert conn.execute("PRAGMA user_version").fetchone()[0] == 0
         assert "last_ok_at" not in {
             r[1] for r in conn.execute("PRAGMA table_info(accounts)")
@@ -284,11 +296,11 @@ def test_migration_failure_rolls_back_schema_and_version(tmp_path, monkeypatch):
 
 def test_newer_database_version_is_rejected(tmp_path):
     path = tmp_path / "future.db"
-    with sqlite3.connect(path) as conn:
+    with _sqlite(path) as conn:
         conn.execute("PRAGMA user_version = 999")
     with pytest.raises(RuntimeError, match="拒绝降级"):
         Store(path)
-    with sqlite3.connect(path) as conn:
+    with _sqlite(path) as conn:
         assert conn.execute("PRAGMA user_version").fetchone()[0] == 999
         assert (
             conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()

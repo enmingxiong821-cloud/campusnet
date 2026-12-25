@@ -30,6 +30,13 @@ MAX_INTERVAL = 3600
 DEFAULT_MAX_EVENTS = 2000
 DEFAULT_PROGRESS_CAP = 300
 PRUNE_LOG_INTERVAL = 300.0
+# 事件之外三张只增表（quality_samples 默认 60 秒一行 / speed_tests 每次测速一行 /
+# login_attempts 每次登录尝试一行）的裁剪配置；此前 prune_* 三个函数定义了却没被调用。
+DEFAULT_MAX_QUALITY_SAMPLES = 2000
+DEFAULT_MAX_SPEED_TESTS = 2000
+DEFAULT_LOGIN_ATTEMPTS_KEEP_DAYS = 7
+# 辅助表裁剪的节流间隔：不必每轮（15 秒）都跑三条 DELETE
+AUX_PRUNE_INTERVAL = 3600.0
 
 # 裁剪统计存这张 settings 表的行键：单行覆盖，不增长、不参与 events 裁剪
 PRUNE_STATS_KEY = "prune_stats"
@@ -169,6 +176,7 @@ class Monitor:
         self._progress_seq = 0
         self._progress_lock = threading.Lock()
         self._last_pruned_at: float | None = None
+        self._last_aux_pruned_at: float = 0.0
         self._prune_log_suppressed = 0
         self._prune_total_removed = 0
         self._prune_announced = False
@@ -1068,6 +1076,7 @@ class Monitor:
                     self.on_event(outcome.as_dict())
             self.last_results = results
             self._prune_events()
+            self._prune_aux_tables()
             return results
         finally:
             self.running = False
@@ -1127,6 +1136,28 @@ class Monitor:
             self.store.add_event(
                 f"事件裁剪失败: {exc}", level="error", stage="maintenance"
             )
+
+    def _prune_aux_tables(self) -> None:
+        """联动裁剪质量样本 / 测速历史 / 登录尝试三张只增表（每小时最多一次）。
+
+        events 有 _prune_events 每轮剪；这三张表原先只有 storage 层的 prune_* 函数、
+        没有任何调用方，quality_samples 按默认 60 秒采样约 1440 行/天无限涨。
+        裁剪失败静默吞掉：修表不是本轮检测的主业，更不能让它把检测带崩；
+        也不写事件（每轮写会把 events 刷满）。
+        """
+        now = time.time()
+        if self._last_aux_pruned_at and now - self._last_aux_pruned_at < AUX_PRUNE_INTERVAL:
+            return
+        self._last_aux_pruned_at = now
+        for fn, key, default in (
+            (self.store.prune_quality_samples, "max_quality_samples", DEFAULT_MAX_QUALITY_SAMPLES),
+            (self.store.prune_speed_tests, "max_speed_tests", DEFAULT_MAX_SPEED_TESTS),
+            (self.store.prune_login_attempts, "login_attempts_keep_days", DEFAULT_LOGIN_ATTEMPTS_KEEP_DAYS),
+        ):
+            try:
+                fn(_int_setting(self.store, key, default))
+            except Exception:  # noqa: BLE001 - 单张表裁剪失败不影响其它表
+                pass
 
     def prune_stats(self) -> dict[str, Any]:
         """裁剪统计，从 settings 读，不受 events 裁剪影响。"""

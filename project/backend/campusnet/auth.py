@@ -145,20 +145,25 @@ class ApiAuth:
                 return False
             return True
 
+    def _issue(self) -> str:
+        """发放一个新会话；顺手清掉已过期的旧会话，字典不会随运行时长只增不减。"""
+        now = time.time()
+        session = secrets.token_urlsafe(32)
+        with self._lock:
+            expired = [key for key, expires in self._sessions.items() if expires <= now]
+            for key in expired:
+                del self._sessions[key]
+            self._sessions[session] = now + SESSION_TTL
+        return session
+
     def login(self, candidate: str) -> str | None:
         if not self.check_token(candidate.strip()):
             return None
-        session = secrets.token_urlsafe(32)
-        with self._lock:
-            self._sessions[session] = time.time() + SESSION_TTL
-        return session
+        return self._issue()
 
     def issue_session(self) -> str:
         """直接发放一个会话，不必再验令牌——扫码配对成功后走这里。"""
-        session = secrets.token_urlsafe(32)
-        with self._lock:
-            self._sessions[session] = time.time() + SESSION_TTL
-        return session
+        return self._issue()
 
     def logout(self, headers: object) -> None:
         session = self._session_from_headers(headers)

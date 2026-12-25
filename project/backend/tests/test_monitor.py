@@ -1157,3 +1157,55 @@ def test_unknown_escalates_after_consecutive_rounds(store, monkeypatch):
     assert 255.0 <= delays[0] <= 345.0
     assert 255.0 <= delays[1] <= 345.0
     assert 17.0 <= delays[2] <= 23.0
+
+
+def test_prune_aux_tables_trims_quality_and_speed_tables(store) -> None:  # noqa: ANN001
+    """三张只增表的裁剪：质量样本 / 测速历史按设置条数剪，且每小时节流一次。"""
+    for i in range(6):
+        store.add_quality_sample({"score": 80, "grade": "A"})
+    for i in range(6):
+        store.add_speed_test({"kind": "download", "mbps": 10.0 + i, "url": "u"})
+    store.set_setting("max_quality_samples", 2)
+    store.set_setting("max_speed_tests", 3)
+
+    mon = Monitor(store, interval=60, warmup_seconds=0)
+    mon._prune_aux_tables()
+    assert len(store.list_quality_samples(limit=100)) == 2
+    assert len(store.list_speed_tests(limit=100)) == 3
+
+    # 节流窗口内再调一次不重跑：新插入的行暂时保留
+    store.add_speed_test({"kind": "download", "mbps": 99.0, "url": "u"})
+    mon._prune_aux_tables()
+    assert len(store.list_speed_tests(limit=100)) == 4
+
+
+def test_prune_aux_tables_swallows_errors_and_keeps_going(store, monkeypatch) -> None:  # noqa: ANN001
+    called: list[tuple] = []
+
+    def boom(keep):  # noqa: ANN001, ANN202
+        called.append(("quality", keep))
+        raise RuntimeError("database is locked")
+
+    def record(name):  # noqa: ANN001, ANN202
+        def fn(keep):  # noqa: ANN001, ANN202
+            called.append((name, keep))
+            return 0
+
+        return fn
+
+    monkeypatch.setattr(store, "prune_quality_samples", boom)
+    monkeypatch.setattr(store, "prune_speed_tests", record("speed"))
+    monkeypatch.setattr(store, "prune_login_attempts", record("login"))
+
+    mon = Monitor(store, interval=60, warmup_seconds=0)
+    mon._prune_aux_tables()  # 第一张表炸了也不能抛
+    assert called == [("quality", 2000), ("speed", 2000), ("login", 7)]
+
+
+def test_check_all_calls_prune_aux_tables(store, monkeypatch) -> None:  # noqa: ANN001
+    mon = Monitor(store, interval=60, warmup_seconds=0, warmup_interval=1)
+    calls: list[int] = []
+    monkeypatch.setattr(mon, "_prune_events", lambda: calls.append(1))
+    monkeypatch.setattr(mon, "_prune_aux_tables", lambda: calls.append(2))
+    mon.check_all()
+    assert calls == [1, 2]
