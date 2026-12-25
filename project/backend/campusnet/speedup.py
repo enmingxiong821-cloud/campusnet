@@ -41,6 +41,11 @@ SPEEDTEST_CANDIDATES = (
     "https://proof.ovh.net/files/10Mb.dat",
     "http://speedtest.tele2.net/10MB.zip",
 )
+# IPv6 强制测速：只解析 AAAA 再连，两个源都支持双栈
+IPV6_SPEEDTEST_CANDIDATES = (
+    "https://speed.cloudflare.com/__down?bytes=20000000",
+    "https://proof.ovh.net/files/10Mb.dat",
+)
 DEFAULT_SPEEDTEST_SECONDS = 8.0
 DEFAULT_STREAMS = 4
 SPEEDTEST_CHUNK = 65536
@@ -900,14 +905,39 @@ def restore_defaults(
 # ---------------------------------------------------------------- 测速
 
 
-def _opener(source_ip: str = ""):
+def _v6_create_connection(
+    address: tuple[str, int],
+    timeout: float | object = socket._GLOBAL_DEFAULT_TIMEOUT,
+    source_address: tuple[str, int] | None = None,
+) -> socket.socket:
+    """只按 IPv6（AAAA）解析并连接；没有 IPv6 路由 / 没有 AAAA 时抛 OSError。"""
+    host, port = address
+    infos = socket.getaddrinfo(str(host).strip("[]"), port, socket.AF_INET6, socket.SOCK_STREAM)
+    last: OSError | None = None
+    for family, socktype, proto, _canon, sockaddr in infos:
+        sock = socket.socket(family, socktype, proto)
+        try:
+            if timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
+                sock.settimeout(timeout)  # type: ignore[arg-type]
+            if source_address:
+                sock.bind(source_address)
+            sock.connect(sockaddr)
+            return sock
+        except OSError as exc:
+            last = exc
+            sock.close()
+    raise last or OSError("没有可用的 IPv6 地址")
+
+
+def _opener(source_ip: str = "", ipv6: bool = False):
     """测速直连：不读 http_proxy（校园网门户是内网地址，代理到不了）。
 
     source_ip 非空时把每条连接绑到该本地 IPv4（多网卡时指定走哪块网卡）；
-    只有那块网卡有到目标的链路才连得上，否则 worker 里记错误、这条流不计字节。
+    ipv6=True 时只解析 AAAA 并走 IPv6 连接。两者都设时按源地址 + IPv6 绑定。
+    那块网卡 / IPv6 没有到目标的链路时连不上，worker 里记错误、这条流不计字节。
     """
     ctx = tls_mod.portal_context(False)
-    if not source_ip:
+    if not source_ip and not ipv6:
         opener = urllib.request.build_opener(
             urllib.request.ProxyHandler({}),
             urllib.request.HTTPSHandler(context=ctx),
@@ -915,13 +945,19 @@ def _opener(source_ip: str = ""):
     else:
         class _BoundHTTPConnection(http.client.HTTPConnection):
             def __init__(self, *args: Any, **kwargs: Any) -> None:
-                kwargs.setdefault("source_address", (source_ip, 0))
+                if source_ip:
+                    kwargs.setdefault("source_address", (source_ip, 0))
                 super().__init__(*args, **kwargs)
+                if ipv6:
+                    self._create_connection = _v6_create_connection
 
         class _BoundHTTPSConnection(http.client.HTTPSConnection):
             def __init__(self, *args: Any, **kwargs: Any) -> None:
-                kwargs.setdefault("source_address", (source_ip, 0))
+                if source_ip:
+                    kwargs.setdefault("source_address", (source_ip, 0))
                 super().__init__(*args, **kwargs)
+                if ipv6:
+                    self._create_connection = _v6_create_connection
 
         class _BoundHTTPHandler(urllib.request.HTTPHandler):
             def http_open(self, req: urllib.request.Request) -> Any:
@@ -946,6 +982,7 @@ def _speedtest_targets(
     seconds: float = DEFAULT_SPEEDTEST_SECONDS,
     timeout: float = 15.0,
     source_ip: str = "",
+    ipv6: bool = False,
 ) -> dict[str, Any]:
     """在给定的测速源集合上跑并发下载；第 idx 条流固定用 targets[idx % len]。
 
@@ -961,7 +998,7 @@ def _speedtest_targets(
     def worker(idx: int) -> None:
         target = targets[idx % len(targets)]
         try:
-            opener = _opener(source_ip) if source_ip else _opener()
+            opener = _opener(source_ip, ipv6) if (source_ip or ipv6) else _opener()
             with opener.open(target, timeout=timeout) as resp:
                 while not stop.is_set():
                     chunk = resp.read(SPEEDTEST_CHUNK)
@@ -983,7 +1020,7 @@ def _speedtest_targets(
         t.join(timeout=timeout)
     total = sum(counts)
     mbps = total * 8 / elapsed / 1_000_000
-    return {
+    out: dict[str, Any] = {
         "ok": total > 0,
         "mbps": round(mbps, 2),
         "bytes": total,
@@ -993,6 +1030,9 @@ def _speedtest_targets(
         "urls": list(targets),
         "errors": errors[:3],
     }
+    if ipv6:
+        out["ipv6"] = True
+    return out
 
 
 def speedtest(
@@ -1027,6 +1067,22 @@ def speedtest_multi(
     if not valid:
         return {"ok": False, "error": "没有可用的 http/https 测速地址", "mbps": 0.0}
     return _speedtest_targets(valid, streams=streams, seconds=seconds, timeout=timeout)
+
+
+def speedtest_ipv6(
+    urls: tuple[str, ...] | list[str] | None = None,
+    streams: int = DEFAULT_STREAMS,
+    seconds: float = DEFAULT_SPEEDTEST_SECONDS,
+    timeout: float = 15.0,
+) -> dict[str, Any]:
+    """强制走 IPv6（只解析 AAAA）测速；本机没有 IPv6 路由时各流报错、ok=False。"""
+    candidates = [u.strip() for u in (urls or IPV6_SPEEDTEST_CANDIDATES) if u and u.strip()]
+    valid = [u for u in candidates if urlsplit(u).scheme.lower() in ("http", "https")]
+    if not valid:
+        return {"ok": False, "error": "没有可用的 http/https 测速地址", "mbps": 0.0, "ipv6": True}
+    result = _speedtest_targets(valid, streams=streams, seconds=seconds, timeout=timeout, ipv6=True)
+    result["ipv6"] = True
+    return result
 
 
 def _resolve_bind(bind: str) -> tuple[str, str]:
@@ -1279,6 +1335,9 @@ def speed_record(result: dict[str, Any]) -> dict[str, Any] | None:
         raw_mbps = result.get("speed_mbps")
     elif "interfaces" in result:
         kind = "interfaces"
+        raw_mbps = result.get("mbps")
+    elif result.get("ipv6"):
+        kind = "ipv6"
         raw_mbps = result.get("mbps")
     elif result.get("bind"):
         kind = "bind"

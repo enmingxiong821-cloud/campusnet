@@ -19,6 +19,7 @@ from .net import (
     cmd_discover,
     cmd_doctor,
     cmd_dot1x,
+    cmd_ipv6,
     cmd_portal_report,
     cmd_pppoe,
     cmd_profiles,
@@ -129,6 +130,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_wifi.add_argument("--connect", default="", help="按 SSID 关键字从已保存配置里连上（如 CAMPUS）")
     p_wifi.add_argument("--wait", type=float, default=30.0, help="连接后等待秒数（默认 30）")
     p_wifi.set_defaults(func=cmd_wifi)
+
+    p_ipv6 = sub.add_parser("ipv6", help="IPv6 体检：本地地址 / 出口 / 连通性；--speed 强制走 IPv6 测速")
+    p_ipv6.add_argument("--speed", action="store_true", help="再强制走 IPv6 测一次速（结果记入测速历史）")
+    p_ipv6.add_argument("--streams", type=int, default=4, help="并发流数（默认 4）")
+    p_ipv6.add_argument("--seconds", type=float, default=6.0, help="限时秒数（默认 6）")
+    p_ipv6.add_argument("--json", action="store_true", help="输出 JSON")
+    p_ipv6.set_defaults(func=cmd_ipv6)
 
     p_list = sub.add_parser("list", help="列出已配置账号")
     p_list.set_defaults(func=cmd_list)
@@ -337,6 +345,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_speedtest.add_argument(
         "--per-interface", action="store_true", help="每块物理网卡各绑源 IP 测一遍，比较各出口吞吐"
     )
+    p_speedtest.add_argument("--ipv6", action="store_true", help="强制走 IPv6（只解析 AAAA）测速")
     p_speedtest.add_argument("--history", action="store_true", help="列出最近测速记录（--limit 控制条数）")
     p_speedtest.add_argument("--limit", type=int, default=20, help="--history 显示的条数（默认 20）")
     p_speedtest.add_argument("--clear-history", action="store_true", help="清空测速历史")

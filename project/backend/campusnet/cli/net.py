@@ -194,6 +194,47 @@ def cmd_wifi(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_ipv6(args: argparse.Namespace) -> int:
+    """IPv6 体检：本地地址 / 默认出口 / 连通性；--speed 再强制走 IPv6 测一次速。"""
+    stdout_ready()
+    from .. import ipv6 as ipv6_mod
+    from .. import speedup as speedup_mod
+
+    report = ipv6_mod.status()
+    if getattr(args, "speed", False):
+        result = speedup_mod.speedtest_ipv6(streams=args.streams, seconds=args.seconds)
+        report["speed"] = result
+        record = speedup_mod.speed_record(result)
+        if record:
+            try:
+                Store().add_speed_test(record)
+            except Exception:  # 历史写不进去不该打断测速结果输出
+                pass
+    if getattr(args, "json", False):
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0 if report.get("ok") else 1
+
+    addrs = report.get("addresses") or []
+    if addrs:
+        print("IPv6 地址:")
+        for a in addrs:
+            print(f"  - {a['interface']}: {a['address']}（{a['origin']}）")
+    else:
+        print("IPv6 地址: 没有（未拿到全局 IPv6 地址）")
+    print("IPv6 默认出口: " + (report.get("exit_ip") or "无（没有 IPv6 默认路由）"))
+    print("IPv6 连通性:")
+    for p in report.get("probes") or []:
+        ms = p.get("latency_ms")
+        print(f"  - {p['name']} [{p['host']}]:{p['port']}: " + (f"{ms:.1f} ms" if ms is not None else "不通"))
+    speed = report.get("speed")
+    if speed is not None:
+        if speed.get("ok"):
+            print(f"IPv6 下行吞吐 {speed['mbps']} Mbps（{speed['streams']} 流 × {speed['seconds']} 秒）")
+        else:
+            print("IPv6 测速失败: " + "; ".join(speed.get("errors") or [speed.get("error", "未知")]))
+    return 0 if report.get("ok") else 1
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
     """一键自检：本地状态 +（默认）真实探活，用于人在外面排查。"""
     stdout_ready()
@@ -388,6 +429,10 @@ def cmd_speedtest(args: argparse.Namespace) -> int:
         result = speedup_mod.speedtest_bound(
             args.bind, urls=[url] if url else None, streams=args.streams, seconds=args.seconds
         )
+    elif getattr(args, "ipv6", False):
+        result = speedup_mod.speedtest_ipv6(
+            urls=[url] if url else None, streams=args.streams, seconds=args.seconds
+        )
     elif getattr(args, "bufferbloat", False):
         result = speedup_mod.bufferbloat(
             urls=[url] if url else None,
@@ -437,6 +482,8 @@ def cmd_speedtest(args: argparse.Namespace) -> int:
         bind = result.get("bind") or {}
         if bind:
             print(f"绑定 {bind.get('name')}（{bind.get('ip')}）")
+        if result.get("ipv6"):
+            print("IPv6 强制测速（只解析 AAAA）")
         print(
             f"下行吞吐 {result['mbps']} Mbps（{result['streams']} 流并发 × {result['seconds']} 秒，"
             f"共 {result['bytes'] / 1e6:.1f} MB）\n来源: {source}"

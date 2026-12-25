@@ -55,6 +55,7 @@ def test_parser_exposes_all_commands() -> None:
         "add",
         "discover",
         "wifi",
+        "ipv6",
         "list",
         "check",
         "events",
@@ -838,3 +839,26 @@ def test_speedtest_per_interface_and_bind_printers(
     assert rc == 0 and "绑定 以太网（10.0.0.2）" in out and "99.0 Mbps" in out
     rows = Store().list_speed_tests()
     assert rows[0]["kind"] == "bind" and rows[0]["url"] == "以太网 (10.0.0.2)"
+
+
+def test_speedtest_ipv6_flag_prints_and_records(
+    isolated_store: Account, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    from campusnet import speedup as speedup_mod
+    from campusnet.storage import Store
+
+    seen: dict = {}
+
+    def fake_v6(urls=None, streams=4, seconds=6.0):  # noqa: ANN001, ANN201
+        seen.update(urls=urls, streams=streams, seconds=seconds)
+        return {"ok": True, "mbps": 300.0, "bytes": 10, "seconds": 2.0, "streams": streams,
+                "url": "https://speed.cloudflare.com/__down", "urls": ["https://speed.cloudflare.com/__down"],
+                "errors": [], "ipv6": True}
+
+    monkeypatch.setattr(speedup_mod, "speedtest_ipv6", fake_v6)
+    rc = run(["speedtest", "--ipv6", "--url", "https://speed.cloudflare.com/__down", "--seconds", "2"], monkeypatch)
+    out = capsys.readouterr().out
+    assert rc == 0 and seen == {"urls": ["https://speed.cloudflare.com/__down"], "streams": 4, "seconds": 2.0}
+    assert "IPv6 强制测速" in out and "300.0 Mbps" in out
+    rows = Store().list_speed_tests()
+    assert rows[0]["kind"] == "ipv6" and rows[0]["mbps"] == 300.0

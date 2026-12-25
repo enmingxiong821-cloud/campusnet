@@ -2440,6 +2440,30 @@ def test_speed_test_endpoint_bind_and_per_interface(api: _Api, monkeypatch: pyte
     assert calls[-1] == {"kind": "interfaces", "urls": None, "streams": 2, "seconds": 2.0}
 
 
+def test_ipv6_status_endpoint_and_speed_ipv6_route(api: _Api, monkeypatch: pytest.MonkeyPatch) -> None:
+    from campusnet import ipv6 as ipv6_mod
+    from campusnet import speedup as speedup_mod
+
+    monkeypatch.setattr(
+        ipv6_mod, "status",
+        lambda: {"ok": True, "addresses": [], "exit_ip": "2408::1", "has_route": True, "probes": [], "best": None},
+    )
+    status, data = call(f"{api}/api/ipv6")
+    assert status == 200 and data["ok"] is True and data["status"]["exit_ip"] == "2408::1"
+
+    seen: dict = {}
+
+    def fake_v6(urls=None, streams=4, seconds=6.0):  # noqa: ANN001, ANN201
+        seen.update(urls=urls, streams=streams, seconds=seconds)
+        return {"ok": True, "mbps": 300.0, "bytes": 10, "seconds": seconds, "streams": streams,
+                "url": "v6", "urls": ["v6"], "errors": [], "ipv6": True}
+
+    monkeypatch.setattr(speedup_mod, "speedtest_ipv6", fake_v6)
+    status, data = call(f"{api}/api/speed/test", "POST", {"ipv6": True, "streams": 4, "seconds": 2})
+    assert status == 200 and data["ok"] is True and data["ipv6"] is True
+    assert seen == {"urls": None, "streams": 4, "seconds": 2.0}
+
+
 def test_speed_history_endpoints(api: _Api, monkeypatch: pytest.MonkeyPatch, store: Store) -> None:
     from campusnet import speedup as speedup_mod
 

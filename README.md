@@ -218,6 +218,10 @@ python utils/run.py discover
 # 有线 / 无线网卡总览；--connect 立即连回已保存的校园网 Wi-Fi
 python utils/run.py wifi
 
+# IPv6 体检：本地地址 / 默认出口 / 连通性；--speed 再强制走 IPv6 测一次速
+python utils/run.py ipv6
+python utils/run.py ipv6 --speed
+
 # 802.1X（PEAP-MSCHAPv2）：有线走 netsh lan（装配置 + 写凭据 + 重连），无线 WPA2-Enterprise 走 netsh wlan + 注入 EAP 凭据
 python utils/run.py dot1x --status
 python utils/run.py dot1x --lan 以太网 --user 学号 --password 密码
@@ -273,6 +277,7 @@ python utils/run.py speedtest --max --multi  # 榨干 + 多源一起上
 python utils/run.py speedtest --bufferbloat  # 空载/满载网关延迟与 A–F 分级（边下载边 ping）
 python utils/run.py speedtest --bind 以太网  # 绑定指定网卡（名字或本机 IPv4）的源地址测速
 python utils/run.py speedtest --per-interface  # 每块物理网卡各绑源 IP 测一遍，比较各出口吞吐
+python utils/run.py speedtest --ipv6        # 强制走 IPv6（只解析 AAAA）测速
 python utils/run.py speedtest --history 20   # 最近 20 条测速历史（每次测速成功自动记一条）
 python utils/run.py speedtest --clear-history
 
@@ -304,7 +309,8 @@ python utils/run.py serve
 | 网速体检 | `tune`；`GET /api/speed` | 物理链路协商速率、无线信号 / 协商速率、TCP 全局参数（自动调谐 / RSS / ECN / 时间戳 / 启发式 / RSC / 节奏整形 pacing / SYN 重试次数）、TCP 拥塞控制算法（cubic）、`NetworkThrottlingIndex`、`SystemResponsiveness`、`NonBestEffortLimit`、无线网卡节能模式、当前 DNS 与候选 DNS 实测延迟 |
 | 一键提速 | `tune --fix`；`POST /api/speed/fix {confirm:true}` | 应用 netsh / 注册表 / powercfg 可逆设置；`--dns` 额外把承载默认路由的接口首选 / 备用 DNS 换成实测最快的两个公网 DNS；`--max` 激进档再关网卡电源管理、调网卡高级属性（关中断合并 / 节能以太网 / 环保节能 / Power Saving Mode，RSS 队列与收发缓冲区调到驱动允许的上限，驱动没暴露的项自动跳过）、给本机 python 流量加 QoS DSCP 46（EF），并在活动的物理网卡接口上写 `TcpAckFrequency=1` / `TCPNoDelay=1` / `TcpDelAckTicks=0`，同时开 `pacingprofile=always`、`maxsynretransmissions=2` |
 | 恢复默认 | `tune --restore`；`POST /api/speed/fix {confirm:true, restore:true}` | TCP 参数回 default、删除写过的注册表值、无线节能回 1；DNS 只恢复 `tune --fix --dns` 记录的那张网卡（或当前静态 DNS 的接口），不再把所有网卡一起清成 DHCP；`--max` 同时删除低延迟注册表值、把网卡高级属性重置回驱动默认（`Reset-NetAdapterAdvancedProperty`），并恢复网卡电源管理、pacing 与 SYN 重试次数 |
-| 并发测速 | `speedtest`；`POST /api/speed/test` | 默认 4 流 × 6 秒下载，内置 Cloudflare / OVH / Tele2 三个候选源依次重试；可用 `speedtest_url` 设置或 `--url` 指定；`--max`（API 传 `max: true`）为榨干模式——并发流 4→8→16 逐档加码，吞吐增幅 <5% 即停，返回每档梯度与最佳档；`--multi`（API 传 `multi: true`）把并发流轮询摊到全部镜像、吞吐相加，可与 `--max` 同用；`--bufferbloat`（API 传 `bufferbloat: true`）空载 ping 网关 → 边下载边 ping，返回 `idle_ms` / `loaded_ms` / `bloat_ms` / `grade`（A ≤5 ms、B ≤30、C ≤60、D ≤100、F 以上）；`--bind 网卡|IP`（API 传 `bind`）把每条连接绑到该网卡的源地址上测速，`--per-interface`（API 传 `per_interface: true`）对每块物理网卡各测一遍并给出最佳出口（只有该网卡有到目标的链路时才能测出数据，否则那行记错误）；每次成功测速（含 API）自动写入 `speed_tests` 表，`speedtest --history [--limit N]` / `GET /api/speed/history` 查看，`--clear-history` / `POST /api/speed/history/clear` 清空 |
+| IPv6 体检 | `ipv6`；`ipv6 --speed`；`GET /api/ipv6` | 列出本机可用 IPv6 地址（`Get-NetIPAddress`，滤掉链路本地 / 回环 / 组播）、对 IPv6 字面量 UDP connect 找默认出口源地址、对 Cloudflare / Google / Quad9 的 IPv6 地址做 TCP 握手计时；任一探测通即 `ok`，并给出延迟最低的目标；`--speed` 再走 `speedtest_ipv6` 强制 IPv6 测速 |
+| 并发测速 | `speedtest`；`POST /api/speed/test` | 默认 4 流 × 6 秒下载，内置 Cloudflare / OVH / Tele2 三个候选源依次重试；可用 `speedtest_url` 设置或 `--url` 指定；`--max`（API 传 `max: true`）为榨干模式——并发流 4→8→16 逐档加码，吞吐增幅 <5% 即停，返回每档梯度与最佳档；`--multi`（API 传 `multi: true`）把并发流轮询摊到全部镜像、吞吐相加，可与 `--max` 同用；`--bufferbloat`（API 传 `bufferbloat: true`）空载 ping 网关 → 边下载边 ping，返回 `idle_ms` / `loaded_ms` / `bloat_ms` / `grade`（A ≤5 ms、B ≤30、C ≤60、D ≤100、F 以上）；`--ipv6`（API 传 `ipv6: true`）只解析 AAAA、强制走 IPv6 连接测速（本机没有 IPv6 路由时报错而不是静默回落 IPv4，历史 kind 记 `ipv6`）；`--bind 网卡|IP`（API 传 `bind`）把每条连接绑到该网卡的源地址上测速，`--per-interface`（API 传 `per_interface: true`）对每块物理网卡各测一遍并给出最佳出口（只有该网卡有到目标的链路时才能测出数据，否则那行记错误）；每次成功测速（含 API）自动写入 `speed_tests` 表，`speedtest --history [--limit N]` / `GET /api/speed/history` 查看，`--clear-history` / `POST /api/speed/history/clear` 清空 |
 
 能改的是本机协议栈与系统策略；**校园网账号侧的限速软件改不了**——体检里的 `link` 项会在链路只协商到百兆或无线速率过低时点出来。所有修改项都需要管理员权限（Windows），`/api/speed/fix` 强制要求请求体带 `confirm: true`。
 

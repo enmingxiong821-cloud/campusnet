@@ -25,6 +25,7 @@ from . import (
     stealth,
 )
 from . import diagnose as diagnose_mod
+from . import ipv6 as ipv6_mod
 from . import plugins as plugins_mod
 from . import probe as probe_mod
 from .auth import ApiAuth
@@ -1195,7 +1196,12 @@ def routes_quality(
         seconds = _clamped_float(payload.get("seconds", 6), 6.0, 1.0, 30.0)
         multi = bool(payload.get("multi"))
         bind = str(payload.get("bind") or "").strip()
-        if payload.get("per_interface"):
+        if payload.get("ipv6"):
+            # 强制走 IPv6：只解析 AAAA 再连
+            result = speedup.speedtest_ipv6(
+                urls=[url.strip()] if url.strip() else None, streams=streams, seconds=seconds
+            )
+        elif payload.get("per_interface"):
             result = speedup.speedtest_interfaces(
                 urls=[url.strip()] if url.strip() else None, streams=streams, seconds=seconds
             )
@@ -1246,6 +1252,9 @@ def routes_quality(
 
     def speed_history_clear(_: dict[str, Any], h: ApiHandler) -> None:
         h._send(HTTPStatus.OK, {"ok": True, "cleared": store.clear_speed_tests()})
+
+    def ipv6_get(_: dict[str, Any], h: ApiHandler) -> None:
+        h._send(HTTPStatus.OK, {"ok": True, "status": ipv6_mod.status()})
 
     def speed_fix(_: dict[str, Any], h: ApiHandler) -> None:
         payload = h._read_body()
@@ -1324,6 +1333,7 @@ def routes_quality(
         ("POST", "/api/speed/fix"): speed_fix,
         ("GET", "/api/speed/history"): speed_history,
         ("POST", "/api/speed/history/clear"): speed_history_clear,
+        ("GET", "/api/ipv6"): ipv6_get,
     }
 
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import socket
 import sys
 import threading
 import types
@@ -1122,3 +1123,120 @@ def test_speed_record_bind_and_interfaces_kinds() -> None:
             {"name": "以太网", "mbps": 50.0}, {"name": "WLAN", "mbps": 120.0}]}
     )
     assert i is not None and i["kind"] == "interfaces" and i["url"] == "以太网=50.0 / WLAN=120.0"
+
+
+# ---------------------------------------------------------------- IPv6 强制测速
+
+
+@pytest.fixture()
+def download_server_v6():
+    class _Server6(ThreadingHTTPServer):
+        address_family = socket.AF_INET6
+
+    try:
+        httpd = _Server6(("::1", 0), _DownloadHandler)
+    except OSError as exc:  # 本机禁用 IPv6 时跳过
+        pytest.skip(f"本机没有 IPv6 回环: {exc}")
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    yield f"http://[::1]:{httpd.server_address[1]}/file"
+    httpd.shutdown()
+    httpd.server_close()
+    thread.join(timeout=5)
+
+
+def test_v6_create_connection_only_uses_aaaa(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict = {}
+
+    class _Sock:
+        def settimeout(self, t):  # noqa: ANN001
+            seen["timeout"] = t
+
+        def connect(self, sa):  # noqa: ANN001
+            seen["sa"] = sa
+
+        def close(self):  # noqa: ANN201
+            seen["closed"] = True
+
+    monkeypatch.setattr(
+        sp.socket, "getaddrinfo",
+        lambda host, port, family, socktype: (seen.update(family=family, host=host), [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2408::1", port, 0, 0))])[1],
+    )
+    monkeypatch.setattr(sp.socket, "socket", lambda *a: _Sock())
+    sock = sp._v6_create_connection(("speed.cloudflare.com", 443), timeout=5.0)
+    assert sock is not None
+    assert seen["family"] == socket.AF_INET6 and seen["host"] == "speed.cloudflare.com"
+    assert seen["sa"] == ("2408::1", 443, 0, 0) and seen["timeout"] == 5.0
+
+    def no_aaaa(host, port, family, socktype):  # noqa: ANN001, ANN202
+        raise socket.gaierror("No address associated with hostname")
+
+    monkeypatch.setattr(sp.socket, "getaddrinfo", no_aaaa)
+    with pytest.raises(OSError):
+        sp._v6_create_connection(("ipv4only.example", 443))
+
+    # 解析出多条，第一条连接失败时换下一条；全失败抛最后一次错误
+    class _Flaky:
+        def __init__(self):  # noqa: ANN204
+            self.attempts = 0
+
+        def settimeout(self, t):  # noqa: ANN001
+            pass
+
+        def connect(self, sa):  # noqa: ANN001
+            self.attempts += 1
+            if sa[0] != "2408::1":
+                raise OSError("unreachable")
+
+        def close(self):  # noqa: ANN201
+            pass
+
+    flaky = _Flaky()
+    monkeypatch.setattr(
+        sp.socket, "getaddrinfo",
+        lambda *a: [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2408::9", 443, 0, 0)),
+                    (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2408::1", 443, 0, 0))],
+    )
+    monkeypatch.setattr(sp.socket, "socket", lambda *a: flaky)
+    assert sp._v6_create_connection(("dual.example", 443)) is not None and flaky.attempts == 2
+
+
+def test_v6_create_connection_empty_infos_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sp.socket, "getaddrinfo", lambda *a: [])
+    with pytest.raises(OSError, match="IPv6"):
+        sp._v6_create_connection(("x.example", 443))
+
+
+def test_speedtest_ipv6_downloads_over_v6_loopback(download_server_v6: str) -> None:
+    result = sp.speedtest_ipv6(urls=[download_server_v6], streams=1, seconds=1.0, timeout=3.0)
+    assert result["ok"] is True and result["ipv6"] is True
+    assert result["bytes"] > 0 and result["errors"] == []
+    assert result["url"] == download_server_v6
+
+
+def test_speedtest_ipv6_routes_and_validates(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict = {}
+
+    def fake_targets(targets, streams=4, seconds=6.0, timeout=15.0, source_ip="", ipv6=False):  # noqa: ANN001, ANN201
+        seen.update(targets=targets, streams=streams, seconds=seconds, source_ip=source_ip, ipv6=ipv6)
+        return {"ok": True, "mbps": 300.0, "bytes": 1, "seconds": 1.0, "streams": streams,
+                "url": targets[0], "urls": list(targets), "errors": []}
+
+    monkeypatch.setattr(sp, "_speedtest_targets", fake_targets)
+    result = sp.speedtest_ipv6(urls=["https://a/x", "ftp://bad"], streams=4, seconds=1.0)
+    assert result["ok"] is True and result["ipv6"] is True
+    assert seen == {"targets": ["https://a/x"], "streams": 4, "seconds": 1.0, "source_ip": "", "ipv6": True}
+
+    bad = sp.speedtest_ipv6(urls=["ftp://bad"])
+    assert bad["ok"] is False and "http" in bad["error"] and bad["ipv6"] is True
+
+    seen.clear()
+    sp.speedtest_ipv6(urls=None, streams=2)
+    assert seen["targets"] == list(sp.IPV6_SPEEDTEST_CANDIDATES) and seen["ipv6"] is True
+
+
+def test_speed_record_ipv6_kind() -> None:
+    rec = sp.speed_record(
+        {"ok": True, "mbps": 300.0, "urls": ["https://speed.cloudflare.com/__down"], "ipv6": True}
+    )
+    assert rec is not None and rec["kind"] == "ipv6" and rec["mbps"] == 300.0

@@ -6,6 +6,15 @@
 变更条目取自提交记录。**未发布**一节是 `main` 上已有、尚未打 tag 的内容；
 这里只记「用户能感知到什么变了」，实现细节看对应提交。
 
+## [未发布]
+
+### 新增
+- **IPv6 体检与测速**：新增 `ipv6` 命令（`ipv6.py`：枚举可用 IPv6 地址、找默认出口源地址、
+  对 Cloudflare / Google / Quad9 的 IPv6 字面量做 TCP 握手计时；`--speed` 再强制走 IPv6
+  测速；`--json` 输出报告）；`speedtest --ipv6` 只解析 AAAA 走 IPv6 连接测速（没有 IPv6
+  路由时如实报错，不回落 IPv4），历史 kind 记 `ipv6`；API 新增 `GET /api/ipv6`，
+  `POST /api/speed/test` 支持 `ipv6: true`。
+
 ## [2.6.0] - 2026-12-25
 
 ### 新增
