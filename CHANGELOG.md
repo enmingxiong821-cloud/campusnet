@@ -19,12 +19,14 @@
 - **SRUN 运营商后缀**：附加字段 `user_type`（或 `domain`）自动拼成 `学号@cmcc`；账号里已显式
   带 `@` 的不重复追加；CLI `add --user-type cmcc`。测试：`test_usage.py` 10 项 +
   `srun.session_info` 3 项 + 存储 1 项 + CLI 3 项 + API 路由 3 项。
-- **DDNS 动态域名**：`ddns --configure --domain home.example.com --zone ZONE_ID` 保存 Cloudflare
-  配置，API Token 经 `crypto.obfuscate` 加密存 settings；`--source local` 取本机默认路由 IPv4、
-  `--source public` 取 HTTP 出口公网 IP；IP 未变跳过，`--force` 强制、`--dry-run` 只预览；
-  监控按 `--interval`（默认 300 秒，最小 30）自动更新，失败写 warning 事件。CLI `ddns`、
-  API `GET /api/ddns` / `POST /api/ddns/update`、控制台「动态域名 DDNS」面板。测试
-  `test_ddns.py` 7 项 + CLI 2 项 + API 路由 1 项 + 监控钩子。
+- **DDNS 动态域名**：支持 Cloudflare（API Token + Zone ID）、阿里云 DNS（AccessKeyId /
+  AccessKeySecret + 主域名，RPC HMAC-SHA1 签名）、DNSPod（SecretId / SecretKey + 主域名，
+  TC3-HMAC-SHA256 签名）；`ddns --configure` 保存配置，密钥经 `crypto.obfuscate` 加密存
+  settings（`CAMPUSNET_DDNS_TOKEN` / `CAMPUSNET_DDNS_KEY_ID` 优先）；`--source local` 取本机
+  默认路由 IPv4、`--source public` 取 HTTP 出口公网 IP；IP 未变跳过，`--force` 强制、
+  `--dry-run` 只预览；监控按 `--interval`（默认 300 秒，最小 30）自动更新，失败写 warning
+  事件。CLI `ddns`、API `GET /api/ddns` / `POST /api/ddns/update`、控制台「动态域名 DDNS」
+  面板。测试 `test_ddns.py` 13 项 + CLI 3 项 + API 路由 1 项 + 监控钩子。
 
 ## [2.9.0] - 2026-12-25
 

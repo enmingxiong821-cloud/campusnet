@@ -182,10 +182,26 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_ddns = sub.add_parser("ddns", help="动态域名：把本机/出口 IPv4 写到域名 A 记录（Cloudflare）")
     p_ddns.add_argument("--configure", action="store_true", help="保存配置（令牌加密入库）")
-    p_ddns.add_argument("--provider", default="cloudflare", help="服务商（目前支持 cloudflare）")
+    p_ddns.add_argument(
+        "--provider",
+        default="cloudflare",
+        choices=["cloudflare", "aliyun", "dnspod"],
+        help="服务商：cloudflare / aliyun / dnspod",
+    )
     p_ddns.add_argument("--domain", default="", help="完整域名，如 home.example.com")
-    p_ddns.add_argument("--zone", default="", help="Cloudflare Zone ID")
-    p_ddns.add_argument("--token", default="", help="Cloudflare API Token；建议改用 CAMPUSNET_DDNS_TOKEN")
+    p_ddns.add_argument(
+        "--zone", default="", help="Cloudflare Zone ID；阿里云/DNSPod 填主域名（如 example.com）"
+    )
+    p_ddns.add_argument(
+        "--key-id",
+        default="",
+        help="阿里云 AccessKeyId / DNSPod SecretId；也可用 CAMPUSNET_DDNS_KEY_ID",
+    )
+    p_ddns.add_argument(
+        "--token",
+        default="",
+        help="Cloudflare API Token / 阿里云 AccessKeySecret / DNSPod SecretKey；建议用 CAMPUSNET_DDNS_TOKEN",
+    )
     p_ddns.add_argument("--source", default="local", choices=["local", "public"], help="local=本机内网 IP；public=出口公网 IP")
     p_ddns.add_argument("--ttl", type=int, default=600, help="记录 TTL（默认 600）")
     p_ddns.add_argument("--interval", type=int, default=300, help="自动更新最小间隔秒数（默认 300）")

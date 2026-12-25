@@ -1,22 +1,25 @@
-"""DDNS 动态域名：把本机/出口 IPv4 写到域名 A 记录（Cloudflare）。
+"""DDNS 动态域名：把本机/出口 IPv4 写到域名 A 记录。
 
-配置存 settings `ddns_config`：令牌经 crypto.obfuscate 加密后放 `token_obf`，
-状态接口只回「是否已配置」，不回令牌本身。更新成功后把 IP 写进 `ddns_last`，
-IP 没变时跳过请求；监控按 `interval` 节流调用 `maybe_update()`。
-
-目前只做 Cloudflare（API Token + Zone ID）。其它服务商在 provider 字段上
-留了口子，签名与接口差异太大，没验证过的实现不塞进来。
+支持 Cloudflare（API Token + Zone ID）、阿里云 DNS（AccessKey + 主域名）、
+DNSPod（腾讯云 SecretId/SecretKey + 主域名）。配置存 settings `ddns_config`：
+密钥经 crypto.obfuscate 加密后放 `token_obf`，ID 明文放 `key_id`；状态接口
+只回「是否已配置」，不回密钥本身。更新成功后把 IP 写进 `ddns_last`，IP 没变
+时跳过请求；监控按 `interval` 节流调用 `maybe_update()`。
 """
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
 import ipaddress
 import json
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime
+import uuid
+from datetime import datetime, timezone
 from typing import Any
 
 from . import crypto, diagnose, egress
@@ -26,10 +29,12 @@ CONFIG_KEY = "ddns_config"
 LAST_KEY = "ddns_last"
 ATTEMPT_KEY = "ddns_last_attempt"
 CF_API = "https://api.cloudflare.com/client/v4"
+ALIYUN_API = "https://alidns.aliyuncs.com/"
+DNSPOD_API = "https://dnspod.tencentcloudapi.com/"
 DEFAULT_INTERVAL = 300
 DEFAULT_TTL = 600
 MIN_INTERVAL = 30
-PROVIDERS = ("cloudflare",)
+PROVIDERS = ("cloudflare", "aliyun", "dnspod")
 
 
 class DdnsError(Exception):
@@ -51,6 +56,7 @@ def load_config(store: Store) -> dict[str, Any]:
         "interval": DEFAULT_INTERVAL,
         "enabled": False,
         "token_obf": "",
+        "key_id": "",
     }
     if isinstance(raw, dict):
         for key in config:
@@ -66,19 +72,24 @@ def save_config(
     domain: str = "",
     zone: str = "",
     token: str | None = None,
+    key_id: str | None = None,
     source: str = "local",
     ttl: int = DEFAULT_TTL,
     interval: int = DEFAULT_INTERVAL,
     enabled: bool = True,
 ) -> dict[str, Any]:
-    """保存配置；token 传空串表示清除，传 None 表示保留旧令牌。"""
+    """保存配置；token 传空串表示清除，传 None 表示保留旧密钥。
+
+    zone 的含义随服务商：Cloudflare 是 Zone ID；阿里云/DNSPod 是主域名
+    （如 example.com），留空时按域名最后两段猜，猜错会更新失败。
+    """
     provider = (provider or "cloudflare").strip().lower()
     if provider not in PROVIDERS:
         raise DdnsError(f"暂不支持的 DDNS 服务商：{provider}（目前支持 {', '.join(PROVIDERS)}）")
     domain = (domain or "").strip().lower().strip(".")
     if not domain or "." not in domain:
         raise DdnsError("域名必须是完整 FQDN，如 home.example.com")
-    zone = (zone or "").strip()
+    zone = (zone or "").strip().lower().strip(".")
     source = (source or "local").strip().lower()
     if source not in ("local", "public"):
         raise DdnsError("source 只能是 local（本机内网 IP）或 public（出口公网 IP）")
@@ -92,20 +103,37 @@ def save_config(
         "interval": max(MIN_INTERVAL, int(interval or DEFAULT_INTERVAL)),
         "enabled": bool(enabled),
         "token_obf": previous.get("token_obf", ""),
+        "key_id": previous.get("key_id", ""),
     }
     if token is not None:
         config["token_obf"] = crypto.obfuscate(str(token)) if token else ""
+    if key_id is not None:
+        config["key_id"] = str(key_id).strip()
     store.set_setting(CONFIG_KEY, config)
     return config
 
 
 def configured(config: dict[str, Any]) -> bool:
-    return bool(
-        config.get("provider") in PROVIDERS
-        and config.get("domain")
-        and config.get("zone")
-        and config.get("token_obf")
-    )
+    provider = config.get("provider")
+    if provider not in PROVIDERS or not config.get("domain") or not config.get("token_obf"):
+        return False
+    if provider == "cloudflare":
+        return bool(config.get("zone"))
+    return bool(config.get("key_id"))
+
+
+def _split_domain(domain: str, zone: str = "") -> tuple[str, str]:
+    """FQDN → (主域名, 主机记录)；zone 为空时按最后两段猜。"""
+    domain = (domain or "").strip().lower().strip(".")
+    zone = (zone or "").strip().lower().strip(".")
+    if not zone:
+        parts = domain.split(".")
+        zone = ".".join(parts[-2:]) if len(parts) >= 2 else domain
+    if domain == zone:
+        return zone, "@"
+    if not domain.endswith("." + zone):
+        raise DdnsError(f"域名 {domain} 不在主域名 {zone} 下")
+    return zone, domain[: -(len(zone) + 1)]
 
 
 def current_ip(source: str = "local", timeout: float = 3.0) -> dict[str, Any]:
@@ -132,7 +160,12 @@ def _http_json(
     payload: dict[str, Any] | None = None,
     timeout: float = 10.0,
 ) -> dict[str, Any]:
-    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    # 紧凑序列化：DNSPod 的 TC3 签名按原样对 body 做 SHA256，带空格会签名不符。
+    data = (
+        json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        if payload is not None
+        else None
+    )
     request = urllib.request.Request(url, data=data, headers=headers, method=method)
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
@@ -205,6 +238,226 @@ def cloudflare_update(
     }
 
 
+def _pe(value: Any) -> str:
+    """阿里云 RPC 签名的 percent-encode：空格 %20、~ 不转义。"""
+    return urllib.parse.quote(str(value), safe="~")
+
+
+def _aliyun_params(
+    config: dict[str, Any], action: str, extra: dict[str, Any]
+) -> dict[str, str]:
+    secret = crypto.deobfuscate(str(config.get("token_obf") or ""))
+    key_id = str(config.get("key_id") or "")
+    if not key_id or not secret:
+        raise DdnsError("阿里云 AccessKey 不完整（需要 --key-id 和密钥）")
+    params = {
+        "Action": action,
+        "Version": "2015-01-09",
+        "Format": "JSON",
+        "AccessKeyId": key_id,
+        "SignatureMethod": "HMAC-SHA1",
+        "SignatureVersion": "1.0",
+        "SignatureNonce": uuid.uuid4().hex,
+        "Timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    params.update({key: str(value) for key, value in extra.items()})
+    canonical = "&".join(f"{_pe(key)}={_pe(params[key])}" for key in sorted(params))
+    string_to_sign = "GET&%2F&" + _pe(canonical)
+    digest = hmac.new(
+        (secret + "&").encode("utf-8"), string_to_sign.encode("utf-8"), hashlib.sha1
+    ).digest()
+    params["Signature"] = base64.b64encode(digest).decode("ascii")
+    return params
+
+
+def _aliyun_call(
+    config: dict[str, Any], action: str, extra: dict[str, Any], timeout: float
+) -> dict[str, Any]:
+    params = _aliyun_params(config, action, extra)
+    url = ALIYUN_API + "?" + "&".join(f"{_pe(k)}={_pe(v)}" for k, v in params.items())
+    data = _http_json("GET", url, {"Accept": "application/json"}, timeout=timeout)
+    code = str(data.get("Code") or "")
+    if code:
+        raise DdnsError(f"阿里云 {code}: {data.get('Message') or ''}")
+    return data
+
+
+def aliyun_update(config: dict[str, Any], ip: str, timeout: float = 10.0) -> dict[str, Any]:
+    """阿里云 DNS：按 RR + 类型找记录，有则更新、无则新增。"""
+    domain = str(config.get("domain") or "")
+    zone, rr = _split_domain(domain, str(config.get("zone") or ""))
+    ttl = int(config.get("ttl") or DEFAULT_TTL)
+    listing = _aliyun_call(
+        config,
+        "DescribeDomainRecords",
+        {"DomainName": zone, "RRKeyWord": rr, "Type": "A", "PageSize": 50},
+        timeout,
+    )
+    records = (listing.get("DomainRecords") or {}).get("Record") or []
+    if isinstance(records, dict):
+        records = [records]
+    record = next(
+        (
+            item
+            for item in records
+            if str(item.get("RR")) == rr and str(item.get("Type") or "").upper() == "A"
+        ),
+        None,
+    )
+    if record:
+        result = _aliyun_call(
+            config,
+            "UpdateDomainRecord",
+            {
+                "RecordId": record.get("RecordId"),
+                "RR": rr,
+                "Type": "A",
+                "Value": ip,
+                "TTL": ttl,
+            },
+            timeout,
+        )
+        action = "updated"
+        record_id = str(record.get("RecordId") or "")
+    else:
+        result = _aliyun_call(
+            config,
+            "AddDomainRecord",
+            {"DomainName": zone, "RR": rr, "Type": "A", "Value": ip, "TTL": ttl},
+            timeout,
+        )
+        action = "created"
+        record_id = str(result.get("RecordId") or "")
+    return {
+        "provider": "aliyun",
+        "action": action,
+        "domain": domain,
+        "ip": ip,
+        "record_id": record_id,
+        "ttl": ttl,
+    }
+
+
+def _dnspod_call(
+    config: dict[str, Any],
+    action: str,
+    payload: dict[str, Any],
+    timeout: float,
+) -> dict[str, Any]:
+    secret_id = str(config.get("key_id") or "")
+    secret_key = crypto.deobfuscate(str(config.get("token_obf") or ""))
+    if not secret_id or not secret_key:
+        raise DdnsError("DNSPod 凭据不完整（需要 --key-id 和密钥）")
+    timestamp = int(time.time())
+    date = datetime.fromtimestamp(timestamp, timezone.utc).strftime("%Y-%m-%d")
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    host = "dnspod.tencentcloudapi.com"
+    canonical_headers = f"content-type:application/json; charset=utf-8\nhost:{host}\n"
+    signed_headers = "content-type;host"
+    canonical_request = (
+        f"POST\n/\n\n{canonical_headers}\n{signed_headers}\n"
+        + hashlib.sha256(body.encode("utf-8")).hexdigest()
+    )
+    scope = f"{date}/dnspod/tc3_request"
+    string_to_sign = (
+        "TC3-HMAC-SHA256\n"
+        f"{timestamp}\n{scope}\n"
+        + hashlib.sha256(canonical_request.encode("utf-8")).hexdigest()
+    )
+
+    def _sign(key: bytes, message: str) -> bytes:
+        return hmac.new(key, message.encode("utf-8"), hashlib.sha256).digest()
+
+    secret_date = _sign(("TC3" + secret_key).encode("utf-8"), date)
+    secret_service = _sign(secret_date, "dnspod")
+    secret_signing = _sign(secret_service, "tc3_request")
+    signature = hmac.new(
+        secret_signing, string_to_sign.encode("utf-8"), hashlib.sha256
+    ).hexdigest()
+    headers = {
+        "Authorization": (
+            f"TC3-HMAC-SHA256 Credential={secret_id}/{scope}, "
+            f"SignedHeaders={signed_headers}, Signature={signature}"
+        ),
+        "Content-Type": "application/json; charset=utf-8",
+        "Host": host,
+        "X-TC-Action": action,
+        "X-TC-Version": "2021-03-23",
+        "X-TC-Timestamp": str(timestamp),
+    }
+    data = _http_json("POST", DNSPOD_API, headers, payload, timeout=timeout)
+    response = data.get("Response") or {}
+    error = response.get("Error") or {}
+    if error:
+        raise DdnsError(f"DNSPod {error.get('Code')}: {error.get('Message') or ''}")
+    return response
+
+
+def dnspod_update(config: dict[str, Any], ip: str, timeout: float = 10.0) -> dict[str, Any]:
+    """DNSPod（腾讯云 API 2021-03-23）：按主机记录找，有则改、无则建。"""
+    domain = str(config.get("domain") or "")
+    zone, rr = _split_domain(domain, str(config.get("zone") or ""))
+    ttl = int(config.get("ttl") or DEFAULT_TTL)
+    listing = _dnspod_call(
+        config,
+        "DescribeRecordList",
+        {"Domain": zone, "Subdomain": rr, "RecordType": "A"},
+        timeout,
+    )
+    records = listing.get("RecordList") or []
+    record = next(
+        (
+            item
+            for item in records
+            if str(item.get("Name")) == rr
+            and str(item.get("Type") or "").upper() == "A"
+        ),
+        None,
+    )
+    record_line = "默认"
+    if record:
+        _dnspod_call(
+            config,
+            "ModifyRecord",
+            {
+                "Domain": zone,
+                "RecordId": record.get("RecordId"),
+                "SubDomain": rr,
+                "RecordType": "A",
+                "RecordLine": record_line,
+                "Value": ip,
+                "TTL": ttl,
+            },
+            timeout,
+        )
+        action = "updated"
+        record_id = str(record.get("RecordId") or "")
+    else:
+        created = _dnspod_call(
+            config,
+            "CreateRecord",
+            {
+                "Domain": zone,
+                "SubDomain": rr,
+                "RecordType": "A",
+                "RecordLine": record_line,
+                "Value": ip,
+                "TTL": ttl,
+            },
+            timeout,
+        )
+        action = "created"
+        record_id = str(created.get("RecordId") or "")
+    return {
+        "provider": "dnspod",
+        "action": action,
+        "domain": domain,
+        "ip": ip,
+        "record_id": record_id,
+        "ttl": ttl,
+    }
+
+
 def _last_ip(store: Store) -> dict[str, Any]:
     last = store.get_setting(LAST_KEY, {})
     return last if isinstance(last, dict) else {}
@@ -255,7 +508,14 @@ def update(
                 "ttl": int(config.get("ttl") or DEFAULT_TTL),
             },
         }
-    result = cloudflare_update(config, current["ip"], timeout=timeout)
+    updater = {
+        "cloudflare": cloudflare_update,
+        "aliyun": aliyun_update,
+        "dnspod": dnspod_update,
+    }.get(str(config.get("provider") or "cloudflare"))
+    if updater is None:
+        raise DdnsError(f"不支持的 DDNS 服务商：{config.get('provider')}")
+    result = updater(config, current["ip"], timeout=timeout)
     result["source"] = current["source"]
     result["detail"] = current["detail"]
     try:
@@ -325,6 +585,7 @@ def status(store: Store) -> dict[str, Any]:
         "domain": config.get("domain", ""),
         "zone_set": bool(config.get("zone")),
         "token_set": bool(config.get("token_obf")),
+        "key_id_set": bool(config.get("key_id")),
         "source": config.get("source", "local"),
         "ttl": config.get("ttl", DEFAULT_TTL),
         "interval": config.get("interval", DEFAULT_INTERVAL),

@@ -484,6 +484,7 @@ def cmd_ddns(args: argparse.Namespace) -> int:
     store = Store()
     if getattr(args, "configure", False):
         token = getattr(args, "token", "") or os.environ.get("CAMPUSNET_DDNS_TOKEN", "")
+        key_id = getattr(args, "key_id", "") or os.environ.get("CAMPUSNET_DDNS_KEY_ID", "")
         try:
             config = ddns_mod.save_config(
                 store,
@@ -491,6 +492,7 @@ def cmd_ddns(args: argparse.Namespace) -> int:
                 domain=getattr(args, "domain", ""),
                 zone=getattr(args, "zone", ""),
                 token=token if token else None,
+                key_id=key_id if key_id else None,
                 source=getattr(args, "source", "local"),
                 ttl=int(getattr(args, "ttl", ddns_mod.DEFAULT_TTL)),
                 interval=int(getattr(args, "interval", ddns_mod.DEFAULT_INTERVAL)),
@@ -544,8 +546,9 @@ def cmd_ddns(args: argparse.Namespace) -> int:
         f"来源：{status['source']} · TTL {status['ttl']}"
     )
     print(
-        f"令牌：{'已保存' if status['token_set'] else '未保存'} · "
-        f"Zone：{'已保存' if status['zone_set'] else '未保存'}"
+        f"密钥：{'已保存' if status['token_set'] else '未保存'} · "
+        f"Key ID：{'已保存' if status.get('key_id_set') else '未使用'} · "
+        f"Zone/主域名：{'已保存' if status['zone_set'] else '未保存'}"
     )
     if status.get("current"):
         print(f"当前 IP：{status['current']['ip']}（{status['current']['source']}）")

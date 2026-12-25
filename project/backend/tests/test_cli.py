@@ -1285,3 +1285,27 @@ def test_ddns_without_token_and_unconfigured_update(
     rc = run(["ddns", "--update"], monkeypatch)
     captured = capsys.readouterr()
     assert rc == 1 and "未配置" in captured.err
+
+
+def test_ddns_configure_aliyun(
+    monkeypatch: pytest.MonkeyPatch, capsys, isolated_store: Account
+) -> None:  # noqa: ANN001
+    from campusnet import ddns as ddns_mod
+    from campusnet.storage import Store
+
+    monkeypatch.setattr(ddns_mod.crypto, "obfuscate", lambda text: f"obf:{text}")
+    monkeypatch.delenv("CAMPUSNET_DDNS_TOKEN", raising=False)
+    monkeypatch.delenv("CAMPUSNET_DDNS_KEY_ID", raising=False)
+    rc = run(
+        [
+            "ddns", "--configure", "--provider", "aliyun",
+            "--domain", "home.example.com", "--zone", "example.com",
+            "--key-id", "ak", "--token", "sk",
+        ],
+        monkeypatch,
+    )
+    out = capsys.readouterr()
+    assert rc == 0 and "DDNS 已配置" in out.out
+    cfg = ddns_mod.load_config(Store())
+    assert cfg["provider"] == "aliyun" and cfg["key_id"] == "ak"
+    assert cfg["token_obf"] == "obf:sk"

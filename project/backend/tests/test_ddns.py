@@ -192,3 +192,176 @@ def test_status_does_not_leak_secrets(store: Store, monkeypatch: pytest.MonkeyPa
     assert status["configured"] is True and status["token_set"] is True
     assert status["zone_set"] is True
     assert "token-abc" not in str(status) and "zone123" not in str(status)
+
+
+def test_configured_requires_provider_credentials(store: Store) -> None:
+    cloud = ddns.save_config(
+        store, provider="cloudflare", domain="home.example.com", zone="z1", token="t"
+    )
+    assert ddns.configured(cloud) is True
+
+    aliyun = ddns.save_config(
+        store, provider="aliyun", domain="home.example.com", zone="example.com", token="sk"
+    )
+    assert ddns.configured(aliyun) is False
+    aliyun = ddns.save_config(
+        store,
+        provider="aliyun",
+        domain="home.example.com",
+        zone="example.com",
+        token="sk",
+        key_id="ak",
+    )
+    assert ddns.configured(aliyun) is True
+
+
+def test_aliyun_create_and_update(monkeypatch: pytest.MonkeyPatch) -> None:
+    urls: list[str] = []
+
+    def fake_http(method, url, headers, payload=None, timeout=10.0):  # noqa: ANN001
+        urls.append(url)
+        if "DescribeDomainRecords" in url:
+            return {"DomainRecords": {"Record": []}}
+        return {"RecordId": "ali-1"}
+
+    monkeypatch.setattr(ddns, "_http_json", fake_http)
+    config = {
+        "provider": "aliyun",
+        "domain": "home.example.com",
+        "zone": "example.com",
+        "key_id": "ak",
+        "token_obf": "obf:sk",
+        "ttl": 600,
+    }
+    created = ddns.aliyun_update(config, "10.1.2.3")
+    assert created["action"] == "created" and created["record_id"] == "ali-1"
+    assert "AccessKeyId=ak" in urls[0] and "Signature=" in urls[0]
+    assert "Action=AddDomainRecord" in urls[-1]
+
+    urls.clear()
+
+    def fake_existing(method, url, headers, payload=None, timeout=10.0):  # noqa: ANN001
+        urls.append(url)
+        if "DescribeDomainRecords" in url:
+            return {
+                "DomainRecords": {
+                    "Record": [{"RecordId": "ali-9", "RR": "home", "Type": "A"}]
+                }
+            }
+        return {"RecordId": "ali-9"}
+
+    monkeypatch.setattr(ddns, "_http_json", fake_existing)
+    updated = ddns.aliyun_update(config, "10.1.2.4")
+    assert updated["action"] == "updated" and updated["record_id"] == "ali-9"
+    assert any("Action=UpdateDomainRecord" in url for url in urls)
+
+
+def test_aliyun_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        ddns,
+        "_http_json",
+        lambda *a, **k: {"Code": "InvalidAccessKeyId.NotFound", "Message": "bad key"},
+    )
+    with pytest.raises(ddns.DdnsError, match="InvalidAccessKeyId"):
+        ddns.aliyun_update(
+            {
+                "provider": "aliyun",
+                "domain": "home.example.com",
+                "zone": "example.com",
+                "key_id": "ak",
+                "token_obf": "obf:sk",
+                "ttl": 600,
+            },
+            "10.0.0.1",
+        )
+
+
+def test_dnspod_create_and_update(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[dict] = []
+
+    def fake_http(method, url, headers, payload=None, timeout=10.0):  # noqa: ANN001
+        calls.append({"method": method, "url": url, "headers": headers, "payload": payload})
+        if headers.get("X-TC-Action") == "DescribeRecordList":
+            return {"Response": {"RecordList": []}}
+        return {"Response": {"RecordId": "dp-1"}}
+
+    monkeypatch.setattr(ddns, "_http_json", fake_http)
+    config = {
+        "provider": "dnspod",
+        "domain": "home.example.com",
+        "zone": "example.com",
+        "key_id": "sid",
+        "token_obf": "obf:skey",
+        "ttl": 600,
+    }
+    created = ddns.dnspod_update(config, "10.1.2.3")
+    assert created["action"] == "created" and created["record_id"] == "dp-1"
+    auth = calls[0]["headers"]["Authorization"]
+    assert auth.startswith("TC3-HMAC-SHA256 Credential=sid/")
+    assert "Signature=" in auth
+    assert calls[-1]["headers"]["X-TC-Action"] == "CreateRecord"
+
+    calls.clear()
+
+    def fake_existing(method, url, headers, payload=None, timeout=10.0):  # noqa: ANN001
+        calls.append({"method": method, "url": url, "headers": headers, "payload": payload})
+        if headers.get("X-TC-Action") == "DescribeRecordList":
+            return {
+                "Response": {
+                    "RecordList": [{"RecordId": "dp-9", "Name": "home", "Type": "A"}]
+                }
+            }
+        return {"Response": {"RecordId": "dp-9"}}
+
+    monkeypatch.setattr(ddns, "_http_json", fake_existing)
+    updated = ddns.dnspod_update(config, "10.1.2.4")
+    assert updated["action"] == "updated" and updated["record_id"] == "dp-9"
+    assert calls[-1]["headers"]["X-TC-Action"] == "ModifyRecord"
+
+
+def test_dnspod_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        ddns,
+        "_http_json",
+        lambda *a, **k: {
+            "Response": {"Error": {"Code": "AuthFailure.SignatureFailure", "Message": "bad"}}
+        },
+    )
+    with pytest.raises(ddns.DdnsError, match="AuthFailure"):
+        ddns.dnspod_update(
+            {
+                "provider": "dnspod",
+                "domain": "home.example.com",
+                "zone": "example.com",
+                "key_id": "sid",
+                "token_obf": "obf:skey",
+                "ttl": 600,
+            },
+            "10.0.0.1",
+        )
+
+
+def test_update_dispatches_to_provider(store: Store, monkeypatch: pytest.MonkeyPatch) -> None:
+    ddns.save_config(
+        store,
+        provider="aliyun",
+        domain="home.example.com",
+        zone="example.com",
+        token="sk",
+        key_id="ak",
+    )
+    monkeypatch.setattr(
+        ddns,
+        "current_ip",
+        lambda source="local", timeout=3.0: {"ip": "10.1.2.3", "source": source, "detail": ""},
+    )
+    called: dict[str, str] = {}
+
+    def fake_aliyun(config, ip, timeout=10.0):  # noqa: ANN001
+        called["provider"] = "aliyun"
+        return {"provider": "aliyun", "action": "updated", "domain": config["domain"], "ip": ip}
+
+    monkeypatch.setattr(ddns, "aliyun_update", fake_aliyun)
+    result = ddns.update(store)
+    assert called["provider"] == "aliyun"
+    assert result["ok"] is True and result["provider"] == "aliyun"

@@ -2058,7 +2058,8 @@ function renderDdns(st) {
     ['服务商', st.provider || '—'],
     ['域名', st.domain || '—'],
     ['自动更新', st.enabled ? '启用' : '停用'],
-    ['令牌 / Zone', `${st.token_set ? '已保存' : '未保存'} / ${st.zone_set ? '已保存' : '未保存'}`],
+    ['密钥 / Key ID', `${st.token_set ? '已保存' : '未保存'} / ${st.key_id_set ? '已保存' : '不需要'}`],
+    ['Zone / 主域名', st.zone_set ? '已保存' : '—'],
     ['当前 IP', cur.ip ? `${cur.ip}（${st.source}）` : (st.error || '—')],
     ['上次更新', last.ip ? `${last.ip} @ ${last.at || ''}` : '—'],
   ];
