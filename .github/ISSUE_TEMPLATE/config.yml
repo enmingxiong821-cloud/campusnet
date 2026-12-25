@@ -1,1 +1,5 @@
 blank_issues_enabled: false
+contact_links:
+  - name: 安全问题 / 凭据泄漏
+    url: https://github.com/enmingxiong821-cloud/campusnet/security/advisories/new
+    about: 请走私密漏洞报告，不要在公开 Issue 里贴真实账号、密码、令牌或抓包

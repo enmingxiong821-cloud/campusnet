@@ -1,0 +1,28 @@
+name: 功能建议
+description: 想要新命令、新平台支持或控制台改进
+title: "[建议] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 想解决什么问题
+      description: 现在卡在哪一步、哪个场景不好用
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: 期望的做法
+      description: 希望命令 / 接口 / 页面长什么样（可选）
+  - type: textarea
+    id: env
+    attributes:
+      label: 环境
+      description: 系统、Python 版本、校园网认证类型（Web 门户 / 802.1X / PPPoE）
+      placeholder: Windows 11 + Python 3.13，Web 门户（深澜）
+  - type: markdown
+    attributes:
+      value: |
+        提之前可以对照一下 README 的「能力对照表」——已经支持的功能（含 `dot1x` / `pppoe` / `speedtest` / `ipv6` / `tune`）不用再提。
+        如果是某一所学校的门户没认出来，请改用「本校规则投稿」模板。
