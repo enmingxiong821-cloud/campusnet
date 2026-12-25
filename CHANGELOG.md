@@ -6,7 +6,7 @@
 变更条目取自提交记录。**未发布**一节是 `main` 上已有、尚未打 tag 的内容；
 这里只记「用户能感知到什么变了」，实现细节看对应提交。
 
-## [未发布]
+## [2.7.0] - 2026-12-25
 
 ### 新增
 - **Web 控制台接入测速历史 / 绑定测速 / IPv6**：网络页的并发测速加了「逐网卡」「IPv6」开关与「绑定网卡名或 IP」输入框（逐网卡勾上时绑定框禁用），结果表展示逐网卡明细与来源；下方新增测速历史表（类型、Mbps、流 × 秒、延迟增量、来源；带刷新与清空）和 IPv6 体检面板（地址 / 默认出口 / 探测延迟，可勾「顺便 IPv6 测速」）。顺带修了 `api()` 对 `ok:false` 但只给 `errors` 数组的响应（测速失败）只显示「HTTP 200」的问题，现在会带出具体错误。
@@ -26,7 +26,6 @@
   `POST /api/speed/test` 自动记一条到 `speed_tests` 表（时间、类型、Mbps、流数、秒数、来源、
   bufferbloat 增量与分级）；`speedtest --history [--limit N]` 列表查看、`--clear-history` 清空；
   API 新增 `GET /api/speed/history` 与 `POST /api/speed/history/clear`。
-
 - **网卡高级属性进 `tune --max`**：按关键词调物理网卡的 `*InterruptModeration` / `*EEE` /
   `AdvancedEEE` / `EnableGreenEthernet` / `GigaLite` / `PowerSavingMode`（全关）、`*RSS`（开）、
   `*NumRssQueues` / `*ReceiveBuffers` / `*TransmitBuffers`（取驱动候选表最大值，无候选表时取
