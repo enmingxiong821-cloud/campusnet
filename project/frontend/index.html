@@ -97,6 +97,7 @@
   .s-online,.s-logged_in{background:rgba(47,191,113,.14);color:var(--ok)}
   .s-offline,.s-failed{background:rgba(229,83,75,.14);color:var(--err)}
   .s-unknown{background:rgba(152,162,179,.14);color:var(--txt-dim)}
+  .s-paused{background:rgba(245,180,60,.16);color:#d9a13a}
   .s-fair{background:rgba(79,140,255,.14);color:var(--accent)}
   .s-warn{background:rgba(226,163,54,.14);color:var(--warn)}
   .e-info{color:var(--txt-dim)} .e-warning{color:var(--warn)} .e-error{color:var(--err)}
@@ -677,12 +678,13 @@ window.addEventListener('appinstalled', () => {
 });
 
 const STATE_TEXT = {
-  online:'在线', logged_in:'已登录', offline:'掉线', failed:'登录失败', unknown:'在线未确认'
+  online:'在线', logged_in:'已登录', offline:'掉线', failed:'登录失败',
+  unknown:'在线未确认', paused:'已下线（暂停重连）'
 };
 
 /* 进度阶段 → 中文标签。后端只给英文 stage，中文映射留在前端。 */
 const STAGE_TEXT = {
-  start:'开始', probe:'探活', offline:'掉线', retry:'重试', connect:'连接门户',
+  start:'开始', probe:'探活', offline:'掉线', retry:'重试', connect:'连接门户', logout:'注销',
   parse:'识别表单', submit:'提交登录', verify:'复检网络', done:'完成',
   fail:'失败', warn:'注意', abort:'已中断', wait:'等待', browser:'启动浏览器',
   wifi:'网络身份'
@@ -1055,6 +1057,8 @@ function accountSig() {
     a.id, a.name, a.username, a.last_state,
     a.last_checked_at, a.last_ok_at,
     a.login_mode, a.password_mode, a.portal_url,
+    // 暂停截止时间只按秒取整：同一秒内的轮询不该触发整表重建
+    a.paused_until ? Math.ceil(a.paused_until) : 0,
   ].join('\u0001')).join('\u0002');
 }
 
@@ -1084,23 +1088,33 @@ function renderAccounts() {
     }
   }
   _acctSig = sig;
-  const rows = state.accounts.map(a => `
+  const nowSec = Date.now() / 1000;
+  const rows = state.accounts.map(a => {
+    const paused = a.paused_until && a.paused_until > nowSec;
+    const pauseTip = paused
+      ? `<div class="sub-time">自动重连暂停至 ${new Date(a.paused_until * 1000).toLocaleTimeString()}</div>`
+      : '';
+    return `
     <tr>
       <td><strong>${esc(a.name)}</strong><div class="hint mono">${esc(a.username)}</div></td>
       <td>
-        <span class="badge s-${esc(a.last_state)}">${a.last_state === 'unknown' && !a.last_checked_at ? '未检测' : STATE_TEXT[a.last_state] || esc(a.last_state)}</span>
-        ${acctTime(a) ? `<div class="sub-time">${esc(acctTime(a))}</div>` : ''}
+        <span class="badge ${paused ? 's-paused' : 's-' + esc(a.last_state)}">${paused ? '已下线' : (a.last_state === 'unknown' && !a.last_checked_at ? '未检测' : STATE_TEXT[a.last_state] || esc(a.last_state))}</span>
+        ${pauseTip || (acctTime(a) ? `<div class="sub-time">${esc(acctTime(a))}</div>` : '')}
       </td>
       <td class="mono" style="color:var(--txt-dim)">${esc(a.login_mode)} / ${esc(a.password_mode)}</td>
       <td class="mono" style="color:var(--txt-mute);max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(a.portal_url)}</td>
       <td>
         <div class="row-actions">
+          ${paused
+            ? `<button class="ghost" data-act="resume" data-id="${a.id}">恢复</button>`
+            : `<button class="ghost" data-act="logout" data-id="${a.id}">下线</button>`}
           <button class="ghost" data-act="login" data-id="${a.id}">登录</button>
           <button class="ghost" data-act="edit" data-id="${a.id}">编辑</button>
           <button class="ghost danger" data-act="del" data-id="${a.id}">删除</button>
         </div>
       </td>
-    </tr>`).join('');
+    </tr>`;
+  }).join('');
   box.innerHTML = `<table><thead><tr>
       <th>账号</th><th>状态</th><th>方式</th><th>门户地址</th><th style="text-align:right">操作</th>
     </tr></thead><tbody>${rows}</tbody></table>`;
@@ -1128,6 +1142,27 @@ async function rowAction(act, id, btn) {
       });
     } catch (e) { toast('登录失败: ' + e.message, 'err'); }
     finally { clearInterval(watcher); await pollProgress(); }
+  } else if (act === 'logout') {
+    if (!confirm(`确定让「${acc.name}」下线，并暂停自动重连 10 分钟？`)) return;
+    try {
+      await once(btn, async () => {
+        const r = await api(`/api/accounts/${id}/logout`, {
+          method:'POST', body:{ pause_seconds: 600 }, timeout:0,
+        });
+        const out = r.logout || {};
+        const bad = !out.ok || ['failed', 'unsupported', 'error'].includes(out.state);
+        toast(`${acc.name}: ${out.message || '已提交注销请求'}`, bad ? 'err' : 'ok');
+        refresh();
+      });
+    } catch (e) { toast('下线失败: ' + e.message, 'err'); }
+  } else if (act === 'resume') {
+    try {
+      await once(btn, async () => {
+        await api(`/api/accounts/${id}/resume`, { method:'POST', body:{} });
+        toast(`${acc.name}: 已恢复自动重连`, 'ok');
+        refresh();
+      });
+    } catch (e) { toast('恢复失败: ' + e.message, 'err'); }
   } else if (act === 'edit') {
     openModal(acc);
   } else if (act === 'del') {

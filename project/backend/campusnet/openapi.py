@@ -31,6 +31,8 @@ _SUMMARIES: dict[tuple[str, str], str] = {
     ("GET", "/api/discover"): "自动发现本网门户与字段",
     ("GET", "/api/progress"): "拉取实时检测进度（增量）",
     ("POST", "/api/accounts/{id}/login"): "手动登录某个账号",
+    ("POST", "/api/accounts/{id}/logout"): "主动注销账号会话（可附 pause_seconds 暂停自动重连）",
+    ("POST", "/api/accounts/{id}/resume"): "清除手动注销的暂停，恢复自动重连",
     ("POST", "/api/check"): "立即检测全部启用账号",
     ("GET", "/api/monitor"): "监控运行状态",
     ("POST", "/api/monitor/start"): "启动监控并保存设置",

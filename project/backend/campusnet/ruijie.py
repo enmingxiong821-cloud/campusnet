@@ -280,3 +280,72 @@ def login(
     state, message = interpret(data, status, text)
     emit("done" if state in ("success", "already_online") else "fail", message)
     return state, message, f"root={root} encrypted={encrypt_flag} ip={ip or local_ip(base)}"
+
+
+def interpret_logout(data: dict[str, Any], status: int = 200, text: str = "") -> tuple[str, str]:
+    """把锐捷注销响应折成 (state, message)，state ∈ success/offline/failed。"""
+    result = str(data.get("result", "")).strip().lower()
+    message = str(data.get("message") or data.get("msg") or "").strip()
+    low = f"{message} {text or ''}".lower()
+    if result == "success":
+        return "success", message or "注销成功"
+    if any(marker in low for marker in ("注销成功", "已注销", "下线成功", "退出成功", "logout success")):
+        return "success", message or "注销成功"
+    if any(marker in low for marker in ("未登录", "不在线", "无会话", "没有登录", "already log", "not logged", "not online")):
+        return "offline", message or "门户显示当前无会话"
+    return "failed", message or f"门户返回 HTTP {status}"
+
+
+def logout(
+    portal_url: str,
+    *,
+    username: str = "",
+    query_string: str = "",
+    insecure: bool = False,
+    timeout: float = _TIMEOUT,
+    on_progress: ProgressCallback | None = None,
+    cookies: CookieJar | None = None,
+) -> tuple[str, str, str]:
+    """锐捷 ePortal 注销：`InterFace.do?method=logout`。
+
+    queryString 和登录时是同一份（门户用它定位本次会话）；地址里带查询串
+    可直接用，否则重新走一次拦截页取。取不到也照样提交空表单——部分门户
+    只按 IP 注销，能成。
+    """
+    emit = on_progress or (lambda _s, _m: None)
+    base = (portal_url or "").strip()
+    root = eportal_root(base)
+    if not root:
+        return "error", "未配置门户地址", ""
+
+    if insecure is False:
+        insecure = base.lower().startswith("https")
+    opener = _opener(insecure, follow=True, cookies=cookies)
+    qs = query_string or query_string_from_portal(base) or probe_query_string(base, timeout=timeout)
+    referer = base if "?" in base else (f"{root}/index.jsp?{qs}" if qs else base)
+    emit("connect", f"提交注销请求（{root}/InterFace.do?method=logout）")
+    status, text, _ = _request(
+        opener,
+        f"{root}/InterFace.do?method=logout",
+        method="POST",
+        form=({"queryString": qs} if qs else {}),
+        referer=referer,
+        xhr=True,
+        timeout=timeout,
+    )
+    data = parse_json(text)
+    state, message = interpret_logout(data, status, text)
+    if state not in ("success", "offline") and qs:
+        # 有些网关只认 GET 的 InterFace.do?method=logout&queryString=...
+        emit("submit", "POST 注销未成功，改 GET 重试")
+        url = f"{root}/InterFace.do?method=logout?{urllib.parse.urlencode({'queryString': qs})}"
+        status, text, _ = _request(
+            opener, url, method="GET", referer=referer, xhr=True, timeout=timeout
+        )
+        state, message = interpret_logout(parse_json(text), status, text)
+    emit("done" if state in ("success", "offline") else "fail", message)
+    return (
+        state,
+        message,
+        f"root={root} qs={'yes' if qs else 'no'} user={username}",
+    )

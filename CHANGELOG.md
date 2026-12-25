@@ -24,6 +24,16 @@
   compare 链接引用。
 
 ### 新增
+- **主动注销 `logout`**：按登录方式调对应门户的注销接口——SRUN `action=logout`（再用
+  `rad_user_info` 复核会话是否消失）、Dr.COM 新版 ePortal `/portal/logout`（真实账号优先，
+  失败退回 drcom/123 参数表）、锐捷 `InterFace.do?method=logout`、通用 HTTP 门户自动找
+  「注销 / 下线 / logout」链接或表单、PPPoE `rasdial /disconnect`、无线 802.1X
+  `netsh wlan disconnect`；`--account` 指定账号（只有一个时可省略）、`--all` 批量、
+  `--json` 输出。注销后默认**暂停自动重连 10 分钟**（`--pause` 秒数可调，0 关闭），
+  避免监控下一轮又登回去；`--resume` 立即恢复。API 新增
+  `POST /api/accounts/{id}/logout`（可带 `pause_seconds`）与 `POST /api/accounts/{id}/resume`，
+  `GET /api/accounts` 返回 `paused_until` / `pause_remaining`；Web 控制台账号行加「下线 / 恢复」按钮。
+  暂停状态存 settings（`logout_pauses`），不改账号的 enabled 配置。
 - **SRUN `ac_id` 自动识别**：`srun_config_for` 在附加字段没配 `ac_id` 时，从门户地址查询串
   取 `?ac_id=`（`srun_portal_pc?ac_id=8`）；`discover` 对 SRUN 门户也把 `ac_id` 写进建议的
   附加字段。优先级：附加字段 > 地址栏 > 默认 1。

@@ -24,6 +24,9 @@ STATE_ONLINE = "online"
 STATE_OFFLINE = "offline"
 STATE_LOGGED_IN = "logged_in"
 STATE_FAILED = "failed"
+# 手动注销后的暂停期：监控跳过该账号，既不探活也不重登。
+# 与 offline 分开，否则每一轮都在事件里记一次「掉线」，而这是用户主动做的。
+STATE_PAUSED = "paused"
 
 
 @dataclass

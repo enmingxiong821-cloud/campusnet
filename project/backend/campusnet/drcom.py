@@ -258,3 +258,110 @@ def login(
         message = f"HTTP {status}: {message}"
     emit("done" if state in ("success", "already_online") else "fail", message)
     return state, message, f"root={root} ip={client_ip} mac={client_mac}"
+
+
+def interpret_logout(data: dict[str, Any], text: str = "") -> tuple[str, str]:
+    """把 Dr.COM 注销响应折成 (state, message)，state ∈ success/offline/failed。
+
+    注销成功同样是 `result=1`；但不少门户在「本来就没登录」时返回 0 加一句
+    「未登录 / 不在线」——对调用方来说这和注销成功等价，归到 offline。
+    """
+    msg = str(data.get("msg") or data.get("message") or data.get("msga") or "").strip()
+    try:
+        ret_code = int(data.get("ret_code", -1))
+    except (TypeError, ValueError):
+        ret_code = -1
+    raw_result = str(data.get("result", "")).strip().lower()
+    low = f"{msg} {text or ''}".lower()
+    if raw_result in ("1", "ok", "success", "true") or ret_code == 1:
+        return "success", msg or "注销成功"
+    if any(marker in low for marker in ("注销成功", "已注销", "下线成功", "退出成功", "logout success")):
+        return "success", msg or "注销成功"
+    if any(marker in low for marker in ("未登录", "不在线", "无会话", "没有登录", "already log", "not logged", "not online")):
+        return "offline", msg or "门户显示当前无会话"
+    return "failed", msg or (text or "门户未返回注销结果")[:120]
+
+
+def _logout_params(
+    username: str, client_ip: str, client_mac: str, js_version: str
+) -> dict[str, str]:
+    return {
+        "callback": CALLBACK,
+        "login_method": "1",
+        "user_account": username,
+        "user_password": "",
+        "ac_logout": "1",
+        "register_mode": "1",
+        "wlan_user_ip": client_ip,
+        "wlan_user_ipv6": "",
+        "wlan_user_mac": client_mac,
+        "wlan_ac_ip": "",
+        "wlan_ac_name": "",
+        "jsVersion": js_version,
+        "terminal_type": DEFAULT_TERMINAL_TYPE,
+        "lang": DEFAULT_LANG,
+        "v": str(random.SystemRandom().randint(500, 10499)),
+        "_": str(int(time.time() * 1000)),
+    }
+
+
+def logout(
+    portal_url: str,
+    username: str = "",
+    *,
+    ip: str = "",
+    mac: str = "",
+    timeout: float = _TIMEOUT,
+    on_progress: ProgressCallback | None = None,
+    cookies: CookieJar | None = None,
+    js_version: str = DEFAULT_JS_VERSION,
+) -> tuple[str, str, str]:
+    """新版 Dr.COM ePortal 注销，返回 (state, message, detail)。
+
+    参数表对齐公开实现（guet-drcom）：`ac_logout=1` + `register_mode=1` +
+    真实 `wlan_user_ip/mac`。第一次带真实账号；门户忽略账号时（很多学校
+    只用 IP 定位会话）也应当成功，失败再退回固定的 drcom/123 参数表。
+    POST 被 404/405 拒绝时，同一组参数改 GET 再试一次。
+    """
+    emit = on_progress or (lambda _s, _m: None)
+    base = (portal_url or "").strip()
+    root = eportal_root(base)
+    if not root:
+        return "error", "未配置门户地址", ""
+
+    insecure = base.lower().startswith("https")
+    opener = _opener(insecure, cookies)
+    client_ip = (ip or local_ip(base)).strip()
+    client_mac = re.sub(r"[^0-9A-Fa-f]", "", mac or local_mac()).upper()
+    url_root = f"{root}/portal/logout"
+    emit("connect", f"提交注销请求（{url_root}）")
+
+    last_state, last_message = "failed", "门户未返回注销结果"
+    attempts = 0
+    for account_value, password_value in ((username or "drcom", ""), ("drcom", "123")):
+        params = _logout_params(account_value, client_ip, client_mac, js_version)
+        params["user_password"] = password_value
+        url = f"{url_root}?{urllib.parse.urlencode(params)}"
+        attempts += 1
+        status, text = _request(
+            opener, url, method="POST", body={}, referer=base, xhr=True, timeout=timeout
+        )
+        state, message = interpret_logout(parse_json_body(text), text)
+        if state in ("success", "offline"):
+            emit("done", message)
+            return state, message, f"root={root} ip={client_ip} mac={client_mac} attempts={attempts}"
+        last_state, last_message = state, message
+        # 少数网关只放行 GET 的 portal/logout；404/405 时同参数再试一次
+        if status in (400, 404, 405):
+            attempts += 1
+            status, text = _request(
+                opener, url, method="GET", referer=base, xhr=True, timeout=timeout
+            )
+            state, message = interpret_logout(parse_json_body(text), text)
+            if state in ("success", "offline"):
+                emit("done", message)
+                return state, message, f"root={root} ip={client_ip} mac={client_mac} attempts={attempts}"
+            last_state, last_message = state, message
+
+    emit("fail", last_message)
+    return last_state, last_message, f"root={root} ip={client_ip} mac={client_mac} attempts={attempts}"

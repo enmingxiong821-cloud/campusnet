@@ -59,6 +59,7 @@ def test_parser_exposes_all_commands() -> None:
         "repair",
         "list",
         "check",
+        "logout",
         "events",
         "token",
         "bootstart",
@@ -83,6 +84,87 @@ def test_parser_exposes_all_commands() -> None:
         "dot1x",
         "pppoe",
     }
+
+
+def test_logout_command_invokes_logout_module(
+    isolated_store, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:  # noqa: ANN001
+    import time
+
+    from campusnet import logout
+    from campusnet.storage import Store
+
+    account_id = Store().list_accounts()[0].id
+    seen: dict = {}
+
+    def fake_logout(account, store=None, pause_seconds=600, on_progress=None):  # noqa: ANN001, ANN202
+        seen.update(id=account.id, pause=pause_seconds)
+        return {
+            "ok": True,
+            "state": "success",
+            "message": "已注销",
+            "detail": "",
+            "verified": True,
+            "online": False,
+            "pause_seconds": pause_seconds,
+            "pause_until": time.time() + pause_seconds,
+            "elapsed": 0.01,
+        }
+
+    monkeypatch.setattr(logout, "logout_account", fake_logout)
+    rc = run(["logout", "--account", str(account_id), "--pause", "30"], monkeypatch)
+    assert rc == 0
+    assert seen == {"id": account_id, "pause": 30}
+    assert "已注销" in capsys.readouterr().out
+
+
+def test_logout_command_json_and_resume(
+    isolated_store, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:  # noqa: ANN001
+    from campusnet import logout
+    from campusnet.storage import Store
+
+    store = Store()
+    account_id = store.list_accounts()[0].id
+    logout.set_pause(store, account_id, 60)
+
+    rc = run(["logout", "--account", str(account_id), "--resume"], monkeypatch)
+    assert rc == 0
+    assert logout.paused_until(store, account_id) == 0.0
+    assert "暂停" in capsys.readouterr().out
+
+    monkeypatch.setattr(
+        logout,
+        "logout_account",
+        lambda *a, **k: {
+            "ok": False,
+            "state": "unsupported",
+            "message": "无接口",
+            "detail": "",
+            "verified": None,
+            "online": None,
+            "pause_seconds": 0,
+            "pause_until": 0.0,
+            "elapsed": 0.01,
+        },
+    )
+    rc = run(["logout", "--account", str(account_id), "--pause", "0", "--json"], monkeypatch)
+    assert rc == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is False and payload["results"][0]["state"] == "unsupported"
+
+
+def test_logout_command_requires_disambiguation(
+    isolated_store, monkeypatch: pytest.MonkeyPatch
+) -> None:  # noqa: ANN001
+    from campusnet.storage import Account, Store
+
+    store = Store()
+    store.add_account(
+        Account(name="第二个", portal_url="http://b", username="u2", password="p")
+    )
+    rc = run(["logout"], monkeypatch)
+    assert rc == 2
 
 
 def test_no_command_exits_nonzero() -> None:

@@ -17,6 +17,7 @@ from .storage import (
     STATE_LOGGED_IN,
     STATE_OFFLINE,
     STATE_ONLINE,
+    STATE_PAUSED,
     STATE_UNKNOWN,
     Account,
     Store,
@@ -341,9 +342,12 @@ class Monitor:
                     # 「一轮成功即转常规」这个核心承诺整个落空。
                     # 已有门户会话但连通未确认时不重复认证，按常规间隔复核，
                     # 避免密集空转；这不代表 online=True，CLI 仍返回失败码。
+                    # 暂停中的账号既不算失败也不算恢复：用户主动下线后，
+                    # 不该因为「没网」被拉回 retry_interval 密集重试。
                     ok = (
                         all(
-                            r.get("online") or r.get("state") == STATE_UNKNOWN
+                            r.get("online")
+                            or r.get("state") in (STATE_UNKNOWN, STATE_PAUSED)
                             for r in results
                         )
                         if results
@@ -669,9 +673,31 @@ class Monitor:
     def check_account(self, account: Account, force_login: bool = False) -> CheckOutcome:
         """探活一次并把结果喂给通知出口；真正的检测在 _check_account。
 
-        force_login=True 时无视「探活已放行」的短路，强制走一遍真实登录，
-        用于在不拔网线的条件下验证门户登录链路（CLI 的 check --force-login）。
+        force_login=True 时无视「探活已放行」的短路与手动下线暂停，
+        强制走一遍真实登录，用于在不拔网线的条件下验证门户登录链路
+        （CLI 的 check --force-login）。
         """
+        if not force_login:
+            # 手动注销后的暂停期：不探活、不重登、不发通知。
+            # 放在这里而不是 _check_account：后者会写 offline 状态、发掉线通知，
+            # 而「用户主动下线」不是故障。
+            try:
+                from . import logout as logout_mod
+
+                remaining = logout_mod.pause_remaining(self.store, account.id)
+            except Exception:  # noqa: BLE001 - 暂停表坏了按未暂停处理
+                remaining = 0
+            if remaining > 0:
+                self.emit_progress(
+                    account, "wait", f"手动下线暂停中（{remaining} 秒后恢复检测）"
+                )
+                return CheckOutcome(
+                    account.id,
+                    account.name,
+                    False,
+                    STATE_PAUSED,
+                    f"手动下线暂停中（{remaining} 秒后恢复检测）",
+                )
         outcome = self._check_account(account, force_login=force_login)
         self._notify(account, outcome)
         return outcome
@@ -681,6 +707,9 @@ class Monitor:
         from .notify import refresh
 
         self.notifier = refresh(self.notifier, self.store)
+        if outcome.state == STATE_PAUSED:
+            # 用户主动下线：不计失败、不发通知、也不用清零既有计数。
+            return
         if outcome.state == STATE_UNKNOWN:
             # 「门户会话还在、只是探活没放行」这一轮我们对连通性其实一无所知，
             # 而门户自己说会话仍然活着。把它按失败计数，人不在机器旁边会先收到

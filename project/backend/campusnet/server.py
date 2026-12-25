@@ -26,6 +26,7 @@ from . import (
 )
 from . import diagnose as diagnose_mod
 from . import ipv6 as ipv6_mod
+from . import logout as logout_mod
 from . import plugins as plugins_mod
 from . import probe as probe_mod
 from .auth import ApiAuth
@@ -321,16 +322,31 @@ class ApiHandler(BaseHTTPRequestHandler):
 def routes_accounts(
     store: Store, manager: MonitorManager
 ) -> dict[tuple[str, str], Handler]:
+    def _public(account: Account) -> dict[str, Any]:
+        item = account.public()
+        # 暂停信息不落账号表（那是用户配置），每次从 settings 里算：
+        # 前端据此把「下线」按钮换成「恢复」，不必自己记时间。
+        try:
+            item["paused_until"] = logout_mod.paused_until(store, account.id)
+            item["pause_remaining"] = logout_mod.pause_remaining(store, account.id)
+        except Exception:  # noqa: BLE001
+            item["paused_until"] = 0.0
+            item["pause_remaining"] = 0
+        return item
+
     def list_accounts(_: dict[str, Any], h: ApiHandler) -> None:
         h._send(
             HTTPStatus.OK,
-            {"ok": True, "accounts": [a.public() for a in store.list_accounts()]},
+            {"ok": True, "accounts": [_public(a) for a in store.list_accounts()]},
         )
 
     def create_account(ctx: dict[str, Any], h: ApiHandler) -> None:
         payload = h._read_body()
         account = _account_from_payload(payload)
         new_id = store.add_account(account)
+        # 回包里的 account 直接拿 public()：不回填 id 的话前端会收到 id=0，
+        # 想用新账号立刻发请求（登录/注销）就会打到不存在的 0 号。
+        account.id = new_id
         store.add_event(
             f"新增账号 {account.name}", level="info", stage="account", account_id=new_id
         )
@@ -380,6 +396,8 @@ def routes_accounts(
         # 冷却字典按 account_id 存，删号必须一并清掉：rowid 会被复用，
         # 之后新建的账号可能拿到同一个 id，白白继承上一个账号的冷却。
         manager.clear_credential_cooldown(account_id)
+        # 暂停表同理：rowid 复用会让新账号莫名背上一段「已下线」。
+        logout_mod.clear_pause(store, account_id)
         store.add_event(f"删除账号 #{account_id}", level="warning", stage="account")
         h._send(HTTPStatus.OK, {"ok": True})
 
@@ -485,6 +503,56 @@ def routes_actions(
             },
         )
 
+    def logout_now(ctx: dict[str, Any], h: ApiHandler) -> None:
+        params = ctx.get("params") or {}
+        try:
+            account_id = int(params.get("id", ""))
+        except ValueError as exc:
+            raise ApiError(
+                HTTPStatus.BAD_REQUEST, f"账号 ID 非法: {params.get('id')}"
+            ) from exc
+        account = store.get_account(account_id)
+        if account is None:
+            raise ApiError(HTTPStatus.NOT_FOUND, f"账号 {account_id} 不存在")
+        payload = h._read_body()
+        try:
+            pause = int(payload.get("pause_seconds", logout_mod.DEFAULT_PAUSE_SECONDS))
+        except (TypeError, ValueError):
+            raise ApiError(HTTPStatus.BAD_REQUEST, "pause_seconds 必须是整数") from None
+        monitor = manager.ensure(store)
+        result = logout_mod.logout_account(
+            account,
+            store=store,
+            pause_seconds=pause,
+            on_progress=lambda stage, message: monitor.emit_progress(
+                account, stage, message
+            ),
+        )
+        # 外层 ok 是「请求处理成功」，注销本身的成败在 logout.ok：
+        # 前端 api() 把 ok:false 当整次调用失败，会丢掉 message 只显示 HTTP 200。
+        h._send(HTTPStatus.OK, {"ok": True, "logout": result})
+
+    def resume_account(ctx: dict[str, Any], h: ApiHandler) -> None:
+        params = ctx.get("params") or {}
+        try:
+            account_id = int(params.get("id", ""))
+        except ValueError as exc:
+            raise ApiError(
+                HTTPStatus.BAD_REQUEST, f"账号 ID 非法: {params.get('id')}"
+            ) from exc
+        account = store.get_account(account_id)
+        if account is None:
+            raise ApiError(HTTPStatus.NOT_FOUND, f"账号 {account_id} 不存在")
+        cleared = logout_mod.clear_pause(store, account_id)
+        if cleared:
+            store.add_event(
+                f"恢复自动重连 {account.name}",
+                level="info",
+                stage="logout",
+                account_id=account_id,
+            )
+        h._send(HTTPStatus.OK, {"ok": True, "resumed": cleared, "paused_until": 0.0})
+
     def progress(ctx: dict[str, Any], h: ApiHandler) -> None:
         """增量拉取实时进度。前端带上次 seq 回来，只拿新增部分。"""
         query = ctx["query"]
@@ -522,6 +590,8 @@ def routes_actions(
         ("GET", "/api/discover"): discover_portal,
         ("GET", "/api/progress"): progress,
         ("POST", "/api/accounts/{id}/login"): login_now,
+        ("POST", "/api/accounts/{id}/logout"): logout_now,
+        ("POST", "/api/accounts/{id}/resume"): resume_account,
         ("POST", "/api/check"): check_all,
     }
 

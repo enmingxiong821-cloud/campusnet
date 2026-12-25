@@ -14,7 +14,7 @@ from .. import discovery as discovery_mod
 from .. import wifi as wifi_mod
 from ..monitor import MonitorManager
 from ..paths import stdout_ready
-from ..storage import Store
+from ..storage import STATE_PAUSED, Store
 
 
 def cmd_check(args: argparse.Namespace) -> int:
@@ -51,9 +51,9 @@ def cmd_check(args: argparse.Namespace) -> int:
             state=result.state,
             account_id=account.id,
         )
-        mark = "OK " if result.online else "FAIL"
+        mark = "PAUSE" if result.state == STATE_PAUSED else ("OK " if result.online else "FAIL")
         print(f"[{mark}] {result.account_name}: {result.state} - {result.message} ({result.elapsed}s)")
-        return 0 if result.online else 1
+        return 0 if result.online or result.state == STATE_PAUSED else 1
 
     results = monitor.check_all()
     if not results:
@@ -61,8 +61,9 @@ def cmd_check(args: argparse.Namespace) -> int:
         return 0
     failed = 0
     for item in results:
-        mark = "OK " if item["online"] else "FAIL"
-        failed += 0 if item["online"] else 1
+        paused = item.get("state") == STATE_PAUSED
+        mark = "PAUSE" if paused else ("OK " if item["online"] else "FAIL")
+        failed += 0 if (item["online"] or paused) else 1
         print(f"[{mark}] {item['account_name']}: {item['state']} - {item['message']} ({item['elapsed']}s)")
     return 0 if failed == 0 else 1
 
@@ -92,6 +93,85 @@ def _shell_line(parts: list[str]) -> str:
     bash 都会把它当输入重定向，粘贴后报的是「找不到指定文件」。
     """
     return " ".join(_quote_arg(part) for part in parts)
+
+
+def _logout_targets(args: argparse.Namespace, store: Store) -> tuple[list, int]:
+    """按 --account / --all 选账号；返回 (账号列表, 退出码)。"""
+    accounts = store.list_accounts()
+    if getattr(args, "all", False):
+        targets = [a for a in accounts if a.enabled]
+        return targets, 0
+    account_id = int(getattr(args, "account", 0) or 0)
+    if account_id:
+        account = store.get_account(account_id)
+        if account is None:
+            print(f"账号 #{account_id} 不存在", file=sys.stderr)
+            return [], 2
+        return [account], 0
+    if len(accounts) == 1:
+        return accounts, 0
+    if not accounts:
+        print("还没有配置账号。", file=sys.stderr)
+        return [], 2
+    print("有多个账号，请用 --account <ID> 指定，或 --all。", file=sys.stderr)
+    return [], 2
+
+
+def cmd_logout(args: argparse.Namespace) -> int:
+    """主动注销当前会话；默认同时暂停自动重连，避免监控下一轮又登回去。"""
+    stdout_ready()
+    import time as _time
+
+    from .. import logout as logout_mod
+
+    store = Store()
+    targets, code = _logout_targets(args, store)
+    if code:
+        return code
+    if not targets:
+        print("没有启用中的账号。")
+        return 0
+
+    if getattr(args, "resume", False):
+        changed = 0
+        for account in targets:
+            if logout_mod.clear_pause(store, account.id):
+                changed += 1
+                store.add_event(
+                    f"恢复自动重连 {account.name}",
+                    level="info",
+                    stage="logout",
+                    account_id=account.id,
+                )
+        if getattr(args, "json", False):
+            print(json.dumps(
+                {"ok": True, "resumed": changed, "accounts": [a.id for a in targets]},
+                ensure_ascii=False, indent=2,
+            ))
+        else:
+            print(f"已清除 {changed} 个账号的暂停；下一轮检测会正常重连。")
+        return 0
+
+    pause = max(0, min(logout_mod.MAX_PAUSE_SECONDS, int(getattr(args, "pause", logout_mod.DEFAULT_PAUSE_SECONDS))))
+    results = []
+    ok_all = True
+    for account in targets:
+        result = logout_mod.logout_account(account, store=store, pause_seconds=pause)
+        row = {"account_id": account.id, "account_name": account.name, **result}
+        results.append(row)
+        ok_all = ok_all and result["ok"]
+        if not getattr(args, "json", False):
+            mark = "OK  " if result["ok"] else "FAIL"
+            extra = ""
+            if result.get("pause_until"):
+                until = _time.strftime("%H:%M:%S", _time.localtime(result["pause_until"]))
+                extra = f"；自动重连暂停至 {until}"
+            print(f"[{mark}] {account.name}: {result['message']}{extra}")
+    if getattr(args, "json", False):
+        print(json.dumps({"ok": ok_all, "results": results}, ensure_ascii=False, indent=2))
+    elif pause <= 0:
+        print("提示: 未暂停自动重连；监控服务在跑时下一轮就会重新登录（--pause 秒数可暂停）。")
+    return 0 if ok_all else 1
 
 
 def cmd_discover(args: argparse.Namespace) -> int:

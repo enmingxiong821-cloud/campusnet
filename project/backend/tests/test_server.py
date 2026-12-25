@@ -462,6 +462,8 @@ def test_versioned_write_path_works(api: _Api) -> None:
 
     assert status == 201
     assert data["id"] > 0
+    # 回包里的账号对象要和顶层 id 一致：前端拿它立刻发登录/注销请求
+    assert data["account"]["id"] == data["id"]
 
 
 @pytest.mark.parametrize("action", ["install", "uninstall"])
@@ -2654,6 +2656,81 @@ def test_tls_server_marks_cookie_secure(store: Store, tmp_path: Path) -> None:  
     head = data.split(b"\r\n\r\n", 1)[0].decode("latin1")
     assert " 200 " in head.splitlines()[0]
     assert "Set-Cookie:" in head and "Secure" in head
+
+
+def test_logout_endpoint_passes_pause_and_returns_result(
+    api: _Api, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    created = call(
+        f"{api}/api/accounts",
+        "POST",
+        {"name": "下线测试", "portal_url": "http://10.0.0.1/login", "username": "u"},
+    )[1]
+    seen: dict = {}
+
+    def fake_logout(account, store=None, pause_seconds=600, on_progress=None):  # noqa: ANN001, ANN202
+        seen.update(id=account.id, pause=pause_seconds)
+        return {
+            "ok": True,
+            "state": "success",
+            "message": "已注销",
+            "detail": "x",
+            "verified": True,
+            "online": False,
+            "pause_seconds": pause_seconds,
+            "pause_until": 123.0,
+            "elapsed": 0.05,
+        }
+
+    monkeypatch.setattr(server_mod.logout_mod, "logout_account", fake_logout)
+    status, data = call(
+        f"{api}/api/accounts/{created['id']}/logout", "POST", {"pause_seconds": 30}
+    )
+    assert status == 200 and data["ok"] is True
+    assert data["logout"]["state"] == "success"
+    assert data["logout"]["pause_until"] == 123.0
+    assert seen == {"id": created["id"], "pause": 30}
+
+
+def test_logout_endpoint_rejects_bad_pause(api: _Api) -> None:
+    created = call(
+        f"{api}/api/accounts",
+        "POST",
+        {"name": "下线测试", "portal_url": "http://10.0.0.1/login"},
+    )[1]
+    status, data = call(
+        f"{api}/api/accounts/{created['id']}/logout", "POST", {"pause_seconds": "abc"}
+    )
+    assert status == 400 and "pause_seconds" in data["error"]
+
+
+def test_resume_endpoint_clears_pause(api: _Api, store: Store) -> None:
+    from campusnet import logout as logout_mod
+
+    created = call(
+        f"{api}/api/accounts",
+        "POST",
+        {"name": "恢复测试", "portal_url": "http://10.0.0.1/login"},
+    )[1]
+    logout_mod.set_pause(store, created["id"], 60)
+    status, data = call(f"{api}/api/accounts/{created['id']}/resume", "POST", {})
+    assert status == 200 and data["resumed"] is True
+    assert logout_mod.paused_until(store, created["id"]) == 0.0
+
+
+def test_accounts_list_exposes_pause_fields(api: _Api, store: Store) -> None:
+    from campusnet import logout as logout_mod
+
+    created = call(
+        f"{api}/api/accounts",
+        "POST",
+        {"name": "暂停展示", "portal_url": "http://10.0.0.1/login"},
+    )[1]
+    logout_mod.set_pause(store, created["id"], 60)
+    status, data = call(f"{api}/api/accounts")
+    assert status == 200
+    row = next(a for a in data["accounts"] if a["id"] == created["id"])
+    assert row["paused_until"] > 0 and row["pause_remaining"] > 0
 
 
 def test_speed_test_endpoint_bufferbloat_routes(api: _Api, monkeypatch: pytest.MonkeyPatch) -> None:

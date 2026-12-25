@@ -487,6 +487,21 @@ def connect_wlan(
     return ok, " | ".join(steps)
 
 
+def disconnect_wlan(ssid: str = "") -> tuple[bool, str]:
+    """断开当前无线连接（802.1X 无线注销用）。
+
+    有线 802.1X 没有等价的软注销命令，只有禁用网卡；那条路破坏性太大，
+    留给用户自己决定，这里只处理无线。
+    """
+    ok, err = _windows_only()
+    if not ok:
+        return False, err
+    args = ["netsh", "wlan", "disconnect"]
+    if ssid.strip():
+        args.append(f"ssid={ssid.strip()}")
+    return _run_netsh(args)
+
+
 def lan_interfaces() -> tuple[bool, str]:
     """当前有线接口列表（netsh lan show interfaces 原文）。"""
     ok, err = _windows_only()

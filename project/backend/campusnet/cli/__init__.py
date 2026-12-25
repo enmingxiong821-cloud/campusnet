@@ -20,6 +20,7 @@ from .net import (
     cmd_doctor,
     cmd_dot1x,
     cmd_ipv6,
+    cmd_logout,
     cmd_portal_report,
     cmd_pppoe,
     cmd_profiles,
@@ -160,6 +161,26 @@ def build_parser() -> argparse.ArgumentParser:
         help="探活已放行也强制执行一次真实登录（需配合 --account），用于验证门户登录链路",
     )
     p_check.set_defaults(func=cmd_check)
+
+    p_logout = sub.add_parser(
+        "logout",
+        help="主动注销当前会话（按登录方式调门户注销接口），默认暂停自动重连 10 分钟",
+    )
+    p_logout.add_argument("--account", type=int, default=0, help="账号 ID；只有一个账号时可省略")
+    p_logout.add_argument("--all", action="store_true", help="注销所有启用账号")
+    p_logout.add_argument(
+        "--pause",
+        type=int,
+        default=600,
+        help="注销后暂停自动重连的秒数（默认 600；0 表示不暂停）",
+    )
+    p_logout.add_argument(
+        "--resume",
+        action="store_true",
+        help="只清除暂停、恢复自动重连（不发送注销请求）",
+    )
+    p_logout.add_argument("--json", action="store_true", help="输出 JSON")
+    p_logout.set_defaults(func=cmd_logout)
 
     p_events = sub.add_parser("events", help="查看最近事件日志")
     p_events.add_argument("--limit", type=int, default=50)
