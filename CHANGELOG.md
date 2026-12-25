@@ -12,7 +12,7 @@
 - **双网卡主备 `failover`**：列出物理出口与接口度量，`--probe` 绑源地址 TCP 探测；`--switch` 把目标
   接口度量压到 1、其它网关网卡抬到 50（VPN/TUN 默认不动）；`--auto --primary/--backup` 自动选主备；
   切换前保存原度量，`--restore` 写回；需管理员，只影响新连接。API `GET /api/failover`、
-  `POST /api/failover/switch|restore`；控制台网络页「双网卡主备」面板；测试 `test_failover.py` 8 项。
+  `POST /api/failover/switch|restore`；控制台网络页「双网卡主备」面板；测试 `test_failover.py` 18 项。
 - **无线 AP 扫描与优选 `wifi --scan/--best`**：解析 `netsh wlan show networks mode=bssid`（中英文标签），
   列出 SSID / BSSID / 信号 / 频段 / 信道 / 认证；`--best` 按信号与 5GHz 加权挑最佳已保存 AP 连接，
   `wifi --connect` 也改为优先挑信号最好的已保存 AP；API `GET /api/wifi/scan`、`POST /api/wifi/connect`；
@@ -28,6 +28,8 @@
   补了 UU 远程同类模型的解释。测试：`test_relay.py` 7 项 + CLI 2 项。
 
 ### 修复
+- **failover 跨平台**：平台判断收进 `_is_windows()`，`--dry-run` 在 Linux 也输出切换计划；非 Windows
+  真切换在写库前拒绝，避免留下无法 restore 的度量记录；测试钉住 Windows 分支，Linux CI 四例失败修复。
 - **手动登录 / `--force-login` 解除手动下线暂停**：登录成功后监控不再继续跳过账号，界面不再卡「已下线」。
 - **暂停到期前端自动翻牌**：账号签名改「当前是否暂停」布尔，10 秒轮询后「恢复」自动换回「下线」。
 - **暂停表并发安全**：`logout_pauses` 的读改写加锁；写失败按未暂停处理。

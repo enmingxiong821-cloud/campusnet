@@ -27,6 +27,7 @@ def test_from_items_ignores_bad_ip() -> None:
 
 
 def test_adapters_filters_virtual(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(failover, "_is_windows", lambda: True)
     items = [
         {"Name": "以太网", "IP": "10.0.0.2", "Gateway": "10.0.0.1", "Index": 3, "Metric": 25},
         {"Name": "Tailscale", "IP": "100.64.0.2", "Gateway": "", "Index": 9, "Metric": 5},
@@ -73,6 +74,7 @@ def test_select_prefers_primary_then_backup(monkeypatch: pytest.MonkeyPatch) -> 
 
 
 def test_switch_to_dry_run_and_restore(store: Store, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(failover, "_is_windows", lambda: True)
     primary = _adapter("以太网", index=1, metric=25)
     backup = _adapter("WLAN", "10.0.0.3", index=2, metric=30)
     virtual = _adapter("Tailscale", "100.64.0.2", "", index=9, metric=5, virtual=True)
@@ -152,6 +154,7 @@ def test_posix_adapters_parsing(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_adapters_single_dict_and_status(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(failover, "_is_windows", lambda: True)
     monkeypatch.setattr(
         failover,
         "_powershell_json",
@@ -189,6 +192,7 @@ def test_select_no_adapters_and_healthy_fallback(monkeypatch: pytest.MonkeyPatch
 
 
 def test_apply_metric_admin_and_generic_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(failover, "_is_windows", lambda: True)
     item = _adapter(index=1)
     monkeypatch.setattr(failover, "_run", lambda *a, **k: (False, "请求的操作需要提升"))
     with pytest.raises(failover.FailoverError) as exc:

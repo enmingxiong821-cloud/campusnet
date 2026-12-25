@@ -63,9 +63,14 @@ class Adapter:
         }
 
 
+def _is_windows() -> bool:
+    """单点判断平台：测试可以钉住它，在 Linux CI 上照常覆盖 Windows 分支。"""
+    return os.name == "nt"
+
+
 def _run(args: list[str], timeout: float = 15.0) -> tuple[bool, str]:
     kwargs: dict[str, Any] = {}
-    if os.name == "nt":
+    if _is_windows():
         kwargs["creationflags"] = CREATE_NO_WINDOW
     try:
         proc = subprocess.run(args, capture_output=True, timeout=timeout, **kwargs)
@@ -166,7 +171,7 @@ def _posix_adapters() -> list[Adapter]:
 
 def adapters(include_virtual: bool = False) -> list[Adapter]:
     """列出有 IPv4 地址且网卡 Up 的出口；默认排除虚拟网卡。"""
-    if os.name == "nt":
+    if _is_windows():
         data = _powershell_json(_PS_ADAPTERS)
         if isinstance(data, dict):
             data = [data]
@@ -220,7 +225,7 @@ def status(
             item.health = probe_adapter(item, host=host or "1.1.1.1", port=port)
     return {
         "ok": True,
-        "platform": "windows" if os.name == "nt" else "posix",
+        "platform": "windows" if _is_windows() else "posix",
         "adapters": [item.as_dict() for item in items],
         "target": target,
     }
@@ -270,15 +275,17 @@ def select(
 
 
 def _apply_metric(adapter: Adapter, metric: int, dry_run: bool = False) -> str:
-    if os.name != "nt":
-        raise FailoverError("接口度量切换目前只支持 Windows")
     if adapter.index <= 0:
         raise FailoverError(f"{adapter.name} 没有有效的接口索引")
     command = f"netsh interface ipv4 set interface {adapter.index} metric={int(metric)}"
-    if not dry_run:
-        ok, output = _run(["netsh", "interface", "ipv4", "set", "interface",
-                           str(adapter.index), f"metric={int(metric)}"])
-        if not ok:
+    # dry-run 只出计划：在 Linux/CI 上也能打印「如果执行会跑什么」。
+    if dry_run:
+        return command
+    if not _is_windows():
+        raise FailoverError("接口度量切换目前只支持 Windows")
+    ok, output = _run(["netsh", "interface", "ipv4", "set", "interface",
+                       str(adapter.index), f"metric={int(metric)}"])
+    if not ok:
             if any(token in output for token in ("请求的操作需要提升", "elevation", "管理员")):
                 raise FailoverError("需要管理员权限才能修改接口度量", needs_admin=True)
             raise FailoverError(output[:200] or f"命令失败：{command}")
@@ -318,6 +325,10 @@ def switch_to(
     管理通道，用户要的就是「换物理出口」，不是「关掉 VPN」。只有显式
     include_virtual=True（或目标本身是虚拟网卡）才纳入。
     """
+    # 先拒后写：不支持切换的平台不要先把原度量写进 settings，否则一份
+    # 永远没法 restore 的脏记录会留在库里。
+    if not dry_run and not _is_windows():
+        raise FailoverError("接口度量切换目前只支持 Windows")
     items = adapters(include_virtual=include_virtual or target.is_virtual)
     saved = _load_saved(store)
     for item in items:
