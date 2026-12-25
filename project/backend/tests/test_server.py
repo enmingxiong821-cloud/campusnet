@@ -2912,3 +2912,26 @@ def test_usage_sample_and_history_routes(api: _Api, monkeypatch: pytest.MonkeyPa
     )
     status, data = call(f"{api}/api/usage/history?limit=5")
     assert status == 200 and data["history"][0]["used_human"] == "1.00 GB"
+
+
+def test_ddns_routes(api: _Api, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        server_mod.ddns_mod,
+        "status",
+        lambda store: {"configured": True, "domain": "home.example.com"},
+    )
+    status, data = call(f"{api}/api/ddns")
+    assert status == 200 and data["ddns"]["domain"] == "home.example.com"
+
+    status, data = call(f"{api}/api/ddns/update", "POST", {})
+    assert status == 400 and "confirm" in data["error"]
+
+    monkeypatch.setattr(
+        server_mod.ddns_mod,
+        "update",
+        lambda store, dry_run=False, force=False: {
+            "ok": True, "dry_run": dry_run, "domain": "home.example.com", "ip": "10.0.0.1"
+        },
+    )
+    status, data = call(f"{api}/api/ddns/update", "POST", {"dry_run": True})
+    assert status == 200 and data["result"]["dry_run"] is True

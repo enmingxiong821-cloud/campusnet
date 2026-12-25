@@ -420,6 +420,17 @@
 
       <div class="panel-body" style="border-top:1px solid var(--line)">
         <div class="row" style="align-items:center">
+          <strong>动态域名 DDNS</strong>
+          <button class="ghost" id="btnDdnsStatus">查询状态</button>
+          <button class="ghost" id="btnDdnsDryRun">预览更新</button>
+          <button class="ghost" id="btnDdnsUpdate">更新记录</button>
+          <span class="hint" style="margin:0" id="ddnsHint">把本机/出口 IPv4 写到 Cloudflare A 记录；配置用 campusnet ddns --configure</span>
+        </div>
+        <div id="ddnsResult" style="margin-top:8px"></div>
+      </div>
+
+      <div class="panel-body" style="border-top:1px solid var(--line)">
+        <div class="row" style="align-items:center">
           <strong>离线诊断</strong>
           <span class="hint" style="margin:0" id="diagHint">断网时跑一次，判断卡在网卡、网关、DNS 还是门户</span>
           <label class="hint" style="margin:0;display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="chkDiagMtu"> 测路径 MTU</label>
@@ -2040,6 +2051,63 @@ async function runUsageSample() {
   });
 }
 
+function renderDdns(st) {
+  const last = st.last || {};
+  const cur = st.current || {};
+  const rows = [
+    ['服务商', st.provider || '—'],
+    ['域名', st.domain || '—'],
+    ['自动更新', st.enabled ? '启用' : '停用'],
+    ['令牌 / Zone', `${st.token_set ? '已保存' : '未保存'} / ${st.zone_set ? '已保存' : '未保存'}`],
+    ['当前 IP', cur.ip ? `${cur.ip}（${st.source}）` : (st.error || '—')],
+    ['上次更新', last.ip ? `${last.ip} @ ${last.at || ''}` : '—'],
+  ];
+  $('ddnsResult').innerHTML = `<table><thead><tr><th>项目</th><th>值</th></tr></thead><tbody>${
+    rows.map(([k, v]) => `<tr><td>${esc(k)}</td><td>${esc(String(v))}</td></tr>`).join('')
+  }</tbody></table>`;
+  $('ddnsHint').textContent = st.configured
+    ? (st.enabled ? '已配置并启用' : '已配置，自动更新停用')
+    : '尚未配置：campusnet ddns --configure ...';
+}
+
+async function loadDdnsStatus() {
+  await once($('btnDdnsStatus'), async () => {
+    try {
+      const r = await api('/api/ddns', { timeout: 15000 });
+      renderDdns(r.ddns || {});
+    } catch (e) {
+      $('ddnsResult').innerHTML = `<div class="hint">查询失败：${esc(e.message)}</div>`;
+    }
+  });
+}
+
+async function ddnsUpdate(dryRun, btn) {
+  if (!dryRun && !window.confirm('更新 DNS A 记录？')) return;
+  await once(btn, async () => {
+    try {
+      const r = await api('/api/ddns/update', {
+        method: 'POST', body: { dry_run: dryRun, confirm: !dryRun }, timeout: 30000,
+      });
+      const res = r.result || {};
+      let message = '';
+      if (res.dry_run) {
+        message = `[预览] ${res.domain} → ${res.ip}`;
+      } else if (res.skipped) {
+        message = `IP 未变化（${res.ip}）`;
+      } else {
+        message = `已更新 ${res.domain} → ${res.ip}（${res.action}）`;
+        toast('DDNS 已更新', 'ok');
+      }
+      // 先刷新状态表，再写提示：loadDdnsStatus 会覆盖 hint，顺序反了就看不到结果。
+      await loadDdnsStatus();
+      $('ddnsHint').textContent = message;
+    } catch (e) {
+      $('ddnsHint').textContent = '更新失败：' + e.message;
+      toast('DDNS 更新失败：' + e.message, 'err');
+    }
+  });
+}
+
 async function runUsageCheck() {
   await once($('btnUsageCheck'), async () => {
     $('usageHint').textContent = '查询门户会话…';
@@ -2104,6 +2172,9 @@ $('btnIpv6Check').onclick = runIpv6Check;
 $('btnEgressCheck').onclick = runEgressCheck;
 $('btnUsageCheck').onclick = runUsageCheck;
 $('btnUsageSample').onclick = runUsageSample;
+$('btnDdnsStatus').onclick = loadDdnsStatus;
+$('btnDdnsDryRun').onclick = () => ddnsUpdate(true, $('btnDdnsDryRun'));
+$('btnDdnsUpdate').onclick = () => ddnsUpdate(false, $('btnDdnsUpdate'));
 $('btnWifiScan').onclick = loadWifiScan;
 $('btnFailoverStatus').onclick = loadFailover;
 $('btnFailoverRestore').onclick = restoreFailover;

@@ -58,6 +58,7 @@ def test_parser_exposes_all_commands() -> None:
         "ipv6",
         "egress",
         "usage",
+        "ddns",
         "failover",
         "repair",
         "list",
@@ -1234,3 +1235,53 @@ def test_usage_save_and_history(
     out = capsys.readouterr().out
     assert rc == 0
     assert "已用流量" in out and "1.00 GB" in out
+
+
+def test_ddns_configure_status_and_dry_run(
+    monkeypatch: pytest.MonkeyPatch, capsys, isolated_store: Account
+) -> None:  # noqa: ANN001
+    from campusnet import ddns as ddns_mod
+    from campusnet.storage import Store
+
+    monkeypatch.setattr(ddns_mod.crypto, "obfuscate", lambda text: f"obf:{text}")
+    monkeypatch.setenv("CAMPUSNET_DDNS_TOKEN", "tok-1")
+    rc = run(
+        [
+            "ddns", "--configure", "--domain", "home.example.com",
+            "--zone", "zone1", "--ttl", "300", "--interval", "120",
+        ],
+        monkeypatch,
+    )
+    out = capsys.readouterr()
+    assert rc == 0 and "DDNS 已配置" in out.out
+    cfg = ddns_mod.load_config(Store())
+    assert cfg["domain"] == "home.example.com" and cfg["ttl"] == 300
+    assert cfg["token_obf"] == "obf:tok-1" and cfg["enabled"] is True
+
+    monkeypatch.setattr(
+        ddns_mod, "current_ip",
+        lambda source="local", timeout=3.0: {"ip": "10.1.2.3", "source": source, "detail": ""},
+    )
+    rc = run(["ddns", "--update", "--dry-run"], monkeypatch)
+    out = capsys.readouterr().out
+    assert rc == 0 and "[dry-run]" in out and "10.1.2.3" in out
+
+    rc = run(["ddns"], monkeypatch)
+    out = capsys.readouterr().out
+    assert rc == 0 and "已配置" in out
+
+
+def test_ddns_without_token_and_unconfigured_update(
+    monkeypatch: pytest.MonkeyPatch, capsys, isolated_store: Account
+) -> None:  # noqa: ANN001
+    monkeypatch.delenv("CAMPUSNET_DDNS_TOKEN", raising=False)
+    rc = run(
+        ["ddns", "--configure", "--domain", "home.example.com", "--zone", "zone1"],
+        monkeypatch,
+    )
+    captured = capsys.readouterr()
+    assert rc == 2 and "还没有令牌" in captured.err
+
+    rc = run(["ddns", "--update"], monkeypatch)
+    captured = capsys.readouterr()
+    assert rc == 1 and "未配置" in captured.err

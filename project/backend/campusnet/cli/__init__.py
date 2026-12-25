@@ -15,6 +15,7 @@ from ..paths import API_HOST, API_PORT
 from .account import cmd_add, cmd_cred, cmd_list, cmd_setup, cmd_token
 from .net import (
     cmd_check,
+    cmd_ddns,
     cmd_diagnose,
     cmd_discover,
     cmd_doctor,
@@ -178,6 +179,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_usage.add_argument("--limit", type=int, default=20, help="历史条数（默认 20）")
     p_usage.add_argument("--json", action="store_true", help="输出 JSON")
     p_usage.set_defaults(func=cmd_usage)
+
+    p_ddns = sub.add_parser("ddns", help="动态域名：把本机/出口 IPv4 写到域名 A 记录（Cloudflare）")
+    p_ddns.add_argument("--configure", action="store_true", help="保存配置（令牌加密入库）")
+    p_ddns.add_argument("--provider", default="cloudflare", help="服务商（目前支持 cloudflare）")
+    p_ddns.add_argument("--domain", default="", help="完整域名，如 home.example.com")
+    p_ddns.add_argument("--zone", default="", help="Cloudflare Zone ID")
+    p_ddns.add_argument("--token", default="", help="Cloudflare API Token；建议改用 CAMPUSNET_DDNS_TOKEN")
+    p_ddns.add_argument("--source", default="local", choices=["local", "public"], help="local=本机内网 IP；public=出口公网 IP")
+    p_ddns.add_argument("--ttl", type=int, default=600, help="记录 TTL（默认 600）")
+    p_ddns.add_argument("--interval", type=int, default=300, help="自动更新最小间隔秒数（默认 300）")
+    p_ddns.add_argument("--disable", action="store_true", help="只保存配置但不启用自动更新")
+    p_ddns.add_argument("--update", action="store_true", help="立即更新一次 A 记录")
+    p_ddns.add_argument("--dry-run", action="store_true", help="只显示将要写入的记录，不发请求")
+    p_ddns.add_argument("--force", action="store_true", help="IP 未变也强制更新")
+    p_ddns.add_argument("--json", action="store_true", help="输出 JSON")
+    p_ddns.set_defaults(func=cmd_ddns)
 
     p_failover = sub.add_parser(
         "failover", help="双网卡主备：查看出口、探测、按接口度量切换默认路由"

@@ -1129,6 +1129,14 @@ class Monitor:
             self.last_results = results
             self._prune_events()
             self._prune_aux_tables()
+            # DDNS 自己会按 interval 节流；这里只负责给自动更新一个驱动力，
+            # 失败已经在 maybe_update 内落 warning 事件，不影响本轮检测。
+            try:
+                from . import ddns as ddns_mod
+
+                ddns_mod.maybe_update(self.store)
+            except Exception:  # noqa: BLE001
+                pass
             return results
         finally:
             self.running = False

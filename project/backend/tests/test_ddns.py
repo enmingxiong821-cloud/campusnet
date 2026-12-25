@@ -1,0 +1,194 @@
+"""DDNS：配置校验、取 IP、Cloudflare 记录、跳过/预览/节流与状态脱敏。"""
+
+from __future__ import annotations
+
+import pytest
+
+from campusnet import ddns
+from campusnet.storage import Store
+
+
+@pytest.fixture(autouse=True)
+def fake_crypto(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ddns.crypto, "obfuscate", lambda text: f"obf:{text}")
+    monkeypatch.setattr(
+        ddns.crypto,
+        "deobfuscate",
+        lambda token: token[4:] if isinstance(token, str) and token.startswith("obf:") else "",
+    )
+
+
+def _configure(store: Store, **kw) -> dict:
+    params = {
+        "provider": "cloudflare",
+        "domain": "home.example.com",
+        "zone": "zone123",
+        "token": "token-abc",
+        "source": "local",
+        "ttl": 600,
+        "interval": 300,
+        "enabled": True,
+    }
+    params.update(kw)
+    return ddns.save_config(store, **params)
+
+
+def test_save_config_validates_and_keeps_token(store: Store) -> None:
+    with pytest.raises(ddns.DdnsError):
+        ddns.save_config(store, provider="route53", domain="a.example.com", zone="z", token="t")
+    with pytest.raises(ddns.DdnsError):
+        ddns.save_config(store, domain="localhost", zone="z", token="t")
+    with pytest.raises(ddns.DdnsError):
+        ddns.save_config(store, domain="a.example.com", zone="z", token="t", source="vpn")
+
+    cfg = _configure(store)
+    assert cfg["token_obf"] == "obf:token-abc"
+    kept = _configure(store, domain="other.example.com", token=None)
+    assert kept["token_obf"] == "obf:token-abc"
+    cleared = _configure(store, token="")
+    assert cleared["token_obf"] == ""
+
+
+def test_current_ip_sources(store: Store, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ddns.diagnose, "local_ipv4", lambda: "10.1.2.3")
+    assert ddns.current_ip("local")["ip"] == "10.1.2.3"
+
+    monkeypatch.setattr(ddns.diagnose, "local_ipv4", lambda: "")
+    with pytest.raises(ddns.DdnsError):
+        ddns.current_ip("local")
+
+    monkeypatch.setattr(ddns.diagnose, "local_ipv4", lambda: "fe80::1")
+    with pytest.raises(ddns.DdnsError):
+        ddns.current_ip("local")
+
+    monkeypatch.setattr(
+        ddns.egress, "public_ip_http", lambda timeout=2.0: {"ip": "203.0.113.9", "source": "x"}
+    )
+    assert ddns.current_ip("public")["ip"] == "203.0.113.9"
+
+
+def test_cloudflare_create_and_update(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, str, dict]] = []
+
+    def fake_http(method, url, headers, payload=None, timeout=10.0):  # noqa: ANN001
+        calls.append((method, url, payload or {}))
+        if method == "GET":
+            return {"success": True, "result": []}
+        return {"success": True, "result": {"id": "rec1"}}
+
+    monkeypatch.setattr(ddns, "_http_json", fake_http)
+    cfg = {
+        "zone": "zone123",
+        "domain": "home.example.com",
+        "token_obf": "obf:token-abc",
+        "ttl": 600,
+    }
+    result = ddns.cloudflare_update(cfg, "10.1.2.3")
+    assert result["action"] == "created" and result["record_id"] == "rec1"
+    assert calls[0][0] == "GET" and "type=A" in calls[0][1]
+    assert calls[-1][2]["content"] == "10.1.2.3"
+
+    calls.clear()
+
+    def fake_http_existing(method, url, headers, payload=None, timeout=10.0):  # noqa: ANN001
+        calls.append((method, url, payload or {}))
+        if method == "GET":
+            return {"success": True, "result": [{"id": "rec9"}]}
+        return {"success": True, "result": {"id": "rec9"}}
+
+    monkeypatch.setattr(ddns, "_http_json", fake_http_existing)
+    updated = ddns.cloudflare_update(cfg, "10.1.2.4")
+    assert updated["action"] == "updated" and updated["record_id"] == "rec9"
+    assert calls[-1][0] == "PUT" and calls[-1][1].endswith("/rec9")
+
+
+def test_cloudflare_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        ddns,
+        "_http_json",
+        lambda *a, **k: {"success": False, "errors": [{"message": "bad token"}]},
+    )
+    with pytest.raises(ddns.DdnsError, match="bad token"):
+        ddns.cloudflare_update(
+            {"zone": "z", "domain": "a.example.com", "token_obf": "obf:t", "ttl": 600},
+            "10.0.0.1",
+        )
+
+    monkeypatch.setattr(
+        ddns.crypto, "deobfuscate", lambda token: ""
+    )
+    with pytest.raises(ddns.DdnsError):
+        ddns.cloudflare_update(
+            {"zone": "z", "domain": "a.example.com", "token_obf": "bad", "ttl": 600},
+            "10.0.0.1",
+        )
+
+
+def test_update_skip_dry_run_and_force(store: Store, monkeypatch: pytest.MonkeyPatch) -> None:
+    _configure(store)
+    monkeypatch.setattr(
+        ddns,
+        "current_ip",
+        lambda source="local", timeout=3.0: {"ip": "10.1.2.3", "source": source, "detail": "x"},
+    )
+
+    store.set_setting(
+        ddns.LAST_KEY,
+        {"ip": "10.1.2.3", "domain": "home.example.com", "provider": "cloudflare"},
+    )
+    skipped = ddns.update(store)
+    assert skipped["skipped"] is True
+
+    preview = ddns.update(store, dry_run=True, force=True)
+    assert preview["dry_run"] is True and preview["planned"]["content"] == "10.1.2.3"
+
+    calls = {"n": 0}
+
+    def fake_update(config, ip, timeout=10.0):  # noqa: ANN001
+        calls["n"] += 1
+        return {"provider": "cloudflare", "action": "updated", "domain": config["domain"], "ip": ip}
+
+    monkeypatch.setattr(ddns, "cloudflare_update", fake_update)
+    result = ddns.update(store, force=True)
+    assert result["ok"] is True and calls["n"] == 1
+    assert store.get_setting(ddns.LAST_KEY)["ip"] == "10.1.2.3"
+    assert any("DDNS 更新" in e["message"] for e in store.list_events(limit=5))
+
+
+def test_maybe_update_disabled_throttled_and_error(store: Store, monkeypatch: pytest.MonkeyPatch) -> None:
+    assert ddns.maybe_update(store) is None
+
+    _configure(store, interval=300)
+    calls = {"n": 0}
+
+    def fake_update(store, dry_run=False, force=False, timeout=10.0):  # noqa: ANN001
+        calls["n"] += 1
+        return {"ok": True, "ip": "10.1.2.3"}
+
+    monkeypatch.setattr(ddns, "update", fake_update)
+    assert ddns.maybe_update(store)["ok"] is True
+    assert calls["n"] == 1
+    assert ddns.maybe_update(store) is None
+    assert calls["n"] == 1
+
+    store.set_setting(ddns.ATTEMPT_KEY, 0)
+
+    def boom(store, **kw):  # noqa: ANN001
+        raise ddns.DdnsError("token 过期")
+
+    monkeypatch.setattr(ddns, "update", boom)
+    result = ddns.maybe_update(store)
+    assert result["ok"] is False and "token 过期" in result["error"]
+    assert any("DDNS 更新失败" in e["message"] for e in store.list_events(limit=5))
+
+
+def test_status_does_not_leak_secrets(store: Store, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ddns, "current_ip", lambda source="local", timeout=3.0: {"ip": "10.1.2.3", "source": source, "detail": ""})
+    empty = ddns.status(store)
+    assert empty["configured"] is False and empty["token_set"] is False
+
+    _configure(store)
+    status = ddns.status(store)
+    assert status["configured"] is True and status["token_set"] is True
+    assert status["zone_set"] is True
+    assert "token-abc" not in str(status) and "zone123" not in str(status)

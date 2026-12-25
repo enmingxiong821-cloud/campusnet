@@ -24,6 +24,7 @@ from . import (
     speedup,
     stealth,
 )
+from . import ddns as ddns_mod
 from . import diagnose as diagnose_mod
 from . import egress as egress_mod
 from . import failover as failover_mod
@@ -1261,6 +1262,33 @@ def routes_auth(auth: ApiAuth | None) -> dict[tuple[str, str], Handler]:
     }
 
 
+def routes_ddns(store: Store) -> dict[tuple[str, str], Handler]:
+    """DDNS 状态与手动更新；配置走 CLI（令牌不进浏览器表单）。"""
+
+    def status_(_: dict[str, Any], h: ApiHandler) -> None:
+        h._send(HTTPStatus.OK, {"ok": True, "ddns": ddns_mod.status(store)})
+
+    def update_(_: dict[str, Any], h: ApiHandler) -> None:
+        payload = h._read_body()
+        dry_run = bool(payload.get("dry_run"))
+        if not dry_run and not payload.get("confirm"):
+            raise ApiError(
+                HTTPStatus.BAD_REQUEST, "更新 DNS 记录需要显式确认（confirm=true）"
+            )
+        try:
+            result = ddns_mod.update(
+                store, dry_run=dry_run, force=bool(payload.get("force"))
+            )
+        except ddns_mod.DdnsError as exc:
+            raise ApiError(HTTPStatus.BAD_REQUEST, str(exc)) from exc
+        h._send(HTTPStatus.OK, {"ok": True, "result": result})
+
+    return {
+        ("GET", "/api/ddns"): status_,
+        ("POST", "/api/ddns/update"): update_,
+    }
+
+
 def routes_failover(store: Store) -> dict[tuple[str, str], Handler]:
     """双网卡主备：状态、切换、恢复（切换需要管理员）。"""
 
@@ -1662,6 +1690,7 @@ def build_handler(
         routes_quality(store, manager),
         routes_wifi(),
         routes_failover(store),
+        routes_ddns(store),
         routes_auth(auth),
     ):
         routes.update(group)

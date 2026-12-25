@@ -476,6 +476,86 @@ def cmd_usage(args: argparse.Namespace) -> int:
     return 0 if result.get("ok") else 1
 
 
+def cmd_ddns(args: argparse.Namespace) -> int:
+    """DDNS 动态域名：配置 / 状态 / 更新（Cloudflare A 记录）。"""
+    stdout_ready()
+    from .. import ddns as ddns_mod
+
+    store = Store()
+    if getattr(args, "configure", False):
+        token = getattr(args, "token", "") or os.environ.get("CAMPUSNET_DDNS_TOKEN", "")
+        try:
+            config = ddns_mod.save_config(
+                store,
+                provider=getattr(args, "provider", "cloudflare"),
+                domain=getattr(args, "domain", ""),
+                zone=getattr(args, "zone", ""),
+                token=token if token else None,
+                source=getattr(args, "source", "local"),
+                ttl=int(getattr(args, "ttl", ddns_mod.DEFAULT_TTL)),
+                interval=int(getattr(args, "interval", ddns_mod.DEFAULT_INTERVAL)),
+                enabled=not getattr(args, "disable", False),
+            )
+        except ddns_mod.DdnsError as exc:
+            print(f"配置失败：{exc}", file=sys.stderr)
+            return 2
+        print(
+            f"DDNS 已配置：{config['provider']} {config['domain']} · "
+            f"source={config['source']} · ttl={config['ttl']} · "
+            f"interval={config['interval']}s · enabled={config['enabled']}"
+        )
+        if not config["token_obf"]:
+            print("注意：还没有令牌，--token 或 CAMPUSNET_DDNS_TOKEN 给一个。", file=sys.stderr)
+            return 2
+        return 0
+    if getattr(args, "update", False):
+        try:
+            result = ddns_mod.update(
+                store,
+                dry_run=bool(getattr(args, "dry_run", False)),
+                force=bool(getattr(args, "force", False)),
+            )
+        except ddns_mod.DdnsError as exc:
+            print(f"DDNS 更新失败：{exc}", file=sys.stderr)
+            return 1
+        if getattr(args, "json", False):
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0
+        if result.get("skipped"):
+            print(f"IP 未变化（{result['ip']}），跳过")
+        elif result.get("dry_run"):
+            print(
+                f"[dry-run] {result['provider']} {result['domain']} → "
+                f"{result['ip']}（ttl {result['planned']['ttl']}）"
+            )
+        else:
+            print(f"已更新 {result['domain']} → {result['ip']}（{result['action']}）")
+        return 0
+    status = ddns_mod.status(store)
+    if getattr(args, "json", False):
+        print(json.dumps(status, ensure_ascii=False, indent=2))
+        return 0
+    print(
+        f"状态：{'已配置' if status['configured'] else '未配置'} · "
+        f"{'启用' if status['enabled'] else '停用'}"
+    )
+    print(
+        f"服务商：{status['provider']} · 域名：{status['domain'] or '—'} · "
+        f"来源：{status['source']} · TTL {status['ttl']}"
+    )
+    print(
+        f"令牌：{'已保存' if status['token_set'] else '未保存'} · "
+        f"Zone：{'已保存' if status['zone_set'] else '未保存'}"
+    )
+    if status.get("current"):
+        print(f"当前 IP：{status['current']['ip']}（{status['current']['source']}）")
+    if status.get("last"):
+        print(f"上次更新：{status['last'].get('at', '')} → {status['last'].get('ip', '')}")
+    if status.get("error"):
+        print(f"取 IP 失败：{status['error']}")
+    return 0 if status["configured"] else 1
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
     """一键自检：本地状态 +（默认）真实探活，用于人在外面排查。"""
     stdout_ready()
