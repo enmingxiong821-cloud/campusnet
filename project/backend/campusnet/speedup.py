@@ -46,6 +46,13 @@ IPV6_SPEEDTEST_CANDIDATES = (
     "https://speed.cloudflare.com/__down?bytes=20000000",
     "https://proof.ovh.net/files/10Mb.dat",
 )
+# 上传测速：Cloudflare 的 __up 端点收任意 POST 体并回 200（响应头 cf-meta-upload-bytes 回显收到的字节数）。
+# 每条流按块往一条长连接里灌，Content-Length 报一个很大的值，到点直接关连接即可。
+UPLOAD_SPEEDTEST_CANDIDATES = ("https://speed.cloudflare.com/__up",)
+UPLOAD_CHUNK = 65536
+# 每个 POST 请求的体大小：实测 Cloudflare __up 收 16–64 MB 的整包（512 MB 会被 RST），
+# 发完一包读掉 200 响应后 keep-alive 复用同一连接发下一包，避免频繁重握手。
+UPLOAD_REQUEST_BYTES = 16 * 1024 * 1024
 DEFAULT_SPEEDTEST_SECONDS = 8.0
 DEFAULT_STREAMS = 4
 SPEEDTEST_CHUNK = 65536
@@ -1085,6 +1092,118 @@ def speedtest_ipv6(
     return result
 
 
+def _upload_connection(url: str, timeout: float, source_ip: str = "") -> tuple[http.client.HTTPConnection, str]:
+    """建一条指向上传端点的连接，返回 (连接, 请求路径)。"""
+    parts = urlsplit(url)
+    host = parts.hostname or ""
+    port = parts.port or (443 if parts.scheme.lower() == "https" else 80)
+    path = parts.path or "/"
+    if parts.query:
+        path += "?" + parts.query
+    source = (source_ip, 0) if source_ip else None
+    if parts.scheme.lower() == "https":
+        conn: http.client.HTTPConnection = http.client.HTTPSConnection(
+            host, port, timeout=timeout, context=tls_mod.portal_context(False), source_address=source
+        )
+    else:
+        conn = http.client.HTTPConnection(host, port, timeout=timeout, source_address=source)
+    return conn, path
+
+
+def _start_upload_request(conn: http.client.HTTPConnection, path: str, length: int) -> None:
+    """发一个 POST 的请求头（正文由调用方按块灌）。"""
+    conn.putrequest("POST", path, skip_accept_encoding=True)
+    conn.putheader("User-Agent", stealth.user_agent())
+    conn.putheader("Content-Type", "application/octet-stream")
+    conn.putheader("Cache-Control", "no-cache")
+    conn.putheader("Content-Length", str(length))
+    conn.endheaders()
+
+
+def _upload_stream(
+    url: str, stop: threading.Event, timeout: float, counts: list[int], idx: int, source_ip: str = ""
+) -> None:
+    """一条上传流：每轮 POST 一个 UPLOAD_REQUEST_BYTES 大小的体，发完读响应、复用连接继续。
+
+    stop 置位时当前请求写一半就放弃——不等响应，直接关连接。
+    """
+    conn, path = _upload_connection(url, timeout, source_ip)
+    chunk = b"\0" * UPLOAD_CHUNK
+    try:
+        while not stop.is_set():
+            _start_upload_request(conn, path, UPLOAD_REQUEST_BYTES)
+            sent = 0
+            while sent < UPLOAD_REQUEST_BYTES and not stop.is_set():
+                conn.send(chunk)
+                sent += len(chunk)
+                counts[idx] += len(chunk)
+            if sent >= UPLOAD_REQUEST_BYTES:
+                resp = conn.getresponse()
+                resp.read()
+                if resp.will_close:
+                    conn.close()
+                    conn, path = _upload_connection(url, timeout, source_ip)
+    finally:
+        try:
+            conn.close()
+        except OSError:
+            pass
+
+
+def speedtest_upload(
+    urls: tuple[str, ...] | list[str] | None = None,
+    streams: int = DEFAULT_STREAMS,
+    seconds: float = DEFAULT_SPEEDTEST_SECONDS,
+    timeout: float = 15.0,
+    source_ip: str = "",
+) -> dict[str, Any]:
+    """多线程并发上传测速（POST 灌数据到 __up 这类端点），返回上行吞吐 Mbps。
+
+    与下载测速对称：N 条流各一条 keep-alive 连接，每轮 POST 16 MiB 的体、
+    发完读掉 200 响应再发下一轮；TCP 背压让 send 阻塞，测到的就是真实上行速率。
+    到点就停、当前请求不等响应直接关连接。
+    """
+    candidates = [u.strip() for u in (urls or UPLOAD_SPEEDTEST_CANDIDATES) if u and u.strip()]
+    valid = [u for u in candidates if urlsplit(u).scheme.lower() in ("http", "https")]
+    if not valid:
+        return {"ok": False, "error": "没有可用的 http/https 上传测速地址", "mbps": 0.0, "upload": True}
+    streams = max(1, min(int(streams), 16))
+    seconds = max(1.0, min(float(seconds), 60.0))
+    stop = threading.Event()
+    counts = [0] * streams
+    errors: list[str] = []
+
+    def worker(idx: int) -> None:
+        target = valid[idx % len(valid)]
+        try:
+            _upload_stream(target, stop, timeout, counts, idx, source_ip=source_ip)
+        except Exception as exc:  # noqa: BLE001 - 单个流失败只记录
+            errors.append(f"{type(exc).__name__}: {exc}")
+
+    threads = [threading.Thread(target=worker, args=(i,), daemon=True) for i in range(streams)]
+    t0 = time.perf_counter()
+    for t in threads:
+        t.start()
+    time.sleep(seconds)
+    stop.set()
+    elapsed = max(0.001, time.perf_counter() - t0)
+    for t in threads:
+        t.join(timeout=timeout)
+    total = sum(counts)
+    mbps = total * 8 / elapsed / 1_000_000
+    return {
+        "ok": total > 0,
+        "mbps": round(mbps, 2),
+        "bytes": total,
+        "seconds": round(elapsed, 2),
+        "streams": streams,
+        "url": valid[0],
+        "urls": list(valid),
+        "errors": errors[:3],
+        "upload": True,
+    }
+
+
 def _resolve_bind(bind: str) -> tuple[str, str]:
     """把 --bind 的「网卡名或 IPv4」解析成 (名字, IPv4)；找不到返回 ("", "")。"""
     raw = (bind or "").strip()
@@ -1339,6 +1458,9 @@ def speed_record(result: dict[str, Any]) -> dict[str, Any] | None:
     elif result.get("ipv6"):
         kind = "ipv6"
         raw_mbps = result.get("mbps")
+    elif result.get("upload"):
+        kind = "upload"
+        raw_mbps = result.get("mbps")
     elif result.get("bind"):
         kind = "bind"
         raw_mbps = result.get("mbps")
@@ -1372,3 +1494,16 @@ def speed_record(result: dict[str, Any]) -> dict[str, Any] | None:
         "bloat_ms": result.get("bloat_ms"),
         "grade": str(result.get("grade") or ""),
     }
+
+
+def speed_records(result: dict[str, Any]) -> list[dict[str, Any]]:
+    """把一次测速结果拆成要入库的历史记录；--both 的结果拆成下行 + 上行两条。"""
+    if isinstance(result, dict) and isinstance(result.get("download"), dict) and isinstance(result.get("upload"), dict):
+        out: list[dict[str, Any]] = []
+        for part in (result["download"], result["upload"]):
+            rec = speed_record(part)
+            if rec:
+                out.append(rec)
+        return out
+    rec = speed_record(result)
+    return [rec] if rec else []

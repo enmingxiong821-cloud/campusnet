@@ -56,6 +56,7 @@ def test_parser_exposes_all_commands() -> None:
         "discover",
         "wifi",
         "ipv6",
+        "repair",
         "list",
         "check",
         "events",
@@ -862,3 +863,97 @@ def test_speedtest_ipv6_flag_prints_and_records(
     assert "IPv6 强制测速" in out and "300.0 Mbps" in out
     rows = Store().list_speed_tests()
     assert rows[0]["kind"] == "ipv6" and rows[0]["mbps"] == 300.0
+
+
+def test_speedtest_upload_and_both_flags(
+    isolated_store: Account, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    from campusnet import speedup as speedup_mod
+    from campusnet.storage import Store
+
+    up_seen: dict = {}
+
+    def fake_upload(urls=None, streams=4, seconds=6.0):  # noqa: ANN001, ANN201
+        up_seen.update(urls=urls, streams=streams, seconds=seconds)
+        return {"ok": True, "mbps": 66.0, "bytes": 20_000_000, "seconds": 2.0, "streams": streams,
+                "url": "https://speed.cloudflare.com/__up", "urls": ["https://speed.cloudflare.com/__up"],
+                "errors": [], "upload": True}
+
+    monkeypatch.setattr(speedup_mod, "speedtest_upload", fake_upload)
+    rc = run(["speedtest", "--upload", "--seconds", "2"], monkeypatch)
+    out = capsys.readouterr().out
+    assert rc == 0 and "上行吞吐 66.0 Mbps" in out and "speed.cloudflare.com/__up" in out
+    assert up_seen == {"urls": None, "streams": 4, "seconds": 2.0}
+    rows = Store().list_speed_tests()
+    assert rows[0]["kind"] == "upload" and rows[0]["mbps"] == 66.0
+
+    # --upload 不套用 speedtest_url 设置（那是下载地址），但显式 --url 会传给上传端点
+    Store().set_setting("speedtest_url", "https://download.example/file")
+    run(["speedtest", "--upload", "--seconds", "2"], monkeypatch)
+    assert up_seen["urls"] is None
+    run(["speedtest", "--upload", "--url", "https://up.example/__up", "--seconds", "2"], monkeypatch)
+    assert up_seen["urls"] == ["https://up.example/__up"]
+    Store().clear_speed_tests()
+
+    def fake_auto(urls=None, streams=4, seconds=6.0):  # noqa: ANN001, ANN201
+        return {"ok": True, "mbps": 88.0, "bytes": 10_000_000, "seconds": 2.0, "streams": streams,
+                "url": "https://down.example", "urls": ["https://down.example"], "errors": []}
+
+    monkeypatch.setattr(speedup_mod, "speedtest_auto", fake_auto)
+    rc = run(["speedtest", "--both", "--seconds", "2"], monkeypatch)
+    out = capsys.readouterr().out
+    assert rc == 0 and "下行吞吐 88.0 Mbps" in out and "上行吞吐 66.0 Mbps" in out
+    rows = Store().list_speed_tests()
+    assert [r["kind"] for r in rows] == ["upload", "download"]
+
+
+def test_cli_repair_dry_run_and_json(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    from campusnet import repair as repair_mod
+    from campusnet.cli import net as net_mod
+
+    monkeypatch.setattr(net_mod, "_repair_needs_elevation", lambda args: False)
+    rc = cli.main(["repair", "--dry-run"])
+    out = capsys.readouterr().out
+    assert rc == 0 and "2/2 项成功" in out and "dry-run" in out and "flushdns" in out
+
+    rc = cli.main(["repair", "--dry-run", "--all", "--reset", "--json"])
+    data = json.loads(capsys.readouterr().out)
+    assert rc == 0 and data["ok"] is True
+    keys = [r["key"] for r in data["results"]]
+    assert keys == ["flush_dns", "arp_cache", "renew_dhcp", "winsock_reset", "tcpip_reset"]
+    assert all(r["ok"] and r["detail"] == "dry-run" for r in data["results"])
+
+    monkeypatch.setattr(repair_mod, "run", lambda **kw: [
+        {"key": "flush_dns", "name": "清空 DNS 缓存", "command": "ipconfig /flushdns", "ok": False,
+         "detail": "请求的操作需要提升。", "needs_admin": True, "reboot": False},
+    ])
+    rc = cli.main(["repair", "--no-elevate"])
+    out = capsys.readouterr().out
+    assert rc == 1 and "[FAIL] 清空 DNS 缓存: 请求的操作需要提升。" in out and "0/1 项成功" in out
+
+
+def test_repair_elevation_conditions_and_relaunch(monkeypatch: pytest.MonkeyPatch) -> None:
+    import argparse
+
+    from campusnet import powerprep
+    from campusnet.cli import net as net_mod
+
+    args = argparse.Namespace(no_elevate=False, dry_run=False)
+    monkeypatch.setattr(net_mod.os, "name", "nt")
+    monkeypatch.setattr(powerprep, "_is_admin", lambda: True)
+    assert net_mod._repair_needs_elevation(args) is False
+    monkeypatch.setattr(powerprep, "_is_admin", lambda: False)
+    assert net_mod._repair_needs_elevation(args) is True
+    assert net_mod._repair_needs_elevation(argparse.Namespace(no_elevate=True, dry_run=False)) is False
+    assert net_mod._repair_needs_elevation(argparse.Namespace(no_elevate=False, dry_run=True)) is False
+    monkeypatch.setattr(net_mod.os, "name", "posix")
+    assert net_mod._repair_needs_elevation(args) is False
+
+    monkeypatch.setattr(net_mod.os, "name", "nt")
+    monkeypatch.setattr(powerprep, "_is_admin", lambda: False)
+    seen: list[tuple] = []
+    monkeypatch.setattr(net_mod, "_relaunch_elevated", lambda log_name, label: (seen.append((log_name, label)), 5)[1])
+    rc = net_mod.cmd_repair(args)
+    assert rc == 5 and seen == [("campusnet_repair_elevated.log", "repair")]

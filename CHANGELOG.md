@@ -6,6 +6,18 @@
 变更条目取自提交记录。**未发布**一节是 `main` 上已有、尚未打 tag 的内容；
 这里只记「用户能感知到什么变了」，实现细节看对应提交。
 
+## [未发布]
+
+### 新增
+- **上行测速 `speedtest --upload` / `--both`**：每条流一条 keep-alive 连接，每轮 POST 16 MiB 到
+  Cloudflare `__up`（实测 16–64 MB 整包可收，512 MB 会被 RST），发完读响应复用连接再发下一轮；
+  `--both` 先下行再上行；历史 kind 记 `upload`，`--both` 拆成 `download` + `upload` 两条；
+  API `POST /api/speed/test` 支持 `upload: true` / `both: true`；Web 控制台加「上行」开关。
+- **`repair` 网络修复命令**：`ipconfig /flushdns`（清 DNS 缓存）、`netsh interface ip delete arpcache`
+  （清 ARP 缓存）为默认两步；`--all` 加 `ipconfig /renew` 重取 DHCP 租约；`--reset` 加
+  `netsh winsock reset` 与 `netsh int ip reset`（需管理员、重启后生效）；`--dry-run` 只列命令，
+  `--json` 输出结果；Windows 上非管理员自动弹 UAC 提权重跑（`--no-elevate` 可关）。
+
 ## [2.7.0] - 2026-12-25
 
 ### 新增

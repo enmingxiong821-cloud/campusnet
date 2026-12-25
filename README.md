@@ -278,12 +278,19 @@ python utils/run.py speedtest --bufferbloat  # 空载/满载网关延迟与 A–
 python utils/run.py speedtest --bind 以太网  # 绑定指定网卡（名字或本机 IPv4）的源地址测速
 python utils/run.py speedtest --per-interface  # 每块物理网卡各绑源 IP 测一遍，比较各出口吞吐
 python utils/run.py speedtest --ipv6        # 强制走 IPv6（只解析 AAAA）测速
+python utils/run.py speedtest --upload      # 测上行（POST 灌数据到 Cloudflare __up 端点）
+python utils/run.py speedtest --both        # 先测下行再测上行
 python utils/run.py speedtest --history 20   # 最近 20 条测速历史（每次测速成功自动记一条）
 python utils/run.py speedtest --clear-history
 
 # 离线原因分层（只读）；--mtu 追加 RFC 1191 路径 MTU 二分探测
 python utils/run.py diagnose --json
 python utils/run.py diagnose --mtu --target 198.18.0.2 --json
+
+# 网络修复：清 DNS/ARP 缓存；--all 再重取 DHCP 租约；--reset 重置 Winsock/TCP-IP 栈（非管理员自动 UAC 提权重跑）
+python utils/run.py repair
+python utils/run.py repair --all
+python utils/run.py repair --reset
 
 # 插件扩展点：列出 / 手动执行（插件目录见 plugins/README.md）
 python utils/run.py plugin list
@@ -310,7 +317,7 @@ python utils/run.py serve
 | 一键提速 | `tune --fix`；`POST /api/speed/fix {confirm:true}` | 应用 netsh / 注册表 / powercfg 可逆设置；`--dns` 额外把承载默认路由的接口首选 / 备用 DNS 换成实测最快的两个公网 DNS；`--max` 激进档再关网卡电源管理、调网卡高级属性（关中断合并 / 节能以太网 / 环保节能 / Power Saving Mode，RSS 队列与收发缓冲区调到驱动允许的上限，驱动没暴露的项自动跳过）、给本机 python 流量加 QoS DSCP 46（EF），并在活动的物理网卡接口上写 `TcpAckFrequency=1` / `TCPNoDelay=1` / `TcpDelAckTicks=0`，同时开 `pacingprofile=always`、`maxsynretransmissions=2` |
 | 恢复默认 | `tune --restore`；`POST /api/speed/fix {confirm:true, restore:true}` | TCP 参数回 default、删除写过的注册表值、无线节能回 1；DNS 只恢复 `tune --fix --dns` 记录的那张网卡（或当前静态 DNS 的接口），不再把所有网卡一起清成 DHCP；`--max` 同时删除低延迟注册表值、把网卡高级属性重置回驱动默认（`Reset-NetAdapterAdvancedProperty`），并恢复网卡电源管理、pacing 与 SYN 重试次数 |
 | IPv6 体检 | `ipv6`；`ipv6 --speed`；`GET /api/ipv6` | 列出本机可用 IPv6 地址（`Get-NetIPAddress`，滤掉链路本地 / 回环 / 组播）、对 IPv6 字面量 UDP connect 找默认出口源地址、对 Cloudflare / Google / Quad9 的 IPv6 地址做 TCP 握手计时；任一探测通即 `ok`，并给出延迟最低的目标；`--speed` 再走 `speedtest_ipv6` 强制 IPv6 测速 |
-| 并发测速 | `speedtest`；`POST /api/speed/test` | 默认 4 流 × 6 秒下载，内置 Cloudflare / OVH / Tele2 三个候选源依次重试；可用 `speedtest_url` 设置或 `--url` 指定；`--max`（API 传 `max: true`）为榨干模式——并发流 4→8→16 逐档加码，吞吐增幅 <5% 即停，返回每档梯度与最佳档；`--multi`（API 传 `multi: true`）把并发流轮询摊到全部镜像、吞吐相加，可与 `--max` 同用；`--bufferbloat`（API 传 `bufferbloat: true`）空载 ping 网关 → 边下载边 ping，返回 `idle_ms` / `loaded_ms` / `bloat_ms` / `grade`（A ≤5 ms、B ≤30、C ≤60、D ≤100、F 以上）；`--ipv6`（API 传 `ipv6: true`）只解析 AAAA、强制走 IPv6 连接测速（本机没有 IPv6 路由时报错而不是静默回落 IPv4，历史 kind 记 `ipv6`）；`--bind 网卡|IP`（API 传 `bind`）把每条连接绑到该网卡的源地址上测速，`--per-interface`（API 传 `per_interface: true`）对每块物理网卡各测一遍并给出最佳出口（只有该网卡有到目标的链路时才能测出数据，否则那行记错误）；每次成功测速（含 API）自动写入 `speed_tests` 表，`speedtest --history [--limit N]` / `GET /api/speed/history` 查看，`--clear-history` / `POST /api/speed/history/clear` 清空 |
+| 并发测速 | `speedtest`；`POST /api/speed/test` | 默认 4 流 × 6 秒下载，内置 Cloudflare / OVH / Tele2 三个候选源依次重试；可用 `speedtest_url` 设置或 `--url` 指定；`--max`（API 传 `max: true`）为榨干模式——并发流 4→8→16 逐档加码，吞吐增幅 <5% 即停，返回每档梯度与最佳档；`--multi`（API 传 `multi: true`）把并发流轮询摊到全部镜像、吞吐相加，可与 `--max` 同用；`--bufferbloat`（API 传 `bufferbloat: true`）空载 ping 网关 → 边下载边 ping，返回 `idle_ms` / `loaded_ms` / `bloat_ms` / `grade`（A ≤5 ms、B ≤30、C ≤60、D ≤100、F 以上）；`--upload`（API 传 `upload: true`）每条流一条 keep-alive 连接、每轮 POST 16 MiB 到 Cloudflare `__up`，测上行吞吐；`--both`（API 传 `both: true`）先下行再上行，历史拆成两条记录（kind `upload` / `download`）；`--ipv6`（API 传 `ipv6: true`）只解析 AAAA、强制走 IPv6 连接测速（本机没有 IPv6 路由时报错而不是静默回落 IPv4，历史 kind 记 `ipv6`）；`--bind 网卡|IP`（API 传 `bind`）把每条连接绑到该网卡的源地址上测速，`--per-interface`（API 传 `per_interface: true`）对每块物理网卡各测一遍并给出最佳出口（只有该网卡有到目标的链路时才能测出数据，否则那行记错误）；每次成功测速（含 API）自动写入 `speed_tests` 表，`speedtest --history [--limit N]` / `GET /api/speed/history` 查看，`--clear-history` / `POST /api/speed/history/clear` 清空 |
 
 能改的是本机协议栈与系统策略；**校园网账号侧的限速软件改不了**——体检里的 `link` 项会在链路只协商到百兆或无线速率过低时点出来。所有修改项都需要管理员权限（Windows），`/api/speed/fix` 强制要求请求体带 `confirm: true`。
 
@@ -732,6 +739,10 @@ Windows 上密码原本走 DPAPI（绑当前用户 + 这台机器），所以**�
 
 **显示 `连不上门户`**
 门户地址不对，或当前不在该校园网网段。先跑 `discover` 确认。
+
+**换了网 / 刚断开 VPN / DNS 解析不出来**
+先跑 `python utils/run.py repair`：清空 DNS 缓存与 ARP 缓存；`--all` 再重取 DHCP 租约
+（`ipconfig /renew`）；`--reset` 重置 Winsock 与 TCP/IP 栈（要重启电脑后才生效，会弹 UAC）。
 
 **提示 `未匹配到明确失败标记`**
 门户返回了非预期内容。可能需要浏览器模式，或该门户有额外验证。

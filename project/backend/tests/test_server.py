@@ -2464,6 +2464,37 @@ def test_ipv6_status_endpoint_and_speed_ipv6_route(api: _Api, monkeypatch: pytes
     assert seen == {"urls": None, "streams": 4, "seconds": 2.0}
 
 
+def test_speed_test_upload_and_both_routes(api: _Api, monkeypatch: pytest.MonkeyPatch, store: Store) -> None:
+    from campusnet import speedup as speedup_mod
+
+    calls: list[dict] = []
+
+    def fake_upload(urls=None, streams=4, seconds=6.0, timeout=15.0, source_ip=""):  # noqa: ANN001, ANN201
+        calls.append({"kind": "upload", "streams": streams, "seconds": seconds})
+        return {"ok": True, "mbps": 66.0, "bytes": 10, "seconds": seconds, "streams": streams,
+                "url": "u", "urls": ["u"], "errors": [], "upload": True}
+
+    def fake_auto(urls=None, streams=4, seconds=6.0):  # noqa: ANN001, ANN201
+        calls.append({"kind": "auto", "urls": urls, "seconds": seconds})
+        return {"ok": True, "mbps": 88.0, "bytes": 10, "seconds": seconds, "streams": streams,
+                "url": "d", "urls": ["d"], "errors": []}
+
+    monkeypatch.setattr(speedup_mod, "speedtest_upload", fake_upload)
+    monkeypatch.setattr(speedup_mod, "speedtest_auto", fake_auto)
+
+    status, data = call(f"{api}/api/speed/test", "POST", {"upload": True, "streams": 2, "seconds": 2})
+    assert status == 200 and data["ok"] is True and data["upload"] is True and data["mbps"] == 66.0
+    assert calls[-1] == {"kind": "upload", "streams": 2, "seconds": 2.0}
+
+    status, data = call(f"{api}/api/speed/test", "POST", {"both": True, "seconds": 2})
+    assert status == 200 and data["ok"] is True and data["both"] is True
+    assert data["mbps"] == 88.0 and data["upload_mbps"] == 66.0
+    assert data["download"]["mbps"] == 88.0 and data["upload"]["mbps"] == 66.0
+    assert [c["kind"] for c in calls[-2:]] == ["auto", "upload"]
+    kinds = [r["kind"] for r in store.list_speed_tests(limit=10)]
+    assert "download" in kinds and "upload" in kinds
+
+
 def test_speed_history_endpoints(api: _Api, monkeypatch: pytest.MonkeyPatch, store: Store) -> None:
     from campusnet import speedup as speedup_mod
 

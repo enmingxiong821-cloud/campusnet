@@ -9,9 +9,7 @@ import types
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
-
 from campusnet import speedup as sp
-
 
 # ---------------------------------------------------------------- 解析工具
 
@@ -1240,3 +1238,86 @@ def test_speed_record_ipv6_kind() -> None:
         {"ok": True, "mbps": 300.0, "urls": ["https://speed.cloudflare.com/__down"], "ipv6": True}
     )
     assert rec is not None and rec["kind"] == "ipv6" and rec["mbps"] == 300.0
+
+
+# ---------------------------------------------------------------- 上传测速
+
+
+class _UploadHandler(BaseHTTPRequestHandler):
+    def do_POST(self):  # noqa: N802
+        try:
+            remaining = int(self.headers.get("Content-Length", "0") or 0)
+            while remaining > 0:
+                chunk = self.rfile.read(min(65536, remaining))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        except OSError:
+            pass
+
+    def log_message(self, *args):  # noqa: ANN002
+        return
+
+
+@pytest.fixture()
+def upload_server():
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), _UploadHandler)
+    httpd.daemon_threads = True
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    yield f"http://127.0.0.1:{httpd.server_address[1]}/__up"
+    httpd.shutdown()
+    httpd.server_close()
+    thread.join(timeout=5)
+
+
+def test_speedtest_upload_sends_bytes_and_counts(upload_server: str) -> None:
+    result = sp.speedtest_upload(urls=[upload_server], streams=2, seconds=1.0, timeout=5.0)
+    assert result["ok"] is True and result["upload"] is True
+    assert result["bytes"] > 0 and result["streams"] == 2
+    assert result["url"] == upload_server and result["urls"] == [upload_server]
+
+
+def test_upload_connection_parses_url_and_query() -> None:
+    conn, path = sp._upload_connection("http://127.0.0.1:9/__up?bytes=1", 2.0)
+    assert conn.host == "127.0.0.1" and conn.port == 9 and path == "/__up?bytes=1"
+    conn.close()
+    conn, path = sp._upload_connection("https://speed.cloudflare.com/__up", 2.0)
+    assert conn.host == "speed.cloudflare.com" and conn.port == 443 and path == "/__up"
+    conn.close()
+
+
+def test_speedtest_upload_errors_and_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert "http" in sp.speedtest_upload(urls=["ftp://x"])["error"]
+
+    def boom(url, timeout, source_ip=""):  # noqa: ANN001, ANN201
+        raise OSError("refused")
+
+    monkeypatch.setattr(sp, "_upload_connection", boom)
+    result = sp.speedtest_upload(streams=1, seconds=1.0)
+    assert result["ok"] is False and result["upload"] is True
+    assert result["url"] == "https://speed.cloudflare.com/__up"
+    assert any("refused" in e for e in result["errors"])
+
+
+def test_speed_record_upload_and_speed_records_both() -> None:
+    rec = sp.speed_record(
+        {"ok": True, "mbps": 66.0, "upload": True, "url": "https://u/__up", "streams": 2, "seconds": 2.0, "bytes": 10}
+    )
+    assert rec is not None and rec["kind"] == "upload" and rec["mbps"] == 66.0 and rec["url"] == "https://u/__up"
+
+    both = {
+        "ok": True, "mbps": 88.0, "both": True,
+        "download": {"ok": True, "mbps": 88.0, "url": "https://d", "urls": ["https://d"]},
+        "upload": {"ok": True, "mbps": 66.0, "upload": True, "url": "https://u/__up", "urls": ["https://u/__up"]},
+    }
+    recs = sp.speed_records(both)
+    assert [r["kind"] for r in recs] == ["download", "upload"]
+    assert [r["mbps"] for r in recs] == [88.0, 66.0]
+    assert sp.speed_records({"ok": False}) == []
+
+    partial = {"ok": True, "download": {"ok": False, "errors": ["x"]}, "upload": {"ok": True, "mbps": 66.0, "upload": True, "url": "u"}}
+    assert [r["kind"] for r in sp.speed_records(partial)] == ["upload"]

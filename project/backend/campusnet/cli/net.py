@@ -433,6 +433,28 @@ def cmd_speedtest(args: argparse.Namespace) -> int:
         result = speedup_mod.speedtest_ipv6(
             urls=[url] if url else None, streams=args.streams, seconds=args.seconds
         )
+    elif getattr(args, "both", False):
+        down_urls = [url] if url else None
+        if multi:
+            down = speedup_mod.speedtest_multi(urls=down_urls, streams=args.streams, seconds=args.seconds)
+        else:
+            down = speedup_mod.speedtest_auto(urls=down_urls, streams=args.streams, seconds=args.seconds)
+        up = speedup_mod.speedtest_upload(streams=args.streams, seconds=args.seconds)
+        result = {
+            "ok": bool(down.get("ok") or up.get("ok")),
+            "mbps": down.get("mbps", 0.0),
+            "upload_mbps": up.get("mbps", 0.0),
+            "download": down,
+            "upload": up,
+            "both": True,
+        }
+    elif getattr(args, "upload", False):
+        # --upload 用 --url 显式给的上传端点；speedtest_url 设置是下载地址，不套用到上传
+        result = speedup_mod.speedtest_upload(
+            urls=[args.url] if getattr(args, "url", "") else None,
+            streams=args.streams,
+            seconds=args.seconds,
+        )
     elif getattr(args, "bufferbloat", False):
         result = speedup_mod.bufferbloat(
             urls=[url] if url else None,
@@ -452,14 +474,35 @@ def cmd_speedtest(args: argparse.Namespace) -> int:
         result = speedup_mod.speedtest(url=url, streams=args.streams, seconds=args.seconds)
     else:
         result = speedup_mod.speedtest_auto(streams=args.streams, seconds=args.seconds)
-    record = speedup_mod.speed_record(result)
-    if record:
+    for record in speedup_mod.speed_records(result):
         try:
             store.add_speed_test(record)
         except Exception:  # 历史写不进去不该打断测速结果输出
             pass
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
+    elif result.get("both"):
+        down = result.get("download") or {}
+        up = result.get("upload") or {}
+        if down.get("ok"):
+            print(
+                f"下行吞吐 {down['mbps']} Mbps（{down['streams']} 流并发 × {down['seconds']} 秒，"
+                f"共 {down['bytes'] / 1e6:.1f} MB）"
+            )
+        else:
+            print("下行测速失败：" + "; ".join(down.get("errors") or [down.get("error", "未知")]), file=sys.stderr)
+        if up.get("ok"):
+            print(
+                f"上行吞吐 {up['mbps']} Mbps（{up['streams']} 流并发 × {up['seconds']} 秒，"
+                f"共 {up['bytes'] / 1e6:.1f} MB）\n来源: {up.get('url', '')}"
+            )
+        else:
+            print("上行测速失败：" + "; ".join(up.get("errors") or [up.get("error", "未知")]), file=sys.stderr)
+    elif result.get("ok") and result.get("upload"):
+        print(
+            f"上行吞吐 {result['mbps']} Mbps（{result['streams']} 流并发 × {result['seconds']} 秒，"
+            f"共 {result['bytes'] / 1e6:.1f} MB）\n来源: {result['url']}"
+        )
     elif "interfaces" in result:
         if not result.get("ok"):
             print("测速失败：" + str(result.get("error") or "各网卡都没跑出数据"), file=sys.stderr)
@@ -510,7 +553,12 @@ def _tune_needs_elevation(args: argparse.Namespace) -> bool:
 
 
 def _relaunch_tune_elevated() -> int:
-    """弹 UAC 用管理员身份重跑当前命令行（tune …），返回子进程退出码。
+    """弹 UAC 用管理员身份重跑当前命令行（tune …），返回子进程退出码。"""
+    return _relaunch_elevated("campusnet_tune_elevated.log", "tune")
+
+
+def _relaunch_elevated(log_name: str, label: str) -> int:
+    """弹 UAC 用管理员身份重跑当前命令行，返回子进程退出码。
 
     提权后的窗口是独立控制台，输出不回到这里；所以让它把 stdout/stderr 写进
     临时日志，跑完把日志读回来打印——用户在自己终端里照常看到 19/19 的结果。
@@ -527,7 +575,7 @@ def _relaunch_tune_elevated() -> int:
     if not exe:
         print("找不到 powershell，无法自动提权；请用管理员身份重跑本条命令。", file=sys.stderr)
         return 1
-    log = Path(tempfile.gettempdir()) / "campusnet_tune_elevated.log"
+    log = Path(tempfile.gettempdir()) / log_name
     try:
         log.unlink(missing_ok=True)
     except OSError:
@@ -538,7 +586,7 @@ def _relaunch_tune_elevated() -> int:
         + elevate_command_line("/c " + inner)
         + " -Wait -PassThru; exit $p.ExitCode } catch { exit 1 }"
     )
-    print("需要管理员权限：正在请求 UAC 提权，并在提权后的窗口里重跑 tune …")
+    print(f"需要管理员权限：正在请求 UAC 提权，并在提权后的窗口里重跑 {label} …")
     try:
         proc = subprocess.run([exe, "-NoProfile", "-Command", script], timeout=600)
     except (OSError, subprocess.SubprocessError) as exc:
@@ -608,6 +656,45 @@ def _render_fix_results(results: list, as_json: bool) -> int:
         print(f"[{'OK  ' if item.ok else 'FAIL'}] {item.name}: {item.detail[:120]}")
     ok = sum(1 for item in results if item.ok)
     print(f"{ok}/{len(results)} 项成功")
+    return 0 if ok == len(results) else 1
+
+
+def _repair_needs_elevation(args: argparse.Namespace) -> bool:
+    """repair 在 Windows 上 ipconfig/netsh 都要管理员；非管理员就该弹 UAC 重跑。"""
+    if os.name != "nt":
+        return False
+    if getattr(args, "no_elevate", False) or getattr(args, "dry_run", False):
+        return False
+    from ..powerprep import _is_admin
+
+    return not _is_admin()
+
+
+def cmd_repair(args: argparse.Namespace) -> int:
+    """网络修复：清 DNS/ARP 缓存、重取 DHCP 租约；--reset 重置 Winsock 与 TCP/IP 栈。"""
+    stdout_ready()
+    from .. import repair as repair_mod
+
+    if _repair_needs_elevation(args):
+        return _relaunch_elevated("campusnet_repair_elevated.log", "repair")
+
+    results = repair_mod.run(
+        renew=bool(getattr(args, "renew", False)),
+        reset=bool(getattr(args, "reset", False)),
+        all_=bool(getattr(args, "all", False)),
+        dry_run=bool(getattr(args, "dry_run", False)),
+    )
+    ok = sum(1 for r in results if r["ok"])
+    if getattr(args, "json", False):
+        print(json.dumps({"ok": ok == len(results), "results": results}, ensure_ascii=False, indent=2))
+        return 0 if ok == len(results) else 1
+    for r in results:
+        mark = "OK  " if r["ok"] else "FAIL"
+        detail = str(r.get("detail") or "")
+        print(f"[{mark}] {r['name']}: {detail[:120]}" if detail else f"[{mark}] {r['name']}")
+    print(f"{ok}/{len(results)} 项成功" + ("（dry-run，未执行）" if args.dry_run else ""))
+    if getattr(args, "reset", False) and not args.dry_run:
+        print("提示: Winsock / TCP-IP 重置要重启电脑后才生效")
     return 0 if ok == len(results) else 1
 
 

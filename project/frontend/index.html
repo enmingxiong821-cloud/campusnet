@@ -354,6 +354,7 @@
           <button class="ghost" id="btnSpeedTest">开始测速</button>
           <label class="hint" style="margin:0;display:inline-flex;align-items:center;gap:4px" title="每块物理网卡各绑自己的源 IP 测一遍"><input type="checkbox" id="chkSpeedPerIface"> 逐网卡</label>
           <label class="hint" style="margin:0;display:inline-flex;align-items:center;gap:4px" title="只解析 AAAA，强制走 IPv6 连接"><input type="checkbox" id="chkSpeedIpv6"> IPv6</label>
+          <label class="hint" style="margin:0;display:inline-flex;align-items:center;gap:4px" title="POST 灌数据到 Cloudflare __up 端点，测上行吞吐"><input type="checkbox" id="chkSpeedUpload"> 上行</label>
           <input id="inpSpeedBind" class="mono" placeholder="绑定网卡名或 IP（可空）" style="width:190px">
           <span class="hint" style="margin:0" id="speedTestResult">多线程并发下载，测当前链路的下行吞吐（约 6 秒）</span>
         </div>
@@ -1649,7 +1650,7 @@ async function speedFix(restore) {
 
 const SPEED_KIND_LABEL = {
   download: '下载', multi: '多源', max: '榨干', bufferbloat: '缓冲延迟',
-  bind: '绑定网卡', interfaces: '逐网卡', ipv6: 'IPv6',
+  bind: '绑定网卡', interfaces: '逐网卡', ipv6: 'IPv6', upload: '上传',
 };
 
 function renderSpeedHistory(items) {
@@ -1691,16 +1692,19 @@ async function runSpeedTest() {
   await once($('btnSpeedTest'), async () => {
     const per = Boolean($('chkSpeedPerIface') && $('chkSpeedPerIface').checked);
     const v6 = Boolean($('chkSpeedIpv6') && $('chkSpeedIpv6').checked);
+    const up = Boolean($('chkSpeedUpload') && $('chkSpeedUpload').checked);
     const bind = (($('inpSpeedBind') && $('inpSpeedBind').value) || '').trim();
     const body = {};
     if (per) body.per_interface = true;
     else if (v6) body.ipv6 = true;
     else if (bind) body.bind = bind;
-    // 后端的判定顺序是 ipv6 → per_interface → bind → bufferbloat → max → multi → url → auto，
-    // 这里按「逐网卡 > IPv6 > 绑定」只发一个，避免两个开关同时勾上时结果跟界面预期不一致。
+    else if (up) body.upload = true;
+    // 后端的判定顺序是 both → upload → ipv6 → per_interface → bind → bufferbloat → max → multi → url → auto，
+    // 这里按「逐网卡 > IPv6 > 绑定 > 上行」只发一个，避免多个开关同时勾上时结果跟界面预期不一致。
     const busy = per ? '逐网卡测速中…（每块物理网卡各 2 流 × 3 秒）'
       : v6 ? 'IPv6 测速中…（只解析 AAAA，约 6 秒）'
       : bind ? `绑定 ${bind} 测速中…（约 6 秒）`
+      : up ? '上行测速中…（POST 灌数据，约 6 秒）'
       : '测速中…（多流并发下载，约 6 秒）';
     $('speedTestResult').textContent = busy;
     $('speedTestDetail').innerHTML = '';
@@ -1721,10 +1725,14 @@ async function runSpeedTest() {
             <td class="hint" style="margin:0">${esc(x.ok ? '' : ((x.errors || []).join('; ') || '无数据'))}</td>
           </tr>`).join('')}</tbody></table>`;
       } else if (r.ok) {
-        const prefix = r.bind ? `绑定 ${r.bind.name}（${r.bind.ip}）· ` : r.ipv6 ? 'IPv6 · ' : '';
         const urls = r.urls || [];
         const src = urls.length > 1 ? urls.join(' + ') : (r.url || '');
-        $('speedTestResult').textContent = `${prefix}下行吞吐 ${r.mbps} Mbps（${r.streams} 流并发 × ${r.seconds} 秒，共 ${(r.bytes / 1e6).toFixed(1)} MB）`;
+        if (r.upload) {
+          $('speedTestResult').textContent = `上行吞吐 ${r.mbps} Mbps（${r.streams} 流并发 × ${r.seconds} 秒，共 ${(r.bytes / 1e6).toFixed(1)} MB）`;
+        } else {
+          const prefix = r.bind ? `绑定 ${r.bind.name}（${r.bind.ip}）· ` : r.ipv6 ? 'IPv6 · ' : '';
+          $('speedTestResult').textContent = `${prefix}下行吞吐 ${r.mbps} Mbps（${r.streams} 流并发 × ${r.seconds} 秒，共 ${(r.bytes / 1e6).toFixed(1)} MB）`;
+        }
         $('speedTestDetail').innerHTML = src ? `<div class="hint" style="margin:0">来源: ${esc(src)}</div>` : '';
       } else {
         $('speedTestResult').textContent = '测速失败：' + ((r.errors && r.errors.length ? r.errors.join('; ') : r.error) || '未知原因');

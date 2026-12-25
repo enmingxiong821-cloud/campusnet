@@ -1196,7 +1196,25 @@ def routes_quality(
         seconds = _clamped_float(payload.get("seconds", 6), 6.0, 1.0, 30.0)
         multi = bool(payload.get("multi"))
         bind = str(payload.get("bind") or "").strip()
-        if payload.get("ipv6"):
+        if payload.get("both"):
+            down_urls = [url.strip()] if url.strip() else None
+            if multi:
+                down = speedup.speedtest_multi(urls=down_urls, streams=streams, seconds=seconds)
+            else:
+                down = speedup.speedtest_auto(urls=down_urls, streams=streams, seconds=seconds)
+            up = speedup.speedtest_upload(streams=streams, seconds=seconds)
+            result = {
+                "ok": bool(down.get("ok") or up.get("ok")),
+                "mbps": down.get("mbps", 0.0),
+                "upload_mbps": up.get("mbps", 0.0),
+                "download": down,
+                "upload": up,
+                "both": True,
+            }
+        elif payload.get("upload"):
+            # 上行：POST 灌数据到 __up 端点
+            result = speedup.speedtest_upload(streams=streams, seconds=seconds)
+        elif payload.get("ipv6"):
             # 强制走 IPv6：只解析 AAAA 再连
             result = speedup.speedtest_ipv6(
                 urls=[url.strip()] if url.strip() else None, streams=streams, seconds=seconds
@@ -1232,8 +1250,7 @@ def routes_quality(
         else:
             # 没给地址用候选列表（Cloudflare 对超大单请求会 403，留给下一个源）
             result = speedup.speedtest_auto(streams=streams, seconds=seconds)
-        record = speedup.speed_record(result)
-        if record:
+        for record in speedup.speed_records(result):
             try:
                 store.add_speed_test(record)
             except Exception:  # 历史写不进去不该影响测速响应
