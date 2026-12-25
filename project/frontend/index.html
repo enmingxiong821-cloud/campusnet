@@ -381,6 +381,15 @@
 
       <div class="panel-body" style="border-top:1px solid var(--line)">
         <div class="row" style="align-items:center">
+          <strong>出口 / NAT</strong>
+          <button class="ghost" id="btnEgressCheck">检测出口</button>
+          <span class="hint" style="margin:0" id="egressHint">公网 IPv4、STUN 映射与 NAT 类型（判断 P2P 打洞可行性）</span>
+        </div>
+        <div id="egressResult" style="margin-top:8px"></div>
+      </div>
+
+      <div class="panel-body" style="border-top:1px solid var(--line)">
+        <div class="row" style="align-items:center">
           <strong>离线诊断</strong>
           <span class="hint" style="margin:0" id="diagHint">断网时跑一次，判断卡在网卡、网关、DNS 还是门户</span>
           <label class="hint" style="margin:0;display:inline-flex;align-items:center;gap:4px"><input type="checkbox" id="chkDiagMtu"> 测路径 MTU</label>
@@ -1803,6 +1812,39 @@ function renderIpv6(st) {
   $('ipv6Result').innerHTML = html;
 }
 
+function renderEgress(st) {
+  const stun = st.stun || {};
+  const mapped = stun.mapped || [];
+  const behavior = stun.behavior || 'unknown';
+  let html = `<div class="row" style="align-items:center;gap:8px;margin-bottom:6px">
+      <span class="badge ${st.ok ? 's-online' : 's-warn'}">${st.ok ? '出口可用' : '出口未知'}</span>
+      <span class="hint" style="margin:0">公网 IPv4：${esc(st.public_ip || '未知')}（${esc(st.public_source || '无来源')}）</span>
+      <span class="hint" style="margin:0">本地：${esc(st.local_ipv4 || '未知')}</span>
+    </div>`;
+  if (mapped.length) {
+    html += `<table><thead><tr><th>STUN 服务器</th><th>映射地址</th><th>耗时</th></tr></thead><tbody>${
+      mapped.map(x => `<tr><td class="mono">${esc(x.server)}</td><td class="mono">${esc(x.ip)}:${x.port}</td><td>${x.latency_ms} ms</td></tr>`).join('')
+    }</tbody></table>`;
+  } else {
+    html += `<div class="hint">STUN 不可用：${esc((stun.errors || []).join('; ') || 'UDP 可能被网络拦截')}</div>`;
+  }
+  html += `<div class="hint" style="margin-top:8px">NAT 映射行为：<strong>${esc(behavior)}</strong> — ${esc(st.note || '')}</div>`;
+  if (st.http_error) html += `<div class="hint">HTTP 出口查询：${esc(st.http_error)}</div>`;
+  $('egressResult').innerHTML = html;
+}
+
+async function runEgressCheck() {
+  await once($('btnEgressCheck'), async () => {
+    $('egressHint').textContent = '检测出口中…（STUN + HTTP，最多约 10 秒）';
+    try {
+      const r = await api('/api/egress?timeout=1.5', { timeout: 30000 });
+      const st = r.egress || {};
+      renderEgress(st);
+      $('egressHint').textContent = st.ok ? '出口检测完成' : '出口检测完成（公网 IP/STUN 均不可用）';
+    } catch (e) { $('egressHint').textContent = '出口检测失败：' + e.message; toast('出口检测失败：' + e.message, 'err'); }
+  });
+}
+
 async function runIpv6Check() {
   await once($('btnIpv6Check'), async () => {
     $('ipv6Hint').textContent = 'IPv6 体检中…';
@@ -1852,6 +1894,7 @@ $('btnSpeedTest').onclick = runSpeedTest;
 $('btnSpeedHistoryRefresh').onclick = loadSpeedHistory;
 $('btnSpeedHistoryClear').onclick = clearSpeedHistory;
 $('btnIpv6Check').onclick = runIpv6Check;
+$('btnEgressCheck').onclick = runEgressCheck;
 if ($('chkSpeedPerIface') && $('inpSpeedBind')) {
   $('chkSpeedPerIface').onchange = () => { $('inpSpeedBind').disabled = $('chkSpeedPerIface').checked; };
 }

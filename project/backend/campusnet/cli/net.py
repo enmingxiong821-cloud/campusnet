@@ -315,6 +315,42 @@ def cmd_ipv6(args: argparse.Namespace) -> int:
     return 0 if report.get("ok") else 1
 
 
+def cmd_egress(args: argparse.Namespace) -> int:
+    """出口体检：公网 IPv4 / STUN 映射 / NAT 行为。"""
+    stdout_ready()
+    from .. import egress as egress_mod
+
+    servers = None
+    if getattr(args, "server", None):
+        servers = []
+        for item in args.server:
+            host, _, port = item.rpartition(":")
+            if not host:
+                print(f"--server 需要 host:port，收到 {item!r}", file=sys.stderr)
+                return 2
+            try:
+                servers.append((host, int(port)))
+            except ValueError:
+                print(f"--server 端口非法：{item!r}", file=sys.stderr)
+                return 2
+    report = egress_mod.status(servers=servers, timeout=args.timeout)
+    if getattr(args, "json", False):
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return 0 if report.get("ok") else 1
+    print(f"本地 IPv4: {report.get('local_ipv4') or '未知'}")
+    print(f"公网 IPv4: {report.get('public_ip') or '未知'}（{report.get('public_source') or '无来源'}）")
+    mapped = (report.get("stun") or {}).get("mapped") or []
+    if mapped:
+        print("STUN 映射:")
+        for item in mapped:
+            print(f"  - {item['server']} → {item['ip']}:{item['port']}（{item['latency_ms']} ms）")
+    else:
+        errors = (report.get("stun") or {}).get("errors") or []
+        print("STUN 映射: 不可用" + (f"（{'; '.join(errors)}）" if errors else ""))
+    print(f"NAT 映射行为: {report.get('stun', {}).get('behavior')} — {report.get('note')}")
+    return 0 if report.get("ok") else 1
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
     """一键自检：本地状态 +（默认）真实探活，用于人在外面排查。"""
     stdout_ready()

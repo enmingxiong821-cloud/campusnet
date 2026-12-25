@@ -25,6 +25,7 @@ from . import (
     stealth,
 )
 from . import diagnose as diagnose_mod
+from . import egress as egress_mod
 from . import ipv6 as ipv6_mod
 from . import logout as logout_mod
 from . import plugins as plugins_mod
@@ -1397,6 +1398,10 @@ def routes_quality(
     def speed_history_clear(_: dict[str, Any], h: ApiHandler) -> None:
         h._send(HTTPStatus.OK, {"ok": True, "cleared": store.clear_speed_tests()})
 
+    def egress_get(ctx: dict[str, Any], h: ApiHandler) -> None:
+        timeout = _clamped_float((ctx["query"].get("timeout") or ["1.5"])[0], 1.5, 0.5, 5.0)
+        h._send(HTTPStatus.OK, {"ok": True, "egress": egress_mod.status(timeout=timeout)})
+
     def ipv6_get(_: dict[str, Any], h: ApiHandler) -> None:
         h._send(HTTPStatus.OK, {"ok": True, "status": ipv6_mod.status()})
 
@@ -1477,6 +1482,7 @@ def routes_quality(
         ("POST", "/api/speed/fix"): speed_fix,
         ("GET", "/api/speed/history"): speed_history,
         ("POST", "/api/speed/history/clear"): speed_history_clear,
+        ("GET", "/api/egress"): egress_get,
         ("GET", "/api/ipv6"): ipv6_get,
     }
 

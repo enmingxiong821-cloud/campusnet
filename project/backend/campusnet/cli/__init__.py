@@ -19,6 +19,7 @@ from .net import (
     cmd_discover,
     cmd_doctor,
     cmd_dot1x,
+    cmd_egress,
     cmd_ipv6,
     cmd_logout,
     cmd_portal_report,
@@ -141,6 +142,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_repair.add_argument("--no-elevate", action="store_true", help="不自动弹 UAC 提权（默认非管理员会提权重跑）")
     p_repair.add_argument("--json", action="store_true", help="输出 JSON")
     p_repair.set_defaults(func=cmd_repair)
+
+    p_egress = sub.add_parser(
+        "egress", help="出口体检：公网 IPv4 / STUN 映射 / NAT 行为（P2P 可行性）"
+    )
+    p_egress.add_argument("--json", action="store_true", help="输出 JSON")
+    p_egress.add_argument("--timeout", type=float, default=1.5, help="每个 STUN 服务器超时秒数（默认 1.5）")
+    p_egress.add_argument(
+        "--server", action="append", default=[], metavar="HOST:PORT",
+        help="自定义 STUN 服务器（可重复；默认 Cloudflare/Google/Nextcloud）",
+    )
+    p_egress.set_defaults(func=cmd_egress)
 
     p_ipv6 = sub.add_parser("ipv6", help="IPv6 体检：本地地址 / 出口 / 连通性；--speed 强制走 IPv6 测速")
     p_ipv6.add_argument("--speed", action="store_true", help="再强制走 IPv6 测一次速（结果记入测速历史）")

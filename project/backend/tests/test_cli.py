@@ -56,6 +56,7 @@ def test_parser_exposes_all_commands() -> None:
         "discover",
         "wifi",
         "ipv6",
+        "egress",
         "repair",
         "list",
         "check",

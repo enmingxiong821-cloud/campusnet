@@ -9,6 +9,10 @@
 ## [未发布]
 
 ### 新增
+- **出口/NAT 体检 `egress`**：标准库 STUN Binding（XOR-MAPPED-ADDRESS）+ 同一 socket 多服务器映射比较，
+  判定 endpoint-independent / address-port-dependent / 多出口；UDP 被拦时退回 HTTPS（Cloudflare trace / ipify /
+  ifconfig）取公网 IP。CLI `egress [--json]`、API `GET /api/egress`、控制台网络页「出口/NAT」面板；
+  测试 `test_egress.py` 8 项。
 - **WOL 中继（跨路由器远程开机）**：新增 `power relay` 在 NAS / 常开小主机 / 有 Python 的路由器上
   跑一个仅标准库的 HTTP 中继，接收带 Bearer 令牌的 `POST /wake`，在 LAN 内发魔术包；只允许全局广播
   或本机网段定向广播，可用 `--allow-mac` 锁 MAC，`GET /healthz` 免令牌。配套

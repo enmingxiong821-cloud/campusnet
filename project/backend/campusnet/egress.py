@@ -1,0 +1,291 @@
+"""出口体检：公网 IPv4 / STUN 映射 / NAT 映射行为 / HTTP 出口。
+
+校园网里「我在公网看起来是谁」和「两个不同 STUN 服务器看到的映射是否一致」
+决定了 P2P、远程串流、游戏联机的可行性：对称 NAT（address/port-dependent
+mapping）下打洞基本失败，而全锥形（endpoint-independent）成功率高。这里只做
+诊断，不改网络：
+
+- STUN Binding Request（RFC 5389，UDP 3478）拿 XOR-MAPPED-ADDRESS；
+- 同一个本地 socket 依次问两个 STUN 服务器：映射 IP:port 相同 → 端点无关；
+  同 IP 不同端口 → 地址/端口相关（对称型）；IP 不同 → 多出口；
+- UDP 被校园网拦掉时退回 HTTPS（Cloudflare trace / ipify）拿公网 IP；
+- 不依赖第三方库，全部标准库。
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import secrets
+import socket
+import struct
+import time
+import urllib.error
+import urllib.request
+from typing import Any
+
+STUN_MAGIC = 0x2112A442
+STUN_BINDING_REQUEST = 0x0001
+STUN_BINDING_SUCCESS = 0x0101
+STUN_BINDING_ERROR = 0x0111
+ATTR_MAPPED = 0x0001
+ATTR_XOR_MAPPED = 0x0020
+ATTR_ERROR = 0x0009
+
+STUN_SERVERS: tuple[tuple[str, int], ...] = (
+    ("stun.cloudflare.com", 3478),
+    ("stun.l.google.com", 19302),
+    ("stun.nextcloud.com", 3478),
+)
+HTTP_PUBLIC_IP_URLS: tuple[str, ...] = (
+    "https://www.cloudflare.com/cdn-cgi/trace",
+    "https://api.ipify.org?format=json",
+    "https://ifconfig.me/all.json",
+)
+DEFAULT_TIMEOUT = 1.5
+HTTP_TIMEOUT = 5.0
+
+
+class EgressError(Exception):
+    """出口体检失败。"""
+
+
+def _local_ipv4() -> str:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.settimeout(0.5)
+        sock.connect(("1.1.1.1", 80))
+        return str(sock.getsockname()[0])
+    except OSError:
+        return ""
+    finally:
+        sock.close()
+
+
+def _binding_request() -> tuple[bytes, bytes]:
+    txid = secrets.token_bytes(12)
+    packet = struct.pack("!HHI", STUN_BINDING_REQUEST, 0, STUN_MAGIC) + txid
+    return packet, txid
+
+
+def _parse_attrs(data: bytes) -> list[tuple[int, bytes]]:
+    attrs: list[tuple[int, bytes]] = []
+    offset = 20
+    while offset + 4 <= len(data):
+        atype, length = struct.unpack("!HH", data[offset : offset + 4])
+        value = data[offset + 4 : offset + 4 + length]
+        if len(value) != length:
+            break
+        attrs.append((atype, value))
+        offset += 4 + ((length + 3) // 4) * 4
+    return attrs
+
+
+def _decode_mapped(value: bytes, txid: bytes, xor: bool) -> tuple[str, int] | None:
+    if len(value) < 8:
+        return None
+    family = value[1]
+    port = struct.unpack("!H", value[2:4])[0]
+    if family == 0x01:
+        raw = value[4:8]
+        if xor:
+            port ^= STUN_MAGIC >> 16
+            raw = bytes(a ^ b for a, b in zip(raw, struct.pack("!I", STUN_MAGIC)))
+        return socket.inet_ntoa(raw), port
+    if family == 0x02 and len(value) >= 20:
+        raw = value[4:20]
+        if xor:
+            port ^= STUN_MAGIC >> 16
+            mask = struct.pack("!I", STUN_MAGIC) + txid
+            raw = bytes(a ^ b for a, b in zip(raw, mask))
+        return socket.inet_ntop(socket.AF_INET6, raw), port
+    return None
+
+
+def parse_binding_response(data: bytes, txid: bytes) -> dict[str, Any]:
+    """解析 STUN Binding 响应；供测试与调用方复用。"""
+    if len(data) < 20:
+        raise EgressError("STUN 响应过短")
+    mtype, length, magic = struct.unpack("!HHI", data[:8])
+    if magic != STUN_MAGIC or data[8:20] != txid:
+        raise EgressError("STUN 响应的事务 ID 不匹配")
+    if mtype == STUN_BINDING_ERROR:
+        code = ""
+        for atype, value in _parse_attrs(data):
+            if atype == ATTR_ERROR and len(value) >= 4:
+                code = f"{value[2] * 100 + value[3]}"
+        raise EgressError(f"STUN 错误响应（{code or '未知'}）")
+    if mtype != STUN_BINDING_SUCCESS:
+        raise EgressError(f"STUN 非成功响应 0x{mtype:04x}")
+    mapped: tuple[str, int] | None = None
+    for atype, value in _parse_attrs(data):
+        if atype == ATTR_XOR_MAPPED:
+            mapped = _decode_mapped(value, txid, True)
+            if mapped:
+                break
+        if atype == ATTR_MAPPED and mapped is None:
+            mapped = _decode_mapped(value, txid, False)
+    if mapped is None:
+        raise EgressError("STUN 响应没有 MAPPED-ADDRESS")
+    return {"ip": mapped[0], "port": mapped[1]}
+
+
+def _resolve(host: str, port: int) -> tuple[int, Any]:
+    infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_DGRAM)
+    if not infos:
+        raise EgressError(f"解析不到 {host}")
+    return infos[0][0], infos[0][4]
+
+
+def stun_exchange(
+    sock: socket.socket, host: str, port: int = 3478, timeout: float = DEFAULT_TIMEOUT
+) -> dict[str, Any]:
+    """在给定 UDP socket 上做一次 Binding；返回映射与耗时。"""
+    _, addr = _resolve(host, port)
+    packet, txid = _binding_request()
+    started = time.perf_counter()
+    sock.settimeout(max(0.2, timeout))
+    try:
+        sock.sendto(packet, addr)
+        data, _ = sock.recvfrom(2048)
+    except socket.timeout as exc:
+        raise EgressError(f"{host}:{port} 超时（UDP 可能被网络拦截）") from exc
+    except OSError as exc:
+        raise EgressError(f"{host}:{port} 失败：{type(exc).__name__}") from exc
+    mapped = parse_binding_response(data, txid)
+    mapped["server"] = f"{host}:{port}"
+    mapped["latency_ms"] = round((time.perf_counter() - started) * 1000, 1)
+    return mapped
+
+
+def stun_query(
+    host: str,
+    port: int = 3478,
+    timeout: float = DEFAULT_TIMEOUT,
+    source_ip: str = "",
+) -> dict[str, Any]:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        if source_ip:
+            sock.bind((source_ip, 0))
+        return stun_exchange(sock, host, port, timeout=timeout)
+    finally:
+        sock.close()
+
+
+def nat_mapping(
+    servers: tuple[tuple[str, int], ...] | list[tuple[str, int]] = STUN_SERVERS,
+    timeout: float = DEFAULT_TIMEOUT,
+) -> dict[str, Any]:
+    """同一 socket 依次问多个 STUN 服务器，判断 NAT 映射行为。"""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    mapped: list[dict[str, Any]] = []
+    errors: list[str] = []
+    try:
+        for host, port in servers:
+            try:
+                mapped.append(stun_exchange(sock, host, port, timeout=timeout))
+            except EgressError as exc:
+                errors.append(str(exc))
+    finally:
+        sock.close()
+    behavior = "unknown"
+    if len(mapped) >= 2:
+        first, second = mapped[0], mapped[1]
+        if (first["ip"], first["port"]) == (second["ip"], second["port"]):
+            behavior = "endpoint-independent"
+        elif first["ip"] != second["ip"]:
+            behavior = "multi-egress"
+        else:
+            behavior = "address/port-dependent"
+    elif len(mapped) == 1:
+        behavior = "single-server-only"
+    elif errors:
+        behavior = "blocked"
+    return {
+        "behavior": behavior,
+        "mapped": mapped,
+        "errors": errors[:3],
+    }
+
+
+def _http_get(url: str, timeout: float = HTTP_TIMEOUT) -> str:
+    request = urllib.request.Request(
+        url, headers={"User-Agent": "campusnet-egress", "Accept": "application/json,text/plain,*/*"}
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(request, timeout=timeout) as resp:
+            return resp.read(4096).decode("utf-8", "replace")
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise EgressError(f"{url} 失败：{type(exc).__name__}") from exc
+
+
+def _parse_public_ip(text: str, url: str) -> dict[str, str]:
+    """从 Cloudflare trace / ipify / ifconfig 的响应里取 IP 与位置。"""
+    trace = dict(
+        line.split("=", 1) for line in text.splitlines() if "=" in line and line.count("=") == 1
+    )
+    if trace.get("ip"):
+        return {"ip": trace["ip"].strip(), "source": url, "colo": trace.get("colo", ""), "loc": trace.get("loc", "")}
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        data = {}
+    if isinstance(data, dict):
+        ip = str(data.get("ip") or data.get("ip_addr") or "").strip()
+        if ip:
+            return {"ip": ip, "source": url, "colo": str(data.get("country") or ""), "loc": ""}
+    match = re.search(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b", text or "")
+    if match:
+        return {"ip": match.group(1), "source": url, "colo": "", "loc": ""}
+    raise EgressError("响应里没有公网 IP")
+
+
+def public_ip_http(timeout: float = HTTP_TIMEOUT) -> dict[str, str]:
+    errors: list[str] = []
+    for url in HTTP_PUBLIC_IP_URLS:
+        try:
+            return _parse_public_ip(_http_get(url, timeout=timeout), url)
+        except EgressError as exc:
+            errors.append(str(exc))
+    raise EgressError("; ".join(errors[:2]) or "HTTP 出口查询失败")
+
+
+def status(
+    servers: tuple[tuple[str, int], ...] | list[tuple[str, int]] | None = None,
+    timeout: float = DEFAULT_TIMEOUT,
+    http_timeout: float = HTTP_TIMEOUT,
+) -> dict[str, Any]:
+    """出口体检：本地地址、公网 IP、STUN 映射、NAT 行为。"""
+    targets = tuple(servers or STUN_SERVERS)
+    mapping = nat_mapping(targets, timeout=timeout)
+    http_info: dict[str, str] = {}
+    http_error = ""
+    try:
+        http_info = public_ip_http(timeout=http_timeout)
+    except EgressError as exc:
+        http_error = str(exc)
+    public_ip = http_info.get("ip") or ""
+    if not public_ip and mapping["mapped"]:
+        public_ip = mapping["mapped"][0]["ip"]
+    return {
+        "ok": bool(public_ip or mapping["mapped"]),
+        "local_ipv4": _local_ipv4(),
+        "public_ip": public_ip,
+        "public_source": http_info.get("source", "") or (
+            mapping["mapped"][0]["server"] if mapping["mapped"] else ""
+        ),
+        "http": http_info,
+        "http_error": http_error,
+        "stun": mapping,
+        "note": (
+            "STUN 映射一致（endpoint-independent）→ 打洞成功率高"
+            if mapping["behavior"] == "endpoint-independent"
+            else "STUN 映射不一致（address/port-dependent）→ 对称 NAT，P2P 打洞成功率低"
+            if mapping["behavior"] == "address/port-dependent"
+            else "UDP 被拦截或只有一个 STUN 响应，无法判定完整 NAT 类型"
+            if mapping["behavior"] in ("blocked", "single-server-only", "unknown")
+            else "多个 STUN 看到不同出口 IP（多出口/VPN 分流）"
+        ),
+    }
