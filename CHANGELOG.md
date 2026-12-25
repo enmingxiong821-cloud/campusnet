@@ -8,7 +8,25 @@
 
 ## [未发布]
 
+### 修复
+- **数据库只增表自动裁剪**：`quality_samples` / `speed_tests` / `login_attempts` 的 prune 函数此前
+  没有调用方（`quality_samples` 默认 60 秒一行会无限涨）。现在 `Monitor.check_all` 每小时顺带
+  裁剪一次（默认质量样本与测速历史各留 2000 条、登录尝试留 7 天，可用设置
+  `max_quality_samples` / `max_speed_tests` / `login_attempts_keep_days` 调整）；单表失败不影响其它表。
+- **本机用户名路径脱敏**：`doc/自测指南.md`（随发布包分发）与 `audit/*`、旧审查报告里的
+  `C:\Users\<用户名>\…` 改成 `%USERPROFILE%` / `user` 占位；`utils/check_distribution.py`
+  新增「疑似本机用户路径」规则（占位写法不算），防止再漏。
+- 测速事件消息：`both` 记「下行 X Mbps / 上行 Y Mbps」、逐网卡记「逐网卡最佳 X Mbps」，
+  不再出现 `None 流 × None 秒`。
+- `ApiAuth` 发放新会话时顺手清理过期会话（`_sessions` 不再随登录次数只增不减）。
+- 控制台与扩展的 3 处枚举值 class 插值补上 `esc()`；`tests/test_storage.py` 的 sqlite 连接
+  改用 `closing` 关闭（消掉 6 条 `ResourceWarning`）；CHANGELOG 补齐 2.1.1–2.7.0 的
+  compare 链接引用。
+
 ### 新增
+- **SRUN `ac_id` 自动识别**：`srun_config_for` 在附加字段没配 `ac_id` 时，从门户地址查询串
+  取 `?ac_id=`（`srun_portal_pc?ac_id=8`）；`discover` 对 SRUN 门户也把 `ac_id` 写进建议的
+  附加字段。优先级：附加字段 > 地址栏 > 默认 1。
 - **上行测速 `speedtest --upload` / `--both`**：每条流一条 keep-alive 连接，每轮 POST 16 MiB 到
   Cloudflare `__up`（实测 16–64 MB 整包可收，512 MB 会被 RST），发完读响应复用连接再发下一轮；
   `--both` 先下行再上行；历史 kind 记 `upload`，`--both` 拆成 `download` + `upload` 两条；
@@ -940,8 +958,17 @@ GHCR 多架构镜像、四平台单文件分发）、**远程开关机**（前�
 - 开源发布准备（README / LICENSE / CI / Release）、自测指南、
   端口冲突应对说明，以及「提交目标为 `origin/main`」的入库约定。
 
+[未发布]: https://github.com/enmingxiong821-cloud/campusnet/compare/v2.7.0...HEAD
+[2.7.0]: https://github.com/enmingxiong821-cloud/campusnet/compare/v2.6.0...v2.7.0
+[2.6.0]: https://github.com/enmingxiong821-cloud/campusnet/compare/v2.5.0...v2.6.0
+[2.5.0]: https://github.com/enmingxiong821-cloud/campusnet/compare/v2.4.0...v2.5.0
+[2.4.0]: https://github.com/enmingxiong821-cloud/campusnet/compare/v2.3.0...v2.4.0
+[2.3.0]: https://github.com/enmingxiong821-cloud/campusnet/compare/v2.2.1...v2.3.0
+[2.2.1]: https://github.com/enmingxiong821-cloud/campusnet/compare/v2.2.0...v2.2.1
+[2.2.0]: https://github.com/enmingxiong821-cloud/campusnet/compare/v2.1.2...v2.2.0
+[2.1.2]: https://github.com/enmingxiong821-cloud/campusnet/compare/v2.1.1...v2.1.2
+[2.1.1]: https://github.com/enmingxiong821-cloud/campusnet/compare/v2.1.0...v2.1.1
 [2.1.0]: https://github.com/enmingxiong821-cloud/campusnet/compare/v2.0.2...v2.1.0
-[未发布]: https://github.com/enmingxiong821-cloud/campusnet/compare/v2.1.0...HEAD
 [2.0.2]: https://github.com/enmingxiong821-cloud/campusnet/compare/v2.0.1...v2.0.2
 [2.0.1]: https://github.com/enmingxiong821-cloud/campusnet/compare/v2.0.0...v2.0.1
 [2.0.0]: https://github.com/enmingxiong821-cloud/campusnet/compare/v1.6.0...v2.0.0

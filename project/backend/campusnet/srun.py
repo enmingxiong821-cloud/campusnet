@@ -41,6 +41,24 @@ from .tls import portal_context
 
 # SRUN 加密常量，三段密文都依赖它们，错一个就是 sign_error
 DEFAULT_AC_ID = "1"
+
+
+def ac_id_from_url(url: str) -> str:
+    """从门户地址的查询串里取 ac_id（形如 /srun_portal_pc?ac_id=8&theme=pro）。
+
+    深澜网关给不同线路（有线/无线、校区）分配的 ac_id 会变，用错会被拒成
+    err_code=2「设备不在认证范围内」；门户重定向地址里的这个参数是现成的答案。
+    取不到或不是数字返回空串，由调用方回落默认值。
+    """
+    try:
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(url or "").query)
+    except ValueError:
+        return ""
+    for key in ("ac_id", "acid"):
+        values = query.get(key)
+        if values and str(values[0]).strip().isdigit():
+            return str(values[0]).strip()
+    return ""
 DEFAULT_N = "200"
 DEFAULT_TYPE = "1"
 ENC_VER = "srun_bx1"

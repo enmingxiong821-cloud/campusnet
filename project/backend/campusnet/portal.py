@@ -1087,12 +1087,18 @@ def srun_config_for(
         ip = _local_ip_for_portal(base)
 
     extra = account.extra_fields
+    # ac_id 优先级：附加字段显式值 > 门户地址查询串里的 ac_id（srun_portal_pc?ac_id=8）> 默认 1
+    ac_id = (
+        str(extra.get("ac_id") or "").strip()
+        or srun_mod.ac_id_from_url(base)
+        or srun_mod.DEFAULT_AC_ID
+    )
     return srun_mod.SrunConfig(
         base_url=base,
         username=account.username,
         password=account.password,
         ip=ip,
-        ac_id=extra.get("ac_id", srun_mod.DEFAULT_AC_ID),
+        ac_id=ac_id,
         n=extra.get("n", srun_mod.DEFAULT_N),
         type=extra.get("type", srun_mod.DEFAULT_TYPE),
         enc_ver=extra.get("enc_ver") or extra.get("enc") or srun_mod.ENC_VER,

@@ -408,6 +408,14 @@ def analyze_portal(url: str, html_text: str, timeout: float = 6.0) -> PortalCand
         # 不需要浏览器渲染。只有「有验证码」这一条件才会升级到浏览器登录，
         # 让"未知厂商但表单明确"的学校不再被默认推到浏览器登录。
         candidate.suggested_login_mode = "http"
+    if candidate.suggested_login_mode == "srun":
+        # 深澜网关按线路分 ac_id（有线/无线、校区各不同）；门户重定向地址里的
+        # ?ac_id= 是现成答案，直接写进建议的附加字段，省得用户手填。
+        from . import srun as srun_mod
+
+        ac_id = srun_mod.ac_id_from_url(url)
+        if ac_id:
+            candidate.extra_fields.setdefault("ac_id", ac_id)
     return candidate
 
 

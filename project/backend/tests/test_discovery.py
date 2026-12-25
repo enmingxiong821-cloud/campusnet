@@ -723,3 +723,16 @@ def test_fetch_decodes_http_error_body_by_sniffing(raw_server) -> None:  # noqa:
     assert status == 404
     assert "校园网认证" in body
     assert "�" not in body
+
+
+def test_analyze_portal_srun_adds_ac_id_from_url() -> None:
+    """SRUN 门户：?ac_id= 从地址里带进建议的附加字段；没有就不加。"""
+    from campusnet import discovery
+
+    html = "<html><title>校园网</title><script>var s = 'srun_bx1';</script></html>"
+    cand = discovery.analyze_portal("http://10.0.0.1/srun_portal_pc?ac_id=8&theme=pro", html)
+    assert cand.suggested_login_mode == "srun"
+    assert cand.extra_fields.get("ac_id") == "8"
+
+    plain = discovery.analyze_portal("http://10.0.0.1/srun_portal_pc", html)
+    assert "ac_id" not in plain.extra_fields

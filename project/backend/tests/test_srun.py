@@ -1059,3 +1059,41 @@ def test_srun_login_sends_os_name_double_stack_and_custom_prefix(srun_server) ->
     assert seen["os"] == "Android"
     assert seen["name"] == "android"
     assert seen["double_stack"] == "1"
+
+
+# ---------- ac_id 自动识别：门户地址查询串里的 ac_id ----------
+
+
+@pytest.mark.parametrize(
+    "url,expected",
+    [
+        ("http://10.0.0.1/srun_portal_pc?ac_id=8&theme=pro", "8"),
+        ("http://10.0.0.1/srun_portal_pc?theme=pro&ac_id=12", "12"),
+        ("http://10.0.0.1/?acid=3", "3"),
+        ("http://10.0.0.1/srun_portal_pc", ""),
+        ("http://10.0.0.1/?ac_id=abc", ""),
+        ("", ""),
+    ],
+)
+def test_ac_id_from_url(url: str, expected: str) -> None:
+    assert srun.ac_id_from_url(url) == expected
+
+
+def test_srun_config_for_takes_ac_id_from_portal_url() -> None:
+    """没在附加字段里配 ac_id 时，从门户地址的 ?ac_id= 取；显式配置优先。"""
+    from campusnet import portal
+    from campusnet.storage import Account
+
+    acc = Account(
+        name="x",
+        portal_url="http://10.0.0.1/srun_portal_pc?ac_id=8&theme=pro",
+        username="u",
+        password="p",
+    )
+    assert portal.srun_config_for(acc).ac_id == "8"
+
+    acc.extra_fields = {"ac_id": "3"}
+    assert portal.srun_config_for(acc).ac_id == "3"
+
+    plain = Account(name="x", portal_url="http://10.0.0.1/srun_portal_pc", username="u", password="p")
+    assert portal.srun_config_for(plain).ac_id == srun.DEFAULT_AC_ID
