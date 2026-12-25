@@ -1,0 +1,264 @@
+"""局域网 WOL 中继：让外网设备隔着路由器叫醒关机电脑。
+
+UU 远程这类产品的「远程开机」不是云端直接发魔术包——魔术包是二层广播，
+出不了路由器。它们的做法是在同一局域网里放一个常开的小程序（路由器插件、
+光猫插件或 NAS 上的辅助客户端），由它接收云端指令、在 LAN 内发 WOL。
+本模块实现同样的中继端与客户端，不依赖第三方库：
+
+- 中继端：`python utils/run.py power relay --token <token>`，跑在 NAS / 常开
+  小主机 / 有 Python 的路由器上；只接受带 Bearer token 的 `POST /wake`，
+  只允许全局广播或本机网卡的定向广播，可选 MAC 白名单。
+- 客户端：`power wake --relay http://nas:8787 --relay-token <token> --mac ...`，
+  在任何能访问中继的设备上执行（手机 App / 另一台电脑 / 计划任务）。
+
+安全边界：中继是「能发 UDP 广播」的最小权限服务，token 泄露等于别人能叫醒
+白名单内的机器；不要把端口直接暴露到公网，走 Tailscale / WireGuard / 内网。
+"""
+
+from __future__ import annotations
+
+import hmac
+import ipaddress
+import json
+import os
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+
+from . import power
+
+DEFAULT_RELAY_HOST = "0.0.0.0"
+DEFAULT_RELAY_PORT = 8787
+TOKEN_ENV = "CAMPUSNET_RELAY_TOKEN"
+ALLOW_ENV = "CAMPUSNET_RELAY_MACS"
+MAX_BODY = 4096
+MAX_PER_MINUTE = 30
+
+
+class RelayError(Exception):
+    """中继调用或配置失败。"""
+
+
+def normalize_mac(mac: str) -> str:
+    cleaned = "".join(ch for ch in (mac or "") if ch in "0123456789abcdefABCDEF")
+    if len(cleaned) != 12:
+        raise RelayError(f"MAC 地址格式不对：{mac!r}（应形如 AA:BB:CC:DD:EE:FF）")
+    return ":".join(cleaned[i : i + 2] for i in range(0, 12, 2)).upper()
+
+
+def _token_from_headers(headers: Any) -> str:
+    raw = str(headers.get("Authorization", "") or "")
+    if raw.lower().startswith("bearer "):
+        return raw[7:].strip()
+    return str(headers.get("X-WOL-Token", "") or "").strip()
+
+
+def _parse_json(raw: bytes) -> dict[str, Any]:
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise RelayError("请求体不是合法 JSON") from exc
+    if not isinstance(data, dict):
+        raise RelayError("请求体必须是 JSON 对象")
+    return data
+
+
+def wake_via_relay(
+    url: str,
+    mac: str,
+    token: str,
+    *,
+    broadcast: str = "",
+    port: int = 0,
+    timeout: float = 8.0,
+) -> dict[str, Any]:
+    """调用远端中继发 WOL；返回中继的 JSON 响应。"""
+    target = (url or "").strip().rstrip("/")
+    parsed = urllib.parse.urlsplit(target)
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise RelayError("中继地址必须是 http(s):// 开头的完整地址")
+    if not token:
+        raise RelayError("缺少中继令牌（--relay-token 或 CAMPUSNET_RELAY_TOKEN）")
+    payload: dict[str, Any] = {"mac": normalize_mac(mac)}
+    if broadcast:
+        payload["broadcast"] = broadcast
+    if port:
+        payload["port"] = int(port)
+    request = urllib.request.Request(
+        target + "/wake",
+        data=json.dumps(payload).encode("utf-8"),
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {token}",
+            "User-Agent": "campusnet-relay-client",
+        },
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(request, timeout=timeout) as resp:
+            raw = resp.read(8192)
+            status = resp.status
+    except urllib.error.HTTPError as exc:
+        raw = exc.read(8192) if exc.fp else b""
+        try:
+            detail = _parse_json(raw)
+            message = str(detail.get("error") or detail)
+        except RelayError:
+            message = raw.decode("utf-8", "replace")[:200] or f"HTTP {exc.code}"
+        raise RelayError(f"中继拒绝：{message}") from exc
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        raise RelayError(f"连不上中继（{type(exc).__name__}）") from exc
+    try:
+        data = _parse_json(raw)
+    except RelayError as exc:
+        raise RelayError(f"中继响应无法解析（HTTP {status}）") from exc
+    if data.get("ok") is not True:
+        raise RelayError(f"中继未确认成功：{data.get('error') or data}")
+    return data
+
+
+def _local_broadcasts() -> set[str]:
+    """本机网卡的定向广播地址（含全局广播）。"""
+    allowed = {"255.255.255.255"}
+    for network, prefix in power.local_ipv4_networks():
+        try:
+            allowed.add(str(ipaddress.IPv4Network(f"{network}/{prefix}").broadcast_address))
+        except ValueError:
+            continue
+    return allowed
+
+
+def _broadcast_allowed(value: str) -> bool:
+    try:
+        ipaddress.IPv4Address(value)
+    except ValueError:
+        return False
+    return value in _local_broadcasts()
+
+
+def make_server(
+    host: str = DEFAULT_RELAY_HOST,
+    port: int = DEFAULT_RELAY_PORT,
+    token: str = "",
+    allowed_macs: tuple[str, ...] | list[str] = (),
+) -> ThreadingHTTPServer:
+    """构造中继 HTTP 服务；调用方负责 serve_forever / shutdown。"""
+    if not token:
+        raise RelayError("中继令牌不能为空")
+    allow = {normalize_mac(item) for item in allowed_macs if item.strip()}
+    failures: dict[str, list[float]] = {}
+    failures_lock = threading.Lock()
+
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "campusnet-relay"
+
+        def log_message(self, fmt: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def _send(self, status: int, payload: dict[str, Any]) -> None:
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _authorized(self) -> bool:
+            candidate = _token_from_headers(self.headers)
+            return bool(candidate) and hmac.compare_digest(
+                candidate.encode("utf-8"), token.encode("utf-8")
+            )
+
+        def _rate_limited(self) -> bool:
+            source = self.client_address[0] if self.client_address else "?"
+            now = time.monotonic()
+            with failures_lock:
+                if len(failures) > 1024:
+                    # 来源 IP 很多时（放在反代/公网后面）别让限速表无限长。
+                    for key in [
+                        k for k, v in failures.items()
+                        if not any(now - t < 60.0 for t in v)
+                    ]:
+                        failures.pop(key, None)
+                hits = [t for t in failures.get(source, []) if now - t < 60.0]
+                if len(hits) >= MAX_PER_MINUTE:
+                    failures[source] = hits
+                    return True
+                hits.append(now)
+                failures[source] = hits
+                return False
+
+        def do_GET(self) -> None:  # noqa: N802
+            if urllib.parse.urlsplit(self.path).path == "/healthz":
+                self._send(HTTPStatus.OK, {"ok": True, "service": "campusnet-wol-relay"})
+                return
+            self._send(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
+
+        def do_POST(self) -> None:  # noqa: N802
+            if urllib.parse.urlsplit(self.path).path != "/wake":
+                self._send(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
+                return
+            # 先限速再验令牌：否则拿着错误令牌可以无限次猜（虽然 32 字节随机
+            # 令牌猜不中，但没必要把尝试成本降到零）；限速表本身也不会被刷爆。
+            if self._rate_limited():
+                self._send(HTTPStatus.TOO_MANY_REQUESTS, {"ok": False, "error": "请求过于频繁"})
+                return
+            if not self._authorized():
+                self._send(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "令牌不正确"})
+                return
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                self._send(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Content-Length 非法"})
+                return
+            if length <= 0 or length > MAX_BODY:
+                self._send(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "请求体为空或过大"})
+                return
+            try:
+                payload = _parse_json(self.rfile.read(length))
+            except RelayError as exc:
+                self._send(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                return
+            try:
+                mac = normalize_mac(str(payload.get("mac") or ""))
+            except RelayError as exc:
+                self._send(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                return
+            if allow and mac not in allow:
+                self._send(HTTPStatus.FORBIDDEN, {"ok": False, "error": "MAC 不在白名单"})
+                return
+            broadcast = str(payload.get("broadcast") or "255.255.255.255").strip()
+            if not _broadcast_allowed(broadcast):
+                self._send(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "广播地址不在本机网段"})
+                return
+            try:
+                port_num = int(payload.get("port") or power.WOL_PORT)
+            except (TypeError, ValueError):
+                self._send(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "端口非法"})
+                return
+            if not 1 <= port_num <= 65535:
+                self._send(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "端口超出 1-65535"})
+                return
+            try:
+                target = power.wake(mac, broadcast, port_num)
+            except power.PowerError as exc:
+                self._send(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                return
+            self._send(HTTPStatus.OK, {"ok": True, "mac": mac, "target": target})
+
+    httpd = ThreadingHTTPServer((host, port), Handler)
+    httpd.daemon_threads = True
+    return httpd
+
+
+def allowed_macs_from_env() -> tuple[str, ...]:
+    raw = os.environ.get(ALLOW_ENV, "")
+    return tuple(item.strip() for item in raw.split(",") if item.strip())

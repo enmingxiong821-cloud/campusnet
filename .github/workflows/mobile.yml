@@ -37,12 +37,12 @@ jobs:
     # 首次要下 Flutter SDK，之后有 cache；正常两三分钟。给个上限免得异常时干等。
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
 
       # 版本与开发者本机钉在一起。CI 上 Flutter 换版本不会有人告诉你，
       # 而「本机过、CI 不过」这种红最难查——版本先固定住，少一个变量。
       - name: 安装 Flutter
-        uses: subosito/flutter-action@v2
+        uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc  # v2
         with:
           flutter-version: 3.47.7
           channel: stable

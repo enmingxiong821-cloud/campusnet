@@ -448,6 +448,15 @@ def test_versioned_path_is_an_alias(api: _Api) -> None:
     assert data["accounts"] == plain["accounts"]
 
 
+def test_html_response_has_csp(api: _Api) -> None:
+    import urllib.request
+
+    with urllib.request.urlopen(f"{api}/", timeout=10) as resp:
+        csp = resp.headers.get("Content-Security-Policy", "")
+    assert "default-src 'self'" in csp
+    assert "frame-ancestors 'self'" in csp
+
+
 def test_versioned_write_path_works(api: _Api) -> None:
     status, data = call(
         f"{api}/api/v1/accounts",

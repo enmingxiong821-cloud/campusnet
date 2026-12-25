@@ -38,3 +38,19 @@
 - 配置、数据库、令牌、密钥、日志和运行时锁文件不得进入仓库或发布包。
 - 敏感内容扫描是辅助检查，扫描通过不代表不存在遗漏；分享前仍需审查变更和产物。
 - 本项目用于正常校园网认证，不提供绕过计费或学校网络管理策略的功能。
+
+## 历史遗留：自签 TLS 私钥（2026-12-25 处理）
+
+`database/tls/key.pem` 曾在提交 `5b1e09c` 进入 git 历史（`a0576a6` 已删除并加入 `.gitignore`）。
+该文件是首次 `serve --tls` 生成的 `CN=campusnet` 自签证书私钥，只用于本机/局域网控制台，
+不含真实身份信息；风险低，但仓库是公开的。当前 `database/tls/` 下的证书已轮换
+（旧文件改名为 `*.retired-20261225`，仍在忽略目录内）。
+
+要彻底从历史中移除（会改写提交，需要协调所有克隆并强推；不要在 fork 未同步时直接做）：
+
+```bash
+git filter-repo --path database/tls/ --invert-paths
+git push --force-with-lease origin main
+```
+
+轮换后首次 `python utils/run.py serve --tls` 会生成新的自签证书，浏览器需要重新确认一次。

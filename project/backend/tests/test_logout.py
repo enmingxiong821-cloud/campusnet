@@ -579,3 +579,16 @@ def test_ruijie_logout_without_qs_and_failure(monkeypatch: pytest.MonkeyPatch) -
     )
     state, message, detail = ruijie.logout("http://10.0.0.2/eportal")
     assert state == "offline" and "qs=no" in detail
+
+
+def test_find_logout_targets_rejects_external_host() -> None:
+    page = """
+    <a href="http://192.168.1.1/reboot">注销</a>
+    <a href="/logout">退出登录</a>
+    <form action="http://evil.example/bye" method="post">
+      <input name="action" value="logout">
+    </form>
+    """
+    targets = logout._find_logout_targets(page, "http://10.0.0.1/")
+    urls = [t[0] for t in targets]
+    assert urls == ["http://10.0.0.1/logout"]

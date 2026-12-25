@@ -1094,3 +1094,31 @@ def test_repair_elevation_conditions_and_relaunch(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(net_mod, "_relaunch_elevated", lambda log_name, label: (seen.append((log_name, label)), 5)[1])
     rc = net_mod.cmd_repair(args)
     assert rc == 5 and seen == [("campusnet_repair_elevated.log", "repair")]
+
+
+def test_power_wake_via_relay(monkeypatch: pytest.MonkeyPatch, capsys) -> None:  # noqa: ANN001
+    from campusnet import relay
+
+    seen: dict = {}
+
+    def fake(url, mac, token, **kwargs):  # noqa: ANN001, ANN202
+        seen.update(url=url, mac=mac, token=token, **kwargs)
+        return {"ok": True, "mac": "AA:BB:CC:DD:EE:FF", "target": "255.255.255.255:9"}
+
+    monkeypatch.setattr(relay, "wake_via_relay", fake)
+    rc = cli.main(
+        [
+            "power", "wake", "--mac", "AA:BB:CC:DD:EE:FF",
+            "--relay", "http://nas:8787", "--relay-token", "tok",
+        ]
+    )
+    assert rc == 0
+    assert seen["url"] == "http://nas:8787" and seen["token"] == "tok"
+    assert "中继已发送" in capsys.readouterr().out
+
+
+def test_power_relay_requires_token(monkeypatch: pytest.MonkeyPatch, capsys) -> None:  # noqa: ANN001
+    monkeypatch.delenv("CAMPUSNET_RELAY_TOKEN", raising=False)
+    rc = cli.main(["power", "relay"])
+    assert rc == 2
+    assert "令牌" in capsys.readouterr().err

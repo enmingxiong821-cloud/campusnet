@@ -249,16 +249,62 @@ def _check_wake_on_lan(fix: bool) -> PowerItem:
     )
 
 
-def _check_wake_armed() -> PowerItem:
-    """powercfg 里当前真正能唤醒系统的设备。"""
+def _check_wake_armed(fix: bool = False) -> PowerItem:
+    """powercfg 里当前真正能唤醒系统的设备（对应 UU 的「允许唤醒此计算机」）。
+
+    `WakeOnMagicPacket` 只是网卡自己的开关；Windows 还要把设备加入
+    「允许此设备唤醒计算机」名单，WOL 才会在 S5 生效。`--fix` 对网卡执行
+    `powercfg /deviceenablewake`（需管理员），与 UU 安装时勾选的状态一致。
+    """
+    undo = '改回去：powercfg /devicedisablewake "<网卡名>"'
     ok, text = _run(["powercfg", "/devicequery", "wake_armed"])
     if not ok:
         return PowerItem("可唤醒设备", MANUAL, "无法读取（powercfg 不可用）")
     devices = [line.strip() for line in text.splitlines() if line.strip()]
-    if not devices:
-        return PowerItem("可唤醒设备", WARN, "当前没有任何设备被允许唤醒——WOL 会失效")
-    shown = ", ".join(devices[:3]) + ("…" if len(devices) > 3 else "")
-    return PowerItem("可唤醒设备", OK, shown)
+    if devices:
+        shown = ", ".join(devices[:3]) + ("…" if len(devices) > 3 else "")
+        return PowerItem("可唤醒设备", OK, shown, fixable=True, undo=undo)
+    if not fix:
+        return PowerItem(
+            "可唤醒设备",
+            WARN,
+            "当前没有任何设备被允许唤醒——WOL 会失效；用 --fix 尝试允许网卡唤醒（需管理员）",
+            fixable=True,
+            undo=undo,
+        )
+    allowed, denied = _wake_magic_adapters()
+    names = list(dict.fromkeys(allowed + denied))
+    if not names:
+        return PowerItem(
+            "可唤醒设备", MANUAL,
+            "没有读到可唤醒的物理网卡；请手动在设备管理器 → 网卡 → 电源管理里"
+            "勾选「允许此设备唤醒计算机」",
+            fixable=False,
+        )
+    if not _is_admin():
+        return PowerItem(
+            "可唤醒设备", MANUAL,
+            "需要管理员权限才能允许设备唤醒，本次未能修改",
+            fixable=True,
+            undo=undo,
+        )
+    fixed, failed = [], []
+    for name in names:
+        if _run(["powercfg", "/deviceenablewake", name])[0]:
+            fixed.append(name)
+        else:
+            failed.append(name)
+    if fixed and not failed:
+        return PowerItem("可唤醒设备", FIXED, f"已允许 {', '.join(fixed)} 唤醒计算机", fixable=True, undo=undo)
+    if fixed:
+        return PowerItem(
+            "可唤醒设备", MANUAL, f"已允许 {', '.join(fixed)}；{', '.join(failed)} 修改失败",
+            fixable=True, undo=undo,
+        )
+    return PowerItem(
+        "可唤醒设备", MANUAL, f"{', '.join(failed)} 修改失败，请手动在设备管理器设置",
+        fixable=True, undo=undo,
+    )
 
 
 def _check_sleep_timeout(fix: bool) -> PowerItem:
@@ -408,7 +454,7 @@ def _windows_checks(fix: bool) -> list[PowerItem]:
         _check_admin(),
         _check_fast_startup(fix),
         _check_wake_on_lan(fix),
-        _check_wake_armed(),
+        _check_wake_armed(fix),
         _check_sleep_timeout(fix),
         _check_remote_desktop(fix),
         _check_auto_logon(),

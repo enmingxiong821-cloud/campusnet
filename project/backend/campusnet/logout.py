@@ -288,6 +288,22 @@ def _strip_tags(text: str) -> str:
     return html.unescape(re.sub(r"<[^>]+>", "", text or "")).strip()
 
 
+def _same_host(url: str, base_url: str) -> bool:
+    """注销入口是否与门户同 host。
+
+    门户页是不可信输入：一个被篡改的门户（或劫持页）可以塞一条
+    `<a href="http://192.168.1.1/reboot">注销</a>`，让本机替它去打内网
+    设备的未授权接口。通用注销只处理门户自己域内的入口，跨站入口跳过；
+    真需要跨站的复杂门户用 browser 模式人工点。
+    """
+    try:
+        target = urllib.parse.urlsplit(url).hostname or ""
+        base = urllib.parse.urlsplit(base_url).hostname or ""
+    except ValueError:
+        return False
+    return bool(target) and target.lower() == base.lower()
+
+
 def _find_logout_targets(
     page: str, base_url: str
 ) -> list[tuple[str, str, bytes | None, str]]:
@@ -318,7 +334,7 @@ def _find_logout_targets(
         if not _LOGOUT_WORD_RE.search(f"{text} {href}"):
             continue
         url = urllib.parse.urljoin(base_url, href)
-        if url.lower().startswith(("http://", "https://")):
+        if url.lower().startswith(("http://", "https://")) and _same_host(url, base_url):
             add(url, "GET", None, text or href)
 
     for form in portal_mod.parse_forms(page or ""):
@@ -328,6 +344,8 @@ def _find_logout_targets(
             continue
         url = urllib.parse.urljoin(base_url, action or base_url)
         if not url.lower().startswith(("http://", "https://")):
+            continue
+        if not _same_host(url, base_url):
             continue
         method = (form.method or "GET").upper()
         data = dict(form.fields)

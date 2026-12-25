@@ -255,6 +255,18 @@ class ApiHandler(BaseHTTPRequestHandler):
         # 免令牌的回环模式下，跨站 iframe 里的请求算同源，Sec-Fetch-Site 拦不到：
         # 不让别的站点把控制台套进 iframe，避免点击劫持。
         self.send_header("X-Frame-Options", "SAMEORIGIN")
+        if content_type.startswith("text/html"):
+            # 页面本身只有内联脚本/样式（没有外部 CDN），所以脚本与样式必须允许
+            # unsafe-inline；其余一律锁到同源，禁 base 改写与跨站表单提交。
+            # 这是 X-Frame-Options 之外的纵深：即使将来 XFO 被浏览器忽略，
+            # frame-ancestors 仍然拦点击劫持。
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+                "style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+                "connect-src 'self'; frame-ancestors 'self'; base-uri 'none'; "
+                "form-action 'self'",
+            )
         for key, value in (extra_headers or {}).items():
             self.send_header(key, value)
         self.end_headers()

@@ -257,7 +257,30 @@ def build_parser() -> argparse.ArgumentParser:
     p_power_wake.add_argument("--mac", default="", help="目标网卡 MAC")
     p_power_wake.add_argument("--broadcast", default="255.255.255.255")
     p_power_wake.add_argument("--port", type=int, default=9)
+    p_power_wake.add_argument(
+        "--relay", default="", help="经远端 WOL 中继发送（如 http://nas:8787），用于跨路由器唤醒"
+    )
+    p_power_wake.add_argument(
+        "--relay-token", default="", help="中继令牌；留空读 CAMPUSNET_RELAY_TOKEN"
+    )
+    p_power_wake.add_argument("--relay-timeout", type=float, default=8.0)
     p_power_wake.set_defaults(func=cmd_power)
+
+    p_power_relay = power_sub.add_parser(
+        "relay", help="在常开设备上启动 WOL 中继（NAS / 小主机），供外网跨路由器唤醒"
+    )
+    p_power_relay.add_argument("--host", default="0.0.0.0", help="监听地址（默认 0.0.0.0）")
+    p_power_relay.add_argument("--port", type=int, default=8787, help="监听端口（默认 8787）")
+    p_power_relay.add_argument(
+        "--token", default="", help="访问令牌；留空读 CAMPUSNET_RELAY_TOKEN"
+    )
+    p_power_relay.add_argument(
+        "--allow-mac",
+        action="append",
+        default=[],
+        help="只允许唤醒这些 MAC（可重复）；留空允许令牌持有者唤醒任意 MAC",
+    )
+    p_power_relay.set_defaults(func=cmd_power)
 
     p_power_prep = power_sub.add_parser(
         "prep", help="电源体检：远程开关机的前置条件逐项检查"

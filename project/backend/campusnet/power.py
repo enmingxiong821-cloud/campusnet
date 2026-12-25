@@ -310,7 +310,10 @@ def wake_info(port: int = WOL_PORT, host: str = "") -> dict[str, object]:
             "开机这件事软件做不到：机器断电后没有任何程序在运行。",
             "最稳的是 BIOS 里把「断电恢复」设为 Power On，再用智能插座断电几秒重新上电。",
             "手机装个 WOL App，填上面的 MAC（已连接的网卡排在前面），同一局域网内可以直接唤醒。",
-            "宿舍里长期可靠的做法：留一台常开小设备（树莓派/ESP32/旧路由）跑上面那条命令。",
+            "跨路由器（外网）唤醒需要 LAN 内有一台常开设备做中继："
+            "在它上面跑 `python utils/run.py power relay --token <TOKEN>`，"
+            "再在任意能访问它的设备上跑 `power wake --relay http://<中继>:8787 --relay-token <TOKEN> --mac <MAC>`。",
+            "网易 UU 远程的「远程开机」也是这个模型：路由器/光猫/NAS 上的 UU 插件收到云端指令后，在 LAN 内发魔术包。",
         ],
     }
 

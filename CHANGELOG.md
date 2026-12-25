@@ -6,6 +6,33 @@
 变更条目取自提交记录。**未发布**一节是 `main` 上已有、尚未打 tag 的内容；
 这里只记「用户能感知到什么变了」，实现细节看对应提交。
 
+## [未发布]
+
+### 新增
+- **WOL 中继（跨路由器远程开机）**：新增 `power relay` 在 NAS / 常开小主机 / 有 Python 的路由器上
+  跑一个仅标准库的 HTTP 中继，接收带 Bearer 令牌的 `POST /wake`，在 LAN 内发魔术包；只允许全局广播
+  或本机网段定向广播，可用 `--allow-mac` 锁 MAC，`GET /healthz` 免令牌。配套
+  `power wake --relay http://<中继>:8787 --relay-token <TOKEN> --mac ...`；`power wake` 的说明里
+  补了 UU 远程同类模型的解释。测试：`test_relay.py` 7 项 + CLI 2 项。
+
+### 修复
+- **手动登录 / `--force-login` 解除手动下线暂停**：登录成功后监控不再继续跳过账号，界面不再卡「已下线」。
+- **暂停到期前端自动翻牌**：账号签名改「当前是否暂停」布尔，10 秒轮询后「恢复」自动换回「下线」。
+- **暂停表并发安全**：`logout_pauses` 的读改写加锁；写失败按未暂停处理。
+- **边界校验**：`max_retries` 夹 1–20；API 对 `max_retries` / `enabled` / `probe_url` 非法值返回 400；
+  CLI `--extra '[]'` 返回 2 而不是 traceback；`Store()` 移到参数校验后。
+- **SRUN 注销**：`res=fail` 且 `error` 为空时不再误判成功。
+- **POSIX 日志权限**：日志文件收紧到 0600。
+- **文档**：`SECURITY.md` 跨站放行接口改为实际 6 条；README `speedtest --history 20` 改为
+  `--history --limit 20`。
+
+### 安全
+- HTML 响应新增 CSP（`default-src 'self'` / `frame-ancestors 'self'` 等，保留内联脚本样式所需
+  `unsafe-inline`）。
+- 通用 HTTP 注销只允许与门户同 host 的入口，避免被门户页里的外链当成内网请求代理（SSRF）。
+- GitHub Actions 全部固定到 commit SHA（35 处），降低 tag 被移动的供应链风险。
+- 自签 TLS 证书已轮换；`SECURITY.md` 记录历史私钥清理方法（`git filter-repo`）。
+
 ## [2.8.0] - 2026-12-25
 
 ### 修复

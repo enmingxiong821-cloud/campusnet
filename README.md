@@ -39,10 +39,31 @@
 | 层 | 手段 | 适用场景 | 前提条件 |
 |---|---|---|---|
 | **L1** | BIOS「来电自启」+ 智能插座断电几秒再上电 | **宿舍晚上断电（首选，也是唯一正解）** | 主板 BIOS 有 `Restore AC Power Loss` / `AC Power Recovery` 之类的选项并设为 **Power On**；宿舍整体断电时，要自带 4G 的插座才能远程控制它 |
-| **L2** | 宿舍留一台常开小设备（树莓派 / ESP32 / 旧路由 / 软路由）发 WOL 魔术包 | 机器有电，但处于关机或睡眠 | 跳板与目标**必须在同一个二层网段**——WoL 是二层广播，跨不了路由器 |
+| **L2** | 宿舍留一台常开小设备（树莓派 / ESP32 / 旧路由 / 软路由 / NAS）跑本项目的 **WOL 中继**，或直接发 WOL 魔术包 | 机器有电，但处于关机或睡眠；人在外网 | 跳板与目标**必须在同一个二层网段**——WoL 是二层广播，跨不了路由器；中继端口走 Tailscale / WireGuard / 内网，不要直接暴露公网 |
 | **L3** | 同网段手机上的 WOL App，或路由器自带插件 | 临时应急 | 手机与目标在同一局域网 |
 
 **为什么远程开机不能只靠软件**：WoL 是二层广播，跨不了路由器；Tailscale 官方也发不了魔术包
+先在电脑上跑 `python utils/run.py power prep`：逐项检查网卡魔术包唤醒、`powercfg` 可唤醒设备、
+快速启动、睡眠超时、BIOS 断电恢复；`--fix` 会尝试自动修（网卡开关与「允许此设备唤醒」需管理员），
+和 UU 安装时勾选的那几项是一回事。
+
+**UU 远程为什么能开机**：它也不是云端直接发魔术包，而是在同一局域网里放了一个常开的小程序
+（路由器插件、光猫插件或 NAS 上的辅助客户端）。云端只负责把「唤醒」指令送到这个插件，插件再在 LAN 内发 WOL。
+本项目提供同样的模型，且只依赖 Python 标准库：
+
+```powershell
+# 在 NAS / 常开小主机 / 有 Python 的路由器上启动中继（令牌自己生成，例如 32 位随机串）
+python utils/run.py power relay --token <TOKEN> --allow-mac AA:BB:CC:DD:EE:FF
+
+# 在任意能访问中继的设备上唤醒（手机 App / 另一台电脑 / 计划任务都行）
+python utils/run.py power wake --mac AA:BB:CC:DD:EE:FF ^
+  --relay http://<中继地址>:8787 --relay-token <TOKEN>
+```
+
+中继只接受带 `Authorization: Bearer <TOKEN>` 的 `POST /wake`，只允许全局广播或本机网段的定向广播，
+可选用 `--allow-mac` 锁死允许唤醒的机器；`GET /healthz` 不需要令牌。手机上也可以用任何 HTTP 客户端调
+`POST /wake`（JSON：`{"mac":"AA:BB:CC:DD:EE:FF"}`），不必装本项目的 App。
+
 （[官方博客原文](https://tailscale.com/blog/wake-on-lan-tailscale-upsnap)）。
 所以「人在外面、把宿舍已经断电的机器打开」只有 **L1** 一条路；
 L2 / L3 解决的是「机器有电但关着」，别当成 L1 的替代品。
@@ -725,8 +746,10 @@ Windows 上密码原本走 DPAPI（绑当前用户 + 这台机器），所以**�
    插座认证不了，所以要用 4G 版继电器，或挂在一个已经过认证的路由器下面。
 2. **WOL 魔术包**：手机装一个 WOL App，在同一网段直接唤醒（需要主板开启 WOL、
    关掉 Windows 快速启动；校园网做了客户端隔离时可能不通）。
-3. **宿舍留一台常开设备**（树莓派/旧路由）：跑 `python utils/run.py power wake
+3. **宿舍留一台常开设备**（树莓派/旧路由/NAS）：跑 `python utils/run.py power wake
    --mac AA:BB:CC:DD:EE:FF` 替你按电源键——它同二层发包，比手机跨 VLAN 靠谱。
+   人在外网时，在那台设备上跑 `power relay --token <TOKEN>`，再用
+   `power wake --relay http://<中继>:8787 --relay-token <TOKEN> --mac ...` 从任何地方唤醒。
 
 连上之后怎么用：手机装 Tailscale + RDP 客户端（或 RustDesk），就能像在电脑前一样
 操作。认证成功、隧道上线这条链路不需要你干预。

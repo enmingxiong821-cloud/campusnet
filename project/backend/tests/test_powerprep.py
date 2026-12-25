@@ -555,3 +555,28 @@ def test_exit_code_fixed_is_zero() -> None:
     assert powerprep.exit_code([powerprep.PowerItem("a", powerprep.FIXED, "")]) == 0
     assert powerprep.exit_code([powerprep.PowerItem("a", powerprep.WARN, "")]) == 0
     assert powerprep.exit_code([powerprep.PowerItem("a", powerprep.MANUAL, "")]) == 1
+
+
+def test_wake_armed_fix_enables_adapter(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(powerprep, "_wake_magic_adapters", lambda: (["eth0"], []))
+    monkeypatch.setattr(powerprep, "_is_admin", lambda: True)
+    calls: list[list[str]] = []
+
+    def fake_run(args, timeout=20):  # noqa: ANN001, ANN202
+        calls.append(list(args))
+        if args[:2] == ["powercfg", "/devicequery"]:
+            return True, ""
+        return True, ""
+
+    monkeypatch.setattr(powerprep, "_run", fake_run)
+    item = powerprep._check_wake_armed(fix=True)
+    assert item.status == powerprep.FIXED and "eth0" in item.detail
+    assert ["powercfg", "/deviceenablewake", "eth0"] in calls
+
+
+def test_wake_armed_fix_requires_admin(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(powerprep, "_wake_magic_adapters", lambda: (["eth0"], []))
+    monkeypatch.setattr(powerprep, "_is_admin", lambda: False)
+    monkeypatch.setattr(powerprep, "_run", lambda args, timeout=20: (True, ""))
+    item = powerprep._check_wake_armed(fix=True)
+    assert item.status == powerprep.MANUAL and "管理员" in item.detail
