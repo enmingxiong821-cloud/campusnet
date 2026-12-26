@@ -241,6 +241,9 @@ python utils/run.py add --name 自动识别 --portal http://10.0.0.1/eportal/por
 python utils/run.py add --name 旧门户 --portal http://10.0.0.1/eportal/portal/login \
   --username 20240004 --password 你的密码 --login-mode drcom \
   --option R1=1 --option R3=0 --option para=00
+# 经典 ACSetting ePortal（华为 AC / 旧版 Dr.COM；未写端口会自动试 80/801/803）
+python utils/run.py add --name ACSetting --portal "http://10.0.0.1/eportal/?c=ACSetting&a=Login" \
+  --username 20240005 --password 你的密码 --login-mode eportal
 
 # 先看当前连的是不是校园网（不建账号）
 python utils/run.py add --show-ssid
@@ -404,7 +407,9 @@ python utils/run.py serve
 | 一键提速 | `tune --fix`；`POST /api/speed/fix {confirm:true}` | 应用 netsh / 注册表 / powercfg 可逆设置；`--dns` 额外把承载默认路由的接口首选 / 备用 DNS 换成实测最快的两个公网 DNS；`--max` 激进档再关网卡电源管理、调网卡高级属性（关中断合并 / 节能以太网 / 环保节能 / Power Saving Mode，RSS 队列与收发缓冲区调到驱动允许的上限，驱动没暴露的项自动跳过）、给本机 python 流量加 QoS DSCP 46（EF），并在活动的物理网卡接口上写 `TcpAckFrequency=1` / `TCPNoDelay=1` / `TcpDelAckTicks=0`，同时开 `pacingprofile=always`、`maxsynretransmissions=2` |
 | 恢复默认 | `tune --restore`；`POST /api/speed/fix {confirm:true, restore:true}` | TCP 参数回 default、删除写过的注册表值、无线节能回 1；DNS 只恢复 `tune --fix --dns` 记录的那张网卡（或当前静态 DNS 的接口），不再把所有网卡一起清成 DHCP；`--max` 同时删除低延迟注册表值、把网卡高级属性重置回驱动默认（`Reset-NetAdapterAdvancedProperty`），并恢复网卡电源管理、pacing 与 SYN 重试次数 |
 | 多网卡多拨 | `add --iface`；`bind`；`GET/POST/PUT /api/accounts`；`GET /api/network/interfaces` | 账号可绑定网卡名（精确 / 子串）或本机 IPv4；HTTP 系登录（http / srun / drcom / ruijie）、探活、SRUN 的 `ip` 参数、手动登录与注销全部从该网卡的源地址发出（urllib `source_address`），一块网卡一个账号互不顶号；浏览器登录与 PPPoE/802.1X 不走这条链路；网卡解析失败直接判 `failed` 并跳过登录，绝不退回默认路由；留空行为与旧版完全一致；schema v9 新增 `accounts.interface`，控制台账号表单带网卡下拉、列表显示绑定 |
-| 自动识别登录 | `login_mode=auto`；`add --login-mode auto`；控制台登录方式选「自动识别」 | 打开门户页按 profiles + 正文特征识别厂商，候选顺序（最多 3 个）逐个尝试：srun / drcom / ruijie / http，命中即停；凭据被拒（terminal）立即停手；按规则自动采用建议的密码编码；注销同理按 URL 特征挑协议并退回通用注销；CLI `--option KEY=VALUE`（可重复）任意注入附加字段（如 Dr.COM 旧版 `R1/R3/para`），优先于 `--extra` |
+| 自动识别登录 | `login_mode=auto`；`add --login-mode auto`；控制台登录方式选「自动识别」 | 打开门户页按 profiles + 正文特征识别厂商，候选顺序（最多 3 个）逐个尝试：srun / eportal / drcom / ruijie / http，命中即停；凭据被拒（terminal）立即停手；按规则自动采用建议的密码编码；注销同理按 URL 特征挑协议并退回通用注销；CLI `--option KEY=VALUE`（可重复）任意注入附加字段（如 Dr.COM 旧版 `R1/R3/para`），优先于 `--extra` |
+| 经典 ePortal（ACSetting） | `login-mode eportal`；profile `eportal-acsetting` | 旧一代 Dr.COM / 华为 AC：`POST {origin}/eportal/?c=ACSetting&a=Login&wlanuserip=…&mac=…`，表单 `DDDDD/upass/R1/R2/R3/R6/para/0MKKey`（`R1/R3/para` 可用 `--option` 覆盖）；`Msg=00` 成功、`msga` 为原因；门户地址未写端口时按 80 → 801 → 803 依次尝试；`discover`/`auto` 命中 `acsetting`/`DDDDD` 时建议 `eportal` |
+| 暂停时段 | 设置项 `quiet_hours`；控制台「暂停时段」输入框 | 形如 `23:30-07:00`（可跨午夜）；窗口内掉线只探活不自动登录，状态记 unknown 不计失败，一天一条事件；窗口结束自动恢复；`--force-login` 与手动登录不受限制；`PUT /api/settings` 校验格式 |
 | Dr.COM 旧版兼容 | `login-mode drcom` | 取不到 `loadConfig` 的 `rcn` 令牌时不再直接判死：按旧版 ePortal JSONP 直接请求 `portal/login`（不带 rcn 参数），响应判定沿用 `result/ret_code/msg`；`detail` 标注 `rcn=yes/no` |
 | SRUN 页面提示嗅探 | `login-mode srun` | 抓门户页解析 `CONFIG.ip` 时顺带记录 `ac_id` 与 `enc`（`srun_*`，15 秒 TTL 进程内缓存）；`ac_id` 优先级：附加字段 > URL 查询串 > 页面 > 默认 1；`enc` 优先级：附加字段 > 页面 > `srun_bx1` |
 | 主动注销 | `logout`；`POST /api/accounts/{id}/logout` | 按 `login_mode` 调门户注销：SRUN `action=logout` + `rad_user_info` 复核、Dr.COM `/portal/logout`、锐捷 `InterFace.do?method=logout`、通用 HTTP 门户自动找「注销 / 下线 / logout」链接或表单、PPPoE `rasdial /disconnect`、无线 802.1X `netsh wlan disconnect`；注销后用探活确认是否真离线。默认暂停自动重连 600 秒（API 传 `pause_seconds`），`--resume` / `POST /api/accounts/{id}/resume` 立即恢复；`GET /api/accounts` 返回 `paused_until` / `pause_remaining` |
@@ -591,7 +596,7 @@ XDG autostart、以及没开 systemd 的 WSL 环境，都会被明确标出来�
 | 字段 | 说明 |
 |---|---|
 | 门户地址 | 浏览器打开认证页后的地址 |
-| 登录方式 | `srun` / `drcom` / `ruijie` / `http` / `auto` / `browser` / `manual`；不确定就选 `auto` |
+| 登录方式 | `srun` / `eportal` / `drcom` / `ruijie` / `http` / `auto` / `browser` / `manual`；不确定就选 `auto` |
 | 绑定网卡 | 可选；网卡名（支持子串）或本机 IPv4。多网卡多拨时一个账号绑一块，留空走默认路由 |
 
 **字段名留空会自动识别**，识别错了再手工指定。
@@ -681,7 +686,8 @@ python utils/run.py portal-report --url http://<门户地址>/eportal/portal/log
 > **HTTP 表单登录**直接提交；只有出现验证码才升级到浏览器登录。外壳页（frameset /
 > iframe / meta refresh / JS 跳转 / 302 重定向）会自动钻一层找真正的登录页。
 
-> `srun`、`drcom`、`ruijie`、`auto` 与 `http` 都是纯 HTTP 实现，只有 `browser` 才需要 Playwright。
+> `srun`、`eportal`、`drcom`、`ruijie`、`auto` 与 `http` 都是纯 HTTP 实现，只有 `browser` 才需要 Playwright。
+> `browser` 模式在表单未渲染 / 填写失败 / 点击失败时会把页面截图存到 `database/logs/browser-fail-*.png`，路径写进返回的 `detail`。
 > 门户 URL 里含 `srun_portal_pc` 的会自动识别成 `srun`。
 >
 > `auto` 登录：先打开门户页按适配规则与页面特征识别厂商，再按候选顺序逐个尝试

@@ -265,3 +265,31 @@ def test_local_ip_for_portal_falls_back_to_page(monkeypatch) -> None:  # noqa: A
     monkeypatch.setattr(portal_mod, "_ip_from_portal_page", lambda url: "10.7.8.10")
     assert portal_mod._local_ip_for_portal("http://portal.invalid/") == "10.7.8.10"
     assert not LoginResult("unknown", "").ok
+
+
+def test_browser_failure_shot_saves_png(tmp_path, monkeypatch) -> None:  # noqa: ANN001
+    from pathlib import Path
+
+    from campusnet import portal as portal_mod
+
+    logs = tmp_path / "logs"
+    monkeypatch.setenv("CAMPUSNET_LOG_DIR", str(logs))
+
+    class FakePage:
+        def screenshot(self, path, full_page=False):  # noqa: ANN001, ARG002
+            Path(path).write_bytes(b"\x89PNG")
+
+    shot = portal_mod._browser_failure_shot(FakePage(), "selftest")
+    assert shot and Path(shot).exists()
+    assert Path(shot).name.startswith("selftest-fail-") and shot.endswith(".png")
+    assert Path(shot).parent == logs
+
+
+def test_browser_failure_shot_swallows_errors() -> None:
+    from campusnet import portal as portal_mod
+
+    class BadPage:
+        def screenshot(self, **kwargs):  # noqa: ANN003, ARG002
+            raise RuntimeError("boom")
+
+    assert portal_mod._browser_failure_shot(BadPage()) == ""

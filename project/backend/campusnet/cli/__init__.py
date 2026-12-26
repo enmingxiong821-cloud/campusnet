@@ -94,8 +94,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_add.add_argument(
         "--login-mode",
         default="http",
-        choices=["http", "browser", "manual", "auto", "srun", "drcom", "ruijie", "pppoe", "dot1x"],
-        help="http=表单登录；auto=自动识别门户并依次尝试；browser=真浏览器；srun=深澜；drcom=Dr.COM ePortal（含旧版无 rcn）；ruijie=锐捷 ePortal；pppoe=rasdial 宽带拨号；dot1x=802.1X 链路认证；manual=只检测不登录",
+        choices=["http", "browser", "manual", "auto", "srun", "eportal", "drcom", "ruijie", "pppoe", "dot1x"],
+        help="http=表单登录；auto=自动识别门户并依次尝试；browser=真浏览器；srun=深澜；eportal=经典 ACSetting ePortal（华为 AC/旧版）；drcom=Dr.COM ePortal（含旧版无 rcn）；ruijie=锐捷 ePortal；pppoe=rasdial 宽带拨号；dot1x=802.1X 链路认证；manual=只检测不登录",
     )
     p_add.add_argument("--extra", default="", help='附加字段 JSON，如 \'{"upass":"1"}\'')
     p_add.add_argument(

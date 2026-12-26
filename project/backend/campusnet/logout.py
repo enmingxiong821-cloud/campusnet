@@ -483,6 +483,8 @@ def logout_account(
             state, message, detail = _logout_dot1x(account, store, emit)
         elif mode == "http":
             state, message, detail = _logout_generic(account, store, emit)
+        elif mode == "eportal":
+            state, message, detail = _logout_generic(account, store, emit)
         elif mode == "auto":
             state, message, detail = _logout_auto(account, store, emit)
         else:

@@ -1,0 +1,13 @@
+{
+  "id": "eportal-acsetting",
+  "name": "通用 ePortal / 华为 AC",
+  "match_url": ["acsetting", "wlanuserip"],
+  "match_body": ["acsetting", "ddddd"],
+  "login_mode": "eportal",
+  "password_mode": "plain",
+  "username_fields": ["DDDDD", "username", "userName", "user"],
+  "password_fields": ["upass", "password"],
+  "success_markers": ["认证成功", "Msg=00", "dr.comwebloginid_3.htm"],
+  "failure_markers": ["密码错误", "无法获取用户认证账号"],
+  "note": "经典 ACSetting 接口：POST /eportal/?c=ACSetting&a=Login，Msg=00 成功；排在 Dr.COM/华为规则之后"
+}

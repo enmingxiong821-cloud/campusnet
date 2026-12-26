@@ -690,6 +690,20 @@ def http_login(
 # ---------------------------------------------------------------- 浏览器登录
 
 
+def _browser_failure_shot(page: Any, tag: str = "browser") -> str:
+    """浏览器登录失败时把当前页面截图存进日志目录，供事后排查；失败返回空串。"""
+    try:
+        from . import logging_setup
+
+        directory = logging_setup.log_dir()
+        directory.mkdir(parents=True, exist_ok=True)
+        target = directory / f"{tag}-fail-{time.strftime('%Y%m%d-%H%M%S')}.png"
+        page.screenshot(path=str(target), full_page=True)
+        return str(target)
+    except Exception:  # noqa: BLE001 - 截图只是补充证据，不能盖住原始错误
+        return ""
+
+
 def browser_login(
     account: Account,
     headless: bool = True,
@@ -752,10 +766,11 @@ def browser_login(
                         "门户按 IP 判定会话，这台机器已认证，无需重复登录",
                         f"url={final_url}",
                     )
+                shot = _browser_failure_shot(page)
                 return LoginResult(
                     "error",
                     "登录表单没有渲染出来，门户可能改了页面结构",
-                    f"url={page.url}",
+                    f"url={page.url}" + (f" screenshot={shot}" if shot else ""),
                 )
 
             selectors = _browser_selectors(page, user_field, pass_field)
@@ -775,7 +790,12 @@ def browser_login(
                         page.click(selector, timeout=4000)
                         page.keyboard.type(value)
                     except Exception as inner:  # noqa: BLE001
-                        return LoginResult("error", f"填写字段失败: {inner}", selector)
+                        shot = _browser_failure_shot(page)
+                        return LoginResult(
+                            "error",
+                            f"填写字段失败: {inner}",
+                            selector + (f" screenshot={shot}" if shot else ""),
+                        )
 
             for key, value in account.extra_fields.items():
                 for selector in _candidate_selectors(key):
@@ -791,7 +811,12 @@ def browser_login(
             try:
                 page.click(click_target, timeout=8000)
             except Exception as exc:  # noqa: BLE001
-                return LoginResult("error", f"点击登录按钮失败: {exc}", click_target)
+                shot = _browser_failure_shot(page)
+                return LoginResult(
+                    "error",
+                    f"点击登录按钮失败: {exc}",
+                    click_target + (f" screenshot={shot}" if shot else ""),
+                )
 
             try:
                 page.wait_for_timeout(3000)
@@ -987,7 +1012,7 @@ def _plugin_login(account: Account, on_progress: ProgressCallback | None = None)
     return None
 
 
-_AUTO_LOGIN_MODES = ("srun", "drcom", "ruijie", "http")
+_AUTO_LOGIN_MODES = ("srun", "eportal", "drcom", "ruijie", "http")
 _AUTO_MAX_ATTEMPTS = 3
 
 
@@ -1022,12 +1047,20 @@ def _auto_mode_candidates(account: Account, page: str, final_url: str) -> list[s
     )
     if ruijie_hit:
         add("ruijie")
+    eportal_hit = (
+        "acsetting" in low
+        or "acsetting" in target
+        or ("ddddd" in low and "upass" in low)
+        or "wlanuserip" in target
+    )
+    if eportal_hit:
+        add("eportal")
     if (
         "eportal/portal" in target
         or "loadconfig" in low
         or "dr1003" in low
         or "drcom" in low
-        or ("eportal" in target and not ruijie_hit)
+        or ("eportal" in target and not ruijie_hit and not eportal_hit)
     ):
         add("drcom")
     add("http")
@@ -1049,6 +1082,8 @@ def _login_by_mode(
         return srun_login(account, on_progress=on_progress)
     if mode == "drcom":
         return drcom_login(account, on_progress=on_progress, store=store)
+    if mode == "eportal":
+        return eportal_login(account, on_progress=on_progress, store=store)
     if mode == "ruijie":
         return ruijie_login(account, on_progress=on_progress, store=store)
     if mode == "pppoe":
@@ -1340,6 +1375,49 @@ def drcom_login(
             # 旧式表单型 Dr.COM：没有 loadConfig 接口，退回通用表单登录
             emit("parse", "未取到 rcn，按旧式表单门户处理")
             return http_login(account, on_progress=emit, store=store)
+        return LoginResult("error", message, detail)
+    if state == "failed":
+        return LoginResult("failed", message, detail, terminal=_is_credential_failure(message))
+
+    session_mod.save(store, base, account.username, cookies)
+    check = probe_mod.probe(account.probe_url)
+    if check.online:
+        emit("done", "登录成功，网络已放行")
+        return LoginResult("success", "登录成功且网络已放行", check.detail)
+    if state == "already_online":
+        emit("done", f"{message}（复检未放行）")
+        return LoginResult("success", f"{message}；复检仍未放行", check.detail)
+    emit("warn", "门户已受理，但复检仍未放行")
+    return LoginResult("success", f"门户返回成功（{message}），但复检未放行", check.detail)
+
+
+def eportal_login(
+    account: Account, on_progress: ProgressCallback | None = None, store: Any = None
+) -> LoginResult:
+    """通用 ePortal / 华为 AC 的经典 ACSetting 登录（旧一代 801 端口接口）。"""
+    emit = on_progress or _noop
+    from . import eportal as eportal_mod
+
+    base = account.portal_url.strip()
+    if not base:
+        return LoginResult("error", "未配置门户地址", "")
+    cookies = session_mod.load(store, base, account.username)
+    try:
+        state, message, detail = eportal_mod.login(
+            base,
+            account.username,
+            account.password,
+            ip=str(account.extra_fields.get("ip") or ""),
+            mac=str(account.extra_fields.get("mac") or ""),
+            options=account.extra_fields,
+            timeout=10.0,
+            on_progress=emit,
+            cookies=cookies,
+        )
+    except Exception as exc:  # noqa: BLE001 - 登录异常折成结果，不炸监控线程
+        emit("fail", f"{type(exc).__name__}: {exc}")
+        return LoginResult("error", f"{type(exc).__name__}: {exc}", "")
+    if state == "error":
         return LoginResult("error", message, detail)
     if state == "failed":
         return LoginResult("failed", message, detail, terminal=_is_credential_failure(message))

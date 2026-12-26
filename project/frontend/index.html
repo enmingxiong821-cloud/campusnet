@@ -498,6 +498,7 @@
           <label><span class="lbl">用量自动采样间隔（秒，0=关闭）</span><input type="number" id="setUsageInterval" min="0" max="86400" placeholder="1800"></label>
           <label><span class="lbl">余额告警阈值（原始值，0=关闭）</span><input type="number" id="setUsageAlertBalance" min="0" placeholder="0"></label>
           <label><span class="lbl">已用流量告警（GB，0=关闭）</span><input type="number" id="setUsageAlertGB" min="0" step="0.1" placeholder="0"></label>
+          <label><span class="lbl">暂停时段（HH:MM-HH:MM，留空关闭）</span><input id="setQuietHours" placeholder="23:30-07:00" maxlength="16"></label>
           <label><span class="lbl">浏览器指纹档位</span>
             <select id="setStealthProfile">
               <option value="chrome">Chrome（默认）</option>
@@ -630,7 +631,8 @@
         <label><span class="lbl">登录方式</span>
           <select id="fLoginMode">
             <option value="http">HTTP 表单登录</option>
-            <option value="auto">自动识别（探测门户类型，依次尝试 srun / drcom / ruijie / http）</option>
+            <option value="auto">自动识别（探测门户类型，依次尝试 srun / eportal / drcom / ruijie / http）</option>
+            <option value="eportal">经典 ePortal（华为 AC / ACSetting 接口）</option>
             <option value="browser">浏览器登录（Playwright）</option>
             <option value="drcom">Dr.COM 新版 ePortal（rcn 令牌）</option>
             <option value="ruijie">锐捷 ePortal（InterFace.do）</option>
@@ -1471,7 +1473,7 @@ let settingsDirty = false;
 const SETTINGS_FIELDS = ['setInterval', 'setHeadless', 'setAutostart',
   'setNotifyChannel', 'setNotifyUrl', 'setNotifyKey', 'setNotifyAfter',
   'setQualityNotify', 'setDdnsNotify', 'setQualityEnabled', 'setQualityInterval', 'setQualityScore', 'setQualityAfter',
-  'setUsageInterval', 'setUsageAlertBalance', 'setUsageAlertGB',
+  'setUsageInterval', 'setUsageAlertBalance', 'setUsageAlertGB', 'setQuietHours',
   'setStealthProfile', 'setStealthJitter', 'setStealthRedact', 'setStealthMask'];
 
 for (const id of SETTINGS_FIELDS) {
@@ -1507,6 +1509,7 @@ async function loadSettings() {
     $('setUsageInterval').value = settings.usage_sample_interval ?? 1800;
     $('setUsageAlertBalance').value = settings.usage_alert_balance ?? 0;
     $('setUsageAlertGB').value = settings.usage_alert_used_gb ?? 0;
+    $('setQuietHours').value = settings.quiet_hours ?? '';
     $('setStealthProfile').value = settings.stealth_profile || 'chrome';
     $('setStealthJitter').value = settings.stealth_jitter_pct ?? 15;
     $('setStealthRedact').value = (settings.stealth_redact === false) ? '0' : '1';
@@ -1552,6 +1555,7 @@ async function saveSettings() {
         usage_sample_interval: Math.max(0, +$('setUsageInterval').value || 0),
         usage_alert_balance: Math.max(0, +$('setUsageAlertBalance').value || 0),
         usage_alert_used_gb: Math.max(0, +$('setUsageAlertGB').value || 0),
+        quiet_hours: $('setQuietHours').value.trim(),
         stealth_profile: $('setStealthProfile').value,
         stealth_jitter_pct: Math.min(50, Math.max(0, +$('setStealthJitter').value || 0)),
         stealth_redact: $('setStealthRedact').value === '1',

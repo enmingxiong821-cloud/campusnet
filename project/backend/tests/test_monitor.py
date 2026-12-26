@@ -1288,3 +1288,61 @@ def test_bind_failure_skips_probe_and_login(store, account, monkeypatch) -> None
     assert store.get_account(acc_id).last_state == STATE_FAILED
     messages = [item["message"] for item in store.list_events(limit=10)]
     assert any("网卡绑定失败" in item for item in messages)
+
+
+def test_quiet_hours_skip_login_and_dedupe_event(store, account, offline_probe, monkeypatch) -> None:  # noqa: ANN001
+    """暂停时段内掉线不自动登录，状态记 unknown，事件一天只写一条。"""
+    acc_id = store.add_account(account)
+    offline_probe["online"] = False
+    store.set_setting("quiet_hours", "23:30-07:00")
+    monkeypatch.setattr(monitor_mod.quiet_mod, "in_window", lambda spec, now=None: True)
+    monkeypatch.setattr(monitor_mod.quiet_mod, "remaining_seconds", lambda spec, now=None: 600)
+    monkeypatch.setattr(
+        monitor_mod.portal, "login", lambda *a, **k: pytest.fail("暂停时段不应登录")
+    )
+
+    mon = Monitor(store, interval=10)
+    first = mon.check_account(store.get_account(acc_id))
+    second = mon.check_account(store.get_account(acc_id))
+
+    assert first.state == STATE_UNKNOWN and "暂停时段" in first.message
+    assert first.attempts == 0 and second.state == STATE_UNKNOWN
+    messages = [item["message"] for item in store.list_events(limit=50)]
+    assert sum("暂停时段" in item for item in messages) == 1
+    assert store.get_account(acc_id).last_state == STATE_UNKNOWN
+
+
+def test_quiet_hours_force_login_bypasses(store, account, offline_probe, monkeypatch) -> None:  # noqa: ANN001
+    """--force-login 是显式人工动作，不受暂停时段限制。"""
+    acc_id = store.add_account(account)
+    offline_probe["online"] = False
+    store.set_setting("quiet_hours", "23:30-07:00")
+    monkeypatch.setattr(monitor_mod.quiet_mod, "in_window", lambda spec, now=None: True)
+    calls: list[int] = []
+
+    def fake_login(*a, **k):  # noqa: ANN002
+        calls.append(1)
+        offline_probe["online"] = True
+        return LoginResult("success", "登录成功且网络已放行")
+
+    monkeypatch.setattr(monitor_mod.portal, "login", fake_login)
+    result = Monitor(store, interval=10).check_account(
+        store.get_account(acc_id), force_login=True
+    )
+    assert calls == [1]
+    assert result.online is True
+
+
+def test_quiet_hours_not_configured_allows_login(store, account, offline_probe, monkeypatch) -> None:  # noqa: ANN001
+    acc_id = store.add_account(account)
+    offline_probe["online"] = False
+    calls: list[int] = []
+
+    def fake_login(*a, **k):  # noqa: ANN002
+        calls.append(1)
+        offline_probe["online"] = True
+        return LoginResult("success", "登录成功且网络已放行")
+
+    monkeypatch.setattr(monitor_mod.portal, "login", fake_login)
+    result = Monitor(store, interval=10).check_account(store.get_account(acc_id))
+    assert calls == [1] and result.online is True

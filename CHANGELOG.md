@@ -9,6 +9,19 @@
 ## [未发布]
 
 ### 新增
+- **经典 ACSetting ePortal（`login_mode=eportal`）**：旧一代 Dr.COM / 华为 AC 的
+  `POST {origin}/eportal/?c=ACSetting&a=Login&wlanuserip=…&mac=…`，表单
+  `DDDDD/upass/R1/R2/R3/R6/para/0MKKey`；`Msg=00/0` 判成功、`msga` 当失败原因，
+  兼容「已经在线」「认证成功」文本；门户地址没写端口时按 80 → 801 → 803 依次尝试；
+  新增 `12-eportal.json` 适配规则（`discover` / `auto` 会用 `eportal`），控制台与 CLI
+  `--login-mode eportal` 同步；注销走通用注销入口。
+- **暂停时段（`quiet_hours`）**：设置项形如 `23:30-07:00`（可跨午夜）；窗口内账号掉线
+  时监控跳过自动登录（探活照常），状态记 unknown 不计失败、一天一条事件不刷屏，
+  窗口结束下一轮自动恢复；`--force-login` 与手动登录不受限制。设置页新增输入框，
+  `PUT /api/settings` 校验格式（非法 400）。
+- **浏览器登录失败截图**：Playwright 模式在「表单没渲染出来 / 填写失败 / 点击失败」时
+  把当前页面截图存到日志目录（`browser-fail-<时间>.png`），路径写进 `detail`；
+  截图失败不影响原始错误。
 - **自动识别登录（`login_mode=auto`）**：打开门户页按 profiles 与正文特征识别厂商，
   候选顺序（最多 3 个）逐个尝试 `srun / drcom / ruijie / http`，命中即停；凭据被拒
   （terminal）立即停手；按规则自动采用建议的密码编码。CLI `--login-mode auto`、

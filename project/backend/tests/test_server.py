@@ -1318,6 +1318,42 @@ def test_settings_usage_keys_and_float_validation(api: _Api) -> None:
     assert status == 400
 
 
+def test_settings_quiet_hours_validation_and_roundtrip(api: _Api) -> None:
+    status, data = call(
+        f"{api}/api/settings", "PUT", {"quiet_hours": " 23:30-07:00 "}
+    )
+    assert status == 200, data
+    assert data["settings"]["quiet_hours"] == "23:30-07:00"
+    status, data = call(f"{api}/api/settings")
+    assert status == 200 and data["settings"]["quiet_hours"] == "23:30-07:00"
+
+    # 清空 = 关闭
+    status, data = call(f"{api}/api/settings", "PUT", {"quiet_hours": ""})
+    assert status == 200 and data["settings"]["quiet_hours"] == ""
+
+    for bad in ("25:00-07:00", "23:60-07:00", "12:00-12:00", "night"):
+        status, data = call(f"{api}/api/settings", "PUT", {"quiet_hours": bad})
+        assert status == 400, (bad, data)
+    status, data = call(f"{api}/api/settings", "PUT", {"quiet_hours": 123})
+    assert status == 400 and "字符串" in data["error"]
+
+
+def test_account_accepts_eportal_login_mode(api: _Api) -> None:
+    status, created = call(
+        f"{api}/api/accounts",
+        "POST",
+        {
+            "name": "ACSetting",
+            "portal_url": "http://10.0.0.1/eportal/?c=ACSetting&a=Login",
+            "username": "u1",
+            "password": "p",
+            "login_mode": "eportal",
+        },
+    )
+    assert status == 201, created
+    assert created["account"]["login_mode"] == "eportal"
+
+
 def test_settings_stealth_keys_roundtrip_and_apply(api: _Api) -> None:
     """隐身参数能写、能读，并且写完后运行期配置立即生效。"""
     from campusnet import stealth

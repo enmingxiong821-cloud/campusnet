@@ -136,7 +136,8 @@ def _account_from_payload(
     ):
         raise ApiError(HTTPStatus.BAD_REQUEST, "网卡名不合法（最多 64 字符，不含控制字符）")
     if account.login_mode not in (
-        "http", "browser", "manual", "auto", "srun", "drcom", "ruijie", "pppoe", "dot1x",
+        "http", "browser", "manual", "auto", "srun", "eportal", "drcom", "ruijie",
+        "pppoe", "dot1x",
     ):
         raise ApiError(
             HTTPStatus.BAD_REQUEST, f"不支持的登录模式: {account.login_mode}"
@@ -766,6 +767,7 @@ _SETTING_KINDS: dict[str, type] = {
     "usage_sample_interval": int,
     "usage_alert_balance": int,
     "usage_alert_used_gb": float,
+    "quiet_hours": str,
 }
 
 
@@ -792,6 +794,14 @@ def _coerce_setting(key: str, value: Any) -> Any:
     elif kind is str:
         if not isinstance(value, str):
             raise ApiError(HTTPStatus.BAD_REQUEST, f"{key} 需要字符串")
+        if key == "quiet_hours":
+            from . import quiethours as quiet_mod
+
+            value = value.strip()
+            try:
+                quiet_mod.parse(value)
+            except ValueError as exc:
+                raise ApiError(HTTPStatus.BAD_REQUEST, str(exc)) from None
     elif not isinstance(value, list) or not all(
         isinstance(item, str) for item in value
     ):

@@ -12,6 +12,7 @@ from typing import Any, Callable
 from . import bind as bind_mod
 from . import portal, stealth
 from . import probe as probe_mod
+from . import quiethours as quiet_mod
 from . import wifi as wifi_mod
 from .storage import (
     STATE_FAILED,
@@ -183,6 +184,9 @@ class Monitor:
         self._prune_log_suppressed = 0
         self._prune_total_removed = 0
         self._prune_announced = False
+        # 暂停时段通知去重：(账号, 规则, 日期)。同一天同一规则只写一条事件，避免
+        # 15 秒一轮把「暂停时段内不登录」刷满事件表。
+        self._quiet_announced: set[tuple[int, str, str]] = set()
         self.last_results: list[dict[str, Any]] = []
         self.running = False
         # 只有后台循环里的检测才该被 stop() 打断。
@@ -898,6 +902,44 @@ class Monitor:
             self.emit_progress(
                 account, "offline", f"检测到掉线（{check.status}），准备登录重连"
             )
+
+        # 暂停时段：窗口内不自动登录（探活照常）。状态记 unknown 而不是 offline，
+        # 这样不计入连续失败、也不会在深夜发出一串「连续失败」通知；窗口过了
+        # 下一轮自然恢复登录。--force-login 是显式人工动作，不受限制。
+        if not forced:
+            try:
+                quiet_spec = self.store.get_setting("quiet_hours", "")
+            except Exception:  # noqa: BLE001 - 设置读不到按未设置处理
+                quiet_spec = ""
+            if isinstance(quiet_spec, str) and quiet_spec.strip() and quiet_mod.in_window(quiet_spec):
+                quiet_spec = quiet_spec.strip()
+                remain = quiet_mod.remaining_seconds(quiet_spec)
+                minutes = max(1, (remain + 59) // 60)
+                message = f"暂停时段（{quiet_spec}）内不自动登录，约 {minutes} 分钟后恢复"
+                outcome = CheckOutcome(
+                    account.id,
+                    account.name,
+                    False,
+                    STATE_UNKNOWN,
+                    message,
+                    check.detail,
+                    0,
+                    time.perf_counter() - started,
+                )
+                self.store.set_state(account.id, STATE_UNKNOWN)
+                self.emit_progress(account, "wait", message)
+                today = time.strftime("%Y-%m-%d")
+                key = (account.id, quiet_spec, today)
+                if key not in self._quiet_announced:
+                    self._quiet_announced.add(key)
+                    self.store.add_event(
+                        f"{account.name}: {message}",
+                        level="info",
+                        stage="quiet_hours",
+                        state=STATE_UNKNOWN,
+                        account_id=account.id,
+                    )
+                return outcome
 
         # 凭据被门户拒绝后进入冷却：再试也是同样的结果，只会把无效请求灌给门户
         # （有些学校 5 次就锁号）。冷却期内跳过登录、只保留探活，改对密码后随

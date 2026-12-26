@@ -643,6 +643,23 @@ def test_logout_auto_falls_back_to_generic(store: Store, monkeypatch: pytest.Mon
     assert "auto=http" in result["detail"]
 
 
+def test_logout_eportal_uses_generic(store: Store, monkeypatch: pytest.MonkeyPatch) -> None:
+    account = _make_account(
+        store, login_mode="eportal", portal_url="http://10.0.0.1/eportal/?c=ACSetting&a=Login"
+    )
+    called: list[str] = []
+
+    def fake_generic(acc, st, emit):  # noqa: ANN001
+        called.append("generic")
+        return logout.STATE_SUCCESS, "已注销", "g"
+
+    monkeypatch.setattr(logout, "_logout_generic", fake_generic)
+    monkeypatch.setattr(probe, "probe_configured", lambda url: _probe(False))
+    result = logout.logout_account(account, store=store, pause_seconds=0)
+    assert result["ok"] is True and result["mode"] == "eportal"
+    assert called == ["generic"]
+
+
 def test_find_logout_targets_rejects_external_host() -> None:
     page = """
     <a href="http://192.168.1.1/reboot">注销</a>

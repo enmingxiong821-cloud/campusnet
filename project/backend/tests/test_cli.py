@@ -1601,3 +1601,21 @@ def test_add_option_rejects_malformed_value(isolated_store, capsys: pytest.Captu
     )
     assert code == 2
     assert "KEY=VALUE" in capsys.readouterr().err
+
+
+def test_add_eportal_mode(isolated_store, capsys: pytest.CaptureFixture) -> None:  # noqa: ANN001
+    code = cli.main(
+        [
+            "add", "--name", "ACSetting",
+            "--portal", "http://10.0.0.1/eportal/?c=ACSetting&a=Login",
+            "--username", "20240005",
+            "--password", "secret",
+            "--login-mode", "eportal",
+        ]
+    )
+    assert code == 0
+    assert "已添加账号" in capsys.readouterr().out
+    from campusnet.storage import Store
+
+    account = next(a for a in Store().list_accounts() if a.name == "ACSetting")
+    assert account.login_mode == "eportal"
