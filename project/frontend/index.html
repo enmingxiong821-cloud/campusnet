@@ -2101,15 +2101,21 @@ function renderDdns(st) {
   const last = st.last || {};
   const cur = st.current || {};
   const domains = Array.isArray(st.domains) && st.domains.length ? st.domains : (st.domain ? [st.domain] : []);
+  const sourceLabel = st.source === 'interface'
+    ? `指定网卡：${st.interface || '—'}`
+    : st.source === 'api'
+      ? (st.source_arg_set ? '自定义接口（已设置）' : '自定义接口（未设置）')
+      : st.source === 'public' ? 'HTTP 出口公网 IP' : '本机默认路由';
   const rows = [
     ['服务商', st.provider || '—'],
     ['域名', domains.length ? domains.join('、') : '—'],
     ['域名数', String(domains.length)],
     ['记录类型', st.record_type || 'A'],
+    ['IP 来源', sourceLabel],
     ['自动更新', st.enabled ? '启用' : '停用'],
     ['密钥 / Key ID', `${st.token_set ? '已保存' : '未保存'} / ${st.key_id_set ? '已保存' : '不需要'}`],
     ['Zone / 主域名', st.zone_set ? '已保存' : '—'],
-    ['当前 IP', cur.ip ? `${cur.ip}（${st.source}）` : (st.error || '—')],
+    ['当前 IP', cur.ip ? `${cur.ip}（${sourceLabel}）` : (st.error || '—')],
     ['上次更新', last.ip ? `${last.ip} @ ${last.at || ''}` : '—'],
   ];
   $('ddnsResult').innerHTML = `<table><thead><tr><th>项目</th><th>值</th></tr></thead><tbody>${

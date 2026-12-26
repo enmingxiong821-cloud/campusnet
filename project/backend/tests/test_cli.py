@@ -1374,6 +1374,49 @@ def test_ddns_multi_domain_configure_and_update(
     assert "b.example.com 失败：bad zone" in captured.err
 
 
+def test_ddns_source_interface_and_api(
+    monkeypatch: pytest.MonkeyPatch, capsys, isolated_store: Account
+) -> None:  # noqa: ANN001
+    from campusnet import ddns as ddns_mod
+    from campusnet.storage import Store
+
+    monkeypatch.setattr(ddns_mod.crypto, "obfuscate", lambda text: f"obf:{text}")
+    monkeypatch.setenv("CAMPUSNET_DDNS_TOKEN", "tok-1")
+    monkeypatch.setattr(
+        ddns_mod,
+        "current_ip",
+        lambda *a, **k: {"ip": "10.1.2.3", "source": "interface", "detail": "", "type": "A"},
+    )
+    rc = run(
+        [
+            "ddns", "--configure",
+            "--domain", "home.example.com", "--zone", "zone1",
+            "--source", "interface", "--source-arg", "以太网",
+        ],
+        monkeypatch,
+    )
+    out = capsys.readouterr().out
+    assert rc == 0 and "source=interface(以太网)" in out
+    cfg = ddns_mod.load_config(Store())
+    assert cfg["source"] == "interface" and cfg["source_arg"] == "以太网"
+
+    rc = run(["ddns"], monkeypatch)
+    out = capsys.readouterr().out
+    assert rc == 0 and "来源：interface(以太网)" in out
+
+    rc = run(
+        [
+            "ddns", "--configure",
+            "--domain", "home.example.com", "--zone", "zone1",
+            "--source", "api", "--source-arg", "https://ip.example.com/get?token=demo-token",
+        ],
+        monkeypatch,
+    )
+    out = capsys.readouterr().out
+    assert rc == 0 and "source=api(已设置)" in out
+    assert "demo-token" not in out and "ip.example.com" not in out
+
+
 def test_ddns_without_token_and_unconfigured_update(
     monkeypatch: pytest.MonkeyPatch, capsys, isolated_store: Account
 ) -> None:  # noqa: ANN001

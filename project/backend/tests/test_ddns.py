@@ -673,3 +673,144 @@ def test_status_lists_domains(store: Store, monkeypatch: pytest.MonkeyPatch) -> 
     status = ddns.status(store)
     assert status["domain"] == "a.example.com"
     assert status["domains"] == ["a.example.com", "b.example.com"]
+
+
+def test_source_config_validation_and_args(store: Store) -> None:
+    with pytest.raises(ddns.DdnsError, match="source_arg"):
+        _configure(store, source="interface")
+    with pytest.raises(ddns.DdnsError, match="http"):
+        _configure(store, source="api", source_arg="ftp://x")
+    with pytest.raises(ddns.DdnsError, match="source"):
+        _configure(store, source="vpn")
+
+    cfg = _configure(store, source="interface", source_arg=" 以太网 ")
+    assert cfg["source"] == "interface" and cfg["source_arg"] == "以太网"
+    cfg = _configure(store, source="api", source_arg="https://ip.example.com/me?token=x")
+    assert cfg["source_arg"] == "https://ip.example.com/me?token=x"
+    # local/public 清空 source_arg：换了来源不留下上一份参数
+    cfg = _configure(store, source="public", source_arg=" leftover ")
+    assert cfg["source"] == "public" and cfg["source_arg"] == ""
+
+
+def test_current_ip_interface_ipv4(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        ddns.access,
+        "local_ipv4_addresses",
+        lambda: [("以太网", "10.1.2.3"), ("WLAN 2", "10.9.9.9"), ("Loopback", "127.0.0.1")],
+    )
+    out = ddns.current_ip("interface", source_arg="以太网")
+    assert out["ip"] == "10.1.2.3" and out["detail"] == "interface:以太网"
+    # 子串匹配、忽略大小写
+    assert ddns.current_ip("interface", source_arg="wlan")["ip"] == "10.9.9.9"
+    # 直接给本机地址
+    assert ddns.current_ip("interface", source_arg="10.7.7.7")["ip"] == "10.7.7.7"
+
+    for bad in ("不存在", "127.0.0.1", "fe80::1"):
+        with pytest.raises(ddns.DdnsError):
+            ddns.current_ip("interface", source_arg=bad)
+    with pytest.raises(ddns.DdnsError, match="source_arg"):
+        ddns.current_ip("interface")
+
+
+def test_current_ip_interface_ipv6(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        ddns.ipv6,
+        "local_ipv6_addresses",
+        lambda: [
+            {"interface": "以太网", "address": "fe80::1", "origin": "x"},
+            {"interface": "以太网", "address": "2001:db8::5", "origin": "x"},
+            {"interface": "WLAN", "address": "2001:db8::9", "origin": "x"},
+        ],
+    )
+    out = ddns.current_ip("interface", record_type="AAAA", source_arg="以太网")
+    assert out["ip"] == "2001:db8::5" and out["type"] == "AAAA"
+    out = ddns.current_ip("interface", record_type="AAAA", source_arg="wlan")
+    assert out["ip"] == "2001:db8::9"
+    out = ddns.current_ip("interface", record_type="AAAA", source_arg="2001:db8::7")
+    assert out["ip"] == "2001:db8::7"
+    with pytest.raises(ddns.DdnsError):
+        ddns.current_ip("interface", record_type="AAAA", source_arg="不存在")
+
+
+def test_current_ip_custom_api(monkeypatch: pytest.MonkeyPatch) -> None:
+    replies = iter(
+        [
+            "1.2.3.4\n",
+            '{"ip": "5.6.7.8", "extra": {"x": "9.9.9.9"}}',
+            "ip=203.0.113.7\n",
+            "2001:db8::1\n",
+            "not-an-ip",
+        ]
+    )
+    monkeypatch.setattr(ddns, "_http_text", lambda url, timeout: next(replies))
+    assert ddns.current_ip("api", source_arg="https://a/ip")["ip"] == "1.2.3.4"
+    assert ddns.current_ip("api", source_arg="https://a/json")["ip"] == "5.6.7.8"
+    assert ddns.current_ip("api", source_arg="https://a/trace")["ip"] == "203.0.113.7"
+    assert (
+        ddns.current_ip("api", record_type="AAAA", source_arg="https://a/v6")["ip"]
+        == "2001:db8::1"
+    )
+    with pytest.raises(ddns.DdnsError, match="IPv4"):
+        ddns.current_ip("api", source_arg="https://a/bad")
+
+
+def test_update_and_status_use_source_arg(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _configure(store, source="interface", source_arg="以太网")
+    seen: dict[str, object] = {}
+
+    def fake_current(source="local", timeout=3.0, record_type="A", source_arg=""):  # noqa: ANN001
+        seen.update(
+            source=source, source_arg=source_arg, record_type=record_type
+        )
+        return {
+            "ip": "10.1.2.3",
+            "source": source,
+            "detail": "x",
+            "type": record_type,
+        }
+
+    monkeypatch.setattr(ddns, "current_ip", fake_current)
+    monkeypatch.setattr(
+        ddns,
+        "cloudflare_update",
+        lambda config, ip, timeout=10.0: {
+            "provider": "cloudflare",
+            "action": "updated",
+            "domain": config["domain"],
+            "ip": ip,
+        },
+    )
+    result = ddns.update(store)
+    assert result["ok"] is True
+    assert seen == {
+        "source": "interface",
+        "source_arg": "以太网",
+        "record_type": "A",
+    }
+    status = ddns.status(store)
+    assert status["source"] == "interface"
+    assert status["interface"] == "以太网"
+    assert status["source_arg_set"] is True
+
+
+def test_status_api_source_does_not_leak_url(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _configure(
+        store,
+        source="api",
+        source_arg="https://ip.example.com/get?token=secret-token",
+    )
+    monkeypatch.setattr(
+        ddns,
+        "current_ip",
+        lambda *a, **k: {"ip": "10.1.2.3", "source": "api", "detail": "", "type": "A"},
+    )
+    status = ddns.status(store)
+    assert status["source"] == "api"
+    assert status["source_arg_set"] is True
+    assert status["interface"] == ""
+    assert "secret-token" not in str(status)
+    assert "ip.example.com" not in str(status)

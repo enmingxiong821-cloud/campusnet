@@ -498,6 +498,17 @@ def cmd_usage(args: argparse.Namespace) -> int:
     return 0 if result.get("ok") else 1
 
 
+def _ddns_source_text(config: dict) -> str:
+    source = str(config.get("source") or "local")
+    if source == "interface":
+        name = config.get("source_arg") or config.get("interface") or "—"
+        return f"interface({name})"
+    if source == "api":
+        configured = config.get("source_arg") or config.get("source_arg_set")
+        return "api(已设置)" if configured else "api(未设置)"
+    return source
+
+
 def cmd_ddns(args: argparse.Namespace) -> int:
     """DDNS 动态域名：配置 / 状态 / 更新（Cloudflare A 记录）。"""
     stdout_ready()
@@ -516,6 +527,7 @@ def cmd_ddns(args: argparse.Namespace) -> int:
                 token=token if token else None,
                 key_id=key_id if key_id else None,
                 source=getattr(args, "source", "local"),
+                source_arg=getattr(args, "source_arg", ""),
                 record_type=getattr(args, "record_type", "A"),
                 ttl=int(getattr(args, "ttl", ddns_mod.DEFAULT_TTL)),
                 interval=int(getattr(args, "interval", ddns_mod.DEFAULT_INTERVAL)),
@@ -528,7 +540,7 @@ def cmd_ddns(args: argparse.Namespace) -> int:
             f"DDNS 已配置：{config['provider']} "
             f"{', '.join(config.get('domains') or [config['domain']])} "
             f"{config.get('record_type', 'A')} · "
-            f"source={config['source']} · ttl={config['ttl']} · "
+            f"source={_ddns_source_text(config)} · ttl={config['ttl']} · "
             f"interval={config['interval']}s · enabled={config['enabled']}"
         )
         if not config["token_obf"]:
@@ -588,7 +600,7 @@ def cmd_ddns(args: argparse.Namespace) -> int:
     print(
         f"服务商：{status['provider']} · 域名：{', '.join(domains) or '—'} · "
         f"记录类型：{status.get('record_type', 'A')} · "
-        f"来源：{status['source']} · TTL {status['ttl']}"
+        f"来源：{_ddns_source_text(status)} · TTL {status['ttl']}"
     )
     print(
         f"密钥：{'已保存' if status['token_set'] else '未保存'} · "

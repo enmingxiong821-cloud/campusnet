@@ -14,6 +14,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import re
 import time
 import urllib.error
 import urllib.parse
@@ -22,7 +23,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
-from . import crypto, diagnose, egress, ipv6
+from . import access, crypto, diagnose, egress, ipv6
 from .storage import Store
 
 CONFIG_KEY = "ddns_config"
@@ -35,6 +36,7 @@ DEFAULT_INTERVAL = 300
 DEFAULT_TTL = 600
 MIN_INTERVAL = 30
 PROVIDERS = ("cloudflare", "aliyun", "dnspod")
+SOURCES = ("local", "public", "interface", "api")
 
 
 class DdnsError(Exception):
@@ -53,6 +55,7 @@ def load_config(store: Store) -> dict[str, Any]:
         "domains": [],
         "zone": "",
         "source": "local",
+        "source_arg": "",
         "ttl": DEFAULT_TTL,
         "interval": DEFAULT_INTERVAL,
         "enabled": False,
@@ -112,6 +115,7 @@ def save_config(
     token: str | None = None,
     key_id: str | None = None,
     source: str = "local",
+    source_arg: str = "",
     record_type: str = "A",
     ttl: int = DEFAULT_TTL,
     interval: int = DEFAULT_INTERVAL,
@@ -122,6 +126,10 @@ def save_config(
     domain 可以是逗号分隔的多个域名：它们共用服务商、Zone/主域名、TTL
     与记录类型，按顺序逐个更新。zone 的含义随服务商：Cloudflare 是 Zone ID；
     阿里云/DNSPod 是主域名（如 example.com），留空时按域名最后两段猜。
+
+    source=interface 时 source_arg 是网卡名/别名或本机地址；source=api 时
+    是返回 IP 的 http(s) 地址（纯文本或 JSON 均可）。local/public 会清空
+    source_arg，避免改了来源却留着上一份参数。
     """
     provider = (provider or "cloudflare").strip().lower()
     if provider not in PROVIDERS:
@@ -129,8 +137,17 @@ def save_config(
     domains = parse_domains(domain)
     zone = (zone or "").strip().lower().strip(".")
     source = (source or "local").strip().lower()
-    if source not in ("local", "public"):
-        raise DdnsError("source 只能是 local（本机内网 IP）或 public（出口公网 IP）")
+    if source not in SOURCES:
+        raise DdnsError("source 只能是 local / public / interface / api")
+    source_arg = (source_arg or "").strip()
+    if source == "interface" and not source_arg:
+        raise DdnsError("source=interface 需要 source_arg：网卡名（如 以太网）或本机地址")
+    if source == "api":
+        parsed = urllib.parse.urlsplit(source_arg)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise DdnsError("source=api 的 source_arg 必须是 http(s):// 地址")
+    if source in ("local", "public"):
+        source_arg = ""
     record_type = (record_type or "A").strip().upper()
     if record_type not in ("A", "AAAA"):
         raise DdnsError("record_type 只能是 A 或 AAAA")
@@ -141,6 +158,7 @@ def save_config(
         "domains": domains,
         "zone": zone,
         "source": source,
+        "source_arg": source_arg,
         "record_type": record_type,
         "ttl": max(60, int(ttl or DEFAULT_TTL)),
         "interval": max(MIN_INTERVAL, int(interval or DEFAULT_INTERVAL)),
@@ -180,18 +198,201 @@ def _split_domain(domain: str, zone: str = "") -> tuple[str, str]:
     return zone, domain[: -(len(zone) + 1)]
 
 
+def _iface_match(alias: str, wanted: str) -> bool:
+    """网卡名匹配：忽略大小写，先精确、再子串（界面名常带「以太网 2」）。"""
+    alias_fold = str(alias or "").strip().casefold()
+    wanted_fold = str(wanted or "").strip().casefold()
+    if not alias_fold or not wanted_fold:
+        return False
+    return alias_fold == wanted_fold or wanted_fold in alias_fold
+
+
+def _interface_address(name: str, record_type: str) -> tuple[str, str]:
+    """指定网卡的本机地址：(地址, detail)。
+
+    name 可以是网卡名（精确或子串，忽略大小写），也可以直接给本机地址。
+    A 用 `access.local_ipv4_addresses()`（Windows netsh / Linux ip / macOS ifconfig）；
+    AAAA 用 `ipv6.local_ipv6_addresses()`（Windows Get-NetIPAddress / POSIX ip/ifconfig）。
+    """
+    wanted = (name or "").strip()
+    if not wanted:
+        raise DdnsError("source=interface 需要 source_arg：网卡名或本机地址")
+    try:
+        literal = ipaddress.ip_address(wanted.split("%", 1)[0])
+    except ValueError:
+        literal = None
+    if literal is not None:
+        if record_type == "AAAA":
+            if literal.version != 6 or not ipv6.is_usable_ipv6(str(literal)):
+                raise DdnsError(f"{wanted} 不是可用的 IPv6 地址")
+        else:
+            if literal.version != 4:
+                raise DdnsError(
+                    f"{wanted} 不是 IPv4 地址；要写 AAAA 请加 --record-type AAAA"
+                )
+            if (
+                literal.is_loopback
+                or literal.is_link_local
+                or literal.is_multicast
+                or literal.is_unspecified
+            ):
+                raise DdnsError(f"{wanted} 不是可用的 IPv4 地址")
+        return str(literal), "interface-literal"
+    if record_type == "AAAA":
+        for row in ipv6.local_ipv6_addresses():
+            if _iface_match(str(row.get("interface") or ""), wanted):
+                address = str(row.get("address") or "")
+                if ipv6.is_usable_ipv6(address):
+                    return address, f"interface:{row.get('interface')}"
+        raise DdnsError(f"网卡 {wanted} 上没有可用的 IPv6 地址")
+    for alias, address in access.local_ipv4_addresses():
+        if not _iface_match(alias, wanted):
+            continue
+        try:
+            parsed = ipaddress.IPv4Address(address)
+        except ValueError:
+            continue
+        if (
+            parsed.is_loopback
+            or parsed.is_link_local
+            or parsed.is_multicast
+            or parsed.is_unspecified
+        ):
+            continue
+        return str(parsed), f"interface:{alias}"
+    raise DdnsError(
+        f"没找到网卡 {wanted} 的 IPv4 地址（网卡名可用 `campusnet access` 查看）"
+    )
+
+
+def _http_text(url: str, timeout: float) -> str:
+    parsed = urllib.parse.urlsplit(url or "")
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise DdnsError("source=api 的 source_arg 必须是 http(s):// 地址")
+    request = urllib.request.Request(
+        url,
+        headers={
+            "Accept": "text/plain, application/json",
+            "User-Agent": "campusnet-ddns/1.0",
+        },
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(request, timeout=max(1.0, timeout)) as response:
+            return response.read(64 * 1024).decode("utf-8", errors="replace")
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        raise DdnsError(f"自定义 IP 接口请求失败：{exc}") from exc
+
+
+def _extract_ip(text: str, record_type: str) -> str:
+    """从纯文本/JSON 里挑第一个符合记录类型的地址。
+
+    覆盖常见返回：`1.2.3.4`、`{"ip":"1.2.3.4"}`、Cloudflare trace 的
+    `ip=1.2.3.4`；JSON 任意嵌套都看，最后再退回正则。回环/链路本地/
+    未指定/组播一律不要。
+    """
+    wanted = 6 if record_type == "AAAA" else 4
+    candidates: list[str] = []
+
+    def _accept(value: str) -> None:
+        try:
+            parsed = ipaddress.ip_address(str(value).strip())
+        except ValueError:
+            return
+        if parsed.version != wanted:
+            return
+        if (
+            parsed.is_loopback
+            or parsed.is_link_local
+            or parsed.is_multicast
+            or parsed.is_unspecified
+        ):
+            return
+        candidates.append(str(parsed))
+
+    raw = (text or "").strip()
+    _accept(raw)
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        data = None
+    if isinstance(data, dict):
+        for key in (
+            "ip",
+            "address",
+            "client_ip",
+            "query",
+            "origin",
+            "YourFuckingIPAddress",
+        ):
+            value = data.get(key)
+            if isinstance(value, str):
+                _accept(value)
+                if candidates:
+                    break
+    if isinstance(data, (dict, list)) and not candidates:
+        queue: list[Any] = [data]
+        index = 0
+        while index < len(queue) and not candidates:
+            item = queue[index]
+            index += 1
+            if isinstance(item, dict):
+                queue.extend(item.values())
+            elif isinstance(item, list):
+                queue.extend(item)
+            elif isinstance(item, str):
+                _accept(item)
+    if not candidates:
+        pattern = (
+            r"\b[0-9a-fA-F:]{2,}\b"
+            if wanted == 6
+            else r"\b\d{1,3}(?:\.\d{1,3}){3}\b"
+        )
+        for match in re.finditer(pattern, raw):
+            _accept(match.group(0))
+            if candidates:
+                break
+    if not candidates:
+        family = "IPv6" if wanted == 6 else "IPv4"
+        raise DdnsError(f"自定义 IP 接口的响应里没有可用的 {family} 地址")
+    return candidates[0]
+
+
 def current_ip(
-    source: str = "local", timeout: float = 3.0, record_type: str = "A"
+    source: str = "local",
+    timeout: float = 3.0,
+    record_type: str = "A",
+    source_arg: str = "",
 ) -> dict[str, Any]:
     """取要写入记录的值。
 
-    A：local=本机默认路由源地址，public=HTTP 出口公网 IP。
-    AAAA：IPv6 一般不做 NAT，两种 source 都取 IPv6 默认出口源地址。
+    A：local=本机默认路由源地址，public=HTTP 出口公网 IP，
+    interface=指定网卡/本机地址，api=自定义 http(s) 接口返回的 IP。
+    AAAA：IPv6 一般不做 NAT，local/public 都取 IPv6 默认出口源地址；
+    interface 取指定网卡的 IPv6；api 从响应里挑 IPv6。
     """
     source = (source or "local").strip().lower()
     record_type = (record_type or "A").strip().upper()
     if record_type not in ("A", "AAAA"):
         raise DdnsError("record_type 只能是 A 或 AAAA")
+    if source not in SOURCES:
+        raise DdnsError("source 只能是 local / public / interface / api")
+    if source == "interface":
+        ip, detail = _interface_address(source_arg, record_type)
+        return {
+            "ip": ip,
+            "source": source,
+            "detail": detail,
+            "type": record_type,
+        }
+    if source == "api":
+        ip = _extract_ip(_http_text(source_arg, timeout), record_type)
+        return {
+            "ip": ip,
+            "source": source,
+            "detail": "custom-api",
+            "type": record_type,
+        }
     if record_type == "AAAA":
         raw = ipv6.exit_ipv6(timeout=min(timeout, 1.0))
         if not raw or not ipv6.is_usable_ipv6(raw):
@@ -624,6 +825,20 @@ def _save_last(
         pass
 
 
+def _current_for_config(config: dict[str, Any], timeout: float) -> dict[str, Any]:
+    """按配置取 IP；只有 interface/api 才传 source_arg，保持旧打桩兼容。"""
+    source = str(config.get("source") or "local")
+    record_type = str(config.get("record_type") or "A").upper()
+    if source in ("interface", "api"):
+        return current_ip(
+            source,
+            timeout=timeout,
+            record_type=record_type,
+            source_arg=str(config.get("source_arg") or ""),
+        )
+    return current_ip(source, timeout=timeout, record_type=record_type)
+
+
 def update(
     store: Store,
     *,
@@ -638,11 +853,7 @@ def update(
     domains = list(config.get("domains") or [config["domain"]])
     provider = str(config.get("provider") or "cloudflare")
     record_type = str(config.get("record_type") or "A").upper()
-    current = current_ip(
-        str(config.get("source") or "local"),
-        timeout=min(timeout, 5.0),
-        record_type=record_type,
-    )
+    current = _current_for_config(config, timeout=min(timeout, 5.0))
     ttl = int(config.get("ttl") or DEFAULT_TTL)
     last = _last_ip(store)
     record_map = _record_map(last)
@@ -805,10 +1016,9 @@ def status(store: Store) -> dict[str, Any]:
     current: dict[str, Any] | None = None
     error = ""
     record_type = str(config.get("record_type") or "A").upper()
+    source = str(config.get("source") or "local")
     try:
-        current = current_ip(
-            str(config.get("source") or "local"), timeout=2.0, record_type=record_type
-        )
+        current = _current_for_config(config, timeout=2.0)
     except DdnsError as exc:
         error = str(exc)
     return {
@@ -822,7 +1032,12 @@ def status(store: Store) -> dict[str, Any]:
         "zone_set": bool(config.get("zone")),
         "token_set": bool(config.get("token_obf")),
         "key_id_set": bool(config.get("key_id")),
-        "source": config.get("source", "local"),
+        "source": source,
+        # source_arg 可能是带 token 的 URL，只报是否设置；网卡名可以露出来。
+        "source_arg_set": bool(config.get("source_arg")),
+        "interface": (
+            str(config.get("source_arg") or "") if source == "interface" else ""
+        ),
         "ttl": config.get("ttl", DEFAULT_TTL),
         "interval": config.get("interval", DEFAULT_INTERVAL),
         "last": last,

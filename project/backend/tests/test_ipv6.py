@@ -64,6 +64,9 @@ def test_parse_addresses_keeps_only_usable() -> None:
 
 def test_local_ipv6_addresses_windows_and_errors(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(ipv6.os, "name", "posix")
+    monkeypatch.setattr(
+        ipv6, "_run", lambda args, timeout=ipv6.PS_TIMEOUT: (False, "")
+    )
     assert ipv6.local_ipv6_addresses() == []
 
     monkeypatch.setattr(ipv6.os, "name", "nt")
@@ -81,6 +84,37 @@ def test_local_ipv6_addresses_windows_and_errors(monkeypatch: pytest.MonkeyPatch
 
     monkeypatch.setattr(ipv6, "_run", lambda args, timeout=ipv6.PS_TIMEOUT: (False, "拒绝访问"))
     assert ipv6.local_ipv6_addresses() == []
+
+
+def test_local_ipv6_addresses_posix_parsing(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ipv6.os, "name", "posix")
+
+    def fake_ip(args, timeout=ipv6.PS_TIMEOUT):  # noqa: ANN001
+        if args[:2] == ["ip", "-o"]:
+            return True, (
+                "2: eth0    inet6 2408:8207::1/64 scope global\n"
+                "3: wlan0   inet6 fe80::1/64 scope link\n"
+            )
+        return False, ""
+
+    monkeypatch.setattr(ipv6, "_run", fake_ip)
+    assert ipv6.local_ipv6_addresses() == [
+        {"interface": "eth0", "address": "2408:8207::1", "origin": "ip"}
+    ]
+
+    def fake_ifconfig(args, timeout=ipv6.PS_TIMEOUT):  # noqa: ANN001
+        if args and args[0] == "ip":
+            return False, ""
+        return True, (
+            "eth0: flags=4163<UP,BROADCAST,RUNNING>\n"
+            "    inet6 2408:8207::2  prefixlen 64  scopeid 0x0<global>\n"
+            "    inet6 fe80::2  prefixlen 64  scopeid 0x20<link>\n"
+        )
+
+    monkeypatch.setattr(ipv6, "_run", fake_ifconfig)
+    assert ipv6.local_ipv6_addresses() == [
+        {"interface": "eth0", "address": "2408:8207::2", "origin": "ifconfig"}
+    ]
 
 
 def test_exit_ipv6_success_and_failures(monkeypatch: pytest.MonkeyPatch) -> None:

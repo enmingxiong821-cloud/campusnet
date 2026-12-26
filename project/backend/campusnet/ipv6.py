@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import ipaddress
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -36,6 +37,10 @@ _PS_LIST_ADDRESSES = (
     "Where-Object { $_.AddressState -eq 'Preferred' } | "
     "ForEach-Object { '{0}|{1}|{2}' -f $_.InterfaceAlias, $_.IPAddress, $_.PrefixOrigin }"
 )
+# POSIX：Linux `ip -o -6 addr show`，macOS/BSD 回退 `ifconfig -a`
+_POSIX_IP6_RE = re.compile(r"^\s*\d+:\s+(\S+)\s+inet6\s+([0-9a-fA-F:]+)", re.M)
+_POSIX_IFCONFIG_NAME_RE = re.compile(r"^(\S+?):\s")
+_POSIX_IFCONFIG_INET6_RE = re.compile(r"^\s+inet6\s+([0-9a-fA-F:]+)")
 
 
 def _powershell_exe() -> str:
@@ -81,10 +86,39 @@ def parse_addresses(output: str) -> list[dict[str, str]]:
     return rows
 
 
-def local_ipv6_addresses() -> list[dict[str, str]]:
-    """本机可用的 IPv6 地址；非 Windows 或读不到返回空列表。"""
-    if os.name != "nt":
+def _posix_ipv6_addresses() -> list[dict[str, str]]:
+    """Linux `ip -o -6 addr show`；没有 ip 或没结果时回退 `ifconfig -a`。"""
+    ok, text = _run(["ip", "-o", "-6", "addr", "show"])
+    if ok:
+        rows = [
+            {"interface": match.group(1), "address": match.group(2), "origin": "ip"}
+            for match in _POSIX_IP6_RE.finditer(text)
+            if is_usable_ipv6(match.group(2))
+        ]
+        if rows:
+            return rows
+    ok, text = _run(["ifconfig", "-a"])
+    if not ok:
         return []
+    rows = []
+    name = ""
+    for line in text.splitlines():
+        header = _POSIX_IFCONFIG_NAME_RE.match(line)
+        if header:
+            name = header.group(1)
+            continue
+        match = _POSIX_IFCONFIG_INET6_RE.match(line)
+        if match and name and is_usable_ipv6(match.group(1)):
+            rows.append(
+                {"interface": name, "address": match.group(1), "origin": "ifconfig"}
+            )
+    return rows
+
+
+def local_ipv6_addresses() -> list[dict[str, str]]:
+    """本机可用的 IPv6 地址；Windows 走 Get-NetIPAddress，POSIX 走 ip/ifconfig。"""
+    if os.name != "nt":
+        return _posix_ipv6_addresses()
     ok, out = _run([_powershell_exe(), "-NoProfile", "-NonInteractive", "-Command", _PS_LIST_ADDRESSES])
     return parse_addresses(out) if ok else []
 

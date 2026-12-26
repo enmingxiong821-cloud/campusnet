@@ -22,6 +22,12 @@
   （`results` 逐域结果、`errors` 失败清单，CLI 退出码 1、API 顶层 `ok=false`）；
   `ddns_last.records` 按域名记账，旧单域名配置与旧 `LAST_KEY` 自动兼容；状态与控制台
   显示域名列表和域名数。
+- **DDNS IP 来源选择**：`--source` 新增 `interface`（`--source-arg 以太网` 网卡名/子串或
+  本机地址；A 走 `access.local_ipv4_addresses`，AAAA 走 `ipv6.local_ipv6_addresses`，
+  POSIX 补 `ip -o -6` / `ifconfig` 解析）与 `api`（`--source-arg https://...`，响应支持
+  纯文本、JSON、`ip=1.2.3.4`，自动挑符合记录类型且非回环/链路本地的地址）；`local` /
+  `public` 会清空 `source_arg`；状态只报 `source_arg_set`（API URL 不回显），控制台新增
+  「IP 来源」行。
 
 ### 修复
 - **设置值 0 被当成缺省**：`usage._int_setting` / `_float_setting` 不再用 `or default`，
