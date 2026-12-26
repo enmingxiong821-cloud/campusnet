@@ -1239,3 +1239,52 @@ def test_check_all_samples_usage_only_when_online(store, account, monkeypatch) -
     )
     mon.check_all()
     assert calls == [1]
+
+
+def test_bound_account_probes_from_interface(store, account, monkeypatch) -> None:  # noqa: ANN001
+    """绑定网卡的账号，探活请求必须带着该网卡的源地址。"""
+    account.interface = "以太网 2"
+    acc_id = store.add_account(account)
+    seen: list[str] = []
+
+    monkeypatch.setattr(
+        monitor_mod.bind_mod,
+        "resolve",
+        lambda interface, platform=None: ("10.1.2.3", f"interface:{interface}"),
+    )
+
+    def fake_probe(url: str, timeout: float = 5.0, insecure: bool = False):
+        seen.append(monitor_mod.bind_mod.current())
+        return monitor_mod.probe_mod.ProbeResult(True, "online", "ok", url)
+
+    monkeypatch.setattr(monitor_mod.probe_mod, "probe", fake_probe)
+    outcome = Monitor(store, interval=10).check_account(store.get_account(acc_id))
+    assert outcome.online is True
+    assert seen == ["10.1.2.3"]
+    # 检测结束后上下文必须复位，不能泄漏给下一个账号。
+    assert monitor_mod.bind_mod.current() == ""
+
+
+def test_bind_failure_skips_probe_and_login(store, account, monkeypatch) -> None:  # noqa: ANN001
+    """网卡解析失败时不退回默认路由，直接报失败，避免登错账号。"""
+    account.interface = "不存在的网卡"
+    acc_id = store.add_account(account)
+
+    def boom(interface, platform=None):  # noqa: ANN001
+        raise monitor_mod.bind_mod.BindError(f"找不到网卡 {interface!r}")
+
+    monkeypatch.setattr(monitor_mod.bind_mod, "resolve", boom)
+    monkeypatch.setattr(
+        monitor_mod.probe_mod, "probe", lambda *a, **k: pytest.fail("不应探活")
+    )
+    monkeypatch.setattr(
+        monitor_mod.portal, "login", lambda *a, **k: pytest.fail("不应登录")
+    )
+
+    outcome = Monitor(store, interval=10).check_account(store.get_account(acc_id))
+    assert outcome.online is False
+    assert outcome.state == STATE_FAILED
+    assert "网卡绑定失败" in outcome.message
+    assert store.get_account(acc_id).last_state == STATE_FAILED
+    messages = [item["message"] for item in store.list_events(limit=10)]
+    assert any("网卡绑定失败" in item for item in messages)

@@ -34,6 +34,7 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Any
 
+from . import bind as bind_mod
 from . import stealth
 from .charset import decode as decode_body
 from .charset import decompress
@@ -543,7 +544,7 @@ def _opener(insecure: bool):
     ctx = portal_context(insecure)
     opener = urllib.request.build_opener(
         _NoProxy(),
-        urllib.request.HTTPSHandler(context=ctx),
+        *bind_mod.handlers(ctx),
     )
     opener.addheaders = stealth.opener_headers(xhr=True)
     return opener

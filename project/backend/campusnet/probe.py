@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urljoin, urlsplit
 
+from . import bind as bind_mod
 from . import charset as charset_mod
 from . import stealth
 from . import tls as tls_mod
@@ -87,7 +88,7 @@ def _build_opener(insecure: bool) -> urllib.request.OpenerDirector:
     handlers = [
         _NoProxy(),
         _NoRedirect(),
-        urllib.request.HTTPSHandler(context=ctx),
+        *bind_mod.handlers(ctx),
     ]
     opener = urllib.request.build_opener(*handlers)
     opener.addheaders = stealth.opener_headers()

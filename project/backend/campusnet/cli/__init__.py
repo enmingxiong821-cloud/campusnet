@@ -12,7 +12,7 @@ import argparse
 from .. import __version__
 from .. import discovery as discovery_mod  # noqa: F401 - 调用方与测试按 cli.discovery_mod 取，勿删
 from ..paths import API_HOST, API_PORT
-from .account import cmd_add, cmd_cred, cmd_list, cmd_setup, cmd_token
+from .account import cmd_add, cmd_bind, cmd_cred, cmd_list, cmd_setup, cmd_token
 from .net import (
     cmd_check,
     cmd_ddns,
@@ -121,6 +121,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--wifi-auto-connect",
         action="store_true",
         help="配合 --wifi-ssid：不在校园网 SSID 上时从已保存的 WLAN 配置自动连回（默认关）",
+    )
+    p_add.add_argument(
+        "--interface",
+        "--iface",
+        dest="interface",
+        default="",
+        help="绑定网卡名或本机 IPv4（多网卡多拨，如 \"以太网 2\"；留空走默认路由）",
     )
     p_add.add_argument("--max-retries", type=int, default=3)
     p_add.add_argument("--pppoe-name", default="", help="login-mode=pppoe 时的 Windows 宽带连接条目名")
@@ -266,6 +273,17 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_list = sub.add_parser("list", help="列出已配置账号")
     p_list.set_defaults(func=cmd_list)
+
+    p_bind = sub.add_parser("bind", help="账号绑定网卡（多网卡多拨）；不带参数列出全部")
+    p_bind.add_argument("account", nargs="?", type=int, default=0, help="账号 ID；省略则列出全部")
+    p_bind.add_argument(
+        "interface",
+        nargs="?",
+        default=None,
+        help="网卡名（支持子串）或本机 IPv4；省略只查看",
+    )
+    p_bind.add_argument("--clear", action="store_true", help="解绑，恢复默认路由")
+    p_bind.set_defaults(func=cmd_bind)
 
     p_check = sub.add_parser("check", help="立即探活（必要时自动登录）")
     p_check.add_argument("--account", type=int, default=0, help="指定账号 ID，省略则检查全部")

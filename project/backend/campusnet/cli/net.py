@@ -122,6 +122,7 @@ def cmd_logout(args: argparse.Namespace) -> int:
     stdout_ready()
     import time as _time
 
+    from .. import bind as bind_mod
     from .. import logout as logout_mod
 
     store = Store()
@@ -156,7 +157,16 @@ def cmd_logout(args: argparse.Namespace) -> int:
     results = []
     ok_all = True
     for account in targets:
-        result = logout_mod.logout_account(account, store=store, pause_seconds=pause)
+        # 注销从账号绑定的网卡发出，否则门户会把另一块网卡上的会话注销掉。
+        try:
+            bind_ip, _ = bind_mod.resolve(account.interface)
+        except bind_mod.BindError as exc:
+            result = {"ok": False, "message": f"网卡绑定失败：{exc}"}
+        else:
+            with bind_mod.using(bind_ip):
+                result = logout_mod.logout_account(
+                    account, store=store, pause_seconds=pause
+                )
         row = {"account_id": account.id, "account_name": account.name, **result}
         results.append(row)
         ok_all = ok_all and result["ok"]

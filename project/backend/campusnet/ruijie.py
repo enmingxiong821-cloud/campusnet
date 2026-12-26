@@ -24,6 +24,7 @@ import urllib.request
 from http.cookiejar import CookieJar
 from typing import Any, Callable
 
+from . import bind as bind_mod
 from . import charset as charset_mod
 from . import stealth
 from . import tls as tls_mod
@@ -79,7 +80,7 @@ def _opener(
         handlers.append(_NoRedirect())
     handlers.extend([
         urllib.request.HTTPCookieProcessor(cookies if cookies is not None else CookieJar()),
-        urllib.request.HTTPSHandler(context=ctx),
+        *bind_mod.handlers(ctx),
     ])
     opener = urllib.request.build_opener(*handlers)
     opener.addheaders = stealth.opener_headers()

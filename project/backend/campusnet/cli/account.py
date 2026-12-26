@@ -83,6 +83,7 @@ def cmd_add(args: argparse.Namespace) -> int:
         password_field=args.password_field,
         password_mode=args.password_mode,
         login_mode=args.login_mode,
+        interface=getattr(args, "interface", "") or "",
         extra_fields=extra,
         max_retries=args.max_retries,
         enabled=not args.disabled,
@@ -100,11 +101,87 @@ def cmd_list(_: argparse.Namespace) -> int:
     if not accounts:
         print("还没有账号，用 `python utils/run.py add` 添加。")
         return 0
-    print(f"{'ID':<4}{'名称':<16}{'状态':<12}{'登录方式':<10}门户地址")
+    print(f"{'ID':<4}{'名称':<16}{'状态':<12}{'登录方式':<10}{'网卡':<16}门户地址")
     for acc in accounts:
         print(
-            f"{acc.id:<4}{acc.name:<16}{acc.last_state:<12}{acc.login_mode:<10}{acc.portal_url}"
+            f"{acc.id:<4}{acc.name:<16}{acc.last_state:<12}{acc.login_mode:<10}"
+            f"{(acc.interface or '-'):<16}{acc.portal_url}"
         )
+    return 0
+
+
+def _print_bind(account: Account, info: dict[str, str]) -> None:
+    if not info["interface"]:
+        print(f"账号 #{account.id} {account.name}：网卡 (默认路由)")
+        return
+    if info["error"]:
+        print(
+            f"账号 #{account.id} {account.name}：网卡 {info['interface']} "
+            f"-> 解析失败（{info['error']}）"
+        )
+        return
+    print(
+        f"账号 #{account.id} {account.name}：网卡 {info['interface']} "
+        f"-> {info['ip']}（{info['detail']}）"
+    )
+
+
+def cmd_bind(args: argparse.Namespace) -> int:
+    """给账号绑定 / 解绑网卡，或列出全部账号的绑定与当前解析结果。"""
+    stdout_ready()
+    from .. import bind as bind_mod
+
+    store = Store()
+    accounts = store.list_accounts()
+    if not accounts:
+        print("还没有账号，先用 `campusnet add` 添加。")
+        return 2
+
+    if not args.account:
+        if args.clear or args.interface is not None:
+            print("指定账号 ID 才能修改绑定；不带 ID 时只列出。", file=sys.stderr)
+            return 2
+        print(f"{'ID':<4}{'名称':<16}{'绑定网卡':<18}{'当前地址':<16}说明")
+        for acc in accounts:
+            info = bind_mod.describe(acc.interface)
+            note = info["error"] or info["detail"]
+            print(
+                f"{acc.id:<4}{acc.name:<16}{(acc.interface or '(默认路由)'):<18}"
+                f"{(info['ip'] or '-'):<16}{note}"
+            )
+        return 0
+
+    account = store.get_account(args.account)
+    if account is None:
+        print(f"账号 #{args.account} 不存在", file=sys.stderr)
+        return 2
+
+    if args.clear:
+        target: str | None = ""
+    elif args.interface is None:
+        target = None
+    else:
+        target = args.interface.strip()
+        if not target:
+            print("网卡名不能为空；要恢复默认路由请用 --clear。", file=sys.stderr)
+            return 2
+
+    if target is None:
+        _print_bind(account, bind_mod.describe(account.interface))
+        return 0
+
+    account.interface = target
+    store.update_account(account.id, account)
+    info = bind_mod.describe(target)
+    store.add_event(
+        f"账号 {account.name} 网卡绑定 -> {target or '(默认路由)'}",
+        level="info",
+        stage="account",
+        account_id=account.id,
+    )
+    _print_bind(account, info)
+    if target and info["error"]:
+        print("提示：当前解析不到地址，网卡恢复后监控会自动生效；网卡名可用 `campusnet bind` 核对。")
     return 0
 
 

@@ -28,6 +28,7 @@ _SUMMARIES: dict[tuple[str, str], str] = {
     ("DELETE", "/api/accounts/{id}"): "删除账号",
     ("GET", "/api/probe"): "探活一次（不改状态）",
     ("GET", "/api/detect-portal"): "从跳转里识别门户地址",
+    ("GET", "/api/network/interfaces"): "列出本机网卡与 IPv4（账号绑定网卡用）",
     ("GET", "/api/discover"): "自动发现本网门户与字段",
     ("GET", "/api/progress"): "拉取实时检测进度（增量）",
     ("POST", "/api/accounts/{id}/login"): "手动登录某个账号",

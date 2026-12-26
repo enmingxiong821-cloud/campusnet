@@ -9,6 +9,14 @@
 ## [未发布]
 
 ### 新增
+- **多网卡多拨（账号绑定网卡）**：`add --interface "以太网 2"`（别名 `--iface`）、
+  `bind <ID> <网卡名|本机IPv4>`（`--clear` 解绑，不带参数列出全部账号的绑定与解析
+  结果）。账号把门户登录、探活、SRUN `ip` 参数、手动登录与注销的源地址固定到指定
+  网卡（urllib `source_address`，portal / probe / srun / drcom / ruijie 全链路），
+  一块网卡一个账号、互不顶号；网卡解析失败直接判 `failed` 并跳过登录，绝不退回默认
+  路由登错号；留空行为与旧版一致。schema v9 新增 `accounts.interface`（旧库自动补
+  列），API 与凭据导出/导入同步，控制台账号表单新增「绑定网卡」下拉，新增
+  `GET /api/network/interfaces` 枚举本机网卡。
 - **定时用量采样 + 今日增量**：监控循环按 `usage_sample_interval`（默认 1800 秒，0=关闭，最小 60）
   自动只采启用账号；CLI `usage --summary`、API `GET /api/usage/summary`，控制台「会话用量」
   面板新增「今日增量」表——当天相邻采样只累加正差值，重连归零不会把全天算成负数。设置页新增

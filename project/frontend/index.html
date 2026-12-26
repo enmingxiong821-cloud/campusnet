@@ -623,6 +623,10 @@
         <label><span class="lbl" id="lblPassword">认证密码 *</span><input type="password" id="fPassword"></label>
         <label><span class="lbl">门户地址 *</span><input id="fPortal" placeholder="http://10.0.0.1/eportal/portal/login"></label>
         <label><span class="lbl">探测地址</span><input id="fProbe" value="http://www.msftconnecttest.com/connecttest.txt"></label>
+        <label><span class="lbl">绑定网卡</span>
+          <input id="fInterface" list="ifaceList" placeholder="留空走默认路由；多网卡多拨填网卡名，如 以太网 2">
+          <datalist id="ifaceList"></datalist>
+        </label>
         <label><span class="lbl">登录方式</span>
           <select id="fLoginMode">
             <option value="http">HTTP 表单登录</option>
@@ -1124,7 +1128,7 @@ function accountSig() {
   return state.accounts.map(a => [
     a.id, a.name, a.username, a.last_state,
     a.last_checked_at, a.last_ok_at,
-    a.login_mode, a.password_mode, a.portal_url,
+    a.login_mode, a.password_mode, a.portal_url, a.interface,
     // 只把「当前是否暂停」放进签名：截止时间本身不变，过期时布尔值翻转，
     // 下一次轮询才会重建 DOM、把「恢复」按钮换回「下线」。
     a.paused_until && a.paused_until > Date.now() / 1000 ? 1 : 0,
@@ -1170,7 +1174,8 @@ function renderAccounts() {
         <span class="badge ${paused ? 's-paused' : 's-' + esc(a.last_state)}">${paused ? '已下线' : (a.last_state === 'unknown' && !a.last_checked_at ? '未检测' : STATE_TEXT[a.last_state] || esc(a.last_state))}</span>
         ${pauseTip || (acctTime(a) ? `<div class="sub-time">${esc(acctTime(a))}</div>` : '')}
       </td>
-      <td class="mono" style="color:var(--txt-dim)">${esc(a.login_mode)} / ${esc(a.password_mode)}</td>
+      <td class="mono" style="color:var(--txt-dim)">${esc(a.login_mode)} / ${esc(a.password_mode)}
+        ${a.interface ? `<div class="hint mono">网卡 ${esc(a.interface)}</div>` : ''}</td>
       <td class="mono" style="color:var(--txt-mute);max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(a.portal_url)}</td>
       <td>
         <div class="row-actions">
@@ -1324,7 +1329,21 @@ async function refresh() {
   }
 }
 
+async function loadInterfaces() {
+  try {
+    const r = await api('/api/network/interfaces');
+    const list = $('ifaceList');
+    if (!list) return;
+    list.innerHTML = (r.interfaces || [])
+      .map(x => `<option value="${esc(x.name)}">${esc(x.address)}</option>`)
+      .join('');
+  } catch (e) {
+    // 网卡枚举失败不影响手填：用户仍可输入网卡名或本机 IPv4。
+  }
+}
+
 function openModal(acc) {
+  loadInterfaces();
   state.editingId = acc ? acc.id : null;
   $('modalTitle').textContent = acc ? '编辑账号' : '添加账号';
   // 后端只给「有没有密码」（has_password），明文从不回显，所以编辑框一定是空的。
@@ -1344,6 +1363,7 @@ function openModal(acc) {
   set('fName', acc?.name); set('fUsername', acc?.username); set('fPassword', '');
   set('fPortal', acc?.portal_url); set('fProbe', acc?.probe_url || 'http://www.msftconnecttest.com/connecttest.txt');
   set('fLoginMode', acc?.login_mode || 'http'); set('fPasswordMode', acc?.password_mode || 'plain');
+  set('fInterface', acc?.interface);
   set('fMaxRetries', acc?.max_retries ?? 3);
   set('fUsernameField', acc?.username_field); set('fPasswordField', acc?.password_field);
   set('fExtra', Object.keys(acc?.extra_fields || {}).length ? JSON.stringify(acc.extra_fields) : '');
@@ -1368,6 +1388,7 @@ async function saveAccount() {
     portal_url: $('fPortal').value.trim(),
     probe_url: $('fProbe').value.trim(),
     login_mode: $('fLoginMode').value,
+    interface: $('fInterface').value.trim(),
     password_mode: $('fPasswordMode').value,
     max_retries: +$('fMaxRetries').value || 3,
     username_field: $('fUsernameField').value.trim(),

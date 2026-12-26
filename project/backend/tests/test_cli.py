@@ -62,6 +62,7 @@ def test_parser_exposes_all_commands() -> None:
         "failover",
         "repair",
         "list",
+        "bind",
         "check",
         "logout",
         "events",
@@ -1514,3 +1515,53 @@ def test_ddns_configure_aaaa(
     assert rc == 0 and "AAAA" in out.out
     cfg = ddns_mod.load_config(Store())
     assert cfg["record_type"] == "AAAA"
+
+
+def test_add_binds_interface(isolated_store, capsys: pytest.CaptureFixture) -> None:  # noqa: ANN001
+    code = cli.main(
+        [
+            "add", "--name", "双拨-A",
+            "--portal", "http://10.0.0.1/eportal/portal/login",
+            "--username", "20240003",
+            "--password", "secret",
+            "--iface", "以太网 2",
+        ]
+    )
+    assert code == 0
+    assert "已添加账号" in capsys.readouterr().out
+    from campusnet.storage import Store
+
+    account = next(a for a in Store().list_accounts() if a.name == "双拨-A")
+    assert account.interface == "以太网 2"
+
+
+def test_bind_command_lists_and_sets(isolated_store, capsys: pytest.CaptureFixture, monkeypatch) -> None:  # noqa: ANN001
+    from campusnet import bind as bind_mod
+    from campusnet.storage import Store
+
+    monkeypatch.setattr(
+        bind_mod.access,
+        "local_ipv4_addresses",
+        lambda platform=None: [("以太网 2", "10.1.0.5"), ("WLAN", "10.2.0.5")],
+    )
+    acc_id = Store().list_accounts()[0].id
+
+    assert cli.main(["bind"]) == 0
+    assert "(默认路由)" in capsys.readouterr().out
+
+    assert cli.main(["bind", str(acc_id), "以太网 2"]) == 0
+    out = capsys.readouterr().out
+    assert "10.1.0.5" in out
+    assert Store().get_account(acc_id).interface == "以太网 2"
+
+    assert cli.main(["bind", str(acc_id)]) == 0
+    assert "10.1.0.5" in capsys.readouterr().out
+
+    assert cli.main(["bind", str(acc_id), "--clear"]) == 0
+    assert "(默认路由)" in capsys.readouterr().out
+    assert Store().get_account(acc_id).interface == ""
+
+
+def test_bind_command_rejects_missing_account(isolated_store, capsys: pytest.CaptureFixture) -> None:  # noqa: ANN001
+    assert cli.main(["bind", "999", "WLAN"]) == 2
+    assert "不存在" in capsys.readouterr().err

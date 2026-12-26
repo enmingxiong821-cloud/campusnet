@@ -25,6 +25,7 @@ import uuid
 from http.cookiejar import CookieJar
 from typing import Any, Callable
 
+from . import bind as bind_mod
 from . import charset as charset_mod
 from . import stealth
 from . import tls as tls_mod
@@ -74,7 +75,7 @@ def _opener(insecure: bool, cookies: CookieJar | None = None) -> urllib.request.
     ctx = tls_mod.portal_context(insecure)
     opener = urllib.request.build_opener(
         _NoProxy(), urllib.request.HTTPCookieProcessor(cookies if cookies is not None else CookieJar()),
-        urllib.request.HTTPSHandler(context=ctx),
+        *bind_mod.handlers(ctx),
     )
     first = stealth.opener_headers()
     opener.addheaders = first

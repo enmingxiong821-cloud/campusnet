@@ -17,7 +17,7 @@ from .paths import SCHEMA_PATH
 from .paths import db_path as db_path_default
 
 _WRITE_LOCK = threading.Lock()
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 STATE_UNKNOWN = "unknown"
 STATE_ONLINE = "online"
@@ -41,6 +41,9 @@ class Account:
     password_field: str = ""
     password_mode: str = "plain"
     login_mode: str = "http"
+    # 绑定的网卡名或本机 IPv4；空串 = 系统默认路由（旧行为）。
+    # 多网卡多拨靠它把每个账号的登录流量从各自网卡发出去。
+    interface: str = ""
     extra_fields: dict[str, str] = field(default_factory=dict)
     submit_button: str = ""
     max_retries: int = 3
@@ -68,6 +71,7 @@ class Account:
             "password_field": self.password_field,
             "password_mode": self.password_mode,
             "login_mode": self.login_mode,
+            "interface": self.interface,
             "extra_fields": self.extra_fields,
             "submit_button": self.submit_button,
             "max_retries": self.max_retries,
@@ -94,6 +98,9 @@ class Account:
             password_field=row["password_field"],
             password_mode=row["password_mode"],
             login_mode=row["login_mode"],
+            # 迁移前建的库没有这一列；init_db 会补，但 Store 之外构造的 Row
+            # （测试、旧备份恢复）也可能走到这里，取不到就按默认路由处理。
+            interface=row["interface"] if "interface" in row.keys() else "",
             extra_fields=extra if isinstance(extra, dict) else {},
             submit_button=row["submit_button"],
             max_retries=row["max_retries"],
@@ -253,6 +260,8 @@ class Store:
                 self._migrate_v2(conn)
             if version < 8:
                 self._migrate_v8(conn)
+            if version < 9:
+                self._migrate_v9(conn)
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
     @staticmethod
@@ -285,6 +294,15 @@ class Store:
             "ON usage_samples (account_id, id DESC)"
         )
 
+    @staticmethod
+    def _migrate_v9(conn: sqlite3.Connection) -> None:
+        """账号绑定网卡：多网卡多拨时每个账号从自己的网卡登录。"""
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(accounts)")}
+        if "interface" not in columns:
+            conn.execute(
+                "ALTER TABLE accounts ADD COLUMN interface TEXT NOT NULL DEFAULT ''"
+            )
+
     # ---------- accounts ----------
     def list_accounts(self, enabled_only: bool = False) -> list[Account]:
         sql = "SELECT * FROM accounts"
@@ -307,8 +325,8 @@ class Store:
                 """
                 INSERT INTO accounts (name, portal_url, probe_url, username, password_obf,
                                       username_field, password_field, password_mode, login_mode,
-                                      extra_fields, submit_button, max_retries, enabled)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                      interface, extra_fields, submit_button, max_retries, enabled)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     account.name,
@@ -320,6 +338,7 @@ class Store:
                     account.password_field,
                     account.password_mode,
                     account.login_mode,
+                    account.interface,
                     json.dumps(account.extra_fields, ensure_ascii=False),
                     account.submit_button,
                     account.max_retries,
@@ -335,8 +354,8 @@ class Store:
                 """
                 UPDATE accounts SET name = ?, portal_url = ?, probe_url = ?, username = ?,
                        password_obf = ?, username_field = ?, password_field = ?,
-                       password_mode = ?, login_mode = ?, extra_fields = ?,
-                       submit_button = ?, max_retries = ?, enabled = ?,
+                       password_mode = ?, login_mode = ?, interface = ?,
+                       extra_fields = ?, submit_button = ?, max_retries = ?, enabled = ?,
                        updated_at = datetime('now','localtime')
                  WHERE id = ?
                 """,
@@ -350,6 +369,7 @@ class Store:
                     account.password_field,
                     account.password_mode,
                     account.login_mode,
+                    account.interface,
                     json.dumps(account.extra_fields, ensure_ascii=False),
                     account.submit_button,
                     account.max_retries,

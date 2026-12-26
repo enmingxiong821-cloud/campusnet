@@ -2989,3 +2989,76 @@ def test_ddns_routes(api: _Api, monkeypatch: pytest.MonkeyPatch) -> None:
     status, data = call(f"{api}/api/ddns/update", "POST", {"dry_run": True})
     assert status == 200 and data["ok"] is False
     assert data["result"]["errors"][0]["domain"] == "ipv6.example.com"
+
+
+def test_account_interface_create_update_and_clear(api: _Api) -> None:
+    status, created = call(
+        f"{api}/api/accounts",
+        "POST",
+        {
+            "name": "双网卡-A",
+            "portal_url": "http://10.0.0.1/eportal/portal/login",
+            "username": "u1",
+            "password": "p",
+            "interface": "以太网 2",
+        },
+    )
+    assert status == 201, created
+    assert created["account"]["interface"] == "以太网 2"
+    acc_id = created["id"]
+
+    status, updated = call(
+        f"{api}/api/accounts/{acc_id}",
+        "PUT",
+        {
+            "name": "双网卡-A",
+            "portal_url": "http://10.0.0.1/eportal/portal/login",
+            "username": "u1",
+            "interface": "WLAN",
+        },
+    )
+    assert status == 200
+    assert updated["account"]["interface"] == "WLAN"
+
+    status, updated = call(
+        f"{api}/api/accounts/{acc_id}",
+        "PUT",
+        {
+            "name": "双网卡-A",
+            "portal_url": "http://10.0.0.1/eportal/portal/login",
+            "username": "u1",
+            "interface": "",
+        },
+    )
+    assert status == 200
+    assert updated["account"]["interface"] == ""
+
+
+def test_account_interface_rejects_control_chars(api: _Api) -> None:
+    status, data = call(
+        f"{api}/api/accounts",
+        "POST",
+        {
+            "name": "坏网卡",
+            "portal_url": "http://10.0.0.1/eportal/portal/login",
+            "username": "u1",
+            "password": "p",
+            "interface": "eth0\neth1",
+        },
+    )
+    assert status == 400
+    assert "网卡名" in data["error"]
+
+
+def test_network_interfaces_lists_usable_addresses(api: _Api, monkeypatch) -> None:  # noqa: ANN001
+    monkeypatch.setattr(
+        server_mod.access,
+        "local_ipv4_addresses",
+        lambda platform=None: [
+            ("以太网", "10.1.0.5"),
+            ("Loopback", "127.0.0.1"),
+        ],
+    )
+    status, data = call(f"{api}/api/network/interfaces")
+    assert status == 200
+    assert data["interfaces"] == [{"name": "以太网", "address": "10.1.0.5"}]

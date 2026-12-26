@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from http.cookiejar import CookieJar
 from typing import TYPE_CHECKING, Any, Callable
 
+from . import bind as bind_mod
 from . import charset as charset_mod
 from . import probe as probe_mod
 from . import session as session_mod
@@ -380,11 +381,13 @@ class _NoProxy(urllib.request.ProxyHandler):
 
 def _opener(cookies: CookieJar, insecure: bool = False) -> urllib.request.OpenerDirector:
     ctx = tls_mod.portal_context(insecure)
+    # bind.handlers 按当前上下文设置 source_address（多网卡多拨）；
+    # 没有绑定时就与标准 HTTPSHandler 等价。
     opener = urllib.request.build_opener(
         _NoProxy(),
         _NoRedirect(),
         urllib.request.HTTPCookieProcessor(cookies),
-        urllib.request.HTTPSHandler(context=ctx),
+        *bind_mod.handlers(ctx),
     )
     opener.addheaders = stealth.opener_headers()
     return opener
@@ -1288,10 +1291,14 @@ def _ip_from_portal_page(portal_url: str, timeout: float = 6.0) -> str:
 def _local_ip_for_portal(portal_url: str) -> str:
     """确定 SRUN 认证要用的本机 IPv4。
 
-    先读门户页面注入的 CONFIG.ip，那是服务端的权威判定；
-    读不到才退回 UDP connect 猜测——它取的是默认路由接口地址，
+    当前账号绑定了网卡时直接用绑定地址：本次请求本来就从那块网卡发出，
+    门户看到的源 IP 就是它。没绑定才读门户页面注入的 CONFIG.ip，
+    再读不到退回 UDP connect 猜测——后者取默认路由接口地址，
     走 VPN 或虚拟网卡时会拿到非校园网地址。
     """
+    bound = bind_mod.current()
+    if bound:
+        return bound
     ip = _ip_from_portal_page(portal_url)
     if ip:
         return ip

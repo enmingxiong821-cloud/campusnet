@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Callable
 
+from . import bind as bind_mod
 from . import portal, stealth
 from . import probe as probe_mod
 from . import wifi as wifi_mod
@@ -757,6 +758,43 @@ class Monitor:
             )
 
     def _check_account(self, account: Account, force_login: bool = False) -> CheckOutcome:
+        """按账号绑定的网卡执行一次检测；绑定失败就不登录。
+
+        多网卡多拨的关键：账号绑定了网卡，但网卡当前没有 IPv4（拔线、禁用、
+        名字写错）时，绝不能退回默认路由去登录——那会把 B 账号从 A 网卡登出去，
+        门户按源 IP 判定会话，结果是 A 的会话被顶掉、B 仍然没网。这里直接报
+        绑定失败，让用户看到明确原因。
+        """
+        interface = getattr(account, "interface", "") or ""
+        try:
+            bind_ip, _detail = bind_mod.resolve(interface)
+        except bind_mod.BindError as exc:
+            message = f"网卡绑定失败：{exc}"
+            self.store.set_state(account.id, STATE_FAILED)
+            self.store.add_event(
+                f"{account.name}: {message}",
+                level="error",
+                stage="bind",
+                state=STATE_FAILED,
+                account_id=account.id,
+            )
+            self.emit_progress(account, "fail", message)
+            return CheckOutcome(
+                account.id,
+                account.name,
+                False,
+                STATE_FAILED,
+                message,
+                str(exc),
+            )
+        if not bind_ip:
+            return self._check_account_inner(account, force_login)
+        with bind_mod.using(bind_ip):
+            return self._check_account_inner(account, force_login)
+
+    def _check_account_inner(
+        self, account: Account, force_login: bool = False
+    ) -> CheckOutcome:
         """探活一次；离线则按 max_retries 重试登录。
 
         每个阶段都 emit_progress，调用方能实时看到「卡在哪一步」。

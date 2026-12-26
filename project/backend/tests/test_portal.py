@@ -245,3 +245,23 @@ def test_login_result_ok_flag() -> None:
     assert not LoginResult("failed", "").ok
     assert not LoginResult("error", "").ok
     assert not LoginResult("unknown", "").ok
+
+
+def test_local_ip_for_portal_prefers_bound_interface(monkeypatch) -> None:  # noqa: ANN001
+    """绑定了网卡时，SRUN 的 ip 参数直接用绑定地址，不再抓页面猜。"""
+    from campusnet import bind as bind_mod
+    from campusnet import portal as portal_mod
+
+    monkeypatch.setattr(
+        portal_mod, "_ip_from_portal_page", lambda url: pytest.fail("不应抓门户页面")
+    )
+    with bind_mod.using("10.7.8.9"):
+        assert portal_mod._local_ip_for_portal("http://portal.invalid/") == "10.7.8.9"
+
+
+def test_local_ip_for_portal_falls_back_to_page(monkeypatch) -> None:  # noqa: ANN001
+    from campusnet import portal as portal_mod
+
+    monkeypatch.setattr(portal_mod, "_ip_from_portal_page", lambda url: "10.7.8.10")
+    assert portal_mod._local_ip_for_portal("http://portal.invalid/") == "10.7.8.10"
+    assert not LoginResult("unknown", "").ok

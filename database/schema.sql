@@ -14,6 +14,7 @@ CREATE TABLE IF NOT EXISTS accounts (
     password_field    TEXT    NOT NULL DEFAULT '',
     password_mode     TEXT    NOT NULL DEFAULT 'plain',
     login_mode        TEXT    NOT NULL DEFAULT 'http',
+    interface         TEXT    NOT NULL DEFAULT '',
     extra_fields      TEXT    NOT NULL DEFAULT '{}',
     submit_button     TEXT    NOT NULL DEFAULT '',
     max_retries       INTEGER NOT NULL DEFAULT 3,

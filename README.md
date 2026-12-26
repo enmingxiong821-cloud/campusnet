@@ -204,7 +204,7 @@ python utils/run.py serve
 
 打开 <http://127.0.0.1:2268>。
 
-- 添加账号：门户地址、账号密码、登录方式
+- 添加账号：门户地址、账号密码、登录方式；多网卡多拨可在「绑定网卡」里选网卡（留空走默认路由）
 - 一键检测：掉线自动重连，顶部实时显示每个阶段
 - 事件日志：完整的探活与登录记录
 - 状态徽标：在线 / 掉线 / 登录失败一眼可见
@@ -226,6 +226,13 @@ python utils/run.py add \
 python utils/run.py add --name 宿舍 --login-mode srun \
   --portal http://10.0.0.55/srun_portal_pc?ac_id=8 \
   --username 20240001 --password 你的密码 --user-type cmcc
+
+# 多网卡多拨：账号绑定网卡，登录 / 探活 / 注销都从该网卡发出
+python utils/run.py add --name 双拨-有线 --portal http://10.0.0.1/eportal/portal/login \
+  --username 20240002 --password 你的密码 --iface 以太网
+python utils/run.py bind                 # 列出账号绑定与当前解析到的地址
+python utils/run.py bind 2 WLAN          # 给 2 号账号绑定 WLAN（支持名字子串或本机 IPv4）
+python utils/run.py bind 2 --clear       # 解绑，恢复默认路由
 
 # 先看当前连的是不是校园网（不建账号）
 python utils/run.py add --show-ssid
@@ -388,6 +395,7 @@ python utils/run.py serve
 | 网速体检 | `tune`；`GET /api/speed` | 物理链路协商速率、无线信号 / 协商速率、TCP 全局参数（自动调谐 / RSS / ECN / 时间戳 / 启发式 / RSC / 节奏整形 pacing / SYN 重试次数）、TCP 拥塞控制算法（cubic）、`NetworkThrottlingIndex`、`SystemResponsiveness`、`NonBestEffortLimit`、无线网卡节能模式、当前 DNS 与候选 DNS 实测延迟 |
 | 一键提速 | `tune --fix`；`POST /api/speed/fix {confirm:true}` | 应用 netsh / 注册表 / powercfg 可逆设置；`--dns` 额外把承载默认路由的接口首选 / 备用 DNS 换成实测最快的两个公网 DNS；`--max` 激进档再关网卡电源管理、调网卡高级属性（关中断合并 / 节能以太网 / 环保节能 / Power Saving Mode，RSS 队列与收发缓冲区调到驱动允许的上限，驱动没暴露的项自动跳过）、给本机 python 流量加 QoS DSCP 46（EF），并在活动的物理网卡接口上写 `TcpAckFrequency=1` / `TCPNoDelay=1` / `TcpDelAckTicks=0`，同时开 `pacingprofile=always`、`maxsynretransmissions=2` |
 | 恢复默认 | `tune --restore`；`POST /api/speed/fix {confirm:true, restore:true}` | TCP 参数回 default、删除写过的注册表值、无线节能回 1；DNS 只恢复 `tune --fix --dns` 记录的那张网卡（或当前静态 DNS 的接口），不再把所有网卡一起清成 DHCP；`--max` 同时删除低延迟注册表值、把网卡高级属性重置回驱动默认（`Reset-NetAdapterAdvancedProperty`），并恢复网卡电源管理、pacing 与 SYN 重试次数 |
+| 多网卡多拨 | `add --iface`；`bind`；`GET/POST/PUT /api/accounts`；`GET /api/network/interfaces` | 账号可绑定网卡名（精确 / 子串）或本机 IPv4；门户登录、探活、SRUN 的 `ip` 参数、手动登录与注销全部从该网卡的源地址发出（urllib `source_address`），一块网卡一个账号互不顶号；网卡解析失败直接判 `failed` 并跳过登录，绝不退回默认路由；留空行为与旧版完全一致；schema v9 新增 `accounts.interface`，控制台账号表单带网卡下拉、列表显示绑定 |
 | 主动注销 | `logout`；`POST /api/accounts/{id}/logout` | 按 `login_mode` 调门户注销：SRUN `action=logout` + `rad_user_info` 复核、Dr.COM `/portal/logout`、锐捷 `InterFace.do?method=logout`、通用 HTTP 门户自动找「注销 / 下线 / logout」链接或表单、PPPoE `rasdial /disconnect`、无线 802.1X `netsh wlan disconnect`；注销后用探活确认是否真离线。默认暂停自动重连 600 秒（API 传 `pause_seconds`），`--resume` / `POST /api/accounts/{id}/resume` 立即恢复；`GET /api/accounts` 返回 `paused_until` / `pause_remaining` |
 | 会话用量 | `usage`；`GET /api/usage`；`POST /api/usage/sample`；`GET /api/usage/history`；`GET /api/usage/summary` | SRUN 门户 `rad_user_info` 免凭据读取本机会话：已用流量（`sum_bytes`）、在线时长（`sum_seconds`）、在线设备数、余额原始值（`user_balance` / `wallet_balance`，各校单位不同不换算）；`--account` 指定账号、`--json` 结构化输出；`--save` 采样入库，`usage_alert_balance`（余额原始值）/ `usage_alert_used_gb`（已用 GB）只在跨阈值时写 warning 事件并走通知；监控按 `usage_sample_interval`（默认 1800 秒，0=关闭）自动只采启用账号；`--history` 看最近采样（`max_usage_samples` 控制保留条数），`--summary` / `GET /api/usage/summary` 看今日增量（当天相邻采样正差值累加，重连归零不计负）；其他登录方式明确返回「没有通用用量接口」 |
 | 动态域名 DDNS | `ddns`；`GET /api/ddns`；`POST /api/ddns/update` | 取本机默认路由 IPv4（`--source local`）或 HTTP 出口公网 IP（`--source public`），新建/更新 A 记录；`--record-type AAAA` 改走 IPv6 默认出口源地址、写 AAAA 记录；**`--domain a.example.com,b.example.com` 支持多域名**，共用服务商 / Zone / TTL / 记录类型，逐域更新，单域失败不阻塞其余（CLI 退出码 1、`results` 逐域结果）；**`--source local|public|interface|api|command`**：`interface --source-arg 以太网` 取指定网卡（名字子串或本机地址），`api --source-arg https://...` 从自定义接口响应（纯文本 / JSON / `ip=x`）里挑地址，`command --source-arg "命令"` 执行命令并从 stdout 挑地址（超时 1–10 秒，失败报退出码、不回显命令）；更新成功可按 `notify_events` 的 `ddns` 分类走通知；支持 Cloudflare（`--zone` 填 Zone ID + `--token`）、阿里云 DNS（`--zone` 主域名 + `--key-id` AccessKeyId + `--token` AccessKeySecret，RPC HMAC-SHA1 签名）、DNSPod（`--zone` 主域名 + `--key-id` SecretId + `--token` SecretKey，TC3-HMAC-SHA256 签名）；密钥经 `crypto.obfuscate` 加密存 settings（也可用 `CAMPUSNET_DDNS_TOKEN` / `CAMPUSNET_DDNS_KEY_ID`），状态接口只回是否已保存；IP 未变跳过，`--force` 强制，`--dry-run` 只预览；监控按 `--interval`（默认 300 秒，最小 30）自动更新，失败写 warning 事件 |
@@ -573,6 +581,7 @@ XDG autostart、以及没开 systemd 的 WSL 环境，都会被明确标出来�
 |---|---|
 | 门户地址 | 浏览器打开认证页后的地址 |
 | 登录方式 | `srun` / `drcom` / `ruijie` / `http` / `browser` / `manual` |
+| 绑定网卡 | 可选；网卡名（支持子串）或本机 IPv4。多网卡多拨时一个账号绑一块，留空走默认路由 |
 
 **字段名留空会自动识别**，识别错了再手工指定。
 

@@ -16,6 +16,7 @@ from typing import Any, Callable
 
 from . import (
     __version__,
+    access,
     bootstart,
     discovery,
     portal,
@@ -24,6 +25,7 @@ from . import (
     speedup,
     stealth,
 )
+from . import bind as bind_mod
 from . import ddns as ddns_mod
 from . import diagnose as diagnose_mod
 from . import egress as egress_mod
@@ -103,6 +105,7 @@ def _account_from_payload(
         password_field=str(take("password_field", base.password_field)).strip(),
         password_mode=str(take("password_mode", base.password_mode) or "plain"),
         login_mode=str(take("login_mode", base.login_mode) or "http"),
+        interface=str(take("interface", base.interface) or "").strip(),
         submit_button=str(take("submit_button", base.submit_button)).strip(),
         max_retries=base.max_retries,
         enabled=base.enabled,
@@ -128,6 +131,10 @@ def _account_from_payload(
 
     if not account.name:
         raise ApiError(HTTPStatus.BAD_REQUEST, "账号名称不能为空")
+    if len(account.interface) > 64 or any(
+        ch in account.interface for ch in "\r\n\t"
+    ):
+        raise ApiError(HTTPStatus.BAD_REQUEST, "网卡名不合法（最多 64 字符，不含控制字符）")
     if account.login_mode not in (
         "http", "browser", "manual", "srun", "drcom", "ruijie", "pppoe", "dot1x",
     ):
@@ -525,14 +532,21 @@ def routes_actions(
             )
         monitor = manager.ensure(store)
         # 手动登录也吐进度：浏览器模式下可能要等十几秒，不能让前端干等
-        result = portal.login(
-            account,
-            headless=monitor.headless,
-            on_progress=lambda stage, message: monitor.emit_progress(
-                account, stage, message
-            ),
-            store=store,
-        )
+        try:
+            bind_ip, _ = bind_mod.resolve(account.interface)
+        except bind_mod.BindError as exc:
+            raise ApiError(
+                HTTPStatus.BAD_REQUEST, f"网卡绑定失败：{exc}"
+            ) from exc
+        with bind_mod.using(bind_ip):
+            result = portal.login(
+                account,
+                headless=monitor.headless,
+                on_progress=lambda stage, message: monitor.emit_progress(
+                    account, stage, message
+                ),
+                store=store,
+            )
         store.add_event(
             f"手动登录 {account.name}: {result.state} - {result.message}",
             level="info" if result.ok else "warning",
@@ -568,14 +582,23 @@ def routes_actions(
         except (TypeError, ValueError):
             raise ApiError(HTTPStatus.BAD_REQUEST, "pause_seconds 必须是整数") from None
         monitor = manager.ensure(store)
-        result = logout_mod.logout_account(
-            account,
-            store=store,
-            pause_seconds=pause,
-            on_progress=lambda stage, message: monitor.emit_progress(
-                account, stage, message
-            ),
-        )
+        try:
+            bind_ip, _ = bind_mod.resolve(account.interface)
+        except bind_mod.BindError as exc:
+            raise ApiError(
+                HTTPStatus.BAD_REQUEST, f"网卡绑定失败：{exc}"
+            ) from exc
+        # 注销请求也要从绑定网卡发出：门户按源 IP 找会话，从默认路由发出去
+        # 注销的是另一块网卡上的账号。
+        with bind_mod.using(bind_ip):
+            result = logout_mod.logout_account(
+                account,
+                store=store,
+                pause_seconds=pause,
+                on_progress=lambda stage, message: monitor.emit_progress(
+                    account, stage, message
+                ),
+            )
         # 外层 ok 是「请求处理成功」，注销本身的成败在 logout.ok：
         # 前端 api() 把 ok:false 当整次调用失败，会丢掉 message 只显示 HTTP 200。
         h._send(HTTPStatus.OK, {"ok": True, "logout": result})
@@ -790,6 +813,18 @@ def routes_system(store: Store) -> dict[tuple[str, str], Handler]:
     def healthz(_: dict[str, Any], h: ApiHandler) -> None:
         h._send(HTTPStatus.OK, {"ok": True, "version": __version__})
 
+    def network_interfaces(_: dict[str, Any], h: ApiHandler) -> None:
+        """本机网卡与 IPv4，供账号绑定下拉选（多网卡多拨）。"""
+        items = []
+        for name, address in access.local_ipv4_addresses():
+            try:
+                bind_mod.resolve(address)
+            except bind_mod.BindError:
+                # 回环 / 链路本地这类地址绑上去也出不去，不列进下拉。
+                continue
+            items.append({"name": name, "address": address})
+        h._send(HTTPStatus.OK, {"ok": True, "interfaces": items})
+
     def settings_update(ctx: dict[str, Any], h: ApiHandler) -> None:
         payload = h._read_body()
         # 先整批校验再落库：一条坏值不该让前面几条写进去、后面几条没写。
@@ -957,6 +992,7 @@ def routes_system(store: Store) -> dict[tuple[str, str], Handler]:
     return {
         ("GET", "/api/health"): health,
         ("GET", "/healthz"): healthz,
+        ("GET", "/api/network/interfaces"): network_interfaces,
         ("GET", "/api/settings"): settings_get,
         ("PUT", "/api/settings"): settings_update,
         ("GET", "/api/bootstart"): bootstart_status,

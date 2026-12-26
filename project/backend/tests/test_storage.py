@@ -448,3 +448,45 @@ def test_speed_tests_roundtrip(store: Store) -> None:
 
     assert store.add_speed_test({}) > 0
     assert store.list_speed_tests()[0]["kind"] == "download"
+
+
+def test_account_interface_roundtrip(store: Store, account: Account) -> None:
+    account.interface = "以太网 2"
+    account_id = store.add_account(account)
+    loaded = store.get_account(account_id)
+    assert loaded is not None and loaded.interface == "以太网 2"
+    assert loaded.public()["interface"] == "以太网 2"
+
+    loaded.interface = "WLAN"
+    assert store.update_account(account_id, loaded)
+    assert store.get_account(account_id).interface == "WLAN"
+
+    loaded.interface = ""
+    store.update_account(account_id, loaded)
+    assert store.get_account(account_id).interface == ""
+
+
+def _v8_database(path: Path) -> None:
+    """造一个没有 interface 列的 v8 库，验证迁移只补列、不动数据。"""
+    schema = storage_mod.SCHEMA_PATH.read_text(encoding="utf-8")
+    schema = schema.replace("    interface         TEXT    NOT NULL DEFAULT '',\n", "")
+    with _sqlite(path) as conn:
+        conn.executescript(schema)
+        conn.execute("PRAGMA user_version = 8")
+        conn.execute(
+            "INSERT INTO accounts (name, portal_url, username, password_obf) VALUES (?, ?, ?, ?)",
+            ("legacy", "http://portal.invalid", "synthetic", ""),
+        )
+
+
+def test_v8_database_gains_interface_column(tmp_path: Path) -> None:
+    path = tmp_path / "v8.db"
+    _v8_database(path)
+    migrated = Store(path)
+    account = migrated.list_accounts()[0]
+    assert account.name == "legacy"
+    assert account.interface == ""
+    with _sqlite(path) as conn:
+        columns = [row[1] for row in conn.execute("PRAGMA table_info(accounts)")]
+    assert columns.count("interface") == 1
+    assert storage_mod.SCHEMA_VERSION == 9
