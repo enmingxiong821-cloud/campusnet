@@ -814,3 +814,90 @@ def test_status_api_source_does_not_leak_url(
     assert status["interface"] == ""
     assert "secret-token" not in str(status)
     assert "ip.example.com" not in str(status)
+
+
+def test_source_command_config_validation(store: Store) -> None:
+    with pytest.raises(ddns.DdnsError, match="source_arg"):
+        _configure(store, source="command")
+    cfg = _configure(store, source="command", source_arg="echo 203.0.113.5")
+    assert cfg["source"] == "command"
+    assert cfg["source_arg"] == "echo 203.0.113.5"
+
+
+def test_current_ip_command(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict[str, object] = {}
+
+    def fake_run(command, timeout):  # noqa: ANN001
+        seen.update(command=command, timeout=timeout)
+        return "203.0.113.9\n"
+
+    monkeypatch.setattr(ddns, "_run_command", fake_run)
+    out = ddns.current_ip("command", timeout=4.0, source_arg="echo 203.0.113.9")
+    assert out == {
+        "ip": "203.0.113.9",
+        "source": "command",
+        "detail": "command",
+        "type": "A",
+    }
+    assert seen == {"command": "echo 203.0.113.9", "timeout": 4.0}
+
+    monkeypatch.setattr(
+        ddns, "_run_command", lambda command, timeout: '{"ip":"2001:db8::9"}'
+    )
+    out = ddns.current_ip("command", record_type="AAAA", source_arg="anything")
+    assert out["ip"] == "2001:db8::9"
+    with pytest.raises(ddns.DdnsError, match="IPv4"):
+        ddns.current_ip("command", source_arg="anything")
+
+
+def test_current_ip_command_real_echo() -> None:
+    # echo 在 cmd 和 sh 里都是内建命令，两个平台都能真跑一遍
+    out = ddns.current_ip("command", timeout=5.0, source_arg="echo 203.0.113.9")
+    assert out["ip"] == "203.0.113.9"
+    assert out["source"] == "command" and out["detail"] == "command"
+
+
+def test_run_command_failures(monkeypatch: pytest.MonkeyPatch) -> None:
+    with pytest.raises(ddns.DdnsError, match="source=command"):
+        ddns._run_command("", 2.0)
+    with pytest.raises(ddns.DdnsError, match="退出码"):
+        ddns._run_command("exit 7", 2.0)
+
+    def fake_timeout(*args, **kwargs):  # noqa: ANN002, ANN003
+        raise ddns.subprocess.TimeoutExpired(args[0], kwargs.get("timeout", 1))
+
+    monkeypatch.setattr(ddns.subprocess, "run", fake_timeout)
+    with pytest.raises(ddns.DdnsError, match="超时"):
+        ddns._run_command("sleep 99", 2.0)
+
+    def fake_oserror(*args, **kwargs):  # noqa: ANN002, ANN003
+        raise OSError("boom")
+
+    monkeypatch.setattr(ddns.subprocess, "run", fake_oserror)
+    with pytest.raises(ddns.DdnsError, match="无法执行"):
+        ddns._run_command("whatever", 2.0)
+
+
+def test_status_command_source_does_not_leak_command(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _configure(
+        store,
+        source="command",
+        source_arg="curl -s https://x.example.com/ip?token=secret-token",
+    )
+    monkeypatch.setattr(
+        ddns,
+        "current_ip",
+        lambda *a, **k: {
+            "ip": "10.1.2.3",
+            "source": "command",
+            "detail": "command",
+            "type": "A",
+        },
+    )
+    status = ddns.status(store)
+    assert status["source"] == "command"
+    assert status["source_arg_set"] is True
+    assert "secret-token" not in str(status)
+    assert "curl" not in str(status)

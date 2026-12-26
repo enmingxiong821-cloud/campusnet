@@ -14,7 +14,9 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import os
 import re
+import subprocess
 import time
 import urllib.error
 import urllib.parse
@@ -24,6 +26,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from . import access, crypto, diagnose, egress, ipv6
+from .charset import decode_bytes
 from .storage import Store
 
 CONFIG_KEY = "ddns_config"
@@ -36,7 +39,9 @@ DEFAULT_INTERVAL = 300
 DEFAULT_TTL = 600
 MIN_INTERVAL = 30
 PROVIDERS = ("cloudflare", "aliyun", "dnspod")
-SOURCES = ("local", "public", "interface", "api")
+SOURCES = ("local", "public", "interface", "api", "command")
+COMMAND_TIMEOUT_MAX = 10.0
+CREATE_NO_WINDOW = 0x08000000
 
 
 class DdnsError(Exception):
@@ -138,7 +143,7 @@ def save_config(
     zone = (zone or "").strip().lower().strip(".")
     source = (source or "local").strip().lower()
     if source not in SOURCES:
-        raise DdnsError("source 只能是 local / public / interface / api")
+        raise DdnsError("source 只能是 local / public / interface / api / command")
     source_arg = (source_arg or "").strip()
     if source == "interface" and not source_arg:
         raise DdnsError("source=interface 需要 source_arg：网卡名（如 以太网）或本机地址")
@@ -146,6 +151,8 @@ def save_config(
         parsed = urllib.parse.urlsplit(source_arg)
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
             raise DdnsError("source=api 的 source_arg 必须是 http(s):// 地址")
+    if source == "command" and not source_arg:
+        raise DdnsError("source=command 需要 source_arg：一条输出 IP 的命令")
     if source in ("local", "public"):
         source_arg = ""
     record_type = (record_type or "A").strip().upper()
@@ -284,6 +291,41 @@ def _http_text(url: str, timeout: float) -> str:
         raise DdnsError(f"自定义 IP 接口请求失败：{exc}") from exc
 
 
+def _run_command(command: str, timeout: float) -> str:
+    """执行取址命令，返回 stdout；失败/超时转 DdnsError。
+
+    命令来自用户配置，与 ddns-go 的 command 来源同义。错误信息里不回显
+    命令本身（可能带 token），只带退出码或异常类型。
+    """
+    command = (command or "").strip()
+    if not command:
+        raise DdnsError("source=command 需要一条输出 IP 的命令")
+    wait = max(1.0, min(float(timeout), COMMAND_TIMEOUT_MAX))
+    kwargs: dict[str, Any] = {}
+    if os.name == "nt":
+        kwargs["creationflags"] = CREATE_NO_WINDOW
+    try:
+        proc = subprocess.run(
+            command,
+            shell=True,
+            capture_output=True,
+            timeout=wait,
+            **kwargs,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise DdnsError(f"自定义命令超时（{wait:.0f}s）") from exc
+    except (OSError, ValueError) as exc:
+        raise DdnsError(f"自定义命令无法执行：{type(exc).__name__}") from exc
+    stdout = decode_bytes(proc.stdout or b"")
+    if proc.returncode != 0:
+        stderr = decode_bytes(proc.stderr or b"").strip()
+        tail = stderr[-200:] if stderr else ""
+        raise DdnsError(
+            f"自定义命令退出码 {proc.returncode}" + (f"：{tail}" if tail else "")
+        )
+    return stdout
+
+
 def _extract_ip(text: str, record_type: str) -> str:
     """从纯文本/JSON 里挑第一个符合记录类型的地址。
 
@@ -391,6 +433,14 @@ def current_ip(
             "ip": ip,
             "source": source,
             "detail": "custom-api",
+            "type": record_type,
+        }
+    if source == "command":
+        ip = _extract_ip(_run_command(source_arg, timeout), record_type)
+        return {
+            "ip": ip,
+            "source": source,
+            "detail": "command",
             "type": record_type,
         }
     if record_type == "AAAA":
@@ -826,10 +876,10 @@ def _save_last(
 
 
 def _current_for_config(config: dict[str, Any], timeout: float) -> dict[str, Any]:
-    """按配置取 IP；只有 interface/api 才传 source_arg，保持旧打桩兼容。"""
+    """按配置取 IP；只有带参数的来源才传 source_arg，保持旧打桩兼容。"""
     source = str(config.get("source") or "local")
     record_type = str(config.get("record_type") or "A").upper()
-    if source in ("interface", "api"):
+    if source in ("interface", "api", "command"):
         return current_ip(
             source,
             timeout=timeout,

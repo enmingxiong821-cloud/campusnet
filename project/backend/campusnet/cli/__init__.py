@@ -212,13 +212,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_ddns.add_argument(
         "--source",
         default="local",
-        choices=["local", "public", "interface", "api"],
-        help="local=本机默认路由 IP；public=出口公网 IP；interface=指定网卡/本机地址；api=自定义接口",
+        choices=["local", "public", "interface", "api", "command"],
+        help="local=默认路由 IP；public=出口公网 IP；interface=指定网卡/地址；api=自定义接口；command=执行命令",
     )
     p_ddns.add_argument(
         "--source-arg",
         default="",
-        help="source=interface 填网卡名（如 以太网）或本机地址；source=api 填 http(s):// 取 IP 地址",
+        help=(
+            "interface 填网卡名（如 以太网）或本机地址；api 填 http(s):// 取 IP 地址；"
+            "command 填一条输出 IP 的命令，如 echo 203.0.113.5"
+        ),
     )
     p_ddns.add_argument(
         "--record-type",

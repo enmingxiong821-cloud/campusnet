@@ -1417,6 +1417,44 @@ def test_ddns_source_interface_and_api(
     assert "demo-token" not in out and "ip.example.com" not in out
 
 
+def test_ddns_source_command_cli(
+    monkeypatch: pytest.MonkeyPatch, capsys, isolated_store: Account
+) -> None:  # noqa: ANN001
+    from campusnet import ddns as ddns_mod
+    from campusnet.storage import Store
+
+    monkeypatch.setattr(ddns_mod.crypto, "obfuscate", lambda text: f"obf:{text}")
+    monkeypatch.setenv("CAMPUSNET_DDNS_TOKEN", "tok-1")
+    monkeypatch.setattr(
+        ddns_mod,
+        "current_ip",
+        lambda *a, **k: {
+            "ip": "203.0.113.9",
+            "source": "command",
+            "detail": "command",
+            "type": "A",
+        },
+    )
+    rc = run(
+        [
+            "ddns", "--configure",
+            "--domain", "home.example.com", "--zone", "zone1",
+            "--source", "command", "--source-arg", "echo 203.0.113.9",
+        ],
+        monkeypatch,
+    )
+    out = capsys.readouterr().out
+    assert rc == 0 and "source=command(已设置)" in out
+    assert "echo 203.0.113.9" not in out
+    cfg = ddns_mod.load_config(Store())
+    assert cfg["source"] == "command" and cfg["source_arg"] == "echo 203.0.113.9"
+
+    rc = run(["ddns"], monkeypatch)
+    out = capsys.readouterr().out
+    assert rc == 0 and "来源：command(已设置)" in out
+    assert "echo 203.0.113.9" not in out
+
+
 def test_ddns_without_token_and_unconfigured_update(
     monkeypatch: pytest.MonkeyPatch, capsys, isolated_store: Account
 ) -> None:  # noqa: ANN001

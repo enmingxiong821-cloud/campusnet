@@ -506,6 +506,9 @@ def _ddns_source_text(config: dict) -> str:
     if source == "api":
         configured = config.get("source_arg") or config.get("source_arg_set")
         return "api(已设置)" if configured else "api(未设置)"
+    if source == "command":
+        configured = config.get("source_arg") or config.get("source_arg_set")
+        return "command(已设置)" if configured else "command(未设置)"
     return source
 
 

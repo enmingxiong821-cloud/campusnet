@@ -782,7 +782,15 @@ async function api(path, opts = {}) {
     // 读响应体也要留在超时窗口之内。半开连接下「响应头到了、正文卡住」是常见的，
     // 而 finally 里的 clearTimeout 早就跑完了——那之后这个 await 没有任何保护，
     // refresh() 永远不 settle，10 秒一次的轮询还在一轮轮往上叠。
-    data = await res.json().catch(() => ({ ok: false, error: '响应不是 JSON' }));
+    data = await res.json().catch(() => {
+      const ct = (res.headers.get('content-type') || '').toLowerCase();
+      return {
+        ok: false,
+        error: ct.includes('json')
+          ? `响应不是 JSON（HTTP ${res.status}）`
+          : `响应不是 JSON（HTTP ${res.status}）：当前页面不是控制台服务页面，请改用 campusnet console 打开的地址`,
+      };
+    });
   } catch (e) {
     if (controller && e && e.name === 'AbortError') {
       // 超时也归到「没到达服务」这一类：对方在，但一直不回，对用户来说同样是
@@ -2105,7 +2113,9 @@ function renderDdns(st) {
     ? `指定网卡：${st.interface || '—'}`
     : st.source === 'api'
       ? (st.source_arg_set ? '自定义接口（已设置）' : '自定义接口（未设置）')
-      : st.source === 'public' ? 'HTTP 出口公网 IP' : '本机默认路由';
+      : st.source === 'command'
+        ? (st.source_arg_set ? '自定义命令（已设置）' : '自定义命令（未设置）')
+        : st.source === 'public' ? 'HTTP 出口公网 IP' : '本机默认路由';
   const rows = [
     ['服务商', st.provider || '—'],
     ['域名', domains.length ? domains.join('、') : '—'],

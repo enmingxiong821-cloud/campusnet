@@ -28,6 +28,10 @@
   纯文本、JSON、`ip=1.2.3.4`，自动挑符合记录类型且非回环/链路本地的地址）；`local` /
   `public` 会清空 `source_arg`；状态只报 `source_arg_set`（API URL 不回显），控制台新增
   「IP 来源」行。
+- **DDNS `source=command`**：`--source command --source-arg "echo 203.0.113.5"`（或任意
+  输出 IP 的命令），子进程输出支持纯文本 / JSON / 多行，按记录类型自动挑地址；超时
+  1–10 秒（跟随调用方的 timeout，status=2s、update≤5s），失败报退出码与 stderr 尾部、
+  不回显命令本身；Linux/macOS 走 `/bin/sh`、Windows 走 `cmd.exe` 并隐藏窗口。
 
 ### 修复
 - **设置值 0 被当成缺省**：`usage._int_setting` / `_float_setting` 不再用 `or default`，
