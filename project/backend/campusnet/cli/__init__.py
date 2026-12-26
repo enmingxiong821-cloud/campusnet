@@ -127,7 +127,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--iface",
         dest="interface",
         default="",
-        help="绑定网卡名或本机 IPv4（多网卡多拨，如 \"以太网 2\"；留空走默认路由）",
+        help="绑定网卡名或本机 IPv4（HTTP 系登录/探活/注销走该网卡；留空走默认路由）",
     )
     p_add.add_argument("--max-retries", type=int, default=3)
     p_add.add_argument("--pppoe-name", default="", help="login-mode=pppoe 时的 Windows 宽带连接条目名")
