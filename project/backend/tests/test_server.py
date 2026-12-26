@@ -3062,3 +3062,19 @@ def test_network_interfaces_lists_usable_addresses(api: _Api, monkeypatch) -> No
     status, data = call(f"{api}/api/network/interfaces")
     assert status == 200
     assert data["interfaces"] == [{"name": "以太网", "address": "10.1.0.5"}]
+
+
+def test_account_accepts_auto_login_mode(api: _Api) -> None:
+    status, created = call(
+        f"{api}/api/accounts",
+        "POST",
+        {
+            "name": "自动识别",
+            "portal_url": "http://10.0.0.1/eportal/portal/login",
+            "username": "u1",
+            "password": "p",
+            "login_mode": "auto",
+        },
+    )
+    assert status == 201, created
+    assert created["account"]["login_mode"] == "auto"

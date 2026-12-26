@@ -136,7 +136,7 @@ def _account_from_payload(
     ):
         raise ApiError(HTTPStatus.BAD_REQUEST, "网卡名不合法（最多 64 字符，不含控制字符）")
     if account.login_mode not in (
-        "http", "browser", "manual", "srun", "drcom", "ruijie", "pppoe", "dot1x",
+        "http", "browser", "manual", "auto", "srun", "drcom", "ruijie", "pppoe", "dot1x",
     ):
         raise ApiError(
             HTTPStatus.BAD_REQUEST, f"不支持的登录模式: {account.login_mode}"

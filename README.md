@@ -234,6 +234,14 @@ python utils/run.py bind                 # 列出账号绑定与当前解析到�
 python utils/run.py bind 2 WLAN          # 给 2 号账号绑定 WLAN（支持名字子串或本机 IPv4）
 python utils/run.py bind 2 --clear       # 解绑，恢复默认路由
 
+# 自动识别门户类型（依次尝试 srun / drcom / ruijie / http，最多 3 个）
+python utils/run.py add --name 自动识别 --portal http://10.0.0.1/eportal/portal/login \
+  --username 20240003 --password 你的密码 --login-mode auto
+# 逃生舱：任意附加字段直接注入（可重复，优先于 --extra），如旧版 Dr.COM 的 R1/R3/para
+python utils/run.py add --name 旧门户 --portal http://10.0.0.1/eportal/portal/login \
+  --username 20240004 --password 你的密码 --login-mode drcom \
+  --option R1=1 --option R3=0 --option para=00
+
 # 先看当前连的是不是校园网（不建账号）
 python utils/run.py add --show-ssid
 
@@ -396,6 +404,9 @@ python utils/run.py serve
 | 一键提速 | `tune --fix`；`POST /api/speed/fix {confirm:true}` | 应用 netsh / 注册表 / powercfg 可逆设置；`--dns` 额外把承载默认路由的接口首选 / 备用 DNS 换成实测最快的两个公网 DNS；`--max` 激进档再关网卡电源管理、调网卡高级属性（关中断合并 / 节能以太网 / 环保节能 / Power Saving Mode，RSS 队列与收发缓冲区调到驱动允许的上限，驱动没暴露的项自动跳过）、给本机 python 流量加 QoS DSCP 46（EF），并在活动的物理网卡接口上写 `TcpAckFrequency=1` / `TCPNoDelay=1` / `TcpDelAckTicks=0`，同时开 `pacingprofile=always`、`maxsynretransmissions=2` |
 | 恢复默认 | `tune --restore`；`POST /api/speed/fix {confirm:true, restore:true}` | TCP 参数回 default、删除写过的注册表值、无线节能回 1；DNS 只恢复 `tune --fix --dns` 记录的那张网卡（或当前静态 DNS 的接口），不再把所有网卡一起清成 DHCP；`--max` 同时删除低延迟注册表值、把网卡高级属性重置回驱动默认（`Reset-NetAdapterAdvancedProperty`），并恢复网卡电源管理、pacing 与 SYN 重试次数 |
 | 多网卡多拨 | `add --iface`；`bind`；`GET/POST/PUT /api/accounts`；`GET /api/network/interfaces` | 账号可绑定网卡名（精确 / 子串）或本机 IPv4；HTTP 系登录（http / srun / drcom / ruijie）、探活、SRUN 的 `ip` 参数、手动登录与注销全部从该网卡的源地址发出（urllib `source_address`），一块网卡一个账号互不顶号；浏览器登录与 PPPoE/802.1X 不走这条链路；网卡解析失败直接判 `failed` 并跳过登录，绝不退回默认路由；留空行为与旧版完全一致；schema v9 新增 `accounts.interface`，控制台账号表单带网卡下拉、列表显示绑定 |
+| 自动识别登录 | `login_mode=auto`；`add --login-mode auto`；控制台登录方式选「自动识别」 | 打开门户页按 profiles + 正文特征识别厂商，候选顺序（最多 3 个）逐个尝试：srun / drcom / ruijie / http，命中即停；凭据被拒（terminal）立即停手；按规则自动采用建议的密码编码；注销同理按 URL 特征挑协议并退回通用注销；CLI `--option KEY=VALUE`（可重复）任意注入附加字段（如 Dr.COM 旧版 `R1/R3/para`），优先于 `--extra` |
+| Dr.COM 旧版兼容 | `login-mode drcom` | 取不到 `loadConfig` 的 `rcn` 令牌时不再直接判死：按旧版 ePortal JSONP 直接请求 `portal/login`（不带 rcn 参数），响应判定沿用 `result/ret_code/msg`；`detail` 标注 `rcn=yes/no` |
+| SRUN 页面提示嗅探 | `login-mode srun` | 抓门户页解析 `CONFIG.ip` 时顺带记录 `ac_id` 与 `enc`（`srun_*`，15 秒 TTL 进程内缓存）；`ac_id` 优先级：附加字段 > URL 查询串 > 页面 > 默认 1；`enc` 优先级：附加字段 > 页面 > `srun_bx1` |
 | 主动注销 | `logout`；`POST /api/accounts/{id}/logout` | 按 `login_mode` 调门户注销：SRUN `action=logout` + `rad_user_info` 复核、Dr.COM `/portal/logout`、锐捷 `InterFace.do?method=logout`、通用 HTTP 门户自动找「注销 / 下线 / logout」链接或表单、PPPoE `rasdial /disconnect`、无线 802.1X `netsh wlan disconnect`；注销后用探活确认是否真离线。默认暂停自动重连 600 秒（API 传 `pause_seconds`），`--resume` / `POST /api/accounts/{id}/resume` 立即恢复；`GET /api/accounts` 返回 `paused_until` / `pause_remaining` |
 | 会话用量 | `usage`；`GET /api/usage`；`POST /api/usage/sample`；`GET /api/usage/history`；`GET /api/usage/summary` | SRUN 门户 `rad_user_info` 免凭据读取本机会话：已用流量（`sum_bytes`）、在线时长（`sum_seconds`）、在线设备数、余额原始值（`user_balance` / `wallet_balance`，各校单位不同不换算）；`--account` 指定账号、`--json` 结构化输出；`--save` 采样入库，`usage_alert_balance`（余额原始值）/ `usage_alert_used_gb`（已用 GB）只在跨阈值时写 warning 事件并走通知；监控按 `usage_sample_interval`（默认 1800 秒，0=关闭）自动只采启用账号；`--history` 看最近采样（`max_usage_samples` 控制保留条数），`--summary` / `GET /api/usage/summary` 看今日增量（当天相邻采样正差值累加，重连归零不计负）；其他登录方式明确返回「没有通用用量接口」 |
 | 动态域名 DDNS | `ddns`；`GET /api/ddns`；`POST /api/ddns/update` | 取本机默认路由 IPv4（`--source local`）或 HTTP 出口公网 IP（`--source public`），新建/更新 A 记录；`--record-type AAAA` 改走 IPv6 默认出口源地址、写 AAAA 记录；**`--domain a.example.com,b.example.com` 支持多域名**，共用服务商 / Zone / TTL / 记录类型，逐域更新，单域失败不阻塞其余（CLI 退出码 1、`results` 逐域结果）；**`--source local|public|interface|api|command`**：`interface --source-arg 以太网` 取指定网卡（名字子串或本机地址），`api --source-arg https://...` 从自定义接口响应（纯文本 / JSON / `ip=x`）里挑地址，`command --source-arg "命令"` 执行命令并从 stdout 挑地址（超时 1–10 秒，失败报退出码、不回显命令）；更新成功可按 `notify_events` 的 `ddns` 分类走通知；支持 Cloudflare（`--zone` 填 Zone ID + `--token`）、阿里云 DNS（`--zone` 主域名 + `--key-id` AccessKeyId + `--token` AccessKeySecret，RPC HMAC-SHA1 签名）、DNSPod（`--zone` 主域名 + `--key-id` SecretId + `--token` SecretKey，TC3-HMAC-SHA256 签名）；密钥经 `crypto.obfuscate` 加密存 settings（也可用 `CAMPUSNET_DDNS_TOKEN` / `CAMPUSNET_DDNS_KEY_ID`），状态接口只回是否已保存；IP 未变跳过，`--force` 强制，`--dry-run` 只预览；监控按 `--interval`（默认 300 秒，最小 30）自动更新，失败写 warning 事件 |
@@ -580,7 +591,7 @@ XDG autostart、以及没开 systemd 的 WSL 环境，都会被明确标出来�
 | 字段 | 说明 |
 |---|---|
 | 门户地址 | 浏览器打开认证页后的地址 |
-| 登录方式 | `srun` / `drcom` / `ruijie` / `http` / `browser` / `manual` |
+| 登录方式 | `srun` / `drcom` / `ruijie` / `http` / `auto` / `browser` / `manual`；不确定就选 `auto` |
 | 绑定网卡 | 可选；网卡名（支持子串）或本机 IPv4。多网卡多拨时一个账号绑一块，留空走默认路由 |
 
 **字段名留空会自动识别**，识别错了再手工指定。
@@ -670,8 +681,13 @@ python utils/run.py portal-report --url http://<门户地址>/eportal/portal/log
 > **HTTP 表单登录**直接提交；只有出现验证码才升级到浏览器登录。外壳页（frameset /
 > iframe / meta refresh / JS 跳转 / 302 重定向）会自动钻一层找真正的登录页。
 
-> `srun`、`drcom`、`ruijie` 与 `http` 都是纯 HTTP 实现，只有 `browser` 才需要 Playwright。
+> `srun`、`drcom`、`ruijie`、`auto` 与 `http` 都是纯 HTTP 实现，只有 `browser` 才需要 Playwright。
 > 门户 URL 里含 `srun_portal_pc` 的会自动识别成 `srun`。
+>
+> `auto` 登录：先打开门户页按适配规则与页面特征识别厂商，再按候选顺序逐个尝试
+> （最多 3 个，例：`srun → http`），命中即停；凭据被拒立即停手，不会拿错密码去撞
+> 后面的协议。SRUN 会顺带从门户页嗅探 `ac_id` 与 `enc`（`srun_*`），Dr.COM 在
+> 取不到 `rcn` 时自动按旧版 ePortal JSONP 登录。
 
 ---
 

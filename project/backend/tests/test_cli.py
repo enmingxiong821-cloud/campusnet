@@ -1565,3 +1565,39 @@ def test_bind_command_lists_and_sets(isolated_store, capsys: pytest.CaptureFixtu
 def test_bind_command_rejects_missing_account(isolated_store, capsys: pytest.CaptureFixture) -> None:  # noqa: ANN001
     assert cli.main(["bind", "999", "WLAN"]) == 2
     assert "不存在" in capsys.readouterr().err
+
+
+def test_add_auto_mode_and_option_escape_hatch(isolated_store, capsys: pytest.CaptureFixture) -> None:  # noqa: ANN001
+    code = cli.main(
+        [
+            "add", "--name", "自动识别",
+            "--portal", "http://10.0.0.1/eportal/portal/login",
+            "--username", "20240004",
+            "--password", "secret",
+            "--login-mode", "auto",
+            "--extra", '{"R1":"0","para":"00"}',
+            "--option", "R3=1",
+            "--option", "R1=1",
+        ]
+    )
+    assert code == 0
+    assert "已添加账号" in capsys.readouterr().out
+    from campusnet.storage import Store
+
+    account = next(a for a in Store().list_accounts() if a.name == "自动识别")
+    assert account.login_mode == "auto"
+    # --option 覆盖 --extra 里的同名键，并保留其余键
+    assert account.extra_fields == {"R1": "1", "para": "00", "R3": "1"}
+
+
+def test_add_option_rejects_malformed_value(isolated_store, capsys: pytest.CaptureFixture) -> None:  # noqa: ANN001
+    code = cli.main(
+        [
+            "add", "--name", "坏选项",
+            "--portal", "http://10.0.0.1/eportal/portal/login",
+            "--username", "u", "--password", "p",
+            "--option", "novalue",
+        ]
+    )
+    assert code == 2
+    assert "KEY=VALUE" in capsys.readouterr().err

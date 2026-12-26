@@ -581,6 +581,68 @@ def test_ruijie_logout_without_qs_and_failure(monkeypatch: pytest.MonkeyPatch) -
     assert state == "offline" and "qs=no" in detail
 
 
+def test_logout_auto_prefers_matching_protocol(store: Store, monkeypatch: pytest.MonkeyPatch) -> None:
+    account = _make_account(store, login_mode="auto", portal_url="http://p/srun_portal_pc?ac_id=8")
+    calls: list[str] = []
+
+    def fake_srun(acc, st, emit):  # noqa: ANN001
+        calls.append("srun")
+        return logout.STATE_SUCCESS, "已注销", "ok"
+
+    monkeypatch.setattr(logout, "_logout_srun", fake_srun)
+    monkeypatch.setattr(
+        logout, "_logout_generic", lambda *a, **k: pytest.fail("已成功不应走通用注销")
+    )
+    monkeypatch.setattr(probe, "probe_configured", lambda url: _probe(False))
+    result = logout.logout_account(account, store=store, pause_seconds=0)
+    assert result["ok"] is True
+    assert calls == ["srun"]
+    assert "auto=srun" in result["detail"]
+
+
+def test_logout_auto_ruijie_url_skips_drcom(store: Store, monkeypatch: pytest.MonkeyPatch) -> None:
+    account = _make_account(
+        store, login_mode="auto", portal_url="http://10.0.0.1/eportal_ruijie/InterFace.do"
+    )
+    calls: list[str] = []
+
+    def fake_ruijie(acc, st, emit):  # noqa: ANN001
+        calls.append("ruijie")
+        return logout.STATE_SUCCESS, "锐捷已注销", "ok"
+
+    monkeypatch.setattr(
+        logout, "_logout_drcom", lambda *a, **k: calls.append("drcom") or (logout.STATE_FAILED, "x", "")
+    )
+    monkeypatch.setattr(logout, "_logout_ruijie", fake_ruijie)
+    monkeypatch.setattr(probe, "probe_configured", lambda url: _probe(False))
+    result = logout.logout_account(account, store=store, pause_seconds=0)
+    assert result["ok"] is True
+    assert calls == ["ruijie"]
+
+
+def test_logout_auto_falls_back_to_generic(store: Store, monkeypatch: pytest.MonkeyPatch) -> None:
+    account = _make_account(
+        store, login_mode="auto", portal_url="http://10.0.0.1/eportal/portal/login"
+    )
+    calls: list[str] = []
+
+    def fake_drcom(acc, st, emit):  # noqa: ANN001
+        calls.append("drcom")
+        return logout.STATE_FAILED, "drcom 没成功", ""
+
+    def fake_generic(acc, st, emit):  # noqa: ANN001
+        calls.append("http")
+        return logout.STATE_SUCCESS, "通用注销成功", "g"
+
+    monkeypatch.setattr(logout, "_logout_drcom", fake_drcom)
+    monkeypatch.setattr(logout, "_logout_generic", fake_generic)
+    monkeypatch.setattr(probe, "probe_configured", lambda url: _probe(False))
+    result = logout.logout_account(account, store=store, pause_seconds=0)
+    assert result["ok"] is True
+    assert calls == ["drcom", "http"]
+    assert "auto=http" in result["detail"]
+
+
 def test_find_logout_targets_rejects_external_host() -> None:
     page = """
     <a href="http://192.168.1.1/reboot">注销</a>

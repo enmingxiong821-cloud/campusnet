@@ -55,6 +55,19 @@ def cmd_add(args: argparse.Namespace) -> int:
             return 2
         extra = {str(key): str(value) for key, value in parsed.items()}
 
+    # --option KEY=VALUE 逃生舱：任意附加字段直接注入，优先于 --extra。
+    # 旧式 Dr.COM 的 R1/R3/para 这类学校特有字段不用再手写一长串 JSON。
+    for item in getattr(args, "option", []) or []:
+        if "=" not in item:
+            print(f"--option 需要 KEY=VALUE 形式，收到 {item!r}", file=sys.stderr)
+            return 2
+        key, value = item.split("=", 1)
+        key = key.strip()
+        if not key:
+            print("--option 的 KEY 不能为空", file=sys.stderr)
+            return 2
+        extra[key] = value
+
     # wifi_ssid 走 extra_fields 而不是 Account 新字段：
     # schema 已定型，加字段要动建表与迁移，而 SSID 本就是零散配置。
     # 显式 --extra 优先，留给需要同时改多个键的场景。

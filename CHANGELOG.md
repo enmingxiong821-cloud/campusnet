@@ -6,6 +6,21 @@
 变更条目取自提交记录。**未发布**一节是 `main` 上已有、尚未打 tag 的内容；
 这里只记「用户能感知到什么变了」，实现细节看对应提交。
 
+## [未发布]
+
+### 新增
+- **自动识别登录（`login_mode=auto`）**：打开门户页按 profiles 与正文特征识别厂商，
+  候选顺序（最多 3 个）逐个尝试 `srun / drcom / ruijie / http`，命中即停；凭据被拒
+  （terminal）立即停手；按规则自动采用建议的密码编码。CLI `--login-mode auto`、
+  控制台登录方式下拉「自动识别」、API 校验同步放行；`auto` 账号注销时按 URL 特征
+  挑协议并退回通用注销。
+- **Dr.COM 旧版兼容**：取不到 `loadConfig` 的 `rcn` 令牌时不再直接判死，按旧版 ePortal
+  JSONP 直接请求 `portal/login`（不带 `rcn`）；`detail` 标注 `rcn=yes/no`。
+- **SRUN 页面提示嗅探**：抓门户页解析 `CONFIG.ip` 时顺带记录 `ac_id` 与 `enc`（`srun_*`），
+  `srun_config_for` 免二次请求直接采用；显式附加字段仍优先。
+- **CLI `--option KEY=VALUE`**：可重复，任意注入认证附加字段（如旧版 Dr.COM 的
+  `R1/R3/para`），优先于 `--extra`；格式错误退 2。
+
 ## [2.11.0] - 2026-12-26
 
 ### 新增
@@ -1073,6 +1088,7 @@ GHCR 多架构镜像、四平台单文件分发）、**远程开关机**（前�
 - 开源发布准备（README / LICENSE / CI / Release）、自测指南、
   端口冲突应对说明，以及「提交目标为 `origin/main`」的入库约定。
 
+[未发布]: https://github.com/enmingxiong821-cloud/campusnet/compare/v2.11.0...HEAD
 [2.11.0]: https://github.com/enmingxiong821-cloud/campusnet/compare/v2.10.0...v2.11.0
 [2.10.0]: https://github.com/enmingxiong821-cloud/campusnet/compare/v2.9.0...v2.10.0
 [2.9.0]: https://github.com/enmingxiong821-cloud/campusnet/compare/v2.8.0...v2.9.0

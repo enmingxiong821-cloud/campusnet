@@ -15,6 +15,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
+from dataclasses import replace as dataclasses_replace
 from http.cookiejar import CookieJar
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -986,21 +987,62 @@ def _plugin_login(account: Account, on_progress: ProgressCallback | None = None)
     return None
 
 
-def login(
+_AUTO_LOGIN_MODES = ("srun", "drcom", "ruijie", "http")
+_AUTO_MAX_ATTEMPTS = 3
+
+
+def _auto_mode_candidates(account: Account, page: str, final_url: str) -> list[str]:
+    """根据门户页面与最终 URL 推断候选登录方式。
+
+    顺序：厂商规则建议 → 正文特征兜底 → 通用表单 http。浏览器、PPPoE、802.1X
+    不参与自动模式（要么需要图形环境，要么根本不是 HTTP 门户）。最多 3 个：
+    每个候选都会真实提交一次登录，候选太多等于对着门户灌请求。
+    """
+    from . import profiles as profiles_mod
+
+    candidates: list[str] = []
+
+    def add(mode: str) -> None:
+        mode = (mode or "").lower()
+        if mode in _AUTO_LOGIN_MODES and mode not in candidates:
+            candidates.append(mode)
+
+    profile, _ = profiles_mod.identify(page, final_url or account.portal_url)
+    if profile is not None:
+        add(profile.login_mode)
+    low = (page or "").lower()
+    target = (final_url or "").lower()
+    if "srun_portal" in target or "srun_portal" in low or "get_challenge" in low:
+        add("srun")
+    ruijie_hit = (
+        "interface.do" in low
+        or "querystring" in low
+        or "ruijie" in target
+        or "wlanlogin" in target
+    )
+    if ruijie_hit:
+        add("ruijie")
+    if (
+        "eportal/portal" in target
+        or "loadconfig" in low
+        or "dr1003" in low
+        or "drcom" in low
+        or ("eportal" in target and not ruijie_hit)
+    ):
+        add("drcom")
+    add("http")
+    return candidates[:_AUTO_MAX_ATTEMPTS]
+
+
+def _login_by_mode(
+    mode: str,
     account: Account,
     headless: bool = True,
     on_progress: ProgressCallback | None = None,
     store: Any = None,
 ) -> LoginResult:
-    """按账号配置选择登录路径，并全程回调进度。
-
-    store 可选：传了就把门户 Cookie 加密存起来，下次登录先装回 CookieJar，
-    门户会话还在时可直接走成功页，少一次重复认证。
-    """
-    plugin_result = _plugin_login(account, on_progress)
-    if plugin_result is not None:
-        return plugin_result
-    mode = (account.login_mode or "http").lower()
+    """按显式模式分发登录；auto 的候选执行也走这里（不会递归回 auto）。"""
+    mode = (mode or "http").lower()
     if mode == "browser":
         return browser_login(account, headless=headless, on_progress=on_progress)
     if mode == "srun":
@@ -1019,6 +1061,97 @@ def login(
             return LoginResult("already_online", "网络已放行，无需登录", check.detail)
         return LoginResult("error", "当前为人工模式：请在浏览器里手动完成认证", check.detail)
     return http_login(account, on_progress=on_progress, store=store)
+
+
+def auto_login(
+    account: Account,
+    headless: bool = True,
+    on_progress: ProgressCallback | None = None,
+    store: Any = None,
+) -> LoginResult:
+    """自动模式：打开门户识别厂商，再按候选顺序逐个尝试，命中即停。
+
+    识别只读一次门户页（带持久化 Cookie），候选来自门户适配规则与页面特征。
+    凭据被拒（terminal）立刻停手，不拿同一个错密码去撞后面的协议；其他失败
+    才继续下一个候选，最多 3 个。识别不出厂商时退回通用表单登录。
+    """
+    emit = on_progress or _noop
+    portal = account.portal_url.strip()
+    if not portal:
+        return LoginResult("error", "未配置门户地址", "")
+    cookies = session_mod.load(store, portal, account.username)
+    insecure = portal.lower().startswith("https")
+    emit("parse", "自动识别门户类型")
+    status, page, final_url, hdrs = _fetch_follow(
+        _opener(cookies, insecure=insecure), portal, referer="", timeout=10.0
+    )
+    if status == 0:
+        return LoginResult(
+            "error", f"连不上门户（{hdrs.get('error', '未知原因')}）", f"url={final_url}"
+        )
+    if status >= 400:
+        return LoginResult("error", f"打开门户失败 HTTP {status}", f"url={final_url}")
+    if looks_already_authenticated(final_url):
+        return LoginResult("already_online", "门户显示已认证，无需登录", final_url)
+
+    from . import profiles as profiles_mod
+
+    profile, _ = profiles_mod.identify(page, final_url or portal)
+    if (
+        profile is not None
+        and (account.password_mode or "plain") == "plain"
+        and profile.password_mode
+        and profile.password_mode != "plain"
+    ):
+        # 规则说这类门户要 base64/md5 提交密码，而账号没显式指定时跟随规则。
+        account = dataclasses_replace(account, password_mode=profile.password_mode)
+
+    candidates = _auto_mode_candidates(account, page, final_url)
+    emit("parse", f"候选登录方式：{' → '.join(candidates)}")
+    last = LoginResult("error", "没有可用的登录方式", "")
+    for mode in candidates:
+        emit("retry", f"自动模式尝试 {mode}")
+        result = _login_by_mode(
+            mode, account, headless=headless, on_progress=emit, store=store
+        )
+        if result.ok:
+            message = result.message if mode == "http" else f"{mode}：{result.message}"
+            emit("done", f"自动识别为 {mode}，登录成功")
+            return LoginResult(
+                result.state,
+                message,
+                f"auto={mode} {result.detail}".strip(),
+                result.terminal,
+            )
+        last = result
+        if result.terminal:
+            break
+        emit("warn", f"{mode} 未成功（{result.message}），尝试下一种方式")
+    return LoginResult(
+        last.state, f"自动模式未成功：{last.message}", last.detail, last.terminal
+    )
+
+
+def login(
+    account: Account,
+    headless: bool = True,
+    on_progress: ProgressCallback | None = None,
+    store: Any = None,
+) -> LoginResult:
+    """按账号配置选择登录路径，并全程回调进度。
+
+    store 可选：传了就把门户 Cookie 加密存起来，下次登录先装回 CookieJar，
+    门户会话还在时可直接走成功页，少一次重复认证。
+    """
+    plugin_result = _plugin_login(account, on_progress)
+    if plugin_result is not None:
+        return plugin_result
+    mode = (account.login_mode or "http").lower()
+    if mode == "auto":
+        return auto_login(account, headless=headless, on_progress=on_progress, store=store)
+    return _login_by_mode(
+        mode, account, headless=headless, on_progress=on_progress, store=store
+    )
 
 
 def session_state(
@@ -1104,10 +1237,15 @@ def srun_config_for(
         ip = _local_ip_for_portal(base)
 
     extra = account.extra_fields
-    # ac_id 优先级：附加字段显式值 > 门户地址查询串里的 ac_id（srun_portal_pc?ac_id=8）> 默认 1
+    # 上一次抓门户页（guess_ip 时由 _local_ip_for_portal 触发）顺带记下的
+    # ac_id / enc；没抓过或已过期就是空字典，退回地址/默认值。
+    hints = _page_hints(base)
+    # ac_id 优先级：附加字段显式值 > 门户地址查询串里的 ac_id（srun_portal_pc?ac_id=8）
+    # > 门户页注入的 ac_id > 默认 1
     ac_id = (
         str(extra.get("ac_id") or "").strip()
         or srun_mod.ac_id_from_url(base)
+        or hints.get("ac_id", "")
         or srun_mod.DEFAULT_AC_ID
     )
     return srun_mod.SrunConfig(
@@ -1118,7 +1256,12 @@ def srun_config_for(
         ac_id=ac_id,
         n=extra.get("n", srun_mod.DEFAULT_N),
         type=extra.get("type", srun_mod.DEFAULT_TYPE),
-        enc_ver=extra.get("enc_ver") or extra.get("enc") or srun_mod.ENC_VER,
+        enc_ver=(
+            extra.get("enc_ver")
+            or extra.get("enc")
+            or hints.get("enc")
+            or srun_mod.ENC_VER
+        ),
         info_prefix=extra.get("info_prefix") or srun_mod.INFO_PREFIX,
         os=extra.get("os", srun_mod.DEFAULT_OS),
         name=extra.get("name", srun_mod.DEFAULT_NAME),
@@ -1259,15 +1402,68 @@ def ruijie_login(
     return LoginResult("success", f"门户返回成功（{message}），但复检未放行", check.detail)
 
 
+_PAGE_HINT_TTL = 15.0
+# portal_url → (抓取时刻, 页面提示)。只存在本进程内存，过期即失效。
+_PAGE_HINTS: dict[str, tuple[float, dict[str, str]]] = {}
+
+_AC_ID_PATTERNS = (
+    re.compile(r"""\bac_id\b\s*[:=]\s*["']?(\d{1,6})["']?""", re.I),
+    re.compile(r"""name\s*=\s*["']ac_id["'][^>]*value\s*=\s*["'](\d{1,6})["']""", re.I),
+    re.compile(r"""value\s*=\s*["'](\d{1,6})["'][^>]*name\s*=\s*["']ac_id["']""", re.I),
+)
+# 深澜的加密算法版本（如 srun_bx1）；不是所有门户都把 enc 写进页面。
+_SRUN_ENC_RE = re.compile(r"""["'](srun_[A-Za-z0-9_]+)["']""")
+
+
+def _parse_portal_page_hints(body: str) -> dict[str, str]:
+    """从门户页里抠出 ip / ac_id / enc 提示；抠不到就不返回该键。"""
+    hints: dict[str, str] = {}
+    match = re.search(
+        r"CONFIG\s*=\s*\{.*?\bip\s*:\s*[\"']([\d.]+)[\"']", body or "", re.S
+    )
+    if not match:
+        match = re.search(r"\bip\s*:\s*[\"']([\d.]+)[\"']", body or "")
+    if match:
+        hints["ip"] = match.group(1)
+    for pattern in _AC_ID_PATTERNS:
+        hit = pattern.search(body or "")
+        if hit:
+            hints["ac_id"] = hit.group(1)
+            break
+    enc = _SRUN_ENC_RE.search(body or "")
+    if enc:
+        hints["enc"] = enc.group(1)
+    return hints
+
+
+def _remember_page_hints(portal_url: str, hints: dict[str, str]) -> None:
+    if hints:
+        _PAGE_HINTS[portal_url] = (time.monotonic(), dict(hints))
+    else:
+        _PAGE_HINTS.pop(portal_url, None)
+
+
+def _page_hints(portal_url: str) -> dict[str, str]:
+    """取最近一次抓门户页时顺带记下的提示，供 srun_config_for 免二次请求。"""
+    entry = _PAGE_HINTS.get(portal_url)
+    if not entry:
+        return {}
+    stamp, hints = entry
+    if time.monotonic() - stamp > _PAGE_HINT_TTL:
+        _PAGE_HINTS.pop(portal_url, None)
+        return {}
+    return dict(hints)
+
+
 def _ip_from_portal_page(portal_url: str, timeout: float = 6.0) -> str:
     """从门户页面注入的 CONFIG 里读本机 IP。
 
     门户服务端会把自己的判定结果写进页面：
         var CONFIG = { page:'account', ip:"10.110.3.4", ... };
     这个值是权威的——SRUN 要求 get_challenge 与 srun_portal 两次请求
-    带同一个 ip，猜错就直接 auth_info_error。
+    带同一个 ip，猜错就直接 auth_info_error。同一次抓取顺带记下 ac_id 与
+    enc（srun_*），srun_config_for 不用为了它们再打一次门户。
     """
-    import re
     from urllib.parse import urlsplit
 
     parts = urlsplit(portal_url)
@@ -1282,10 +1478,9 @@ def _ip_from_portal_page(portal_url: str, timeout: float = 6.0) -> str:
     except Exception:  # noqa: BLE001 - 读不到就退回猜测，不能因此中断登录
         return ""
 
-    match = re.search(r"CONFIG\s*=\s*\{.*?\bip\s*:\s*[\"']([\d.]+)[\"']", body, re.S)
-    if not match:
-        match = re.search(r"\bip\s*:\s*[\"']([\d.]+)[\"']", body)
-    return match.group(1) if match else ""
+    hints = _parse_portal_page_hints(body)
+    _remember_page_hints(portal_url, hints)
+    return hints.get("ip", "")
 
 
 def _local_ip_for_portal(portal_url: str) -> str:

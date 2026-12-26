@@ -406,6 +406,43 @@ def _logout_generic(
     )
 
 
+def _logout_auto(
+    account: Account, store: Any, emit: ProgressCallback
+) -> tuple[str, str, str]:
+    """自动模式注销：按门户地址特征挑协议，失败再退回通用「找注销入口」。"""
+    base = (account.portal_url or "").strip()
+    low = base.lower()
+    guessed: list[tuple[str, Any]] = []
+    if "srun" in low or srun_mod.is_srun_portal(base):
+        guessed.append(("srun", _logout_srun))
+    ruijie_markers = ("ruijie", "wlanlogin", "interface.do")
+    if "eportal/portal" in low or "drcom" in low or "dr1003" in low or (
+        "eportal" in low and not any(marker in low for marker in ruijie_markers)
+    ):
+        guessed.append(("drcom", _logout_drcom))
+    if "ruijie" in low or "wlanlogin" in low or "interface.do" in low:
+        guessed.append(("ruijie", _logout_ruijie))
+    generic = ("http", _logout_generic)
+    sequence: list[tuple[str, Any]] = []
+    for item in guessed + [generic]:
+        if all(name != item[0] for name, _ in sequence):
+            sequence.append(item)
+
+    last = (STATE_ERROR, "没有可用的注销方式", "")
+    tried: list[str] = []
+    for name, fn in sequence:
+        tried.append(name)
+        emit("logout", f"自动模式尝试 {name} 注销")
+        try:
+            state, message, detail = fn(account, store, emit)
+        except Exception as exc:  # noqa: BLE001 - 单个协议失败继续下一个
+            state, message, detail = STATE_ERROR, f"{type(exc).__name__}: {exc}", ""
+        if state in _OK_STATES:
+            return state, message, f"auto={name} {detail}".strip()
+        last = (state, message, detail)
+    return last[0], last[1], f"auto={'/'.join(tried)} {last[2]}".strip()
+
+
 # ---------------------------------------------------------------- 统一入口
 
 
@@ -446,6 +483,8 @@ def logout_account(
             state, message, detail = _logout_dot1x(account, store, emit)
         elif mode == "http":
             state, message, detail = _logout_generic(account, store, emit)
+        elif mode == "auto":
+            state, message, detail = _logout_auto(account, store, emit)
         else:
             state, message, detail = (
                 STATE_UNSUPPORTED,

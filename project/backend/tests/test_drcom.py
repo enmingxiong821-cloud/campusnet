@@ -19,6 +19,8 @@ class _DrcomHandler(BaseHTTPRequestHandler):
     rcn = "RCN-TEST-1"
     login_ok = True
     rcn_mismatch = False
+    legacy = False
+    no_config = False
     seen_config = 0
     seen_login: dict = {}
 
@@ -33,6 +35,9 @@ class _DrcomHandler(BaseHTTPRequestHandler):
     def do_GET(self):  # noqa: N802
         if self.path.startswith("/eportal/portal/page/loadConfig"):
             type(self).seen_config += 1
+            if type(self).no_config:
+                self._send("<html>no config here</html>")
+                return
             self._send("dr1003(" + json.dumps({"code": 1, "data": {"rcn": self.rcn}}) + ")")
         else:
             self._send("not found", 404)
@@ -42,7 +47,13 @@ class _DrcomHandler(BaseHTTPRequestHandler):
         query = {k: v[0] for k, v in urllib.parse.parse_qs(parsed.query).items()}
         type(self).seen_login = query
         if parsed.path.endswith("/eportal/portal/login"):
-            if type(self).rcn_mismatch or query.get("rcn") != self.rcn:
+            if type(self).legacy:
+                payload = (
+                    {"result": 1, "msg": "认证成功"}
+                    if type(self).login_ok
+                    else {"result": 0, "msg": "账号或密码错误"}
+                )
+            elif type(self).rcn_mismatch or query.get("rcn") != self.rcn:
                 payload = {"result": 0, "msg": "当前页面已超时，请重新刷新页面"}
             elif not self.login_ok:
                 payload = {"result": 0, "msg": "Radius检查账号/密码无效！"}
@@ -59,7 +70,8 @@ class _DrcomHandler(BaseHTTPRequestHandler):
 @pytest.fixture()
 def drcom_server():
     handler = type("H", (_DrcomHandler,), {"rcn": "RCN-TEST-1", "login_ok": True,
-                                           "rcn_mismatch": False, "seen_config": 0, "seen_login": {}})
+                                           "rcn_mismatch": False, "legacy": False,
+                                           "no_config": False, "seen_config": 0, "seen_login": {}})
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
@@ -134,29 +146,36 @@ def test_login_expired_rcn(drcom_server) -> None:  # noqa: ANN001
     assert state == "failed" and "rcn" in message
 
 
-def test_login_missing_rcn_returns_error(tmp_path) -> None:  # noqa: ANN001
-    # 404 页面：loadConfig 拿不到 rcn
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+def test_login_without_rcn_falls_back_to_legacy_jsonp(drcom_server) -> None:  # noqa: ANN001
+    """旧版 ePortal 没 loadConfig/rcn：直接打 portal/login 也要能登录。"""
+    base, handler = drcom_server
+    handler.no_config = True
+    handler.legacy = True
+    stages: list[str] = []
+    state, message, detail = drcom.login(
+        f"{base}/eportal/portal/login", "20240001", "secret-pw",
+        ip="10.0.0.9", mac="aabbccddeeff", timeout=5,
+        on_progress=lambda s, m: stages.append(s),
+    )
+    assert state == "success", message
+    assert "rcn" not in handler.seen_login
+    assert handler.seen_login["user_account"] == "20240001"
+    assert handler.seen_login["login_method"] == "1"
+    assert "rcn=no" in detail
+    assert "parse" in stages and "done" in stages
 
-    class _H(BaseHTTPRequestHandler):
-        def do_GET(self):  # noqa: N802
-            self.send_response(200)
-            self.end_headers()
-            self.wfile.write(b"<html>not here</html>")
 
-        def log_message(self, *a):  # noqa: ANN002
-            return
-
-    httpd = ThreadingHTTPServer(("127.0.0.1", 0), _H)
-    t = threading.Thread(target=httpd.serve_forever, daemon=True)
-    t.start()
-    try:
-        state, message, _ = drcom.login(f"http://127.0.0.1:{httpd.server_address[1]}/eportal/portal/login", "u", "p", timeout=3)
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
-        t.join(timeout=5)
-    assert state == "error" and "rcn" in message
+def test_login_without_rcn_still_reports_portal_rejection(drcom_server) -> None:  # noqa: ANN001
+    """旧版回退不是无条件成功：门户照样拒绝时，失败原因要原样带回。"""
+    base, handler = drcom_server
+    handler.no_config = True
+    handler.legacy = True
+    handler.login_ok = False
+    state, message, _ = drcom.login(
+        f"{base}/eportal/portal/login", "u", "p",
+        ip="10.0.0.9", mac="aabbccddeeff", timeout=5,
+    )
+    assert state == "failed" and "密码" in message
 
 
 def test_local_ip_and_mac_helpers() -> None:
