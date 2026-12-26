@@ -176,6 +176,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--save", action="store_true", help="查询并写入采样表，跨阈值时写告警事件"
     )
     p_usage.add_argument("--history", action="store_true", help="查看历史采样（不联网）")
+    p_usage.add_argument(
+        "--summary", action="store_true", help="查看今日增量（按当天采样累加，不联网）"
+    )
     p_usage.add_argument("--limit", type=int, default=20, help="历史条数（默认 20）")
     p_usage.add_argument("--json", action="store_true", help="输出 JSON")
     p_usage.set_defaults(func=cmd_usage)

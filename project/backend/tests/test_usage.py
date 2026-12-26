@@ -186,3 +186,96 @@ def test_history_enriches_rows(store: Store) -> None:
     assert row["account_name"] == "A"
     assert row["used_human"] == "5.00 GB"
     assert row["online_human"] == "1h 1m"
+
+
+def test_sample_interval_bounds(store: Store) -> None:
+    assert usage.sample_interval(store) == usage.DEFAULT_SAMPLE_INTERVAL
+    store.set_setting("usage_sample_interval", 5)
+    assert usage.sample_interval(store) == usage.MIN_SAMPLE_INTERVAL
+    store.set_setting("usage_sample_interval", 900)
+    assert usage.sample_interval(store) == 900
+    store.set_setting("usage_sample_interval", 0)
+    assert usage.sample_interval(store) == 0
+    store.set_setting("usage_sample_interval", "bad")
+    assert usage.sample_interval(store) == usage.DEFAULT_SAMPLE_INTERVAL
+
+
+def test_maybe_sample_enabled_only_and_throttle(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    enabled_id = store.add_account(_account(name="开"))
+    store.add_account(_account(id=0, name="关", enabled=False))
+    calls: list[str] = []
+
+    def fake_collect(account: Account, timeout: float = 6.0) -> dict:
+        calls.append(account.name)
+        return {
+            "account_id": account.id,
+            "account_name": account.name,
+            "ok": True,
+            "supported": True,
+            "online": True,
+            "sum_bytes": 100,
+            "sum_seconds": 10,
+        }
+
+    monkeypatch.setattr(usage, "collect", fake_collect)
+    store.set_setting("usage_sample_interval", 900)
+    first = usage.maybe_sample(store)
+    assert first["saved"] == 1
+    assert calls == ["开"]
+    assert store.latest_usage_sample(enabled_id) is not None
+
+    second = usage.maybe_sample(store)
+    assert second["skipped"] == "throttled"
+    assert calls == ["开"]
+
+    store.set_setting("usage_sample_interval", 0)
+    third = usage.maybe_sample(store)
+    assert third["skipped"] == "disabled"
+    assert calls == ["开"]
+
+
+def test_maybe_sample_failure_writes_event(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store.set_setting("usage_sample_interval", 900)
+    monkeypatch.setattr(
+        usage,
+        "sample_enabled",
+        lambda store, timeout=6.0: {"ok": False, "items": [], "error": "门户超时"},
+    )
+    result = usage.maybe_sample(store)
+    assert result["ok"] is False
+    events = store.list_events(limit=5)
+    assert any("定时用量采样失败" in event["message"] for event in events)
+
+
+def test_daily_usage_accumulates_positive_deltas(store: Store) -> None:
+    account_id = store.add_account(_account(name="A"))
+    for payload in (
+        {"online": True, "sum_bytes": 1000, "sum_seconds": 100},
+        {"online": True, "sum_bytes": 1600, "sum_seconds": 160},
+        # 重连：会话累计归零，不能把全天算成负数
+        {"online": True, "sum_bytes": 100, "sum_seconds": 10},
+        {"online": True, "sum_bytes": 500, "sum_seconds": 60},
+    ):
+        store.add_usage_sample(account_id, payload)
+    data = usage.daily_usage(store)
+    assert data["since"].endswith("00:00:00")
+    item = data["items"][0]
+    assert item["samples"] == 4
+    assert item["used_bytes"] == 1000  # 600 + 400
+    assert item["seconds"] == 110  # 60 + 50
+    assert item["used_human"] == usage.human_bytes(1000)
+    assert item["duration_human"] == usage.human_duration(110)
+
+
+def test_daily_usage_empty_and_filtered(store: Store) -> None:
+    assert usage.daily_usage(store)["items"] == []
+    first = store.add_account(_account(name="A"))
+    second = store.add_account(_account(id=0, name="B"))
+    store.add_usage_sample(first, {"online": True, "sum_bytes": 10, "sum_seconds": 1})
+    store.add_usage_sample(second, {"online": True, "sum_bytes": 20, "sum_seconds": 2})
+    data = usage.daily_usage(store, account_id=second)
+    assert [item["account_id"] for item in data["items"]] == [second]

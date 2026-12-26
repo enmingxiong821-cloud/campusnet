@@ -142,10 +142,15 @@ def test_refresh_reuses_object_until_config_changes(store) -> None:  # noqa: ANN
 def test_channel_url_maps_key_to_endpoint() -> None:
     assert notify.channel_url("bark", "abc") == "https://api.day.app/abc"
     assert notify.channel_url("serverchan", "sk") == "https://sctapi.ftqq.com/sk.send"
+    assert notify.channel_url("pushplus", "tok") == "https://www.pushplus.plus/send"
     assert notify.channel_url("wecom", "wk") == "https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=wk"
     assert notify.channel_url("dingtalk", "dt") == "https://oapi.dingtalk.com/robot/send?access_token=dt"
+    assert notify.channel_url("feishu", "fk") == "https://open.feishu.cn/open-apis/bot/v2/hook/fk"
     assert notify.channel_url("ntfy", "topic") == "https://ntfy.sh/topic"
     assert notify.channel_url("telegram", "bot123/456") == "https://api.telegram.org/botbot123/sendMessage"
+    assert notify.channel_url("gotify", "push.example.com/A1") == "https://push.example.com/message?token=A1"
+    assert notify.channel_url("gotify", "http://10.0.0.5:8080/A1") == "http://10.0.0.5:8080/message?token=A1"
+    assert notify.channel_url("gotify", "bad") == ""
     assert notify.channel_url("generic", "x") == ""
 
 
@@ -194,6 +199,39 @@ def test_ntfy_sends_plain_text() -> None:
     assert method == "POST"
     assert url == "https://ntfy.sh/topic"
     assert body == "正文".encode("utf-8")
+
+
+def test_pushplus_and_feishu_payload_shape() -> None:
+    url, method, body = notify.build_channel_request("pushplus", "tok", "正文", title="标题")
+
+    assert method == "POST"
+    assert url == "https://www.pushplus.plus/send"
+    data = json.loads(body)
+    assert data["token"] == "tok"
+    assert data["title"] == "标题"
+    assert data["content"] == "正文"
+    assert data["template"] == "txt"
+
+    url, method, body = notify.build_channel_request("feishu", "fk", "正文")
+
+    assert method == "POST"
+    assert url == "https://open.feishu.cn/open-apis/bot/v2/hook/fk"
+    data = json.loads(body)
+    assert data["msg_type"] == "text"
+    assert data["content"]["text"] == "正文"
+
+
+def test_gotify_payload_shape() -> None:
+    url, method, body = notify.build_channel_request(
+        "gotify", "push.example.com/A1", "正文", title="标题"
+    )
+
+    assert method == "POST"
+    assert url == "https://push.example.com/message?token=A1"
+    data = json.loads(body)
+    assert data["title"] == "标题"
+    assert data["message"] == "正文"
+    assert data["priority"] == 5
 
 
 def test_channel_notifier_enabled_by_key() -> None:

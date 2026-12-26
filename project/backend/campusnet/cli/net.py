@@ -433,6 +433,28 @@ def cmd_usage(args: argparse.Namespace) -> int:
 
     store = Store()
     account_id = int(getattr(args, "account", 0) or 0)
+    if getattr(args, "summary", False):
+        data = usage_mod.daily_usage(store, account_id=account_id)
+        if getattr(args, "json", False):
+            print(json.dumps(data, ensure_ascii=False, indent=2))
+            return 0
+        rows = data.get("items") or []
+        if not rows:
+            print(f"今天（{data.get('since', '')} 起）还没有采样。")
+            print("监控跑着会自动采；也可以先 `campusnet usage --save` 手动存一条。")
+            return 0
+        print(f"今日用量（自 {data.get('since', '')}）")
+        print("账号            今日流量      今日时长    采样数  最近采样")
+        for row in rows:
+            print(
+                f"{str(row.get('account_name') or '#' + str(row.get('account_id'))):<14} "
+                f"{row.get('used_human') or '—':<13} "
+                f"{row.get('duration_human') or '—':<11} "
+                f"{row.get('samples', 0):<7} "
+                f"{str(row.get('last_ts') or '—')}"
+            )
+        return 0
+
     if getattr(args, "history", False):
         data = usage_mod.history(
             store, account_id=account_id, limit=int(getattr(args, "limit", 20) or 20)

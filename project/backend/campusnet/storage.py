@@ -801,6 +801,30 @@ class Store:
             )
             return max(0, cur.rowcount or 0)
 
+    def usage_samples_since(
+        self, since: str = "", account_id: int = 0, limit: int = 5000
+    ) -> list[dict[str, Any]]:
+        """按时间正序取采样，用于算「今日增量」。
+
+        ts 是 `YYYY-MM-DD HH:MM:SS` 本地时间字符串，字符串比较即可筛选。
+        正序是必须的：增量要按相邻两条做差，倒序会把方向算反。
+        """
+        clauses: list[str] = []
+        args: list[Any] = []
+        if since:
+            clauses.append("ts >= ?")
+            args.append(str(since))
+        if account_id:
+            clauses.append("account_id = ?")
+            args.append(int(account_id))
+        sql = "SELECT * FROM usage_samples"
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY id ASC LIMIT ?"
+        args.append(max(1, min(int(limit), 50000)))
+        with self._connection() as conn:
+            return [dict(row) for row in conn.execute(sql, tuple(args))]
+
 
 def accounts_to_rows(accounts: Iterable[Account]) -> list[dict[str, Any]]:
     return [a.public() for a in accounts]

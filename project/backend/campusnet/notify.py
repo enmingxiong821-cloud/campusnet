@@ -71,10 +71,13 @@ CHANNELS: dict[str, str] = {
     "generic": "通用 Webhook",
     "bark": "Bark",
     "serverchan": "Server酱",
+    "pushplus": "PushPlus（推送加）",
     "wecom": "企业微信机器人",
     "dingtalk": "钉钉机器人",
+    "feishu": "飞书自定义机器人",
     "telegram": "Telegram Bot",
     "ntfy": "ntfy",
+    "gotify": "Gotify（自建）",
 }
 
 
@@ -85,15 +88,34 @@ def channel_url(channel: str, key: str) -> str:
         return f"https://api.day.app/{key}"
     if channel == "serverchan":
         return f"https://sctapi.ftqq.com/{key}.send"
+    if channel == "pushplus":
+        # token 放在请求体里，URL 固定
+        return "https://www.pushplus.plus/send"
     if channel == "wecom":
         return f"https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key={key}"
     if channel == "dingtalk":
         return f"https://oapi.dingtalk.com/robot/send?access_token={key}"
+    if channel == "feishu":
+        return f"https://open.feishu.cn/open-apis/bot/v2/hook/{key}"
     if channel == "ntfy":
         return f"https://ntfy.sh/{key}"
     if channel == "telegram":
         token = key.partition("/")[0]  # key 形如 "<bot_token>/<chat_id>"
         return f"https://api.telegram.org/bot{token}/sendMessage"
+    if channel == "gotify":
+        # key 形如 "<host>/<app_token>"；host 可带 scheme（自建常用 http 内网地址）。
+        # 不能直接 partition("/")：带 scheme 时第一刀会切在 "http:" 后面。
+        scheme = ""
+        rest = key
+        if rest.startswith(("http://", "https://")):
+            scheme, _, rest = rest.partition("://")
+            scheme += "://"
+        else:
+            scheme = "https://"
+        host, _, token = rest.partition("/")
+        if not host or not token:
+            return ""
+        return f"{scheme}{host.rstrip('/')}/message?token={token}"
     return ""
 
 
@@ -115,9 +137,31 @@ def build_channel_request(
             {"title": title or "校园网自连", "body": text}, ensure_ascii=False
         ).encode("utf-8")
         return url, "POST", body
+    if channel == "pushplus":
+        body = json.dumps(
+            {
+                "token": key,
+                "title": title or "校园网自连",
+                "content": text,
+                "template": "txt",
+            },
+            ensure_ascii=False,
+        ).encode("utf-8")
+        return url, "POST", body
     if channel in ("wecom", "dingtalk"):
         body = json.dumps(
             {"msgtype": "text", "text": {"content": text}}, ensure_ascii=False
+        ).encode("utf-8")
+        return url, "POST", body
+    if channel == "feishu":
+        body = json.dumps(
+            {"msg_type": "text", "content": {"text": text}}, ensure_ascii=False
+        ).encode("utf-8")
+        return url, "POST", body
+    if channel == "gotify":
+        body = json.dumps(
+            {"title": title or "校园网自连", "message": text, "priority": 5},
+            ensure_ascii=False,
         ).encode("utf-8")
         return url, "POST", body
     if channel == "telegram":

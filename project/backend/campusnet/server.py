@@ -740,6 +740,9 @@ _SETTING_KINDS: dict[str, type] = {
     "daily_login_limit": int,
     "session_keepalive": bool,
     "session_keepalive_interval": int,
+    "usage_sample_interval": int,
+    "usage_alert_balance": int,
+    "usage_alert_used_gb": float,
 }
 
 
@@ -758,6 +761,11 @@ def _coerce_setting(key: str, value: Any) -> Any:
     elif kind is int:
         if isinstance(value, bool) or not isinstance(value, int):
             raise ApiError(HTTPStatus.BAD_REQUEST, f"{key} 需要整数")
+    elif kind is float:
+        # 前端 number 输入框可能给出整数；bool 是 int 子类，必须单独挡掉。
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ApiError(HTTPStatus.BAD_REQUEST, f"{key} 需要数字")
+        value = float(value)
     elif kind is str:
         if not isinstance(value, str):
             raise ApiError(HTTPStatus.BAD_REQUEST, f"{key} 需要字符串")
@@ -1582,6 +1590,16 @@ def routes_quality(
         data = usage_mod.history(store, account_id=account_id, limit=limit)
         h._send(HTTPStatus.OK, {"ok": True, "history": data.get("items") or []})
 
+    def usage_summary(ctx: dict[str, Any], h: ApiHandler) -> None:
+        """今日增量：靠采样表算，不联网。"""
+        query = ctx["query"]
+        account_id = int(_clamped_float((query.get("account") or ["0"])[0], 0, 0, 10**9))
+        data = usage_mod.daily_usage(store, account_id=account_id)
+        h._send(
+            HTTPStatus.OK,
+            {"ok": True, "since": data.get("since"), "summary": data.get("items") or []},
+        )
+
     def ipv6_get(_: dict[str, Any], h: ApiHandler) -> None:
         h._send(HTTPStatus.OK, {"ok": True, "status": ipv6_mod.status()})
 
@@ -1666,6 +1684,7 @@ def routes_quality(
         ("GET", "/api/usage"): usage_get,
         ("POST", "/api/usage/sample"): usage_sample,
         ("GET", "/api/usage/history"): usage_history,
+        ("GET", "/api/usage/summary"): usage_summary,
         ("GET", "/api/ipv6"): ipv6_get,
     }
 

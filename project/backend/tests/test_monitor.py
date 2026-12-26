@@ -1209,3 +1209,33 @@ def test_check_all_calls_prune_aux_tables(store, monkeypatch) -> None:  # noqa: 
     monkeypatch.setattr(mon, "_prune_aux_tables", lambda: calls.append(2))
     mon.check_all()
     assert calls == [1, 2]
+
+
+def test_check_all_samples_usage_only_when_online(store, account, monkeypatch) -> None:  # noqa: ANN001
+    """整轮全掉线时不采样：门户多半也连不上，别把超时叠进 5 秒重试节奏。"""
+    from campusnet import usage as usage_mod
+
+    store.add_account(account)
+    calls: list[int] = []
+    monkeypatch.setattr(
+        usage_mod,
+        "maybe_sample",
+        lambda store, timeout=6.0: calls.append(1) or {"ok": True, "items": []},
+    )
+
+    mon = Monitor(store, interval=10)
+    monkeypatch.setattr(
+        mon,
+        "check_account",
+        lambda acc: CheckOutcome(acc.id, acc.name, False, STATE_OFFLINE, "down"),
+    )
+    mon.check_all()
+    assert calls == []
+
+    monkeypatch.setattr(
+        mon,
+        "check_account",
+        lambda acc: CheckOutcome(acc.id, acc.name, True, STATE_ONLINE, "ok"),
+    )
+    mon.check_all()
+    assert calls == [1]

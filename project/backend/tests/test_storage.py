@@ -48,6 +48,17 @@ def test_usage_samples_roundtrip_and_prune(store: Store, account: Account) -> No
     assert len(store.list_usage_samples(limit=10)) == 1
 
 
+def test_usage_samples_since_filters_and_orders(store: Store, account: Account) -> None:
+    account_id = store.add_account(account)
+    store.add_usage_sample(account_id, {"online": True, "sum_bytes": 1})
+    store.add_usage_sample(account_id, {"online": True, "sum_bytes": 2})
+    # 时间筛选：未来的 since 一条都取不到，过去的 since 全取到
+    assert store.usage_samples_since(since="2999-01-01 00:00:00") == []
+    rows = store.usage_samples_since(since="2000-01-01 00:00:00", account_id=account_id)
+    assert [row["sum_bytes"] for row in rows] == [1, 2]  # 正序，增量要做差
+    assert store.usage_samples_since(account_id=account_id + 1) == []
+
+
 def test_add_and_get_account(store: Store, account: Account) -> None:
     new_id = store.add_account(account)
     assert new_id > 0

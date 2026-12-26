@@ -1298,6 +1298,26 @@ def test_settings_get_and_put(api: _Api) -> None:
     assert status == 200 and data["settings"]["headless"] is False
 
 
+def test_settings_usage_keys_and_float_validation(api: _Api) -> None:
+    status, data = call(
+        f"{api}/api/settings",
+        "PUT",
+        {"usage_sample_interval": 900, "usage_alert_balance": 10, "usage_alert_used_gb": 2.5},
+    )
+    assert status == 200, data
+    assert data["settings"]["usage_sample_interval"] == 900
+    assert data["settings"]["usage_alert_balance"] == 10
+    assert data["settings"]["usage_alert_used_gb"] == 2.5
+
+    # 整数也接受（前端 number 框给的是 int），但字符串/布尔一律 400
+    status, data = call(f"{api}/api/settings", "PUT", {"usage_alert_used_gb": 5})
+    assert status == 200 and data["settings"]["usage_alert_used_gb"] == 5.0
+    status, data = call(f"{api}/api/settings", "PUT", {"usage_alert_used_gb": "bad"})
+    assert status == 400 and "数字" in data["error"]
+    status, data = call(f"{api}/api/settings", "PUT", {"usage_alert_used_gb": True})
+    assert status == 400
+
+
 def test_settings_stealth_keys_roundtrip_and_apply(api: _Api) -> None:
     """隐身参数能写、能读，并且写完后运行期配置立即生效。"""
     from campusnet import stealth
@@ -2912,6 +2932,19 @@ def test_usage_sample_and_history_routes(api: _Api, monkeypatch: pytest.MonkeyPa
     )
     status, data = call(f"{api}/api/usage/history?limit=5")
     assert status == 200 and data["history"][0]["used_human"] == "1.00 GB"
+
+    monkeypatch.setattr(
+        server_mod.usage_mod,
+        "daily_usage",
+        lambda store, account_id=0: {
+            "ok": True,
+            "since": "2026-12-26 00:00:00",
+            "items": [{"account_id": 1, "used_human": "1.00 GB", "samples": 2}],
+        },
+    )
+    status, data = call(f"{api}/api/usage/summary")
+    assert status == 200 and data["summary"][0]["used_human"] == "1.00 GB"
+    assert data["since"] == "2026-12-26 00:00:00"
 
 
 def test_ddns_routes(api: _Api, monkeypatch: pytest.MonkeyPatch) -> None:

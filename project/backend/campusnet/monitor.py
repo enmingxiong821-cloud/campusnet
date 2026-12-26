@@ -1137,6 +1137,17 @@ class Monitor:
                 ddns_mod.maybe_update(self.store)
             except Exception:  # noqa: BLE001
                 pass
+            # 用量采样同理：按 usage_sample_interval 自节流（默认 30 分钟），
+            # 只采启用账号；失败已在 maybe_sample 内落 warning 事件。
+            # 整轮全掉线时不采：门户多半也连不上，采样只会把 6 秒超时
+            # 叠加到 5 秒重试节奏上，拖慢恢复。
+            if any(item.get("online") for item in results):
+                try:
+                    from . import usage as usage_mod
+
+                    usage_mod.maybe_sample(self.store)
+                except Exception:  # noqa: BLE001
+                    pass
             return results
         finally:
             self.running = False

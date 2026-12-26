@@ -1237,6 +1237,48 @@ def test_usage_save_and_history(
     assert "已用流量" in out and "1.00 GB" in out
 
 
+def test_usage_summary_command(
+    monkeypatch: pytest.MonkeyPatch, capsys, isolated_store: Account
+) -> None:  # noqa: ANN001
+    from campusnet import usage as usage_mod
+
+    monkeypatch.setattr(
+        usage_mod,
+        "daily_usage",
+        lambda store, account_id=0: {
+            "ok": True,
+            "since": "2026-12-26 00:00:00",
+            "items": [
+                {
+                    "account_id": 1,
+                    "account_name": "模拟账号",
+                    "used_human": "1.00 GB",
+                    "duration_human": "2m 0s",
+                    "samples": 3,
+                    "last_ts": "2026-12-26 08:00:00",
+                }
+            ],
+        },
+    )
+    rc = run(["usage", "--summary"], monkeypatch)
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "今日用量" in out and "1.00 GB" in out and "2026-12-26 08:00:00" in out
+
+    monkeypatch.setattr(
+        usage_mod,
+        "daily_usage",
+        lambda store, account_id=0: {
+            "ok": True,
+            "since": "2026-12-26 00:00:00",
+            "items": [],
+        },
+    )
+    rc = run(["usage", "--summary"], monkeypatch)
+    out = capsys.readouterr().out
+    assert rc == 0 and "还没有采样" in out
+
+
 def test_ddns_configure_status_and_dry_run(
     monkeypatch: pytest.MonkeyPatch, capsys, isolated_store: Account
 ) -> None:  # noqa: ANN001

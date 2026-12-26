@@ -9,12 +9,18 @@
 
 from __future__ import annotations
 
+import time
 from typing import Any
 
 from . import portal, srun
 from .storage import Account, Store
 
 _UNITS = ("B", "KB", "MB", "GB", "TB", "PB")
+# 监控侧定时采样：默认 30 分钟一条，关闭用 0；低于 60 秒没有意义，
+# 只会把门户接口和采样表刷爆。
+DEFAULT_SAMPLE_INTERVAL = 1800
+MIN_SAMPLE_INTERVAL = 60
+SAMPLE_LAST_KEY = "usage_sample_last_attempt"
 
 
 def human_bytes(value: Any) -> str:
@@ -97,15 +103,23 @@ def collect_all(store: Store, account_id: int = 0, timeout: float = 6.0) -> dict
 
 
 def _int_setting(store: Store, key: str, default: int) -> int:
+    # 0 是合法值（阈值/间隔都拿 0 表示关闭），不能走 `or default`：
+    # 那会把「关掉采样」读成默认的 1800，用户怎么设都关不掉。
+    raw = store.get_setting(key, default)
+    if raw is None:
+        return default
     try:
-        return int(float(store.get_setting(key, default) or default))
+        return int(float(raw))
     except (TypeError, ValueError):
         return default
 
 
 def _float_setting(store: Store, key: str, default: float) -> float:
+    raw = store.get_setting(key, default)
+    if raw is None:
+        return default
     try:
-        return float(store.get_setting(key, default) or default)
+        return float(raw)
     except (TypeError, ValueError):
         return default
 
@@ -172,12 +186,15 @@ def save_samples(store: Store, items: list[dict[str, Any]]) -> int:
     return saved
 
 
-def sample(store: Store, account_id: int = 0, timeout: float = 6.0) -> dict[str, Any]:
-    """查询 + 落库 + 阈值告警（跨阈值时写一条 warning 事件）。"""
-    result = collect_all(store, account_id=account_id, timeout=timeout)
+def _finish_sample(store: Store, items: list[dict[str, Any]]) -> dict[str, Any]:
+    """已采集的结果 → 落库 + 跨阈值告警，sample 与 sample_enabled 共用。"""
+    result: dict[str, Any] = {
+        "ok": any(item.get("ok") for item in items),
+        "items": items,
+    }
     previous: dict[int, dict[str, Any] | None] = {}
     saved = 0
-    for item in result["items"]:
+    for item in items:
         if not item.get("ok") or not item.get("supported"):
             continue
         aid = int(item.get("account_id") or 0)
@@ -187,7 +204,7 @@ def sample(store: Store, account_id: int = 0, timeout: float = 6.0) -> dict[str,
         store.add_usage_sample(aid, item)
         saved += 1
     alerts: list[dict[str, Any]] = []
-    for item in result["items"]:
+    for item in items:
         aid = int(item.get("account_id") or 0)
         for alert in evaluate_alerts(store, item, previous.get(aid)):
             entry = {**alert, "account_id": aid, "account_name": item.get("account_name", "")}
@@ -204,6 +221,138 @@ def sample(store: Store, account_id: int = 0, timeout: float = 6.0) -> dict[str,
     result["alerts"] = alerts
     result["saved"] = saved
     return result
+
+
+def sample(store: Store, account_id: int = 0, timeout: float = 6.0) -> dict[str, Any]:
+    """查询 + 落库 + 阈值告警（跨阈值时写一条 warning 事件）。"""
+    result = collect_all(store, account_id=account_id, timeout=timeout)
+    if not result.get("items"):
+        return {"ok": bool(result.get("ok")), "items": [], "error": result.get("error", "")}
+    return _finish_sample(store, result["items"])
+
+
+def sample_enabled(store: Store, timeout: float = 6.0) -> dict[str, Any]:
+    """只采启用中的账号：监控线程不该为停用账号去敲门户。"""
+    items = [
+        collect(account, timeout=timeout)
+        for account in store.list_accounts(enabled_only=True)
+    ]
+    return _finish_sample(store, items)
+
+
+def sample_interval(store: Store) -> int:
+    """自动采样间隔（秒）；0 表示关闭，正数不低于 60。"""
+    value = _int_setting(store, "usage_sample_interval", DEFAULT_SAMPLE_INTERVAL)
+    if value <= 0:
+        return 0
+    return max(MIN_SAMPLE_INTERVAL, value)
+
+
+def maybe_sample(store: Store, timeout: float = 6.0) -> dict[str, Any]:
+    """监控每轮调用；按 usage_sample_interval 节流。
+
+    先落尝试时间再采样：门户不通时如果只在成功后记账，每一轮检测都会
+    再等一个 6 秒超时，检测循环被拖垮，采样也永远等不到「成功」。
+    """
+    interval = sample_interval(store)
+    if interval <= 0:
+        return {"ok": True, "skipped": "disabled", "items": []}
+    now = time.time()
+    try:
+        last = float(store.get_setting(SAMPLE_LAST_KEY, 0) or 0)
+    except (TypeError, ValueError):
+        last = 0.0
+    if last and now - last < interval:
+        return {"ok": True, "skipped": "throttled", "items": []}
+    try:
+        store.set_setting(SAMPLE_LAST_KEY, now)
+    except Exception:  # noqa: BLE001 - 写节流时间失败也要继续这一次采样
+        pass
+    result = sample_enabled(store, timeout=timeout)
+    if result.get("error"):
+        try:
+            store.add_event(
+                f"定时用量采样失败：{result['error']}",
+                level="warning",
+                stage="usage",
+            )
+        except Exception:  # noqa: BLE001 - 写事件失败不影响检测
+            pass
+    return result
+
+
+def _today_start(now: float | None = None) -> str:
+    """本地时区当天 00:00:00，格式与 usage_samples.ts 一致。"""
+    stamp = time.time() if now is None else float(now)
+    return time.strftime("%Y-%m-%d 00:00:00", time.localtime(stamp))
+
+
+def daily_usage(
+    store: Store, account_id: int = 0, now: float | None = None
+) -> dict[str, Any]:
+    """今天的增量：相邻采样的正差值累加。
+
+    门户的 sum_bytes / sum_seconds 是当前会话累计值，重连后会归零。
+    「最新 - 最早」在重连当天会算成负数或一个大跳变；按相邻两条只累加
+    正差，重连只丢掉那一次差值，不污染全天数字。
+    """
+    since = _today_start(now)
+    rows = store.usage_samples_since(since=since, account_id=account_id)
+    names = {int(account.id): account.name for account in store.list_accounts()}
+    per: dict[int, dict[str, Any]] = {}
+    for row in rows:
+        aid = int(row.get("account_id") or 0)
+        item = per.setdefault(
+            aid,
+            {
+                "account_id": aid,
+                "samples": 0,
+                "used_bytes": 0,
+                "seconds": 0,
+                "first_ts": row.get("ts"),
+                "last": None,
+            },
+        )
+        prev = item["last"]
+        cur_bytes = row.get("sum_bytes")
+        cur_seconds = row.get("sum_seconds")
+        if prev is not None:
+            prev_bytes = prev.get("sum_bytes")
+            prev_seconds = prev.get("sum_seconds")
+            if (
+                isinstance(prev_bytes, int)
+                and isinstance(cur_bytes, int)
+                and cur_bytes >= prev_bytes
+            ):
+                item["used_bytes"] += cur_bytes - prev_bytes
+            if (
+                isinstance(prev_seconds, int)
+                and isinstance(cur_seconds, int)
+                and cur_seconds >= prev_seconds
+            ):
+                item["seconds"] += cur_seconds - prev_seconds
+        item["last"] = row
+        item["samples"] += 1
+    items: list[dict[str, Any]] = []
+    for aid in sorted(per):
+        item = per[aid]
+        last = item["last"] or {}
+        items.append(
+            {
+                "account_id": aid,
+                "account_name": names.get(aid, ""),
+                "samples": item["samples"],
+                "used_bytes": item["used_bytes"],
+                "used_human": human_bytes(item["used_bytes"]),
+                "seconds": item["seconds"],
+                "duration_human": human_duration(item["seconds"]),
+                "balance": last.get("user_balance"),
+                "online": bool(last.get("online")),
+                "first_ts": item["first_ts"],
+                "last_ts": last.get("ts"),
+            }
+        )
+    return {"ok": True, "since": since, "items": items}
 
 
 def history(store: Store, account_id: int = 0, limit: int = 50) -> dict[str, Any]:

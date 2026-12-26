@@ -6,6 +6,22 @@
 变更条目取自提交记录。**未发布**一节是 `main` 上已有、尚未打 tag 的内容；
 这里只记「用户能感知到什么变了」，实现细节看对应提交。
 
+## [未发布]
+
+### 新增
+- **定时用量采样 + 今日增量**：监控循环按 `usage_sample_interval`（默认 1800 秒，0=关闭，最小 60）
+  自动只采启用账号；CLI `usage --summary`、API `GET /api/usage/summary`，控制台「会话用量」
+  面板新增「今日增量」表——当天相邻采样只累加正差值，重连归零不会把全天算成负数。设置页新增
+  采样间隔、余额告警阈值、已用流量告警（GB）三项；`PUT /api/settings` 白名单同步放行，
+  并新增 float 类型校验。
+- **通知渠道补齐**：新增 PushPlus（推送加）、飞书自定义机器人、Gotify（key 填
+  `host/app_token`，支持 `http://` 自建内网地址）；设置页渠道下拉同步，负载形状见
+  `notify.build_channel_request`。
+
+### 修复
+- **设置值 0 被当成缺省**：`usage._int_setting` / `_float_setting` 不再用 `or default`，
+  `usage_sample_interval=0` 与阈值为 0 现在真能关掉对应功能。
+
 ## [2.10.0] - 2026-12-26
 
 ### 新增

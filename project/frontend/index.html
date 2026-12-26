@@ -414,6 +414,7 @@
           <button class="ghost" id="btnUsageSample">采样入库</button>
           <span class="hint" style="margin:0" id="usageHint">已用流量 / 在线时长 / 余额（SRUN 门户，免凭据）</span>
         </div>
+        <div id="usageToday" style="margin-top:8px"><div class="hint">今日增量会在监控自动采样后显示。</div></div>
         <div id="usageResult" style="margin-top:8px"><div class="hint">点「查询」读取门户的当前会话。</div></div>
         <div id="usageHistory" style="margin-top:8px"><div class="hint">采样记录会按时间倒序显示在这里。</div></div>
       </div>
@@ -464,17 +465,20 @@
               <option value="generic">通用 Webhook</option>
               <option value="bark">Bark（iOS）</option>
               <option value="serverchan">Server酱</option>
+              <option value="pushplus">PushPlus（推送加）</option>
               <option value="wecom">企业微信机器人</option>
               <option value="dingtalk">钉钉机器人</option>
+              <option value="feishu">飞书自定义机器人</option>
               <option value="telegram">Telegram Bot</option>
               <option value="ntfy">ntfy</option>
+              <option value="gotify">Gotify（自建）</option>
             </select>
           </label>
           <label id="notifyUrlLabel"><span class="lbl">Webhook 地址</span>
             <input id="setNotifyUrl" placeholder="通用渠道填完整 webhook URL">
           </label>
           <label id="notifyKeyLabel" hidden><span class="lbl">渠道 Key</span>
-            <input id="setNotifyKey" placeholder="Bark 填设备 key；Telegram 填 bot_token/chat_id">
+            <input id="setNotifyKey" placeholder="Bark 填设备 key；Telegram 填 bot_token/chat_id；Gotify 填 host/app_token">
           </label>
           <label><span class="lbl">连续失败几次后通知</span>
             <input type="number" id="setNotifyAfter" min="1" max="99" placeholder="3">
@@ -491,6 +495,9 @@
           <label><span class="lbl">质量采样间隔（秒）</span><input type="number" id="setQualityInterval" min="5" max="3600"></label>
           <label><span class="lbl">质量告警分数线（低于则告警）</span><input type="number" id="setQualityScore" min="0" max="100"></label>
           <label><span class="lbl">连续几次低分后告警</span><input type="number" id="setQualityAfter" min="1" max="99"></label>
+          <label><span class="lbl">用量自动采样间隔（秒，0=关闭）</span><input type="number" id="setUsageInterval" min="0" max="86400" placeholder="1800"></label>
+          <label><span class="lbl">余额告警阈值（原始值，0=关闭）</span><input type="number" id="setUsageAlertBalance" min="0" placeholder="0"></label>
+          <label><span class="lbl">已用流量告警（GB，0=关闭）</span><input type="number" id="setUsageAlertGB" min="0" step="0.1" placeholder="0"></label>
           <label><span class="lbl">浏览器指纹档位</span>
             <select id="setStealthProfile">
               <option value="chrome">Chrome（默认）</option>
@@ -1434,6 +1441,7 @@ let settingsDirty = false;
 const SETTINGS_FIELDS = ['setInterval', 'setHeadless', 'setAutostart',
   'setNotifyChannel', 'setNotifyUrl', 'setNotifyKey', 'setNotifyAfter',
   'setQualityNotify', 'setDdnsNotify', 'setQualityEnabled', 'setQualityInterval', 'setQualityScore', 'setQualityAfter',
+  'setUsageInterval', 'setUsageAlertBalance', 'setUsageAlertGB',
   'setStealthProfile', 'setStealthJitter', 'setStealthRedact', 'setStealthMask'];
 
 for (const id of SETTINGS_FIELDS) {
@@ -1466,6 +1474,9 @@ async function loadSettings() {
     $('setQualityInterval').value = settings.quality_interval ?? 60;
     $('setQualityScore').value = settings.quality_alert_score ?? 50;
     $('setQualityAfter').value = settings.quality_alert_after ?? 3;
+    $('setUsageInterval').value = settings.usage_sample_interval ?? 1800;
+    $('setUsageAlertBalance').value = settings.usage_alert_balance ?? 0;
+    $('setUsageAlertGB').value = settings.usage_alert_used_gb ?? 0;
     $('setStealthProfile').value = settings.stealth_profile || 'chrome';
     $('setStealthJitter').value = settings.stealth_jitter_pct ?? 15;
     $('setStealthRedact').value = (settings.stealth_redact === false) ? '0' : '1';
@@ -1508,6 +1519,9 @@ async function saveSettings() {
         quality_interval: Math.max(5, +$('setQualityInterval').value || 60),
         quality_alert_score: Math.min(100, Math.max(0, +$('setQualityScore').value || 50)),
         quality_alert_after: Math.max(1, +$('setQualityAfter').value || 3),
+        usage_sample_interval: Math.max(0, +$('setUsageInterval').value || 0),
+        usage_alert_balance: Math.max(0, +$('setUsageAlertBalance').value || 0),
+        usage_alert_used_gb: Math.max(0, +$('setUsageAlertGB').value || 0),
         stealth_profile: $('setStealthProfile').value,
         stealth_jitter_pct: Math.min(50, Math.max(0, +$('setStealthJitter').value || 0)),
         stealth_redact: $('setStealthRedact').value === '1',
@@ -2033,13 +2047,40 @@ function renderUsageHistory(items) {
   $('usageHistory').innerHTML = `<table><thead><tr><th>时间</th><th>账号</th><th>已用</th><th>在线</th><th>余额</th></tr></thead><tbody>${rows}</tbody></table>`;
 }
 
-async function loadUsageHistory() {
-  try {
-    const r = await api('/api/usage/history?limit=10', { timeout: 15000 });
-    renderUsageHistory(r.history || []);
-  } catch (e) {
-    $('usageHistory').innerHTML = `<div class="hint">历史读取失败：${esc(e.message)}</div>`;
+function renderUsageSummary(items, since) {
+  if (!items || !items.length) {
+    $('usageToday').innerHTML = `<div class="hint">今天（${esc(since || '')} 起）还没有采样；监控开着时会按「用量自动采样间隔」自动累积。</div>`;
+    return;
   }
+  const rows = items.map(r => `<tr>
+    <td>${esc(r.account_name || '#' + r.account_id)}</td>
+    <td>${esc(r.used_human || '0 B')}</td>
+    <td>${esc(r.duration_human || '0s')}</td>
+    <td>${esc(String(r.samples || 0))}</td>
+    <td class="mono">${esc(String(r.last_ts || '—'))}</td>
+  </tr>`).join('');
+  $('usageToday').innerHTML = `<div class="hint" style="margin-bottom:4px">今日增量（自 ${esc(since || '')}，按相邻采样正差值累加；重连归零不算负）</div>
+    <table><thead><tr><th>账号</th><th>今日流量</th><th>今日时长</th><th>采样数</th><th>最近采样</th></tr></thead><tbody>${rows}</tbody></table>`;
+}
+
+async function loadUsageSummary() {
+  try {
+    const r = await api('/api/usage/summary', { timeout: 10000 });
+    renderUsageSummary(r.summary || [], r.since || '');
+  } catch (e) {
+    $('usageToday').innerHTML = `<div class="hint">今日用量读取失败：${esc(e.message)}</div>`;
+  }
+}
+
+async function loadUsageHistory() {
+  await Promise.all([loadUsageSummary(), (async () => {
+    try {
+      const r = await api('/api/usage/history?limit=10', { timeout: 15000 });
+      renderUsageHistory(r.history || []);
+    } catch (e) {
+      $('usageHistory').innerHTML = `<div class="hint">历史读取失败：${esc(e.message)}</div>`;
+    }
+  })()]);
 }
 
 async function runUsageSample() {
@@ -2502,7 +2543,7 @@ renderInstallHint();
 
 initAuth().then(async data => {
   if (await claimPairFromHash()) return;
-  if (!authRequired || data.authenticated) refresh();
+  if (!authRequired || data.authenticated) { refresh(); loadUsageHistory(); }
 }).catch(err => {
   if (err.isNetwork) {
     // 请求没到达服务。原来这里弹的是令牌框，方向完全错了——电脑关着的时候根本
