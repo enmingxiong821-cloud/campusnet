@@ -22,7 +22,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any
 
-from . import crypto, diagnose, egress
+from . import crypto, diagnose, egress, ipv6
 from .storage import Store
 
 CONFIG_KEY = "ddns_config"
@@ -57,6 +57,7 @@ def load_config(store: Store) -> dict[str, Any]:
         "enabled": False,
         "token_obf": "",
         "key_id": "",
+        "record_type": "A",
     }
     if isinstance(raw, dict):
         for key in config:
@@ -74,6 +75,7 @@ def save_config(
     token: str | None = None,
     key_id: str | None = None,
     source: str = "local",
+    record_type: str = "A",
     ttl: int = DEFAULT_TTL,
     interval: int = DEFAULT_INTERVAL,
     enabled: bool = True,
@@ -93,12 +95,16 @@ def save_config(
     source = (source or "local").strip().lower()
     if source not in ("local", "public"):
         raise DdnsError("source 只能是 local（本机内网 IP）或 public（出口公网 IP）")
+    record_type = (record_type or "A").strip().upper()
+    if record_type not in ("A", "AAAA"):
+        raise DdnsError("record_type 只能是 A 或 AAAA")
     previous = load_config(store)
     config = {
         "provider": provider,
         "domain": domain,
         "zone": zone,
         "source": source,
+        "record_type": record_type,
         "ttl": max(60, int(ttl or DEFAULT_TTL)),
         "interval": max(MIN_INTERVAL, int(interval or DEFAULT_INTERVAL)),
         "enabled": bool(enabled),
@@ -136,9 +142,29 @@ def _split_domain(domain: str, zone: str = "") -> tuple[str, str]:
     return zone, domain[: -(len(zone) + 1)]
 
 
-def current_ip(source: str = "local", timeout: float = 3.0) -> dict[str, Any]:
-    """取要写入 A 记录的 IPv4；local=本机默认路由源地址，public=HTTP 出口。"""
+def current_ip(
+    source: str = "local", timeout: float = 3.0, record_type: str = "A"
+) -> dict[str, Any]:
+    """取要写入记录的值。
+
+    A：local=本机默认路由源地址，public=HTTP 出口公网 IP。
+    AAAA：IPv6 一般不做 NAT，两种 source 都取 IPv6 默认出口源地址。
+    """
     source = (source or "local").strip().lower()
+    record_type = (record_type or "A").strip().upper()
+    if record_type not in ("A", "AAAA"):
+        raise DdnsError("record_type 只能是 A 或 AAAA")
+    if record_type == "AAAA":
+        raw = ipv6.exit_ipv6(timeout=min(timeout, 1.0))
+        if not raw or not ipv6.is_usable_ipv6(raw):
+            raise DdnsError("没有可用的 IPv6 地址（先确认 IPv6 能出网）")
+        address = ipaddress.IPv6Address(raw.split("%", 1)[0])
+        return {
+            "ip": str(address),
+            "source": source,
+            "detail": "ipv6-default-route",
+            "type": "AAAA",
+        }
     if source == "public":
         data = egress.public_ip_http(timeout=timeout)
         ip, detail = str(data.get("ip") or ""), str(data.get("source") or "")
@@ -149,8 +175,8 @@ def current_ip(source: str = "local", timeout: float = 3.0) -> dict[str, Any]:
     except ValueError as exc:
         raise DdnsError("没有可用的 IPv4 地址（先确认能上网）") from exc
     if address.version != 4:
-        raise DdnsError("DDNS 目前只支持 IPv4 A 记录")
-    return {"ip": str(address), "source": source, "detail": detail}
+        raise DdnsError("取到的是 IPv6 地址；要写 AAAA 请加 --record-type AAAA")
+    return {"ip": str(address), "source": source, "detail": detail, "type": "A"}
 
 
 def _http_json(
@@ -194,25 +220,26 @@ def _cf_error(data: dict[str, Any]) -> str:
 def cloudflare_update(
     config: dict[str, Any], ip: str, timeout: float = 10.0
 ) -> dict[str, Any]:
-    """新建或更新 Cloudflare A 记录；同名只保留一条。"""
+    """新建或更新 Cloudflare 记录（A/AAAA）；同名同类型只保留一条。"""
     token = crypto.deobfuscate(str(config.get("token_obf") or ""))
     if not token:
         raise DdnsError("Cloudflare 令牌解不开（换机器后需要重新配置）")
     zone = str(config.get("zone") or "")
     domain = str(config.get("domain") or "")
+    record_type = str(config.get("record_type") or "A").upper()
     base = f"{CF_API}/zones/{urllib.parse.quote(zone)}/dns_records"
     headers = {
         "Authorization": f"Bearer {token}",
         "Content-Type": "application/json",
         "Accept": "application/json",
     }
-    query = urllib.parse.urlencode({"type": "A", "name": domain, "per_page": 1})
+    query = urllib.parse.urlencode({"type": record_type, "name": domain, "per_page": 1})
     listing = _http_json("GET", f"{base}?{query}", headers, timeout=timeout)
     if not listing.get("success"):
         raise DdnsError(_cf_error(listing))
     records = listing.get("result") or []
     payload = {
-        "type": "A",
+        "type": record_type,
         "name": domain,
         "content": ip,
         "ttl": int(config.get("ttl") or DEFAULT_TTL),
@@ -233,6 +260,7 @@ def cloudflare_update(
         "action": action,
         "domain": domain,
         "ip": ip,
+        "type": record_type,
         "record_id": str(record.get("id") or ""),
         "ttl": payload["ttl"],
     }
@@ -286,11 +314,12 @@ def aliyun_update(config: dict[str, Any], ip: str, timeout: float = 10.0) -> dic
     """阿里云 DNS：按 RR + 类型找记录，有则更新、无则新增。"""
     domain = str(config.get("domain") or "")
     zone, rr = _split_domain(domain, str(config.get("zone") or ""))
+    record_type = str(config.get("record_type") or "A").upper()
     ttl = int(config.get("ttl") or DEFAULT_TTL)
     listing = _aliyun_call(
         config,
         "DescribeDomainRecords",
-        {"DomainName": zone, "RRKeyWord": rr, "Type": "A", "PageSize": 50},
+        {"DomainName": zone, "RRKeyWord": rr, "Type": record_type, "PageSize": 50},
         timeout,
     )
     records = (listing.get("DomainRecords") or {}).get("Record") or []
@@ -300,7 +329,8 @@ def aliyun_update(config: dict[str, Any], ip: str, timeout: float = 10.0) -> dic
         (
             item
             for item in records
-            if str(item.get("RR")) == rr and str(item.get("Type") or "").upper() == "A"
+            if str(item.get("RR")) == rr
+            and str(item.get("Type") or "").upper() == record_type
         ),
         None,
     )
@@ -311,7 +341,7 @@ def aliyun_update(config: dict[str, Any], ip: str, timeout: float = 10.0) -> dic
             {
                 "RecordId": record.get("RecordId"),
                 "RR": rr,
-                "Type": "A",
+                "Type": record_type,
                 "Value": ip,
                 "TTL": ttl,
             },
@@ -323,7 +353,7 @@ def aliyun_update(config: dict[str, Any], ip: str, timeout: float = 10.0) -> dic
         result = _aliyun_call(
             config,
             "AddDomainRecord",
-            {"DomainName": zone, "RR": rr, "Type": "A", "Value": ip, "TTL": ttl},
+            {"DomainName": zone, "RR": rr, "Type": record_type, "Value": ip, "TTL": ttl},
             timeout,
         )
         action = "created"
@@ -333,6 +363,7 @@ def aliyun_update(config: dict[str, Any], ip: str, timeout: float = 10.0) -> dic
         "action": action,
         "domain": domain,
         "ip": ip,
+        "type": record_type,
         "record_id": record_id,
         "ttl": ttl,
     }
@@ -397,11 +428,12 @@ def dnspod_update(config: dict[str, Any], ip: str, timeout: float = 10.0) -> dic
     """DNSPod（腾讯云 API 2021-03-23）：按主机记录找，有则改、无则建。"""
     domain = str(config.get("domain") or "")
     zone, rr = _split_domain(domain, str(config.get("zone") or ""))
+    record_type = str(config.get("record_type") or "A").upper()
     ttl = int(config.get("ttl") or DEFAULT_TTL)
     listing = _dnspod_call(
         config,
         "DescribeRecordList",
-        {"Domain": zone, "Subdomain": rr, "RecordType": "A"},
+        {"Domain": zone, "Subdomain": rr, "RecordType": record_type},
         timeout,
     )
     records = listing.get("RecordList") or []
@@ -410,7 +442,7 @@ def dnspod_update(config: dict[str, Any], ip: str, timeout: float = 10.0) -> dic
             item
             for item in records
             if str(item.get("Name")) == rr
-            and str(item.get("Type") or "").upper() == "A"
+            and str(item.get("Type") or "").upper() == record_type
         ),
         None,
     )
@@ -423,7 +455,7 @@ def dnspod_update(config: dict[str, Any], ip: str, timeout: float = 10.0) -> dic
                 "Domain": zone,
                 "RecordId": record.get("RecordId"),
                 "SubDomain": rr,
-                "RecordType": "A",
+                "RecordType": record_type,
                 "RecordLine": record_line,
                 "Value": ip,
                 "TTL": ttl,
@@ -439,7 +471,7 @@ def dnspod_update(config: dict[str, Any], ip: str, timeout: float = 10.0) -> dic
             {
                 "Domain": zone,
                 "SubDomain": rr,
-                "RecordType": "A",
+                "RecordType": record_type,
                 "RecordLine": record_line,
                 "Value": ip,
                 "TTL": ttl,
@@ -453,6 +485,7 @@ def dnspod_update(config: dict[str, Any], ip: str, timeout: float = 10.0) -> dic
         "action": action,
         "domain": domain,
         "ip": ip,
+        "type": record_type,
         "record_id": record_id,
         "ttl": ttl,
     }
@@ -463,6 +496,21 @@ def _last_ip(store: Store) -> dict[str, Any]:
     return last if isinstance(last, dict) else {}
 
 
+def _notify_ddns(store: Store, domain: str, ip: str, action: str, record_type: str) -> None:
+    """更新成功后按 notify_events 的 ddns 分类发通知；未开启则静默。"""
+    try:
+        from .notify import refresh
+
+        notifier = refresh(None, store)
+        notifier.send_event(
+            "ddns",
+            f"DDNS 更新 {domain} {record_type} → {ip}（{action}）",
+            state="ddns",
+        )
+    except Exception:  # noqa: BLE001 - 通知失败不影响已完成的 DNS 更新
+        pass
+
+
 def update(
     store: Store,
     *,
@@ -470,17 +518,23 @@ def update(
     force: bool = False,
     timeout: float = 10.0,
 ) -> dict[str, Any]:
-    """取 IP → 比对上次 → 调服务商；IP 未变且未 force 时跳过。"""
+    """取值 → 比对上次 → 调服务商；值未变且未 force 时跳过。"""
     config = load_config(store)
     if not configured(config):
         raise DdnsError("DDNS 未配置：先跑 `campusnet ddns --configure ...`")
-    current = current_ip(str(config.get("source") or "local"), timeout=min(timeout, 5.0))
+    record_type = str(config.get("record_type") or "A").upper()
+    current = current_ip(
+        str(config.get("source") or "local"),
+        timeout=min(timeout, 5.0),
+        record_type=record_type,
+    )
     last = _last_ip(store)
     same = bool(
         last
         and last.get("ip") == current["ip"]
         and last.get("domain") == config["domain"]
         and last.get("provider") == config["provider"]
+        and str(last.get("type") or "A").upper() == record_type
     )
     if same and not force:
         return {
@@ -490,6 +544,7 @@ def update(
             "provider": config["provider"],
             "domain": config["domain"],
             "ip": current["ip"],
+            "type": record_type,
             "source": current["source"],
             "last": last,
         }
@@ -500,9 +555,10 @@ def update(
             "provider": config["provider"],
             "domain": config["domain"],
             "ip": current["ip"],
+            "type": record_type,
             "source": current["source"],
             "planned": {
-                "type": "A",
+                "type": record_type,
                 "name": config["domain"],
                 "content": current["ip"],
                 "ttl": int(config.get("ttl") or DEFAULT_TTL),
@@ -518,6 +574,7 @@ def update(
     result = updater(config, current["ip"], timeout=timeout)
     result["source"] = current["source"]
     result["detail"] = current["detail"]
+    result["type"] = record_type
     try:
         store.set_setting(
             LAST_KEY,
@@ -525,6 +582,7 @@ def update(
                 "ip": current["ip"],
                 "domain": config["domain"],
                 "provider": config["provider"],
+                "type": record_type,
                 "at": _now_iso(),
             },
         )
@@ -532,12 +590,13 @@ def update(
         pass
     try:
         store.add_event(
-            f"DDNS 更新 {config['domain']} → {current['ip']}（{result['action']}）",
+            f"DDNS 更新 {config['domain']} {record_type} → {current['ip']}（{result['action']}）",
             level="info",
             stage="ddns",
         )
     except Exception:  # noqa: BLE001
         pass
+    _notify_ddns(store, str(config["domain"]), current["ip"], str(result["action"]), record_type)
     return {"ok": True, **result}
 
 
@@ -573,8 +632,11 @@ def status(store: Store) -> dict[str, Any]:
     last = _last_ip(store)
     current: dict[str, Any] | None = None
     error = ""
+    record_type = str(config.get("record_type") or "A").upper()
     try:
-        current = current_ip(str(config.get("source") or "local"), timeout=2.0)
+        current = current_ip(
+            str(config.get("source") or "local"), timeout=2.0, record_type=record_type
+        )
     except DdnsError as exc:
         error = str(exc)
     return {
@@ -583,6 +645,7 @@ def status(store: Store) -> dict[str, Any]:
         "configured": configured(config),
         "provider": config.get("provider", ""),
         "domain": config.get("domain", ""),
+        "record_type": record_type,
         "zone_set": bool(config.get("zone")),
         "token_set": bool(config.get("token_obf")),
         "key_id_set": bool(config.get("key_id")),

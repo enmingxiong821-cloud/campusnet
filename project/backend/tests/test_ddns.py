@@ -129,7 +129,7 @@ def test_update_skip_dry_run_and_force(store: Store, monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(
         ddns,
         "current_ip",
-        lambda source="local", timeout=3.0: {"ip": "10.1.2.3", "source": source, "detail": "x"},
+        lambda source="local", timeout=3.0, record_type="A": {"ip": "10.1.2.3", "source": source, "detail": "x", "type": record_type},
     )
 
     store.set_setting(
@@ -183,7 +183,7 @@ def test_maybe_update_disabled_throttled_and_error(store: Store, monkeypatch: py
 
 
 def test_status_does_not_leak_secrets(store: Store, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(ddns, "current_ip", lambda source="local", timeout=3.0: {"ip": "10.1.2.3", "source": source, "detail": ""})
+    monkeypatch.setattr(ddns, "current_ip", lambda source="local", timeout=3.0, record_type="A": {"ip": "10.1.2.3", "source": source, "detail": "", "type": record_type})
     empty = ddns.status(store)
     assert empty["configured"] is False and empty["token_set"] is False
 
@@ -353,7 +353,7 @@ def test_update_dispatches_to_provider(store: Store, monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(
         ddns,
         "current_ip",
-        lambda source="local", timeout=3.0: {"ip": "10.1.2.3", "source": source, "detail": ""},
+        lambda source="local", timeout=3.0, record_type="A": {"ip": "10.1.2.3", "source": source, "detail": "", "type": record_type},
     )
     called: dict[str, str] = {}
 
@@ -365,3 +365,149 @@ def test_update_dispatches_to_provider(store: Store, monkeypatch: pytest.MonkeyP
     result = ddns.update(store)
     assert called["provider"] == "aliyun"
     assert result["ok"] is True and result["provider"] == "aliyun"
+
+
+def test_current_ip_aaaa(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ddns.ipv6, "exit_ipv6", lambda **kwargs: "2001:db8::1")
+    monkeypatch.setattr(ddns.ipv6, "is_usable_ipv6", lambda address: True)
+    out = ddns.current_ip("local", record_type="AAAA")
+    assert out["ip"] == "2001:db8::1" and out["type"] == "AAAA"
+
+    monkeypatch.setattr(ddns.ipv6, "exit_ipv6", lambda **kwargs: "")
+    with pytest.raises(ddns.DdnsError, match="IPv6"):
+        ddns.current_ip("local", record_type="AAAA")
+    with pytest.raises(ddns.DdnsError, match="A 或 AAAA"):
+        ddns.current_ip("local", record_type="MX")
+
+
+def test_cloudflare_uses_requested_type(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, str, dict]] = []
+
+    def fake_http(method, url, headers, payload=None, timeout=10.0):  # noqa: ANN001
+        calls.append((method, url, payload or {}))
+        if method == "GET":
+            return {"success": True, "result": []}
+        return {"success": True, "result": {"id": "v6"}}
+
+    monkeypatch.setattr(ddns, "_http_json", fake_http)
+    result = ddns.cloudflare_update(
+        {
+            "zone": "z",
+            "domain": "home.example.com",
+            "token_obf": "obf:t",
+            "ttl": 600,
+            "record_type": "AAAA",
+        },
+        "2001:db8::1",
+    )
+    assert result["type"] == "AAAA"
+    assert "type=AAAA" in calls[0][1]
+    assert calls[-1][2]["type"] == "AAAA"
+
+
+def test_aliyun_and_dnspod_use_requested_type(monkeypatch: pytest.MonkeyPatch) -> None:
+    urls: list[str] = []
+
+    def fake_aliyun(method, url, headers, payload=None, timeout=10.0):  # noqa: ANN001
+        urls.append(url)
+        if "DescribeDomainRecords" in url:
+            return {"DomainRecords": {"Record": []}}
+        return {"RecordId": "a6"}
+
+    monkeypatch.setattr(ddns, "_http_json", fake_aliyun)
+    ddns.aliyun_update(
+        {
+            "provider": "aliyun",
+            "domain": "home.example.com",
+            "zone": "example.com",
+            "key_id": "ak",
+            "token_obf": "obf:sk",
+            "ttl": 600,
+            "record_type": "AAAA",
+        },
+        "2001:db8::1",
+    )
+    assert "Type=AAAA" in urls[-1]
+
+    payloads: list[dict] = []
+
+    def fake_dnspod(method, url, headers, payload=None, timeout=10.0):  # noqa: ANN001
+        payloads.append(payload or {})
+        if headers.get("X-TC-Action") == "DescribeRecordList":
+            return {"Response": {"RecordList": []}}
+        return {"Response": {"RecordId": "d6"}}
+
+    monkeypatch.setattr(ddns, "_http_json", fake_dnspod)
+    ddns.dnspod_update(
+        {
+            "provider": "dnspod",
+            "domain": "home.example.com",
+            "zone": "example.com",
+            "key_id": "sid",
+            "token_obf": "obf:skey",
+            "ttl": 600,
+            "record_type": "AAAA",
+        },
+        "2001:db8::1",
+    )
+    assert payloads[-1]["RecordType"] == "AAAA"
+
+
+def test_update_type_change_and_notification(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _configure(store, record_type="AAAA")
+    monkeypatch.setattr(
+        ddns,
+        "current_ip",
+        lambda source="local", timeout=3.0, record_type="A": {
+            "ip": "2001:db8::1",
+            "source": source,
+            "detail": "",
+            "type": record_type,
+        },
+    )
+    store.set_setting(
+        ddns.LAST_KEY,
+        {"ip": "2001:db8::1", "domain": "home.example.com", "provider": "cloudflare", "type": "A"},
+    )
+    monkeypatch.setattr(
+        ddns,
+        "cloudflare_update",
+        lambda config, ip, timeout=10.0: {
+            "provider": "cloudflare",
+            "action": "updated",
+            "domain": config["domain"],
+            "ip": ip,
+        },
+    )
+    sent: list[tuple[str, str]] = []
+    from campusnet import notify
+
+    class FakeNotifier:
+        def send_event(self, category, text, state=""):  # noqa: ANN001
+            sent.append((category, text))
+            return True
+
+    monkeypatch.setattr(notify, "refresh", lambda notifier, store: FakeNotifier())
+    result = ddns.update(store, force=False)
+    assert result.get("skipped") is not True
+    assert result["type"] == "AAAA"
+    assert sent and sent[0][0] == "ddns" and "AAAA" in sent[0][1]
+
+
+def test_status_includes_record_type(store: Store, monkeypatch: pytest.MonkeyPatch) -> None:
+    _configure(store, record_type="AAAA")
+    monkeypatch.setattr(
+        ddns,
+        "current_ip",
+        lambda source="local", timeout=2.0, record_type="A": {
+            "ip": "2001:db8::1",
+            "source": source,
+            "detail": "",
+            "type": record_type,
+        },
+    )
+    status = ddns.status(store)
+    assert status["record_type"] == "AAAA"
+    assert status["current"]["ip"] == "2001:db8::1"

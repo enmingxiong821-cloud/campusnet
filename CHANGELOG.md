@@ -23,10 +23,12 @@
   AccessKeySecret + 主域名，RPC HMAC-SHA1 签名）、DNSPod（SecretId / SecretKey + 主域名，
   TC3-HMAC-SHA256 签名）；`ddns --configure` 保存配置，密钥经 `crypto.obfuscate` 加密存
   settings（`CAMPUSNET_DDNS_TOKEN` / `CAMPUSNET_DDNS_KEY_ID` 优先）；`--source local` 取本机
-  默认路由 IPv4、`--source public` 取 HTTP 出口公网 IP；IP 未变跳过，`--force` 强制、
+  默认路由 IPv4、`--source public` 取 HTTP 出口公网 IP；`--record-type AAAA` 取 IPv6 默认
+  出口源地址写 AAAA 记录，三家服务商都支持；IP/记录类型未变跳过，`--force` 强制、
   `--dry-run` 只预览；监控按 `--interval`（默认 300 秒，最小 30）自动更新，失败写 warning
-  事件。CLI `ddns`、API `GET /api/ddns` / `POST /api/ddns/update`、控制台「动态域名 DDNS」
-  面板。测试 `test_ddns.py` 13 项 + CLI 3 项 + API 路由 1 项 + 监控钩子。
+  事件；更新成功可按 `notify_events` 的 `ddns` 分类走通知（控制台有开关）。CLI `ddns`、
+  API `GET /api/ddns` / `POST /api/ddns/update`、控制台「动态域名 DDNS」面板。测试
+  `test_ddns.py` 18 项 + CLI 4 项 + API 路由 1 项 + 监控钩子。
 
 ## [2.9.0] - 2026-12-25
 

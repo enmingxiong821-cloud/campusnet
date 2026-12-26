@@ -1260,7 +1260,7 @@ def test_ddns_configure_status_and_dry_run(
 
     monkeypatch.setattr(
         ddns_mod, "current_ip",
-        lambda source="local", timeout=3.0: {"ip": "10.1.2.3", "source": source, "detail": ""},
+        lambda source="local", timeout=3.0, record_type="A": {"ip": "10.1.2.3", "source": source, "detail": "", "type": record_type},
     )
     rc = run(["ddns", "--update", "--dry-run"], monkeypatch)
     out = capsys.readouterr().out
@@ -1309,3 +1309,24 @@ def test_ddns_configure_aliyun(
     cfg = ddns_mod.load_config(Store())
     assert cfg["provider"] == "aliyun" and cfg["key_id"] == "ak"
     assert cfg["token_obf"] == "obf:sk"
+
+
+def test_ddns_configure_aaaa(
+    monkeypatch: pytest.MonkeyPatch, capsys, isolated_store: Account
+) -> None:  # noqa: ANN001
+    from campusnet import ddns as ddns_mod
+    from campusnet.storage import Store
+
+    monkeypatch.setattr(ddns_mod.crypto, "obfuscate", lambda text: f"obf:{text}")
+    monkeypatch.setenv("CAMPUSNET_DDNS_TOKEN", "tok-1")
+    rc = run(
+        [
+            "ddns", "--configure", "--domain", "home.example.com",
+            "--zone", "zone1", "--record-type", "AAAA",
+        ],
+        monkeypatch,
+    )
+    out = capsys.readouterr()
+    assert rc == 0 and "AAAA" in out.out
+    cfg = ddns_mod.load_config(Store())
+    assert cfg["record_type"] == "AAAA"

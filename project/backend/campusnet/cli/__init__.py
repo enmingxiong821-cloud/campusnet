@@ -203,6 +203,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Cloudflare API Token / 阿里云 AccessKeySecret / DNSPod SecretKey；建议用 CAMPUSNET_DDNS_TOKEN",
     )
     p_ddns.add_argument("--source", default="local", choices=["local", "public"], help="local=本机内网 IP；public=出口公网 IP")
+    p_ddns.add_argument(
+        "--record-type",
+        default="A",
+        choices=["A", "AAAA"],
+        help="A=IPv4；AAAA=IPv6（取 IPv6 默认出口源地址）",
+    )
     p_ddns.add_argument("--ttl", type=int, default=600, help="记录 TTL（默认 600）")
     p_ddns.add_argument("--interval", type=int, default=300, help="自动更新最小间隔秒数（默认 300）")
     p_ddns.add_argument("--disable", action="store_true", help="只保存配置但不启用自动更新")

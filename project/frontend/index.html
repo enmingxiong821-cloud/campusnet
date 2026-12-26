@@ -482,6 +482,9 @@
           <label><span class="lbl">网络质量变差时通知</span>
             <select id="setQualityNotify"><option value="1">是</option><option value="0">否</option></select>
           </label>
+          <label><span class="lbl">DDNS 更新时通知</span>
+            <select id="setDdnsNotify"><option value="1">是</option><option value="0">否</option></select>
+          </label>
           <label><span class="lbl">后台质量采样</span>
             <select id="setQualityEnabled"><option value="1">开启</option><option value="0">关闭</option></select>
           </label>
@@ -1430,7 +1433,7 @@ let settingsDirty = false;
 
 const SETTINGS_FIELDS = ['setInterval', 'setHeadless', 'setAutostart',
   'setNotifyChannel', 'setNotifyUrl', 'setNotifyKey', 'setNotifyAfter',
-  'setQualityNotify', 'setQualityEnabled', 'setQualityInterval', 'setQualityScore', 'setQualityAfter',
+  'setQualityNotify', 'setDdnsNotify', 'setQualityEnabled', 'setQualityInterval', 'setQualityScore', 'setQualityAfter',
   'setStealthProfile', 'setStealthJitter', 'setStealthRedact', 'setStealthMask'];
 
 for (const id of SETTINGS_FIELDS) {
@@ -1458,6 +1461,7 @@ async function loadSettings() {
     const ev = Array.isArray(settings.notify_events) ? settings.notify_events : ['recovered', 'failing'];
     state.notifyEvents = ev;
     $('setQualityNotify').value = ev.includes('quality') ? '1' : '0';
+    $('setDdnsNotify').value = ev.includes('ddns') ? '1' : '0';
     $('setQualityEnabled').value = (settings.quality_enabled === false) ? '0' : '1';
     $('setQualityInterval').value = settings.quality_interval ?? 60;
     $('setQualityScore').value = settings.quality_alert_score ?? 50;
@@ -1496,8 +1500,9 @@ async function saveSettings() {
         notify_key: $('setNotifyKey').value.trim(),
         notify_after_failures: +$('setNotifyAfter').value || 3,
         notify_events: [...new Set([
-          ...(state.notifyEvents || ['recovered', 'failing']).filter(x => x !== 'quality'),
+          ...(state.notifyEvents || ['recovered', 'failing']).filter(x => x !== 'quality' && x !== 'ddns'),
           ...($('setQualityNotify').value === '1' ? ['quality'] : []),
+          ...($('setDdnsNotify').value === '1' ? ['ddns'] : []),
         ])],
         quality_enabled: $('setQualityEnabled').value === '1',
         quality_interval: Math.max(5, +$('setQualityInterval').value || 60),
@@ -2057,6 +2062,7 @@ function renderDdns(st) {
   const rows = [
     ['服务商', st.provider || '—'],
     ['域名', st.domain || '—'],
+    ['记录类型', st.record_type || 'A'],
     ['自动更新', st.enabled ? '启用' : '停用'],
     ['密钥 / Key ID', `${st.token_set ? '已保存' : '未保存'} / ${st.key_id_set ? '已保存' : '不需要'}`],
     ['Zone / 主域名', st.zone_set ? '已保存' : '—'],

@@ -494,6 +494,7 @@ def cmd_ddns(args: argparse.Namespace) -> int:
                 token=token if token else None,
                 key_id=key_id if key_id else None,
                 source=getattr(args, "source", "local"),
+                record_type=getattr(args, "record_type", "A"),
                 ttl=int(getattr(args, "ttl", ddns_mod.DEFAULT_TTL)),
                 interval=int(getattr(args, "interval", ddns_mod.DEFAULT_INTERVAL)),
                 enabled=not getattr(args, "disable", False),
@@ -502,7 +503,8 @@ def cmd_ddns(args: argparse.Namespace) -> int:
             print(f"配置失败：{exc}", file=sys.stderr)
             return 2
         print(
-            f"DDNS 已配置：{config['provider']} {config['domain']} · "
+            f"DDNS 已配置：{config['provider']} {config['domain']} "
+            f"{config.get('record_type', 'A')} · "
             f"source={config['source']} · ttl={config['ttl']} · "
             f"interval={config['interval']}s · enabled={config['enabled']}"
         )
@@ -527,8 +529,9 @@ def cmd_ddns(args: argparse.Namespace) -> int:
             print(f"IP 未变化（{result['ip']}），跳过")
         elif result.get("dry_run"):
             print(
-                f"[dry-run] {result['provider']} {result['domain']} → "
-                f"{result['ip']}（ttl {result['planned']['ttl']}）"
+                f"[dry-run] {result['provider']} {result['domain']} "
+                f"{result.get('type', 'A')} → {result['ip']}"
+                f"（ttl {result['planned']['ttl']}）"
             )
         else:
             print(f"已更新 {result['domain']} → {result['ip']}（{result['action']}）")
@@ -543,6 +546,7 @@ def cmd_ddns(args: argparse.Namespace) -> int:
     )
     print(
         f"服务商：{status['provider']} · 域名：{status['domain'] or '—'} · "
+        f"记录类型：{status.get('record_type', 'A')} · "
         f"来源：{status['source']} · TTL {status['ttl']}"
     )
     print(
