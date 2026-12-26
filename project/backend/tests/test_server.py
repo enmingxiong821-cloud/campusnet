@@ -2951,10 +2951,15 @@ def test_ddns_routes(api: _Api, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         server_mod.ddns_mod,
         "status",
-        lambda store: {"configured": True, "domain": "home.example.com"},
+        lambda store: {
+            "configured": True,
+            "domain": "home.example.com",
+            "domains": ["home.example.com", "ipv6.example.com"],
+        },
     )
     status, data = call(f"{api}/api/ddns")
     assert status == 200 and data["ddns"]["domain"] == "home.example.com"
+    assert data["ddns"]["domains"][1] == "ipv6.example.com"
 
     status, data = call(f"{api}/api/ddns/update", "POST", {})
     assert status == 400 and "confirm" in data["error"]
@@ -2968,3 +2973,19 @@ def test_ddns_routes(api: _Api, monkeypatch: pytest.MonkeyPatch) -> None:
     )
     status, data = call(f"{api}/api/ddns/update", "POST", {"dry_run": True})
     assert status == 200 and data["result"]["dry_run"] is True
+
+    # 多域名部分失败：HTTP 200，但顶层 ok 要如实反映
+    monkeypatch.setattr(
+        server_mod.ddns_mod,
+        "update",
+        lambda store, dry_run=False, force=False: {
+            "ok": False,
+            "dry_run": dry_run,
+            "domain": "home.example.com",
+            "results": [{"domain": "home.example.com", "action": "updated"}],
+            "errors": [{"domain": "ipv6.example.com", "error": "bad zone"}],
+        },
+    )
+    status, data = call(f"{api}/api/ddns/update", "POST", {"dry_run": True})
+    assert status == 200 and data["ok"] is False
+    assert data["result"]["errors"][0]["domain"] == "ipv6.example.com"

@@ -1313,6 +1313,67 @@ def test_ddns_configure_status_and_dry_run(
     assert rc == 0 and "已配置" in out
 
 
+def test_ddns_multi_domain_configure_and_update(
+    monkeypatch: pytest.MonkeyPatch, capsys, isolated_store: Account
+) -> None:  # noqa: ANN001
+    from campusnet import ddns as ddns_mod
+    from campusnet.storage import Store
+
+    monkeypatch.setattr(ddns_mod.crypto, "obfuscate", lambda text: f"obf:{text}")
+    monkeypatch.setenv("CAMPUSNET_DDNS_TOKEN", "tok-1")
+    rc = run(
+        [
+            "ddns", "--configure",
+            "--domain", "a.example.com,b.example.com",
+            "--zone", "zone1",
+        ],
+        monkeypatch,
+    )
+    out = capsys.readouterr().out
+    assert rc == 0 and "a.example.com, b.example.com" in out
+    cfg = ddns_mod.load_config(Store())
+    assert cfg["domains"] == ["a.example.com", "b.example.com"]
+
+    preview = {
+        "ok": True,
+        "dry_run": True,
+        "provider": "cloudflare",
+        "domain": "a.example.com",
+        "domains": ["a.example.com", "b.example.com"],
+        "ip": "10.1.2.3",
+        "results": [
+            {"domain": "a.example.com", "ip": "10.1.2.3", "type": "A", "ttl": 600},
+            {"domain": "b.example.com", "ip": "10.1.2.3", "type": "A", "ttl": 600},
+        ],
+        "planned": {"ttl": 600},
+    }
+    monkeypatch.setattr(ddns_mod, "update", lambda *a, **k: preview)
+    rc = run(["ddns", "--update", "--dry-run"], monkeypatch)
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "[dry-run] a.example.com A → 10.1.2.3" in out
+    assert "[dry-run] b.example.com A → 10.1.2.3" in out
+
+    partial = {
+        **preview,
+        "ok": False,
+        "dry_run": False,
+        "results": [
+            {
+                "domain": "a.example.com",
+                "ip": "10.1.2.3",
+                "action": "updated",
+            }
+        ],
+        "errors": [{"domain": "b.example.com", "error": "bad zone"}],
+    }
+    monkeypatch.setattr(ddns_mod, "update", lambda *a, **k: partial)
+    rc = run(["ddns", "--update"], monkeypatch)
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert "b.example.com 失败：bad zone" in captured.err
+
+
 def test_ddns_without_token_and_unconfigured_update(
     monkeypatch: pytest.MonkeyPatch, capsys, isolated_store: Account
 ) -> None:  # noqa: ANN001

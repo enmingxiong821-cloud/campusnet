@@ -191,7 +191,11 @@ def build_parser() -> argparse.ArgumentParser:
         choices=["cloudflare", "aliyun", "dnspod"],
         help="服务商：cloudflare / aliyun / dnspod",
     )
-    p_ddns.add_argument("--domain", default="", help="完整域名，如 home.example.com")
+    p_ddns.add_argument(
+        "--domain",
+        default="",
+        help="完整域名；多个用逗号分隔，如 home.example.com,ipv6.example.com",
+    )
     p_ddns.add_argument(
         "--zone", default="", help="Cloudflare Zone ID；阿里云/DNSPod 填主域名（如 example.com）"
     )
@@ -215,7 +219,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ddns.add_argument("--ttl", type=int, default=600, help="记录 TTL（默认 600）")
     p_ddns.add_argument("--interval", type=int, default=300, help="自动更新最小间隔秒数（默认 300）")
     p_ddns.add_argument("--disable", action="store_true", help="只保存配置但不启用自动更新")
-    p_ddns.add_argument("--update", action="store_true", help="立即更新一次 A 记录")
+    p_ddns.add_argument("--update", action="store_true", help="立即更新一次记录（多域名逐个更新）")
     p_ddns.add_argument("--dry-run", action="store_true", help="只显示将要写入的记录，不发请求")
     p_ddns.add_argument("--force", action="store_true", help="IP 未变也强制更新")
     p_ddns.add_argument("--json", action="store_true", help="输出 JSON")

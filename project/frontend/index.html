@@ -425,7 +425,7 @@
           <button class="ghost" id="btnDdnsStatus">查询状态</button>
           <button class="ghost" id="btnDdnsDryRun">预览更新</button>
           <button class="ghost" id="btnDdnsUpdate">更新记录</button>
-          <span class="hint" style="margin:0" id="ddnsHint">把本机/出口 IPv4 写到 Cloudflare A 记录；配置用 campusnet ddns --configure</span>
+          <span class="hint" style="margin:0" id="ddnsHint">把本机/出口 IP 写到域名记录；多域名用逗号分隔；配置用 campusnet ddns --configure</span>
         </div>
         <div id="ddnsResult" style="margin-top:8px"></div>
       </div>
@@ -2100,9 +2100,11 @@ async function runUsageSample() {
 function renderDdns(st) {
   const last = st.last || {};
   const cur = st.current || {};
+  const domains = Array.isArray(st.domains) && st.domains.length ? st.domains : (st.domain ? [st.domain] : []);
   const rows = [
     ['服务商', st.provider || '—'],
-    ['域名', st.domain || '—'],
+    ['域名', domains.length ? domains.join('、') : '—'],
+    ['域名数', String(domains.length)],
     ['记录类型', st.record_type || 'A'],
     ['自动更新', st.enabled ? '启用' : '停用'],
     ['密钥 / Key ID', `${st.token_set ? '已保存' : '未保存'} / ${st.key_id_set ? '已保存' : '不需要'}`],
@@ -2137,14 +2139,34 @@ async function ddnsUpdate(dryRun, btn) {
         method: 'POST', body: { dry_run: dryRun, confirm: !dryRun }, timeout: 30000,
       });
       const res = r.result || {};
+      const results = Array.isArray(res.results) ? res.results : [];
+      const errors = Array.isArray(res.errors) ? res.errors : [];
       let message = '';
-      if (res.dry_run) {
+      if (results.length > 1) {
+        if (res.dry_run) {
+          message = `[预览] ${results.map(x => x.domain + (x.skipped ? '（未变）' : '')).join('、')} → ${res.ip}`;
+        } else {
+          const done = results.filter(x => !x.skipped).length;
+          const skipped = results.length - done;
+          if (done === 0 && skipped && !errors.length) {
+            message = `${skipped} 个域名 IP 未变化，跳过`;
+          } else {
+            message = `已更新 ${done} 个域名` +
+              (skipped ? `，跳过 ${skipped} 个` : '') +
+              (errors.length ? `，失败 ${errors.length} 个（${errors.map(e => e.domain).join('、')}）` : '');
+          }
+        }
+      } else if (res.dry_run) {
         message = `[预览] ${res.domain} → ${res.ip}`;
       } else if (res.skipped) {
         message = `IP 未变化（${res.ip}）`;
       } else {
-        message = `已更新 ${res.domain} → ${res.ip}（${res.action}）`;
-        toast('DDNS 已更新', 'ok');
+        message = `已更新 ${res.domain} → ${res.ip}（${res.action || 'updated'}）`;
+      }
+      if (!res.dry_run) {
+        const changed = results.length ? results.some(x => !x.skipped) : !res.skipped;
+        if (errors.length) toast('部分域名更新失败：' + errors.map(e => e.domain).join('、'), 'err');
+        else if (changed) toast('DDNS 已更新', 'ok');
       }
       // 先刷新状态表，再写提示：loadDdnsStatus 会覆盖 hint，顺序反了就看不到结果。
       await loadDdnsStatus();

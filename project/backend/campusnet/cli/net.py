@@ -525,7 +525,8 @@ def cmd_ddns(args: argparse.Namespace) -> int:
             print(f"配置失败：{exc}", file=sys.stderr)
             return 2
         print(
-            f"DDNS 已配置：{config['provider']} {config['domain']} "
+            f"DDNS 已配置：{config['provider']} "
+            f"{', '.join(config.get('domains') or [config['domain']])} "
             f"{config.get('record_type', 'A')} · "
             f"source={config['source']} · ttl={config['ttl']} · "
             f"interval={config['interval']}s · enabled={config['enabled']}"
@@ -546,8 +547,20 @@ def cmd_ddns(args: argparse.Namespace) -> int:
             return 1
         if getattr(args, "json", False):
             print(json.dumps(result, ensure_ascii=False, indent=2))
-            return 0
-        if result.get("skipped"):
+            return 0 if result.get("ok", True) else 1
+        rows = result.get("results") or []
+        if len(rows) > 1:
+            for row in rows:
+                if row.get("skipped"):
+                    print(f"{row['domain']}：IP 未变化，跳过")
+                elif result.get("dry_run"):
+                    print(
+                        f"[dry-run] {row['domain']} {row.get('type', 'A')} → {row['ip']}"
+                        f"（ttl {row.get('ttl', '')}）"
+                    )
+                else:
+                    print(f"{row['domain']} → {row['ip']}（{row.get('action', 'updated')}）")
+        elif result.get("skipped"):
             print(f"IP 未变化（{result['ip']}），跳过")
         elif result.get("dry_run"):
             print(
@@ -556,8 +569,13 @@ def cmd_ddns(args: argparse.Namespace) -> int:
                 f"（ttl {result['planned']['ttl']}）"
             )
         else:
-            print(f"已更新 {result['domain']} → {result['ip']}（{result['action']}）")
-        return 0
+            print(
+                f"已更新 {result['domain']} → {result['ip']}"
+                f"（{result.get('action', 'updated')}）"
+            )
+        for err in result.get("errors") or []:
+            print(f"{err['domain']} 失败：{err['error']}", file=sys.stderr)
+        return 0 if result.get("ok", True) else 1
     status = ddns_mod.status(store)
     if getattr(args, "json", False):
         print(json.dumps(status, ensure_ascii=False, indent=2))
@@ -566,8 +584,9 @@ def cmd_ddns(args: argparse.Namespace) -> int:
         f"状态：{'已配置' if status['configured'] else '未配置'} · "
         f"{'启用' if status['enabled'] else '停用'}"
     )
+    domains = status.get("domains") or ([status["domain"]] if status.get("domain") else [])
     print(
-        f"服务商：{status['provider']} · 域名：{status['domain'] or '—'} · "
+        f"服务商：{status['provider']} · 域名：{', '.join(domains) or '—'} · "
         f"记录类型：{status.get('record_type', 'A')} · "
         f"来源：{status['source']} · TTL {status['ttl']}"
     )

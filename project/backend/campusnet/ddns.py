@@ -50,6 +50,7 @@ def load_config(store: Store) -> dict[str, Any]:
     config: dict[str, Any] = {
         "provider": "cloudflare",
         "domain": "",
+        "domains": [],
         "zone": "",
         "source": "local",
         "ttl": DEFAULT_TTL,
@@ -63,14 +64,50 @@ def load_config(store: Store) -> dict[str, Any]:
         for key in config:
             if key in raw:
                 config[key] = raw[key]
+    # 旧配置只有 domain。domains 缺失/为空时回填，读的地方统一用 domains；
+    # domain 保留为第一个域名，老接口和前端展示不必跟着改。
+    raw_domains = config.get("domains")
+    domains: list[str] = []
+    if isinstance(raw_domains, list):
+        for item in raw_domains:
+            domain = str(item or "").strip().lower().strip(".")
+            if domain and domain not in domains:
+                domains.append(domain)
+    if not domains and config.get("domain"):
+        domain = str(config["domain"]).strip().lower().strip(".")
+        if domain:
+            domains = [domain]
+    config["domains"] = domains
+    config["domain"] = domains[0] if domains else ""
     return config
+
+
+def parse_domains(value: str | list[str] | tuple[str, ...]) -> list[str]:
+    """把 "a.example.com,b.example.com"（或列表）拆成去重域名列表。
+
+    逗号分隔是 CLI 唯一需要的语法；每项都必须是带点的 FQDN，空项跳过，
+    首尾的点去掉、统一小写。
+    """
+    items = value.split(",") if isinstance(value, str) else list(value)
+    domains: list[str] = []
+    for item in items:
+        domain = str(item or "").strip().lower().strip(".")
+        if not domain:
+            continue
+        if "." not in domain:
+            raise DdnsError(f"域名必须是完整 FQDN，如 home.example.com（收到 {domain}）")
+        if domain not in domains:
+            domains.append(domain)
+    if not domains:
+        raise DdnsError("至少给一个域名，如 --domain home.example.com[,ipv6.example.com]")
+    return domains
 
 
 def save_config(
     store: Store,
     *,
     provider: str = "cloudflare",
-    domain: str = "",
+    domain: str | list[str] = "",
     zone: str = "",
     token: str | None = None,
     key_id: str | None = None,
@@ -82,15 +119,14 @@ def save_config(
 ) -> dict[str, Any]:
     """保存配置；token 传空串表示清除，传 None 表示保留旧密钥。
 
-    zone 的含义随服务商：Cloudflare 是 Zone ID；阿里云/DNSPod 是主域名
-    （如 example.com），留空时按域名最后两段猜，猜错会更新失败。
+    domain 可以是逗号分隔的多个域名：它们共用服务商、Zone/主域名、TTL
+    与记录类型，按顺序逐个更新。zone 的含义随服务商：Cloudflare 是 Zone ID；
+    阿里云/DNSPod 是主域名（如 example.com），留空时按域名最后两段猜。
     """
     provider = (provider or "cloudflare").strip().lower()
     if provider not in PROVIDERS:
         raise DdnsError(f"暂不支持的 DDNS 服务商：{provider}（目前支持 {', '.join(PROVIDERS)}）")
-    domain = (domain or "").strip().lower().strip(".")
-    if not domain or "." not in domain:
-        raise DdnsError("域名必须是完整 FQDN，如 home.example.com")
+    domains = parse_domains(domain)
     zone = (zone or "").strip().lower().strip(".")
     source = (source or "local").strip().lower()
     if source not in ("local", "public"):
@@ -101,7 +137,8 @@ def save_config(
     previous = load_config(store)
     config = {
         "provider": provider,
-        "domain": domain,
+        "domain": domains[0],
+        "domains": domains,
         "zone": zone,
         "source": source,
         "record_type": record_type,
@@ -121,7 +158,8 @@ def save_config(
 
 def configured(config: dict[str, Any]) -> bool:
     provider = config.get("provider")
-    if provider not in PROVIDERS or not config.get("domain") or not config.get("token_obf"):
+    domains = config.get("domains") or ([config["domain"]] if config.get("domain") else [])
+    if provider not in PROVIDERS or not domains or not config.get("token_obf"):
         return False
     if provider == "cloudflare":
         return bool(config.get("zone"))
@@ -511,6 +549,81 @@ def _notify_ddns(store: Store, domain: str, ip: str, action: str, record_type: s
         pass
 
 
+def _same_record(
+    last: dict[str, Any] | None, ip: str, provider: str, record_type: str
+) -> bool:
+    return bool(
+        last
+        and last.get("ip") == ip
+        and last.get("provider") == provider
+        and str(last.get("type") or "A").upper() == record_type
+    )
+
+
+def _record_map(last: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """last.records：域名 → {ip,type,provider,at}；旧格式没有 records。"""
+    raw = last.get("records")
+    if not isinstance(raw, dict):
+        return {}
+    return {
+        str(domain): dict(entry)
+        for domain, entry in raw.items()
+        if isinstance(entry, dict)
+    }
+
+
+def _last_for(
+    last: dict[str, Any], records: dict[str, dict[str, Any]], domain: str
+) -> dict[str, Any]:
+    if domain in records:
+        return records[domain]
+    # 兼容旧 LAST_KEY：只有单条 top-level，且 domain 对得上才拿它判断跳过。
+    if last.get("domain") == domain:
+        return last
+    return {}
+
+
+def _save_last(
+    store: Store,
+    domains: list[str],
+    results: list[dict[str, Any]],
+    ip: str,
+    provider: str,
+    record_type: str,
+    at: str,
+) -> None:
+    """逐域名记账；顶层字段保留第一个成功域名的值，旧调用方仍能读。"""
+    try:
+        records = _record_map(_last_ip(store))
+        records = {domain: records[domain] for domain in domains if domain in records}
+        for item in results:
+            domain = str(item.get("domain") or "")
+            if not domain:
+                continue
+            records[domain] = {
+                "ip": ip,
+                "type": record_type,
+                "provider": provider,
+                "at": at,
+                "action": item.get("action")
+                or ("skipped" if item.get("skipped") else "updated"),
+            }
+        touched = [str(item.get("domain")) for item in results if item.get("domain")]
+        store.set_setting(
+            LAST_KEY,
+            {
+                "ip": ip,
+                "domain": (touched or domains)[0],
+                "provider": provider,
+                "type": record_type,
+                "at": at,
+                "records": records,
+            },
+        )
+    except Exception:  # noqa: BLE001 - 记录失败不影响 DNS 已更新的事实
+        pass
+
+
 def update(
     store: Store,
     *,
@@ -518,86 +631,145 @@ def update(
     force: bool = False,
     timeout: float = 10.0,
 ) -> dict[str, Any]:
-    """取值 → 比对上次 → 调服务商；值未变且未 force 时跳过。"""
+    """取值 → 逐域名比对上次 → 调服务商；未变且未 force 的域名跳过。"""
     config = load_config(store)
     if not configured(config):
         raise DdnsError("DDNS 未配置：先跑 `campusnet ddns --configure ...`")
+    domains = list(config.get("domains") or [config["domain"]])
+    provider = str(config.get("provider") or "cloudflare")
     record_type = str(config.get("record_type") or "A").upper()
     current = current_ip(
         str(config.get("source") or "local"),
         timeout=min(timeout, 5.0),
         record_type=record_type,
     )
+    ttl = int(config.get("ttl") or DEFAULT_TTL)
     last = _last_ip(store)
-    same = bool(
-        last
-        and last.get("ip") == current["ip"]
-        and last.get("domain") == config["domain"]
-        and last.get("provider") == config["provider"]
-        and str(last.get("type") or "A").upper() == record_type
-    )
-    if same and not force:
-        return {
-            "ok": True,
-            "skipped": True,
-            "reason": "IP 未变化",
-            "provider": config["provider"],
-            "domain": config["domain"],
-            "ip": current["ip"],
-            "type": record_type,
-            "source": current["source"],
-            "last": last,
-        }
+    record_map = _record_map(last)
     if dry_run:
+        results: list[dict[str, Any]] = []
+        for domain in domains:
+            old = _last_for(last, record_map, domain)
+            item: dict[str, Any] = {
+                "domain": domain,
+                "ip": current["ip"],
+                "type": record_type,
+                "ttl": ttl,
+                "planned": {
+                    "type": record_type,
+                    "name": domain,
+                    "content": current["ip"],
+                    "ttl": ttl,
+                },
+            }
+            if _same_record(old, current["ip"], provider, record_type) and not force:
+                item["skipped"] = True
+            results.append(item)
         return {
             "ok": True,
             "dry_run": True,
-            "provider": config["provider"],
-            "domain": config["domain"],
+            "provider": provider,
+            "domain": domains[0],
+            "domains": domains,
             "ip": current["ip"],
             "type": record_type,
             "source": current["source"],
-            "planned": {
-                "type": record_type,
-                "name": config["domain"],
-                "content": current["ip"],
-                "ttl": int(config.get("ttl") or DEFAULT_TTL),
-            },
+            "ttl": ttl,
+            "planned": results[0]["planned"],
+            "results": results,
         }
     updater = {
         "cloudflare": cloudflare_update,
         "aliyun": aliyun_update,
         "dnspod": dnspod_update,
-    }.get(str(config.get("provider") or "cloudflare"))
+    }.get(provider)
     if updater is None:
-        raise DdnsError(f"不支持的 DDNS 服务商：{config.get('provider')}")
-    result = updater(config, current["ip"], timeout=timeout)
-    result["source"] = current["source"]
-    result["detail"] = current["detail"]
-    result["type"] = record_type
-    try:
-        store.set_setting(
-            LAST_KEY,
-            {
-                "ip": current["ip"],
-                "domain": config["domain"],
-                "provider": config["provider"],
-                "type": record_type,
-                "at": _now_iso(),
-            },
+        raise DdnsError(f"不支持的 DDNS 服务商：{provider}")
+    results = []
+    errors: list[dict[str, str]] = []
+    for domain in domains:
+        old = _last_for(last, record_map, domain)
+        if _same_record(old, current["ip"], provider, record_type) and not force:
+            results.append(
+                {
+                    "ok": True,
+                    "skipped": True,
+                    "reason": "IP 未变化",
+                    "provider": provider,
+                    "domain": domain,
+                    "ip": current["ip"],
+                    "type": record_type,
+                }
+            )
+            continue
+        try:
+            item = updater({**config, "domain": domain}, current["ip"], timeout=timeout)
+        except DdnsError as exc:
+            errors.append({"domain": domain, "error": str(exc)})
+            continue
+        item["source"] = current["source"]
+        item["detail"] = current["detail"]
+        item["type"] = record_type
+        results.append(item)
+    if not results and errors:
+        # 单域名全失败保持旧行为：直接抛，让 CLI/监控走原来的错误路径。
+        raise DdnsError("; ".join(f"{e['domain']}: {e['error']}" for e in errors))
+    at = _now_iso()
+    _save_last(store, domains, results, current["ip"], provider, record_type, at)
+    for item in results:
+        if item.get("skipped"):
+            continue
+        try:
+            store.add_event(
+                f"DDNS 更新 {item['domain']} {record_type} → {current['ip']}（{item.get('action')}）",
+                level="info",
+                stage="ddns",
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        _notify_ddns(
+            store,
+            str(item["domain"]),
+            current["ip"],
+            str(item.get("action")),
+            record_type,
         )
-    except Exception:  # noqa: BLE001 - 记录失败不影响 DNS 已更新的事实
-        pass
-    try:
-        store.add_event(
-            f"DDNS 更新 {config['domain']} {record_type} → {current['ip']}（{result['action']}）",
-            level="info",
-            stage="ddns",
+    if errors:
+        try:
+            store.add_event(
+                "DDNS 部分域名更新失败："
+                + "; ".join(f"{e['domain']}: {e['error']}" for e in errors),
+                level="warning",
+                stage="ddns",
+            )
+        except Exception:  # noqa: BLE001
+            pass
+    out: dict[str, Any] = {
+        "ok": not errors,
+        "provider": provider,
+        "domain": domains[0],
+        "domains": domains,
+        "ip": current["ip"],
+        "type": record_type,
+        "source": current["source"],
+        "ttl": ttl,
+        "results": results,
+    }
+    if errors:
+        out["errors"] = errors
+    if len(results) == 1:
+        # 单域名保持旧形状：domain/ip/action/skipped 直接在顶层，老调用方不用改。
+        out.update({key: value for key, value in results[0].items() if key != "ok"})
+    else:
+        out["skipped"] = bool(results) and all(item.get("skipped") for item in results)
+        out["action"] = (
+            "skipped"
+            if out["skipped"]
+            else "updated"
+            if any(item.get("action") for item in results)
+            else "partial"
         )
-    except Exception:  # noqa: BLE001
-        pass
-    _notify_ddns(store, str(config["domain"]), current["ip"], str(result["action"]), record_type)
-    return {"ok": True, **result}
+    return out
 
 
 def maybe_update(store: Store, timeout: float = 6.0) -> dict[str, Any] | None:
@@ -645,6 +817,7 @@ def status(store: Store) -> dict[str, Any]:
         "configured": configured(config),
         "provider": config.get("provider", ""),
         "domain": config.get("domain", ""),
+        "domains": config.get("domains") or [],
         "record_type": record_type,
         "zone_set": bool(config.get("zone")),
         "token_set": bool(config.get("token_obf")),

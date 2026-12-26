@@ -17,6 +17,11 @@
 - **通知渠道补齐**：新增 PushPlus（推送加）、飞书自定义机器人、Gotify（key 填
   `host/app_token`，支持 `http://` 自建内网地址）；设置页渠道下拉同步，负载形状见
   `notify.build_channel_request`。
+- **DDNS 多域名**：`--domain a.example.com,b.example.com`（逗号分隔、去重、统一小写）；
+  多个域名共用服务商 / Zone / TTL / 记录类型，`--update` 逐域更新；某一域失败不阻塞其余
+  （`results` 逐域结果、`errors` 失败清单，CLI 退出码 1、API 顶层 `ok=false`）；
+  `ddns_last.records` 按域名记账，旧单域名配置与旧 `LAST_KEY` 自动兼容；状态与控制台
+  显示域名列表和域名数。
 
 ### 修复
 - **设置值 0 被当成缺省**：`usage._int_setting` / `_float_setting` 不再用 `or default`，

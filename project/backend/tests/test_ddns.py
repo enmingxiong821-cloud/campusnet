@@ -511,3 +511,165 @@ def test_status_includes_record_type(store: Store, monkeypatch: pytest.MonkeyPat
     status = ddns.status(store)
     assert status["record_type"] == "AAAA"
     assert status["current"]["ip"] == "2001:db8::1"
+
+
+def test_save_config_accepts_multiple_domains(store: Store) -> None:
+    with pytest.raises(ddns.DdnsError):
+        ddns.save_config(store, domain="", token="t", zone="z")
+    with pytest.raises(ddns.DdnsError):
+        ddns.save_config(store, domain="good.example.com,localhost", token="t", zone="z")
+
+    cfg = _configure(
+        store, domain=" Home.Example.com , ipv6.example.com,home.example.com,"
+    )
+    assert cfg["domains"] == ["home.example.com", "ipv6.example.com"]
+    assert cfg["domain"] == "home.example.com"
+    loaded = ddns.load_config(store)
+    assert loaded["domains"] == ["home.example.com", "ipv6.example.com"]
+
+
+def test_update_multiple_domains(store: Store, monkeypatch: pytest.MonkeyPatch) -> None:
+    _configure(store, domain="a.example.com,b.example.com")
+    monkeypatch.setattr(
+        ddns,
+        "current_ip",
+        lambda source="local", timeout=3.0, record_type="A": {
+            "ip": "10.1.2.3",
+            "source": source,
+            "detail": "x",
+            "type": record_type,
+        },
+    )
+    calls: list[str] = []
+
+    def fake(config, ip, timeout=10.0):  # noqa: ANN001
+        calls.append(config["domain"])
+        return {
+            "provider": "cloudflare",
+            "action": "created",
+            "domain": config["domain"],
+            "ip": ip,
+        }
+
+    monkeypatch.setattr(ddns, "cloudflare_update", fake)
+    result = ddns.update(store)
+    assert calls == ["a.example.com", "b.example.com"]
+    assert result["ok"] is True
+    assert result["domains"] == ["a.example.com", "b.example.com"]
+    assert [row["domain"] for row in result["results"]] == calls
+    assert result["action"] == "updated" and result["skipped"] is False
+    records = store.get_setting(ddns.LAST_KEY)["records"]
+    assert set(records) == {"a.example.com", "b.example.com"}
+    events = [event["message"] for event in store.list_events(limit=20)]
+    assert sum("DDNS 更新" in message for message in events) == 2
+
+
+def test_update_multi_skip_and_partial_failure(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _configure(store, domain="a.example.com,b.example.com")
+    monkeypatch.setattr(
+        ddns,
+        "current_ip",
+        lambda source="local", timeout=3.0, record_type="A": {
+            "ip": "10.1.2.3",
+            "source": source,
+            "detail": "",
+            "type": record_type,
+        },
+    )
+    store.set_setting(
+        ddns.LAST_KEY,
+        {
+            "records": {
+                "a.example.com": {
+                    "ip": "10.1.2.3",
+                    "type": "A",
+                    "provider": "cloudflare",
+                },
+                "b.example.com": {
+                    "ip": "10.1.2.3",
+                    "type": "A",
+                    "provider": "cloudflare",
+                },
+            }
+        },
+    )
+    calls: list[int] = []
+    monkeypatch.setattr(
+        ddns, "cloudflare_update", lambda *a, **k: calls.append(1)
+    )
+    skipped = ddns.update(store)
+    assert skipped["skipped"] is True and calls == []
+
+    def fake(config, ip, timeout=10.0):  # noqa: ANN001
+        if config["domain"] == "b.example.com":
+            raise ddns.DdnsError("bad zone")
+        return {
+            "provider": "cloudflare",
+            "action": "updated",
+            "domain": config["domain"],
+            "ip": ip,
+        }
+
+    monkeypatch.setattr(ddns, "cloudflare_update", fake)
+    result = ddns.update(store, force=True)
+    assert result["ok"] is False
+    assert [row["domain"] for row in result["results"]] == ["a.example.com"]
+    assert result["errors"] == [{"domain": "b.example.com", "error": "bad zone"}]
+    assert any(
+        "部分域名更新失败" in event["message"]
+        for event in store.list_events(limit=20)
+    )
+    assert "a.example.com" in store.get_setting(ddns.LAST_KEY)["records"]
+
+
+def test_update_multi_domain_dry_run_and_all_fail(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _configure(store, domain="a.example.com,b.example.com")
+    monkeypatch.setattr(
+        ddns,
+        "current_ip",
+        lambda source="local", timeout=3.0, record_type="A": {
+            "ip": "10.1.2.3",
+            "source": source,
+            "detail": "",
+            "type": record_type,
+        },
+    )
+    calls: list[int] = []
+    monkeypatch.setattr(
+        ddns, "cloudflare_update", lambda *a, **k: calls.append(1)
+    )
+    preview = ddns.update(store, dry_run=True)
+    assert preview["dry_run"] is True and calls == []
+    assert [row["planned"]["name"] for row in preview["results"]] == [
+        "a.example.com",
+        "b.example.com",
+    ]
+    assert preview["planned"]["name"] == "a.example.com"
+
+    def boom(config, ip, timeout=10.0):  # noqa: ANN001
+        raise ddns.DdnsError("no zone")
+
+    monkeypatch.setattr(ddns, "cloudflare_update", boom)
+    with pytest.raises(ddns.DdnsError, match="a.example.com"):
+        ddns.update(store)
+
+
+def test_status_lists_domains(store: Store, monkeypatch: pytest.MonkeyPatch) -> None:
+    _configure(store, domain="a.example.com,b.example.com")
+    monkeypatch.setattr(
+        ddns,
+        "current_ip",
+        lambda source="local", timeout=2.0, record_type="A": {
+            "ip": "10.1.2.3",
+            "source": source,
+            "detail": "",
+            "type": record_type,
+        },
+    )
+    status = ddns.status(store)
+    assert status["domain"] == "a.example.com"
+    assert status["domains"] == ["a.example.com", "b.example.com"]

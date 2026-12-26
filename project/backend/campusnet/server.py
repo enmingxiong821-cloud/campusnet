@@ -1289,7 +1289,8 @@ def routes_ddns(store: Store) -> dict[tuple[str, str], Handler]:
             )
         except ddns_mod.DdnsError as exc:
             raise ApiError(HTTPStatus.BAD_REQUEST, str(exc)) from exc
-        h._send(HTTPStatus.OK, {"ok": True, "result": result})
+        # 多域名时可能部分失败：HTTP 仍 200（请求已处理），ok 反映逐域结果。
+        h._send(HTTPStatus.OK, {"ok": bool(result.get("ok", True)), "result": result})
 
     return {
         ("GET", "/api/ddns"): status_,
