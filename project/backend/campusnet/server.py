@@ -123,7 +123,10 @@ def _account_from_payload(
     base = existing or Account()
 
     def take(key: str, default: Any = "") -> Any:
-        return payload.get(key, default)
+        # 显式 JSON null 与缺省同义：否则 str(None) 会把密码写成字面量 "None"
+        # 覆盖已存密码（审查 P2）。
+        value = payload.get(key, default)
+        return default if value is None else value
 
     account = Account(
         id=base.id,
@@ -1259,13 +1262,14 @@ def routes_pair(
         chash = pair_mod.code_hash(code)
         record = store.get_pair_code(chash)
         if record is None:
-            store.add_event("配对失败：无效配对码", level="warning", stage="pair")
             # 猜一个不存在的码原本不计数，「失败锁定」就只在过期码上生效，
-            # 而这正是暴力猜解会走的那条路。
+            # 而这正是暴力猜解会走的那条路。先判锁定再记事件：已锁定的来源
+            # 继续重试不该再往 events 表里写（审查 P2：未认证客户端可刷大表）。
             if _pair_source_failed(h.client_address):
                 raise ApiError(
                     HTTPStatus.TOO_MANY_REQUESTS, "尝试次数过多，请稍后再试"
                 )
+            store.add_event("配对失败：无效配对码", level="warning", stage="pair")
             raise ApiError(HTTPStatus.UNAUTHORIZED, "配对码无效或已过期")
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         if record["expires_at"] < now:

@@ -998,6 +998,29 @@ def test_account_without_password_reports_has_password_false(api: _Api) -> None:
     assert "password" not in created["account"]
 
 
+def test_update_null_password_keeps_existing(api: _Api, store: Store) -> None:
+    """显式 JSON null 不能把密码写成字面量 "None" 覆盖已存密码（审查 P2）。"""
+    _, created = call(
+        f"{api}/api/accounts",
+        "POST",
+        {
+            "name": "n",
+            "portal_url": "http://10.0.0.1/login",
+            "username": "u",
+            "password": "orig",
+        },
+    )
+    acc = created["id"]
+    status, _ = call(
+        f"{api}/api/accounts/{acc}",
+        "PUT",
+        {"name": "n", "password": None},
+    )
+    assert status == 200
+    kept = store.get_account(acc)
+    assert kept is not None and kept.password == "orig"
+
+
 def test_update_host_change_requires_password(api: _Api) -> None:
     """已存密码的账号改到别的门户主机、没重新填密码 → 400（P1-2）。"""
     _, created = call(
@@ -2467,6 +2490,27 @@ def test_pair_claim_throttles_missing_codes(api: _Api) -> None:
 
     assert statuses[:-1] == [401] * (pair_mod.MAX_FAILURES - 1)
     assert statuses[-1] == 429
+
+
+def test_pair_claim_locked_source_stops_writing_events(api: _Api, store: Store) -> None:
+    """锁定后继续重试不再往 events 表写（审查 P2）。"""
+    from campusnet import pair as pair_mod
+
+    server_mod._PAIR_SOURCE_FAILURES.clear()
+    try:
+        for i in range(pair_mod.MAX_FAILURES):
+            call(f"{api}/api/pair/claim", "POST", {"code": f"BBBBB{i}"})
+        before = len(store.list_events(limit=500))
+        statuses = [
+            call(f"{api}/api/pair/claim", "POST", {"code": f"CCCCC{i}"})[0]
+            for i in range(5)
+        ]
+        after = len(store.list_events(limit=500))
+    finally:
+        server_mod._PAIR_SOURCE_FAILURES.clear()
+
+    assert statuses == [429] * 5
+    assert after == before
 
 
 def test_events_limit_is_clamped(api: _Api) -> None:

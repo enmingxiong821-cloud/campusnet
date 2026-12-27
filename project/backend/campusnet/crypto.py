@@ -12,6 +12,7 @@ import hmac
 import os
 import secrets
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -182,12 +183,29 @@ def _read_key_file(key_file: Path) -> bytes:
     return raw
 
 
+_TEMP_KEY: bytes | None = None
+_TEMP_KEY_LOCK = threading.Lock()
+
+
+def _temp_key(key: bytes) -> bytes:
+    """密钥文件写不下去时的进程内兜底：第一次生成的密钥缓存住。
+
+    每次调用都重新随机的话，同进程里 obfuscate 出来的 v2 密文马上就解不开
+    （审查 P2）。"""
+    global _TEMP_KEY
+    with _TEMP_KEY_LOCK:
+        if _TEMP_KEY is None:
+            _TEMP_KEY = key
+        return _TEMP_KEY
+
+
 def _local_key() -> bytes:
     """密钥优先来自环境变量；否则在用户目录放一个 .key 文件。
 
     已有文件能读就用；读不出（损坏/长度不对）时把它改名成 .corrupt-<时间>.bak
     备份后另生成新密钥，程序照常可用，旧密文还能拿备份密钥恢复。
-    新建用 O_EXCL，两个进程同时首次启动时后到者读先到者写好的那份。
+    新密钥先写完整到同目录临时文件再原子落位（os.link，目标已存在则读它），
+    别的进程不会看到 0 字节的半成品而误判损坏（审查 P2）。
     """
     env = os.environ.get("CAMPUSNET_OBF_KEY")
     if env:
@@ -211,40 +229,61 @@ def _local_key() -> bytes:
             )
     key = secrets.token_bytes(32)
     encoded = base64.urlsafe_b64encode(key)
+    tmp = key_file.with_name(f".{key_file.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
     try:
         key_file.parent.mkdir(parents=True, exist_ok=True)
         # 以 0600 建好再写：write_text 是按 umask 落盘的（POSIX 通常 0644），
-        # 「写完再 chmod」中间那段窗口里，同机其他用户就能读到这把钥匙——
-        # 读到它等于解开库里所有账号密码。
-        fd = os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    except FileExistsError:
-        return _read_key_file(key_file)
+        # 「写完再 chmod」中间那段窗口里，同机其他用户就能读到这把钥匙。
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     except OSError:
-        # 目录不可写：本次会话用临时密钥，至少还能跑。
-        return key
+        # 目录不可写：本次会话用缓存的临时密钥，至少还能跑。
+        return _temp_key(key)
     try:
-        written = os.write(fd, encoded)
-        if written != len(encoded):
-            # 半截文件比没有文件更糟：下次读会判损坏。自己删掉重来。
-            try:
-                key_file.unlink()
-            except OSError:
-                pass
-            return key
-        # 老版本留下的 0644 文件不会被 O_CREAT 的 mode 改过来，补一次；
-        # 就算这里失败，文件已是本次以 0600 新建的，不是安全缺口。
         try:
-            os.chmod(key_file, 0o600)
+            written = os.write(fd, encoded)
         except OSError:
-            pass
-    except OSError:
-        return key
+            written = -1
     finally:
         try:
             os.close(fd)
         except OSError:
             pass
-    return key
+    try:
+        if written != len(encoded):
+            return _temp_key(key)
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        try:
+            os.link(tmp, key_file)
+        except FileExistsError:
+            # 另一个进程先落位了：读它的
+            return _read_key_file(key_file)
+        except OSError:
+            # 少数文件系统不支持硬链接：退回 O_EXCL 直写
+            try:
+                fd2 = os.open(key_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            except FileExistsError:
+                return _read_key_file(key_file)
+            except OSError:
+                return _temp_key(key)
+            try:
+                if os.write(fd2, encoded) != len(encoded):
+                    return _temp_key(key)
+            except OSError:
+                return _temp_key(key)
+            finally:
+                try:
+                    os.close(fd2)
+                except OSError:
+                    pass
+        return key
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
 
 
 def _key_file_path() -> str:

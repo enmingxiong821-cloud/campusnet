@@ -36,6 +36,17 @@ def isolated_log_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return logs
 
 
+@pytest.fixture(autouse=True)
+def _isolate_default_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """默认把数据库指到用例自己的临时文件。
+
+    个别用例（没申请 tmp_db / store 却经 CLI 构造 Store()）以前会落到仓库真实的
+    database/campusnet.db 并执行写事务（审查 P2）。autouse 先设好，需要别的路径的
+    用例（tmp_db 等）照常 monkeypatch.setenv 覆盖。"""
+    monkeypatch.setenv("CAMPUSNET_DB", str(tmp_path / "default.db"))
+    monkeypatch.setenv("CAMPUSNET_OBF_KEY", "unit-test-obf-key")
+
+
 @pytest.fixture()
 def account() -> Account:
     return Account(

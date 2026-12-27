@@ -150,6 +150,18 @@ def _child_env() -> dict[str, str]:
     return env
 
 
+def _plugin_interpreter() -> str:
+    """插件子进程用的 Python 解释器。
+
+    单文件冻结版里 sys.executable 是打包出来的 exe，不是解释器——拿它去跑
+    `-I main.py` 只会再起一个主程序。冻结版用 CAMPUSNET_PYTHON 指定外部解释器；
+    没配时返回空串，由 run_plugin 给出错误。"""
+    override = os.environ.get("CAMPUSNET_PYTHON", "").strip()
+    if getattr(sys, "frozen", False):
+        return override
+    return override or sys.executable
+
+
 def run_plugin(
     plugin: Plugin,
     payload: dict[str, Any] | None = None,
@@ -163,9 +175,21 @@ def run_plugin(
         ensure_ascii=False,
     ).encode("utf-8")
     started = time.perf_counter()
+    interpreter = _plugin_interpreter()
+    if not interpreter:
+        return PluginResult(
+            plugin.name,
+            plugin.kind,
+            False,
+            {},
+            "单文件冻结版无法启动 Python 插件；请安装 Python 并用 CAMPUSNET_PYTHON 指定解释器",
+            0.0,
+        )
     try:
         proc = subprocess.Popen(
-            [sys.executable, "-I", str(plugin.entry)],
+            # -I 会忽略 PYTHONIOENCODING/PYTHONUTF8，所以 UTF-8 模式用 -X utf8
+            # 显式打开（3.7+；不受 -E/-I 影响），否则中文 Windows 上 JSON 协议乱码。
+            [interpreter, "-I", "-X", "utf8", str(plugin.entry)],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,

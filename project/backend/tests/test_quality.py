@@ -315,6 +315,21 @@ def test_sample_skips_all_steps_when_stop_already_set(monkeypatch: pytest.Monkey
     assert "probe=stopped" in s.detail
 
 
+def test_monitor_skips_storing_stopped_sample(store, monkeypatch: pytest.MonkeyPatch) -> None:
+    """stop 已置位时打断的采样不能入库 / 推进告警计数（审查 P2）。"""
+    import threading
+
+    stop = threading.Event()
+    stop.set()
+    mon = Monitor(store, interval=10)
+
+    result = mon.sample_quality(stop=stop)
+
+    assert result is None
+    assert store.list_quality_samples(limit=10) == []
+    assert mon.last_quality is None
+
+
 def test_sample_probe_exception_is_contained(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(quality_mod, "default_gateway", lambda: "")
     _patch_ping(monkeypatch, None)

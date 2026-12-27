@@ -477,6 +477,10 @@ class Monitor:
                 canary_url=probe_url or quality_mod.DEFAULT_CANARY,
                 stop=stop,
             )
+            if stop is not None and stop.is_set():
+                # 采样被 stop() 打断：半截样本（score 0 / online=False）不入库，
+                # 否则 history 与连续低分告警计数都被假数据推进（审查 P2）。
+                return None
             data = sample.as_dict()
             self.store.add_quality_sample(data)
             self.last_quality = data

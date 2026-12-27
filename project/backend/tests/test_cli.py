@@ -885,11 +885,12 @@ def test_relaunch_elevated_replays_cli_main_argv_not_process_argv(
     import subprocess as subprocess_mod
     import sys
 
-    from campusnet import cli, powerprep
+    from campusnet import cli
     from campusnet.cli import net as net_mod
 
-    monkeypatch.setattr(net_mod.os, "name", "nt")
-    monkeypatch.setattr(powerprep, "_is_admin", lambda: False)
+    # 不直接 monkeypatch os.name="nt"：pathlib 在构造 Path 时会据此选 WindowsPath，
+    # 在 Linux 上直接 NotImplementedError（CI 上这条用例就是因此红的）。
+    monkeypatch.setattr(net_mod, "_tune_needs_elevation", lambda args: True)
     monkeypatch.setattr(sys, "argv", ["run.py", "menu"])
     monkeypatch.setattr("tempfile.gettempdir", lambda: str(tmp_path))
     monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/powershell")

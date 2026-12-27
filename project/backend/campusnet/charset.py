@@ -61,8 +61,14 @@ def from_meta(head: bytes) -> str:
 
 def sniff(raw: bytes, content_type: str | None = None, declared: str = "") -> str:
     """综合判定页面编码，返回可用的 codec 名。"""
+    header = from_header(content_type)
+    meta = from_meta(raw)
+    if header == "latin-1" and meta and meta != "latin-1":
+        # HTTP 头里的 ISO-8859-1 多半是服务器默认值，不是页面真实编码；而 latin-1
+        # 对任意字节都解码成功，会让 meta 声明的 GBK 永远没机会被选中（审查 P2）。
+        header = ""
     candidates: list[str] = []
-    for name in (declared, from_header(content_type), from_meta(raw)):
+    for name in (declared, header, meta):
         if name and name not in candidates:
             candidates.append(name)
 

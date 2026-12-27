@@ -303,3 +303,20 @@ def test_decrypt_blob_rejects_absurd_iterations() -> None:
         crypto.decrypt_blob({**envelope, "iterations": 2**31}, "pw")
     with pytest.raises(crypto.CredentialExportError, match="迭代次数"):
         crypto.decrypt_blob({**envelope, "iterations": 0}, "pw")
+
+
+def test_local_key_temp_key_is_stable_when_unwritable(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:  # noqa: ANN001
+    """密钥文件写不下去时，同进程内两次调用必须拿到同一把临时密钥（审查 P2）。"""
+    monkeypatch.delenv("CAMPUSNET_OBF_KEY", raising=False)
+    monkeypatch.setenv("CAMPUSNET_KEY_FILE", str(tmp_path / "sub" / "obf.key"))
+    monkeypatch.setattr(crypto, "_TEMP_KEY", None)
+
+    def boom(*args, **kwargs):  # noqa: ANN002, ANN003
+        raise OSError("read-only")
+
+    monkeypatch.setattr(crypto.os, "open", boom)
+    first = crypto._local_key()
+    second = crypto._local_key()
+    assert len(first) == 32 and first == second

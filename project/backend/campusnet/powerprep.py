@@ -320,7 +320,10 @@ def _check_sleep_timeout(fix: bool) -> PowerItem:
     if not match:
         return PowerItem("睡眠超时", MANUAL, "无法解析睡眠超时设置")
     raw = match.group(1)
-    minutes = int(raw, 16) if raw.startswith("0x") else int(raw)
+    # powercfg 的 STANDBYIDLE 值是「秒」（0x708 = 1800 s = 30 分钟）：以前直接当分钟，
+    # 详情差 60 倍、undo 的 standby-timeout-ac 也写错（审查 P2）。
+    seconds = int(raw, 16) if raw.startswith("0x") else int(raw)
+    minutes = max(1, round(seconds / 60)) if seconds else 0
     undo = f"改回去：powercfg /change standby-timeout-ac {minutes}"
     if minutes != 0:
         if fix:
@@ -482,7 +485,9 @@ def _check_linux_wol(fix: bool) -> PowerItem:
         code, out = _run([exe, iface])
         if not code:
             continue
-        match = re.search(r"Wake-on:\s*(\S+)", out)
+        # 必须锚在行首的 `Wake-on:`：ethtool 前面还有一行 `Supports Wake-on: pumbg`，
+        # 不锚定会先命中它，Wake-on: d 也被当成已开启（审查 P2）。
+        match = re.search(r"(?m)^\s*Wake-on:\s*(\S+)", out)
         supports_g = match and "g" in match.group(1)
         (enabled if supports_g else disabled).append(iface)
     if disabled:

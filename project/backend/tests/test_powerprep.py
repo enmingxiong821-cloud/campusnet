@@ -354,13 +354,20 @@ def test_sleep_timeout_fix_paths(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_sleep_timeout_plain_decimal(monkeypatch: pytest.MonkeyPatch) -> None:
-    """不带 0x 前缀的十进制也要能解析。"""
+    """十进制也能解析，且 STANDBYIDLE 的秒要换算成分钟（0x708=1800 s→30 分钟）。"""
     monkeypatch.setattr(
-        powerprep, "_run", lambda args, timeout=20: (True, "当前交流电源设置索引: 30")
+        powerprep, "_run", lambda args, timeout=20: (True, "当前交流电源设置索引: 1800")
     )
     item = powerprep._check_sleep_timeout(fix=False)
     assert item.status == powerprep.WARN
     assert "30 分钟" in item.detail
+    assert "standby-timeout-ac 30" in item.undo
+
+    monkeypatch.setattr(
+        powerprep, "_run", lambda args, timeout=20: (True, "当前交流电源设置索引: 0x00000708")
+    )
+    item2 = powerprep._check_sleep_timeout(fix=False)
+    assert "30 分钟" in item2.detail and "standby-timeout-ac 30" in item2.undo
 
 
 def test_remote_desktop_variants(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -428,6 +435,16 @@ def test_linux_wol_variants(monkeypatch: pytest.MonkeyPatch) -> None:
         return True, "Wake-on: d"
 
     monkeypatch.setattr(powerprep, "_run", no_g)
+    assert powerprep._check_linux_wol(fix=False).status == powerprep.WARN
+
+    # 真实 ethtool 输出：`Supports Wake-on: pumbg` 在 `Wake-on: d` 之前，
+    # 不锚行首会先命中 Supports 行把 Wake-on: d 也判成已开启（审查 P2）
+    def realistic(args, timeout=20):
+        if args[:3] == ["ip", "-o", "link"]:
+            return True, "2: eth0: <BROADCAST>"
+        return True, "Settings for eth0:\n\tSupports Wake-on: pumbg\n\tWake-on: d\n\tLink detected: yes"
+
+    monkeypatch.setattr(powerprep, "_run", realistic)
     assert powerprep._check_linux_wol(fix=False).status == powerprep.WARN
 
     # 修成功

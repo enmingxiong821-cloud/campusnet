@@ -211,7 +211,14 @@ def _sha256_rsa_sign(data: bytes, key: dict[str, int]) -> bytes:
         _octets(digest),
     )
     size = (key["n"].bit_length() + 7) // 8
-    signature = pow(int.from_bytes(digest_info, "big"), key["d"], key["n"])
+    # RFC 8017 §9.2 EMSA-PKCS1-v1_5：EM = 00 || 01 || PS(0xFF…) || 00 || DigestInfo。
+    # 以前直接把裸 DigestInfo 做私钥幂运算，签名不合法（openssl verify 会判失败，
+    # 审查 P2）；补齐填充后才是标准的 RSASSA-PKCS1-v1_5。
+    pad_len = size - len(digest_info) - 3
+    if pad_len < 8:
+        raise ValueError("RSA 模数太短，放不下 PKCS#1 v1.5 填充")
+    em = b"\x00\x01" + b"\xff" * pad_len + b"\x00" + digest_info
+    signature = pow(int.from_bytes(em, "big"), key["d"], key["n"])
     return signature.to_bytes(size, "big")
 
 

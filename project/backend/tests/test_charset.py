@@ -76,6 +76,13 @@ def test_sniff_honours_explicit_declared() -> None:
     assert charset.sniff(GBK_NO_DECL, declared="gbk") == "gbk"
 
 
+def test_sniff_header_latin1_does_not_shadow_meta_gbk() -> None:
+    """响应头 ISO-8859-1 是服务器默认值，不能压过 meta 的 GBK（审查 P2）。"""
+    assert charset.sniff(GBK_PAGE, content_type="text/html; charset=ISO-8859-1") == "gbk"
+    text = charset.decode(GBK_PAGE, content_type="text/html; charset=ISO-8859-1")
+    assert "认证系统" in text
+
+
 def test_decode_gbk_page_keeps_chinese() -> None:
     text = charset.decode(GBK_PAGE)
     assert "密码错误" in text or "用户名或密码错误" in text

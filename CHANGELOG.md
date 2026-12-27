@@ -6,6 +6,42 @@
 变更条目取自提交记录。**未发布**一节是 `main` 上已有、尚未打 tag 的内容；
 这里只记「用户能感知到什么变了」，实现细节看对应提交。
 
+## [2.14.0] - 2026-12-27
+
+### 安全（全量审查 P0/P1 + P2 加固）
+- **P0 鉴权绕过修复**：绝对 URI 请求行 + 多前导斜杠（`GET http://x//api/settings`）经
+  urlsplit 后 path 带 `//`，能命中 `_match_route` 的 `strip("/")` 模板却绕开
+  `path.startswith("/api/")` 的鉴权 / 回环 / 同源门禁；`_dispatch` 把前导斜杠统一折成一个。
+- **账号写接口门禁**：修改门户主机、或让 capture 模板指向其它主机而未重新填写密码 → 400；
+  `capture_login` 拒绝与 `portal_url` 不同主机的模板（防写权限换走已存密码）。
+- `bundle`：`ddns_config` 子键白名单脱敏（token_obf / key_id / zone / source_arg）。
+- cURL 抓包：URL 查询串里的百分号编码 / base64 / md5 密码换成占位符；GET 登录字段从查询串识别。
+- `serve --tls-cert/--tls-key` 必须成对；指定文件缺失直接报错，不再用自签证书覆盖用户文件。
+- 自签证书签名补上 PKCS#1 v1.5 填充（此前签名不合法）。
+- 账号 PUT 显式 JSON null 不再把字符串字段写成 `"None"`（此前会覆盖已存密码）。
+- 密钥文件首建改为「写临时文件 → 原子硬链接落位」，并发读不会看到 0 字节半成品；
+  密钥目录不可写时临时密钥在进程内缓存（此前每次调用都换）。
+- 插件子进程加 `-X utf8`（`-I` 会忽略 PYTHONIOENCODING）；单文件冻结版不再拿自身 exe 当
+  Python 解释器（可用环境变量 `CAMPUSNET_PYTHON` 指定）。
+- 配对码锁定后继续重试不再写 events 事件（防未认证刷表）。
+
+### 修复
+- `browser_login`：探活已放行且非凭据错误时判成功；`classify_response` 先认成功页 URL
+  （`srun_portal_success` / `success.html` / `portal_success`），不再误判「仍停留在登录页」。
+- 主菜单提权重放：`cli.main(argv)` 记录本次参数，UAC 后重放它而不是进程 `sys.argv`。
+- Linux WOL 检测锚定 `Wake-on:` 行（此前先命中 `Supports Wake-on:`）；`STANDBYIDLE` 的秒
+  正确换算成分钟（回滚命令不再写错）。
+- `charset.sniff`：响应头 ISO-8859-1 不再压过 meta 的 GBK。
+- 质量采样被 stop() 打断时不再把半截样本（score 0）写入 history / 推进告警计数。
+- 测试：conftest 自动把默认数据库指到临时文件（个别 CLI 用例不再写真实 database/campusnet.db）；
+  Linux 上的提权用例不再 monkeypatch `os.name` 导致 pathlib 崩。
+
+### 检测工装
+- `DET-S2-02` / `DET-S3-04` / `NET-S2-01` / `NET-S3-04` 与 Suricata 规则改抓
+  `Accept-Encoding: gzip, deflate`（缺真实浏览器必带的 `br`），重录 HTTP 夹具；
+  新增 `test_current_stealth_headers_hit_http_rules` 用 `stealth.headers()` 真实输出防漂移。
+- 修正 detection README / 威胁情报底稿的夹具计数与编码头描述。
+
 ## [2.13.0] - 2026-12-27
 
 ### 新增
@@ -1177,6 +1213,7 @@ GHCR 多架构镜像、四平台单文件分发）、**远程开关机**（前�
 - 开源发布准备（README / LICENSE / CI / Release）、自测指南、
   端口冲突应对说明，以及「提交目标为 `origin/main`」的入库约定。
 
+[2.14.0]: https://github.com/enmingxiong821-cloud/campusnet/compare/v2.13.0...v2.14.0
 [2.13.0]: https://github.com/enmingxiong821-cloud/campusnet/compare/v2.12.1...v2.13.0
 [2.12.1]: https://github.com/enmingxiong821-cloud/campusnet/compare/v2.12.0...v2.12.1
 [2.12.0]: https://github.com/enmingxiong821-cloud/campusnet/compare/v2.11.0...v2.12.0

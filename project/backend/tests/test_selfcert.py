@@ -118,3 +118,18 @@ def test_der_helpers_edge_cases() -> None:
     assert selfcert._oid("2.16.840.1.101.3.4.2.1") == bytes.fromhex(
         "0609608648016503040201"
     )
+
+
+def test_sha256_rsa_sign_is_pkcs1_v15_padded() -> None:
+    """签名必须是合法 RSASSA-PKCS1-v1_5：00 01 FF… 00 DigestInfo（审查 P2）。"""
+    import hashlib
+
+    key = selfcert._rsa_keypair(1024)
+    sig = selfcert._sha256_rsa_sign(b"hello", key)
+    size = (key["n"].bit_length() + 7) // 8
+    em = pow(int.from_bytes(sig, "big"), key["e"], key["n"]).to_bytes(size, "big")
+    prefix = bytes.fromhex("3031300d060960864801650304020105000420")
+    assert em[:2] == b"\x00\x01"
+    assert em[size - 51 - 1] == 0
+    assert em[2 : size - 51 - 1] == b"\xff" * (size - 51 - 3)
+    assert em[-51:] == prefix + hashlib.sha256(b"hello").digest()
