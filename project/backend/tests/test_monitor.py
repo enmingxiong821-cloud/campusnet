@@ -429,6 +429,30 @@ def test_loop_catches_exception_from_iteration(store, account, monkeypatch) -> N
     assert any("监控循环异常" in e["message"] for e in store.list_events(limit=50))
 
 
+def test_loop_skips_wait_when_stop_set_during_check(store, monkeypatch) -> None:  # noqa: ANN001
+    """check_all 里调用 stop() 后本轮不再进入等待，直接退出循环。
+
+    回归防护：_loop 改等 _wake.wait(delay) 后，若不做 _stop.is_set() 判断，
+    检测途中叫停仍会白等满一个周期（3600 秒的配置下就是线程挂住）。
+    """
+    mon = Monitor(store, interval=3600)
+    monkeypatch.setattr(mon, "_maybe_sample_quality", lambda: None)
+    monkeypatch.setattr(mon, "_dispatch_wake_plans", lambda: None)
+
+    def check_then_stop():
+        mon._stop.set()
+        return []
+
+    def fail_wait(_delay):
+        raise AssertionError("已叫停后仍进入等待")
+
+    monkeypatch.setattr(mon, "check_all", check_then_stop)
+    monkeypatch.setattr(mon._wake, "wait", fail_wait)
+    mon._loop()
+
+    assert mon.running_loop is False
+
+
 def test_manager_restart_applies_interval(store) -> None:  # noqa: ANN001
     mgr = MonitorManager()
     mon = mgr.start(store)

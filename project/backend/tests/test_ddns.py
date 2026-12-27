@@ -621,7 +621,12 @@ def test_update_multi_skip_and_partial_failure(
         "部分域名更新失败" in event["message"]
         for event in store.list_events(limit=20)
     )
-    assert list(store.get_setting(ddns.LAST_KEY)["records"]) == ["a.example.com"]
+    records = store.get_setting(ddns.LAST_KEY)["records"]
+    # 成功的 a 记上新 action；失败的 b 保留上一次（skip 那轮）的记账不被改掉
+    assert sorted(records) == ["a.example.com", "b.example.com"]
+    assert records["a.example.com"]["action"] == "updated"
+    assert records["a.example.com"]["ip"] == "10.1.2.3"
+    assert records["b.example.com"]["action"] == "skipped"
 
 
 def test_update_multi_domain_dry_run_and_all_fail(
