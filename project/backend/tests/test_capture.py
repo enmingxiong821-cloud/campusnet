@@ -179,6 +179,81 @@ def test_build_capture_raw_body_and_landing_fallback() -> None:
     assert root.landing_url == "http://p/"
 
 
+def test_build_capture_drops_sensitive_headers_and_notes() -> None:
+    """审查 P2-8：认证头 / 令牌头（含 Basic 编码凭据）不落模板，并在 notes 点名。"""
+    text = (
+        "curl 'http://p/login' -H 'Content-Type: application/x-www-form-urlencoded' "
+        "-H 'Accept: */*' -H 'X-Token: abc123' "
+        "-H 'Authorization: Basic dXNlcjpwYXNz' "
+        "-H 'Proxy-Authorization: Bearer tok-xyz' -H 'X-Api-Key: key-1' "
+        "--data-raw 'userId=u1&upass=pw-plain'"
+    )
+    draft = capture.build_capture(text, username="u1", password="pw-plain")
+    headers = draft.capture["headers"]
+    assert headers.get("Accept") == "*/*"
+    assert headers.get("Content-Type", "").startswith("application/x-www-form-urlencoded")
+    for name in ("X-Token", "Authorization", "Proxy-Authorization", "X-Api-Key"):
+        assert name not in headers
+    blob = json.dumps(draft.capture, ensure_ascii=False)
+    for secret in ("abc123", "dXNlcjpwYXNz", "tok-xyz", "key-1"):
+        assert secret not in blob
+    assert any("敏感请求头" in note and "X-Token" in note for note in draft.notes)
+
+
+def test_build_capture_scrubs_encoded_credentials_outside_auth_headers() -> None:
+    """复核员补充第 2 条：非认证头里夹带的 base64(user:pw) / base64(pw) 也不能原样落盘。"""
+    basic = _b64("u1:pw-plain")
+    pw_b64 = _b64("pw-plain")
+    text = (
+        "curl 'http://p/login' --data-raw 'userId=u1&upass=pw-plain' "
+        f"-H 'X-Custom: Basic {basic}' -H 'X-Note: {pw_b64}'"
+    )
+    draft = capture.build_capture(text, username="u1", password="pw-plain")
+    blob = json.dumps(draft.capture, ensure_ascii=False)
+    assert basic not in blob and pw_b64 not in blob
+    assert draft.capture["headers"]["X-Custom"] == "Basic ***"
+    assert draft.capture["headers"]["X-Note"] == capture.PH_PW_B64
+
+
+def test_build_capture_nested_json_recursively_templated_and_masked() -> None:
+    """审查 P2-8：嵌套 JSON 递归替换占位符，疑似令牌字段打码。"""
+    body = json.dumps(
+        {
+            "auth": {
+                "username": "u1",
+                "password": "pw-plain",
+                "nested": {"pwd_b64": _b64("pw-plain")},
+            },
+            "meta": {"token": "session-abc", "note": "ok"},
+        },
+        ensure_ascii=False,
+    )
+    text = f"curl 'http://p/api/login' -H 'Content-Type: application/json' --data-raw '{body}'"
+    draft = capture.build_capture(text, username="u1", password="pw-plain")
+    blob = json.dumps(draft.capture, ensure_ascii=False)
+    assert "u1" not in blob and "pw-plain" not in blob
+    assert _b64("pw-plain") not in blob and "session-abc" not in blob
+    assert "[[USER]]" in blob and capture.PH_PW in blob and capture.PH_PW_B64 in blob
+    assert "json" not in draft.capture and "body" in draft.capture
+    assert any("打码" in note and "token" in note for note in draft.notes)
+
+
+def test_build_capture_scrubs_sensitive_query_and_fields() -> None:
+    """审查 P2-8：URL 查询串与表单里的 token/pwd 类参数值不落明文。"""
+    draft = capture.build_capture(
+        "curl 'http://p/login?user=u1&token=tok-abc' -H 'Content-Type: application/x-www-form-urlencoded' "
+        "-d 'userId=u1&upass=pw-plain&csrf_token=csrf-1'",
+        username="u1",
+        password="pw-plain",
+    )
+    blob = json.dumps(draft.capture, ensure_ascii=False)
+    assert "tok-abc" not in blob and "csrf-1" not in blob
+    assert "***" in draft.capture["url"]
+    assert draft.capture["fields"]["csrf_token"] == "***"
+    assert draft.capture["fields"]["upass"] == capture.PH_PW
+    assert any("打码" in note for note in draft.notes)
+
+
 def test_build_capture_rejects_bad_input() -> None:
     with pytest.raises(ValueError):
         capture.build_capture("curl -H 'X: 1'")

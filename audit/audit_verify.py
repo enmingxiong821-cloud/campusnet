@@ -10,16 +10,24 @@
 
 用法:
   python audit/audit_verify.py --dry-run            # 只渲染底稿，不执行命令（默认）
-  python audit/audit_verify.py --run                # 执行全部适用检查，写 evidence.json
+  python audit/audit_verify.py --run                # 执行全部无副作用检查，写 evidence.json
+  python audit/audit_verify.py --run --only C2-01   # 显式执行带 side_effects 的检查（会触网/读生产库）
   python audit/audit_verify.py --run --skip C2-01   # 跳过 ID 前缀匹配的检查
   python audit/audit_verify.py --list               # 列出检查项与本机适用性
 
+安全默认（审查 P2-66 / 复核 8）:
+  - 带 side_effects 的检查（触网、读/写生产库）默认记为 SKIPPED，只有 --only 显式点名
+    或 --allow-side-effects 才执行；
+  - 默认输出目录是系统临时目录下的 audit-verify（不写仓库），用 --out-dir 指定存档目录；
+  - 写 evidence.json 前对 output_tail / command / _meta.workdir 做脱敏（SID、主机名、
+    Users 路径），并在 _meta 记录 git commit/version 与模板 sha256。
+
 判定语义（按顺序）:
-  PASS         输出命中 pass_on
-  FAIL         输出命中 fail_on
-  INCONCLUSIVE 两者都没命中
-  ERROR        命令起不来 / 超时
-  SKIPPED      检查项声明了 platforms，且本机不在其中
+  FAIL         输出命中 fail_on（优先于 pass_on，不论退出码）
+  ERROR        退出码非 0 且未命中 fail_on / 命令起不来 / 超时
+  PASS         退出码 0 且输出命中 pass_on
+  INCONCLUSIVE 退出码 0 且两者都没命中
+  SKIPPED      检查项声明了 platforms 且本机不在其中，或 side_effects 未显式启用
 
 退出码: 0 全部 PASS（或 dry-run / --list）; 1 有 FAIL/INCONCLUSIVE/ERROR; 2 配置错误。
 """
@@ -27,16 +35,20 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import locale
 import os
 import re
 import shlex
+import socket
 import subprocess
 import sys
+import tempfile
 import time
 from collections import Counter
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -50,6 +62,15 @@ REQUIRED = (
 PLACEHOLDER = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}")
 PLATFORM_TOKENS = {"windows", "win32", "linux", "darwin", "macos", "posix", "any"}
 BAD_STATUSES = ("FAIL", "INCONCLUSIVE", "ERROR")
+SID_RE = re.compile(r"\bS-1-\d+(?:-\d+){2,}\b")
+WINDOWS_USERS_RE = re.compile(r"(?i)([A-Za-z]:[\\/]+Users[\\/]+)[^\\/\s\"'<>]+")
+UNIX_USERS_RE = re.compile(r"(?i)(/home/|/Users/)[^/\s\"'<>]+")
+
+
+def _config_error(message: str):
+    """配置错误统一退出码 2（审查 P2-67）。"""
+    print(f"配置错误: {message}", file=sys.stderr)
+    raise SystemExit(2)
 
 
 # ---------------------------------------------------------------- 模板 / 目标档案
@@ -98,57 +119,142 @@ def unresolved_names(value) -> list[str]:
     return found
 
 
+class Redactor:
+    """写证据前脱敏：SID、主机名、Users 路径 + 目标档案 redact.extra 自定义规则。
+
+    目标档案写 `"redact": false` 可关闭；`"redact": {"extra": [["regex", "repl"]]}`
+    可追加规则（审查 P2-66）。
+    """
+
+    def __init__(self, target: dict | None = None):
+        cfg = (target or {}).get("redact")
+        self.enabled = not (
+            cfg is False or (isinstance(cfg, dict) and cfg.get("enabled") is False)
+        )
+        extra = cfg.get("extra") if isinstance(cfg, dict) else None
+        hostnames: set[str] = set()
+        try:
+            hostnames.add(socket.gethostname())
+        except OSError:  # pragma: no cover - 极端环境取不到主机名
+            pass
+        for env in ("COMPUTERNAME", "HOSTNAME"):
+            if os.environ.get(env):
+                hostnames.add(os.environ[env])
+        self.patterns: list[tuple[re.Pattern[str], str]] = []
+        if not self.enabled:
+            return
+        self.patterns = [
+            (SID_RE, "<SID>"),
+            (WINDOWS_USERS_RE, r"\1<user>"),
+            (UNIX_USERS_RE, r"\1<user>"),
+        ]
+        for host in sorted(hostnames):
+            if host and len(host) >= 3:
+                self.patterns.append((re.compile(re.escape(host), re.I), "<HOST>"))
+        for item in extra or []:
+            try:
+                pattern, repl = item
+                self.patterns.append((re.compile(str(pattern)), str(repl)))
+            except (TypeError, ValueError, re.error) as exc:
+                _config_error(f"目标档案 redact.extra 非法：{item!r} ({exc})")
+
+    def __call__(self, text: str) -> str:
+        if not self.enabled or not text:
+            return text
+        for pattern, repl in self.patterns:
+            text = pattern.sub(repl, text)
+        return text
+
+
+def side_effects_of(ck: dict) -> list[str]:
+    raw = ck.get("side_effects")
+    if not raw:
+        return []
+    if isinstance(raw, str):
+        return [raw]
+    return [str(item) for item in raw]
+
+
 def load_target(path: Path) -> dict:
     """读目标档案。文件不存在时返回空档案（此时模板里的占位符原样保留）。"""
     if not path.is_file():
         return {}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except json.JSONDecodeError as exc:
-        raise SystemExit(f"目标档案不是合法 JSON: {path}: {exc}")
+    except (json.JSONDecodeError, OSError) as exc:
+        _config_error(f"目标档案不是合法 JSON: {path}: {exc}")
     if not isinstance(data, dict):
-        raise SystemExit(f"目标档案顶层必须是对象: {path}")
+        _config_error(f"目标档案顶层必须是对象: {path}")
     for key in ("vars", "engagement"):
         if key in data and not isinstance(data[key], dict):
-            raise SystemExit(f"目标档案 {key} 必须是对象: {path}")
+            _config_error(f"目标档案 {key} 必须是对象: {path}")
     return data
 
 
 def load_spec(path: Path) -> dict:
-    """读并校验模板。空壳或坏正则在这里就拦下，别等到执行到一半才炸。"""
-    spec = json.loads(path.read_text(encoding="utf-8"))
+    """读并校验模板。空壳、缺字段、坏正则或空判据在这里就拦下，别等到执行到一半才炸。"""
+    try:
+        spec = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        _config_error(f"模板不是合法 JSON: {path}: {exc}")
+    if not isinstance(spec, dict):
+        _config_error(f"模板顶层必须是对象: {path}")
     errors: list[str] = []
     seen: set[str] = set()
     for cat in spec.get("categories", []):
+        if not isinstance(cat, dict):
+            errors.append("类别必须是对象")
+            continue
         for ck in cat.get("checks", []):
-            for key in REQUIRED:
-                if key not in ck:
-                    errors.append(f"{ck.get('id', '?')}: 缺字段 {key}")
-            if ck["id"] in seen:
-                errors.append(f"{ck['id']}: 检查项 ID 重复")
-            seen.add(ck["id"])
+            if not isinstance(ck, dict):
+                errors.append("检查项必须是对象")
+                continue
+            cid = ck.get("id", "?")
+            missing = [key for key in REQUIRED if key not in ck]
+            for key in missing:
+                errors.append(f"{cid}: 缺字段 {key}")
+            # 审查 P2-67：缺必填键时跳过后续索引，别再抛 KeyError traceback
+            if missing:
+                continue
+            if not isinstance(cid, str) or not cid.strip():
+                errors.append(f"{cid!r}: id 需为非空字符串")
+                continue
+            if cid in seen:
+                errors.append(f"{cid}: 检查项 ID 重复")
+            seen.add(cid)
             if not isinstance(ck["command"], list) or not ck["command"]:
-                errors.append(f"{ck['id']}: command 需为非空数组")
-            for pat in (ck["pass_on"], ck["fail_on"]):
+                errors.append(f"{cid}: command 需为非空数组")
+            elif not all(isinstance(part, str) for part in ck["command"]):
+                errors.append(f"{cid}: command 元素必须都是字符串")
+            for label, pat in (("pass_on", ck["pass_on"]), ("fail_on", ck["fail_on"])):
+                if not isinstance(pat, str):
+                    errors.append(f"{cid}: {label} 必须是字符串")
+                    continue
+                if not pat.strip():
+                    errors.append(f"{cid}: {label} 判据正则不能为空")
+                    continue
                 try:
                     re.compile(pat)
                 except re.error as exc:
-                    errors.append(f"{ck['id']}: 判据正则非法 {pat!r} ({exc})")
+                    errors.append(f"{cid}: 判据正则非法 {pat!r} ({exc})")
             platforms = ck.get("platforms")
             if platforms is not None:
                 if not isinstance(platforms, list) or not platforms:
-                    errors.append(f"{ck['id']}: platforms 需为非空数组")
+                    errors.append(f"{cid}: platforms 需为非空数组")
                 else:
                     unknown = [p for p in platforms if str(p).lower() not in PLATFORM_TOKENS]
                     if unknown:
                         errors.append(
-                            f"{ck['id']}: platforms 含未知取值 {unknown}，"
+                            f"{cid}: platforms 含未知取值 {unknown}，"
                             f"可选 {sorted(PLATFORM_TOKENS)}"
                         )
+            effects = ck.get("side_effects")
+            if effects is not None and not isinstance(effects, (str, list)):
+                errors.append(f"{cid}: side_effects 需为字符串或数组")
     if not spec.get("categories"):
         errors.append("没有类别")
     if errors:
-        raise SystemExit("配置校验失败:\n- " + "\n- ".join(errors))
+        _config_error("配置校验失败:\n- " + "\n- ".join(errors))
     return spec
 
 
@@ -203,7 +309,24 @@ def decode_output(raw: bytes) -> str:
     return raw.decode("utf-8", errors="replace")
 
 
-def run_check(ck: dict, timeout: float, cwd: Path | None) -> dict:
+def judge(ck: dict, out: str, rc: int | None) -> tuple[str, str]:
+    """判定语义（审查 P2-65）：fail_on 优先于 pass_on；PASS 必须以 rc==0 为前提；
+    非零退出且未命中 fail_on 记为 ERROR，命令崩溃时输出里带 pass 关键字也不再误判 PASS。"""
+    if re.search(ck["fail_on"], out, re.S):
+        return "FAIL", f"命中 fail_on（exit={rc}）"
+    if rc != 0:
+        return "ERROR", f"非零退出（exit={rc}）"
+    if re.search(ck["pass_on"], out, re.S):
+        return "PASS", "命中 pass_on"
+    return "INCONCLUSIVE", f"无命中（exit={rc}）"
+
+
+def run_check(
+    ck: dict,
+    timeout: float,
+    cwd: Path | None,
+    redact=None,
+) -> dict:
     cmd = list(ck["command"])
     started = datetime.now().astimezone()
     t0 = time.monotonic()
@@ -217,28 +340,46 @@ def run_check(ck: dict, timeout: float, cwd: Path | None) -> dict:
         )
         rc = proc.returncode
         out = decode_output(proc.stdout or b"") + decode_output(proc.stderr or b"")
-        if re.search(ck["pass_on"], out, re.S):
-            status, note = "PASS", "命中 pass_on"
-        elif re.search(ck["fail_on"], out, re.S):
-            status, note = "FAIL", "命中 fail_on"
-        else:
-            status, note = "INCONCLUSIVE", f"无命中（exit={rc}）"
+        status, note = judge(ck, out, rc)
     except subprocess.TimeoutExpired as exc:
         raw = (exc.stdout or b"") + (exc.stderr or b"")
         out = decode_output(raw) if isinstance(raw, bytes) else str(raw)
         status, note = "ERROR", f"超时（>{timeout}s）"
     except (OSError, ValueError) as exc:
         status, note = "ERROR", f"执行失败: {type(exc).__name__}: {exc}"
+    command = shlex.join(cmd)
+    tail = out[-4000:]
+    if redact is not None:
+        command = redact(command)
+        tail = redact(tail)
     return {
         "id": ck["id"],
         "status": status,
         "note": note,
-        "command": shlex.join(cmd),
+        "command": command,
         "returncode": rc,
         "duration_ms": int((time.monotonic() - t0) * 1000),
         "run_at": started.isoformat(timespec="seconds"),
-        "output_tail": out[-4000:],
+        "output_tail": tail,
     }
+
+
+@lru_cache(maxsize=1)
+def _git_version() -> tuple[str, str]:
+    """best-effort 取仓库 commit 与 describe 版本，写进 evidence._meta 便于溯源。"""
+    def run(*args: str) -> str:
+        try:
+            proc = subprocess.run(
+                ["git", *args], cwd=str(HERE.parent),
+                capture_output=True, text=True, timeout=5,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return ""
+        return proc.stdout.strip() if proc.returncode == 0 else ""
+
+    commit = run("rev-parse", "--short", "HEAD")
+    version = run("describe", "--tags", "--always", "--dirty") if commit else ""
+    return commit, version
 
 
 # ---------------------------------------------------------------- 渲染
@@ -316,7 +457,7 @@ def _parse_overrides(items: list[str]) -> dict[str, str]:
     out: dict[str, str] = {}
     for item in items:
         if "=" not in item:
-            raise SystemExit(f"--var 需要 KEY=VALUE 形式: {item!r}")
+            _config_error(f"--var 需要 KEY=VALUE 形式: {item!r}")
         key, value = item.split("=", 1)
         out[key.strip()] = value
     return out
@@ -331,11 +472,12 @@ def main(argv: list[str] | None = None) -> int:
         "--target", default=os.environ.get("AUDIT_TARGET", str(DEFAULT_TARGET)),
         help="目标档案（默认 audit/target.json，或环境变量 AUDIT_TARGET）",
     )
-    ap.add_argument("--out-dir", default="", help="底稿/证据输出目录（默认取目标档案 out_dir，否则模板所在目录）")
+    ap.add_argument("--out-dir", default="", help="底稿/证据输出目录（默认取目标档案 out_dir，否则系统临时目录 audit-verify）")
     ap.add_argument("--var", action="append", default=[], metavar="KEY=VALUE", help="覆盖/补充占位符，可重复")
     ap.add_argument("--dry-run", action="store_true", help="只渲染底稿，不执行命令（默认行为）")
     ap.add_argument("--run", action="store_true", help="执行检查并写 evidence.json")
-    ap.add_argument("--only", default="", help="只跑 ID 前缀匹配的检查项，逗号分隔")
+    ap.add_argument("--allow-side-effects", action="store_true", help="执行带 side_effects 的检查（触网/读写生产库，默认跳过）")
+    ap.add_argument("--only", default="", help="只跑 ID 前缀匹配的检查项，逗号分隔（点名即视为显式启用）")
     ap.add_argument("--skip", default="", help="跳过 ID 前缀匹配的检查项，逗号分隔")
     ap.add_argument("--timeout", type=float, default=30.0, help="单条命令超时秒数")
     ap.add_argument("--fresh", action="store_true", help="忽略已有 evidence.json，从头记录")
@@ -362,10 +504,11 @@ def main(argv: list[str] | None = None) -> int:
     elif target.get("out_dir"):
         out_dir = (target_path.parent / str(target["out_dir"])).resolve()
     else:
-        out_dir = spec_path.parent
-    out_dir.mkdir(parents=True, exist_ok=True)
+        # 审查 P2-66 / 复核 8：默认输出不落仓库，避免 evidence/workpaper 被误提交
+        out_dir = Path(tempfile.gettempdir()) / "audit-verify"
     evidence_path = out_dir / "evidence.json"
     workpaper_path = out_dir / "workpaper.md"
+    redactor = Redactor(target)
 
     workdir = Path(target.get("workdir", "."))
     if not workdir.is_absolute():
@@ -382,6 +525,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{ck['id']:<8} {tag:<24} {ck['name']}")
         return 0
 
+    out_dir.mkdir(parents=True, exist_ok=True)
+
     previous: dict[str, dict] = {}
     if not args.fresh and evidence_path.is_file():
         try:
@@ -390,14 +535,21 @@ def main(argv: list[str] | None = None) -> int:
                 previous = {k: v for k, v in raw.items() if not k.startswith("_")}
         except (json.JSONDecodeError, OSError):
             previous = {}
+    valid_ids = {ck["id"] for _cat, ck in checks}
+    previous = {k: v for k, v in previous.items() if k in valid_ids}
 
     results = dict(previous)
     if args.run:
         only = _split_ids(args.only)
         skip = _split_ids(args.skip)
+        # 审查 P2-66：全量 --run 整份重生成，不把旧 commit 的条目混写进来；
+        # 只有 --only 局部执行才合并已有 evidence（--fresh 强制清空）。
+        if not only and not args.fresh:
+            results = {}
         for _cat, ck in checks:
             cid = ck["id"]
-            if only and not any(cid.startswith(p) for p in only):
+            explicitly_selected = any(cid.startswith(p) for p in only)
+            if only and not explicitly_selected:
                 continue
             if any(cid.startswith(p) for p in skip):
                 continue
@@ -408,13 +560,29 @@ def main(argv: list[str] | None = None) -> int:
                     "note": f"平台不匹配（需 {','.join(ck['platforms'])}，当前 {sys.platform}）",
                 }
                 continue
-            results[cid] = run_check(ck, args.timeout, workdir)
+            effects = side_effects_of(ck)
+            if effects and not (explicitly_selected or args.allow_side_effects):
+                results[cid] = {
+                    "id": cid,
+                    "status": "SKIPPED",
+                    "note": (
+                        f"默认跳过（side_effects={','.join(effects)}；"
+                        f"用 --only {cid} 或 --allow-side-effects 显式启用）"
+                    ),
+                }
+                continue
+            results[cid] = run_check(ck, args.timeout, workdir, redact=redactor)
+        commit, version = _git_version()
         meta = {
             "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
             "target": target.get("name", target_path.name),
             "platform": sys.platform,
             "spec": spec_path.name,
-            "workdir": str(workdir),
+            "spec_sha256": hashlib.sha256(spec_path.read_bytes()).hexdigest(),
+            "commit": commit,
+            "version": version,
+            "workdir": redactor(str(workdir)),
+            "redacted": redactor.enabled,
         }
         payload = dict(results)
         payload["_meta"] = meta
@@ -428,6 +596,7 @@ def main(argv: list[str] | None = None) -> int:
         target_name=str(target.get("name", target_path.name if target_path.is_file() else "")),
         generated_at=generated_at,
     )
+    out = redactor(out)
     workpaper_path.write_text(out, encoding="utf-8")
     print(out)
     print(f"[artifact] 底稿 {workpaper_path}")

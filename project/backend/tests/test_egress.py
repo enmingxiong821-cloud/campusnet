@@ -262,3 +262,73 @@ def test_stun_query_rejects_unsafe_source_ip() -> None:
     for bad in ("0.0.0.0", "224.0.0.1", "127.0.0.1", "not-an-ip"):
         with pytest.raises(egress.EgressError):
             egress.stun_query("stun.example", source_ip=bad)
+
+
+def test_resolve_wraps_gaierror_as_egress_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    """审查 P2-34：解析不了的主机名要转成 EgressError，不能把 socket.gaierror 抛给 CLI。"""
+
+    def boom(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+        raise socket.gaierror(11001, "getaddrinfo failed")
+
+    monkeypatch.setattr(egress.socket, "getaddrinfo", boom)
+    with pytest.raises(egress.EgressError) as exc:
+        egress._resolve("nonexistent.invalid", 3478)
+    assert "nonexistent.invalid" in str(exc.value)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        with pytest.raises(egress.EgressError):
+            egress.stun_exchange(sock, "nonexistent.invalid", 3478)
+        # nat_mapping 只接 EgressError：包装后它能收进 errors，而不是整段崩掉
+        result = egress.nat_mapping([("nonexistent.invalid", 3478)], timeout=0.2)
+    finally:
+        sock.close()
+    assert result["behavior"] == "blocked"
+    assert any("nonexistent.invalid" in item for item in result["errors"])
+
+
+def test_cli_egress_resolve_failure_reports_cleanly(
+    monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:  # noqa: ANN001
+    """审查 P2-34：--server 给解析不了的主机名时给中文错误行与结构化结果，不出 traceback。"""
+    from campusnet import cli
+
+    def boom(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+        raise socket.gaierror(11001, "getaddrinfo failed")
+
+    monkeypatch.setattr(egress, "_local_ipv4", lambda: "")
+    monkeypatch.setattr(egress.socket, "getaddrinfo", boom)
+    monkeypatch.setattr(
+        egress,
+        "public_ip_http",
+        lambda timeout=5.0: {"ip": "203.0.113.1", "source": "cf", "colo": "", "loc": ""},
+    )
+    rc = cli.main(["egress", "--server", "nonexistent.invalid:3478"])
+    captured = capsys.readouterr()
+    assert rc == 0  # 还有 HTTP 回退拿到的公网 IP，报告本身算 ok
+    assert "STUN 映射: 不可用" in captured.out
+    assert "nonexistent.invalid" in captured.out
+
+
+def test_cli_egress_rejects_ipv6_literal_server(capsys) -> None:  # noqa: ANN001
+    """审查 P2-34：STUN 只走 IPv4，带方括号的 IPv6 字面量直接返回 2 并说明。"""
+    from campusnet import cli
+
+    rc = cli.main(["egress", "--server", "[::1]:3478"])
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert "只支持 IPv4" in captured.err
+
+
+def test_cli_egress_status_error_returns_one(
+    monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:  # noqa: ANN001
+    from campusnet import cli
+
+    def boom(**kwargs):  # noqa: ANN003, ANN202
+        raise egress.EgressError("底层炸了")
+
+    monkeypatch.setattr(egress, "status", boom)
+    rc = cli.main(["egress"])
+    captured = capsys.readouterr()
+    assert rc == 1
+    assert "出口体检失败：底层炸了" in captured.err

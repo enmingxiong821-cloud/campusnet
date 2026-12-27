@@ -69,12 +69,16 @@
           "pass_on": "(?i)(success|already_online|logged_in|重连成功)",
           "fail_on": "(?i)(sign_error|ldap_error|E2620|密码错误|user_denied)",
           "pass_criteria": "一次强制登录在事件日志留下 stage=login 的成功记录，且复检探活放行",
-          "fail_criteria": "sign_error（ac_id/算法不匹配）、凭据错误、或必须打开浏览器才能完成"
+          "fail_criteria": "sign_error（ac_id/算法不匹配）、凭据错误、或必须打开浏览器才能完成",
+          "side_effects": [
+            "network",
+            "production-db"
+          ]
         },
         {
           "id": "C2-02",
           "name": "验证码与双栈分支",
-          "mechanism": "部分部署开启 captchaVal 校验或 IPv4/IPv6 双栈（double_stack=1）；协议直登在 captcha 开启时不可用，双栈需参数化。检查方式：读 srun 登录参数构造处（audit/probes/srun_params.py）确认两个字段的实际取值。",
+          "mechanism": "部分部署开启 captchaVal 校验或 IPv4/IPv6 双栈（double_stack=1）；协议直登在 captcha 开启时不可用，双栈需参数化。检查方式：读 srun 登录参数构造处（audit/probes/srun_params.py，AST 静态解析字面量与 SrunConfig 字段默认值）确认两个字段的实际取值。",
           "impact": "参数错配时登录被拒但不报明确原因，产品表现为『偶发登录失败』，掩盖真实原因。",
           "command": [
             "{{PYTHON}}",
@@ -106,7 +110,10 @@
           "pass_on": "v3\\.dpapi|v2\\.",
           "fail_on": "\\('(?!v[23]\\.)",
           "pass_criteria": "库中口令为密文/混淆态，长度与明文不符；文件权限仅当前用户可读",
-          "fail_criteria": "任一存储位置出现可直接复用的明文口令"
+          "fail_criteria": "任一存储位置出现可直接复用的明文口令",
+          "side_effects": [
+            "production-db"
+          ]
         },
         {
           "id": "C3-02",
@@ -121,7 +128,7 @@
           ],
           "pass_on": "^\\s*$",
           "fail_on": "(?i)(密码|passwd|upass)\\s*=",
-          "pass_criteria": "认证期间进程列表与环境变量中均无口令字段",
+          "pass_criteria": "认证窗口内进程列表中无含口令字段的命令行（本命令只枚举 Win32_Process 命令行；跨进程环境变量需管理员/调试权限，另行现场人工复核）",
           "fail_criteria": "任意进程命令行可读到口令或等价凭据",
           "platforms": [
             "windows"
@@ -137,7 +144,7 @@
         {
           "id": "C4-01",
           "name": "重试上限与冷却",
-          "mechanism": "探活失败按 max_retries 重登；凭据被门户明确拒绝（terminal）后进入冷却窗口，冷却期内只探活不提交登录。检查方式：audit/probes/cooldown_probe.py 在临时库离线驱动产品的 Monitor 状态机（探活与登录换成替身，不碰生产库、不发网络请求），复现「terminal → 冷却 → 跳过登录 → 清除」四步。",
+          "mechanism": "探活失败按 max_retries 重登；凭据被门户明确拒绝（terminal）后进入冷却窗口，冷却期内只探活不提交登录。检查方式：audit/probes/cooldown_probe.py 在临时库离线驱动产品的 Monitor 状态机（探活、登录与门户会话复核 Monitor._portal_recheck/portal.session_state 都换成替身，并禁止创建网络套接字，不碰生产库、不发网络请求），复现「terminal → 冷却 → 跳过登录 → 清除」四步。",
           "impact": "无上限重试在 5 次锁号的院校会直接把账号锁死，故障从『掉线』升级为『账号不可用』。",
           "command": [
             "{{PYTHON}}",
@@ -162,8 +169,8 @@
             "{{TASK_NAME}}",
             "/xml"
           ],
-          "pass_on": "(?i)<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>",
-          "fail_on": "(?i)<ExecutionTimeLimit>P3D</ExecutionTimeLimit>|找不到",
+          "pass_on": "(?is)\\A(?=.*<ExecutionTimeLimit>\\s*PT0S\\s*</ExecutionTimeLimit>)(?=.*<RestartOnFailure>)(?=.*<Count>\\s*[1-9]\\d*\\s*</Count>)(?=.*<Interval>\\s*PT[1-9]\\d*[SMH]\\s*</Interval>)",
+          "fail_on": "(?i)<ExecutionTimeLimit>\\s*P3D\\s*</ExecutionTimeLimit>|<RestartOnFailure>\\s*<Count>\\s*0\\s*</Count>|找不到|Traceback|\\A(?!.*<RestartOnFailure>)",
           "pass_criteria": "执行时限为无限、失败重启已配置；杀进程后 1 分钟内自动拉起",
           "fail_criteria": "存在 3 天执行上限或未配置失败重启",
           "platforms": [
@@ -190,10 +197,13 @@
             "--limit",
             "50"
           ],
-          "pass_on": "(?im)\\b(probe|portal_state|login)\\b",
-          "fail_on": "^\\s*$",
+          "pass_on": "(?ms)\\A(?=.*^\\S+ \\S+ \\[[^\\]]+\\]\\s+probe\\s)(?=.*^\\S+ \\S+ \\[[^\\]]+\\]\\s+portal_state\\s)(?=.*^\\S+ \\S+ \\[[^\\]]+\\]\\s+login\\s)",
+          "fail_on": "(?i)Traceback|^\\s*$",
           "pass_criteria": "一次重启周期内 probe/portal_state/login 三类事件齐全，时间戳连续",
-          "fail_criteria": "事件缺失或只有一条笼统『失败』记录"
+          "fail_criteria": "事件缺失或只有一条笼统『失败』记录",
+          "side_effects": [
+            "production-db"
+          ]
         }
       ]
     }

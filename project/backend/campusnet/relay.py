@@ -38,6 +38,8 @@ TOKEN_ENV = "CAMPUSNET_RELAY_TOKEN"
 ALLOW_ENV = "CAMPUSNET_RELAY_MACS"
 MAX_BODY = 4096
 MAX_PER_MINUTE = 30
+# 回错误响应后排空 body 的上限：只服务正常客户端，超大 body 直接关连接（审查 P2-47）。
+DRAIN_LIMIT = 64 * 1024
 
 
 class RelayError(Exception):
@@ -171,6 +173,33 @@ def make_server(
             self.end_headers()
             self.wfile.write(body)
 
+        def _drain_body(self) -> None:
+            """错误路径上把未读的请求体排空（审查 P2-47）。
+
+            Windows 上带着未读 body 直接关连接会发 RST，客户端（含测试里的
+            urllib）读到的是 ConnectionAbortedError 而不是 401/429 响应。
+            """
+            if getattr(self, "_body_read", False):
+                return
+            self._body_read = True
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                self.close_connection = True
+                return
+            if 0 < length <= DRAIN_LIMIT:
+                try:
+                    self.rfile.read(length)
+                except OSError:
+                    pass
+            elif length > 0:
+                self.close_connection = True
+
+        def _reject(self, status: int, message: str) -> None:
+            """先回错误响应，再排空 body，避免客户端收不到响应。"""
+            self._send(status, {"ok": False, "error": message})
+            self._drain_body()
+
         def _authorized(self) -> bool:
             candidate = _token_from_headers(self.headers)
             return bool(candidate) and hmac.compare_digest(
@@ -204,53 +233,60 @@ def make_server(
 
         def do_POST(self) -> None:  # noqa: N802
             if urllib.parse.urlsplit(self.path).path != "/wake":
-                self._send(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
+                self._reject(HTTPStatus.NOT_FOUND, "not found")
                 return
             # 先限速再验令牌：否则拿着错误令牌可以无限次猜（虽然 32 字节随机
             # 令牌猜不中，但没必要把尝试成本降到零）；限速表本身也不会被刷爆。
             if self._rate_limited():
-                self._send(HTTPStatus.TOO_MANY_REQUESTS, {"ok": False, "error": "请求过于频繁"})
+                self._reject(HTTPStatus.TOO_MANY_REQUESTS, "请求过于频繁")
                 return
             if not self._authorized():
-                self._send(HTTPStatus.UNAUTHORIZED, {"ok": False, "error": "令牌不正确"})
+                self._reject(HTTPStatus.UNAUTHORIZED, "令牌不正确")
                 return
             try:
                 length = int(self.headers.get("Content-Length") or 0)
             except ValueError:
-                self._send(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "Content-Length 非法"})
+                self._reject(HTTPStatus.BAD_REQUEST, "Content-Length 非法")
                 return
             if length <= 0 or length > MAX_BODY:
-                self._send(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "请求体为空或过大"})
+                self._reject(HTTPStatus.BAD_REQUEST, "请求体为空或过大")
                 return
+            raw = self.rfile.read(length)
+            self._body_read = True
             try:
-                payload = _parse_json(self.rfile.read(length))
+                payload = _parse_json(raw)
             except RelayError as exc:
-                self._send(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                self._reject(HTTPStatus.BAD_REQUEST, str(exc))
                 return
             try:
                 mac = normalize_mac(str(payload.get("mac") or ""))
             except RelayError as exc:
-                self._send(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                self._reject(HTTPStatus.BAD_REQUEST, str(exc))
                 return
             if allow and mac not in allow:
-                self._send(HTTPStatus.FORBIDDEN, {"ok": False, "error": "MAC 不在白名单"})
+                self._reject(HTTPStatus.FORBIDDEN, "MAC 不在白名单")
                 return
             broadcast = str(payload.get("broadcast") or "255.255.255.255").strip()
             if not _broadcast_allowed(broadcast):
-                self._send(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "广播地址不在本机网段"})
+                self._reject(HTTPStatus.BAD_REQUEST, "广播地址不在本机网段")
                 return
-            try:
-                port_num = int(payload.get("port") or power.WOL_PORT)
-            except (TypeError, ValueError):
-                self._send(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "端口非法"})
-                return
+            # 审查 P2-47：显式 port=0 不能借 `or` 悄悄变成默认 9 端口，按越界拒绝。
+            raw_port = payload.get("port")
+            if raw_port in (None, ""):
+                port_num = power.WOL_PORT
+            else:
+                try:
+                    port_num = int(raw_port)
+                except (TypeError, ValueError):
+                    self._reject(HTTPStatus.BAD_REQUEST, "端口非法")
+                    return
             if not 1 <= port_num <= 65535:
-                self._send(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "端口超出 1-65535"})
+                self._reject(HTTPStatus.BAD_REQUEST, "端口超出 1-65535")
                 return
             try:
                 target = power.wake(mac, broadcast, port_num)
             except power.PowerError as exc:
-                self._send(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                self._reject(HTTPStatus.BAD_REQUEST, str(exc))
                 return
             self._send(HTTPStatus.OK, {"ok": True, "mac": mac, "target": target})
 

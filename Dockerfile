@@ -7,7 +7,13 @@
 #   docker build -t campusnet .
 # 或者直接 docker compose up -d
 
-FROM python:3.15-slim
+# 审查 P2-43：运行时解释器必须与 ci.yml 的测试矩阵对齐，基础镜像按摘要有钉死。
+# 原来 dependabot 把 3.12-slim 连跨两级升到 3.15-slim，而矩阵里只有 3.10/3.12/3.13，
+# 对外发布的容器实际跑在 CI 从未执行过的解释器上；浮动 tag 也意味着同一份
+# Dockerfile 今天和明天重建拿到的基础层可以不同。这里回退到已测的 3.13 并钉住
+# 摘要（2026-12-27 取 Docker Hub library/python:3.13-slim，16 个平台的 index）。
+# 升级基础镜像时同步改 ci.yml 的 python-version 矩阵 —— test_workflows 会校验两者一致。
+FROM python:3.13-slim@sha256:8ecf205d1da0963036b80808e1d91b2a92c6eb305ecf9e663b5b4934e33d0f1f
 
 # 不写 __pycache__（容器是一次性的，留在层里只占地方）；
 # 不缓冲输出（否则 docker logs 要等缓冲满才看得见）。

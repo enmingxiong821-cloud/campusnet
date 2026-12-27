@@ -2,8 +2,9 @@
 
 人在外面排查不了时，运行 ``campusnet bundle`` 得到一个小 zip：doctor JSON、
 最近事件、最近日志尾部、账号与设置的脱敏副本，直接发给帮忙看的人即可。
-凭据一律不进包：账号名打码；notify / ddns 的 key、url、token 打码；
-附加字段里名字带 token/key/secret/capture/header 的整项打码。
+凭据一律不进包：账号名与备注名打码；门户/探活 URL 去掉查询串与 userinfo；
+notify / ddns 的 key、url、token 打码；附加字段里名字带
+token/key/secret/capture/header 的整项打码。
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ import zipfile
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 from . import __version__
 from .logging_setup import log_dir
@@ -84,9 +86,33 @@ def _redact_settings(settings: dict[str, Any]) -> dict[str, Any]:
     return {key: _redact_setting(key, value) for key, value in settings.items()}
 
 
+def _strip_url_secrets(value: Any) -> Any:
+    """去掉 URL 的查询串/片段与 userinfo，避免令牌随排查包外泄（审查 P2-7）。"""
+    text = str(value or "")
+    if not text:
+        return text
+    try:
+        parts = urlsplit(text)
+    except ValueError:
+        return "***"
+    if not parts.scheme and not parts.netloc:
+        return text
+    netloc = parts.netloc
+    if "@" in netloc:
+        netloc = netloc.rsplit("@", 1)[1]
+    return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
+
+
 def _redact_account(public: dict[str, Any]) -> dict[str, Any]:
     out = dict(public)
     out["username"] = _mask_username(str(out.get("username") or ""))
+    # 审查 P2-7：备注名常被直接填成学号/姓名，与 username 一样打码；
+    # portal_url / probe_url 的查询串可能带 token，整段去掉。
+    if "name" in out:
+        out["name"] = _mask_username(str(out.get("name") or ""))
+    for key in ("portal_url", "probe_url"):
+        if key in out:
+            out[key] = _strip_url_secrets(out.get(key))
     extra = out.get("extra_fields") if isinstance(out.get("extra_fields"), dict) else {}
     redacted: dict[str, Any] = {}
     for key, value in extra.items():

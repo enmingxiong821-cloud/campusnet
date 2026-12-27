@@ -3,8 +3,10 @@
 doctor 只做「有没有新版本」的提示；这里补上真正下载的一步：
 ``campusnet update --download [DIR]`` 按本机平台（Windows x64 / Linux x64 /
 Linux arm64 / macOS arm64）挑对应的单文件资产，下载完用 GitHub Release API
-返回的 ``digest`` 字段（``sha256:<hex>``）校验；没有 digest 时如实标注未校验，
-可再用仓库里的 ``*.zip.sha256`` 人工对照。下载不会自动替换正在运行的程序。
+返回的 ``digest`` 字段（``sha256:<hex>``）校验；没有 digest 时默认拒绝落盘
+（可用同名 ``*.sha256`` 旁路资产校验，或显式传 allow_unverified=True）。
+下载只允许 github.com / *.githubusercontent.com 的 https 地址，重定向不会
+降级到 http，并有字节数上限（审查 P2-11）。下载不会自动替换正在运行的程序。
 """
 
 from __future__ import annotations
@@ -13,16 +15,78 @@ import hashlib
 import json
 import os
 import platform
+import re
 import sys
 import urllib.request
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
 UPDATE_API = (
     "https://api.github.com/repos/enmingxiong821-cloud/campusnet/releases/latest"
 )
 TIMEOUT = 15.0
 CHUNK = 64 * 1024
+MAX_ASSET_BYTES = 500 * 1024 * 1024
+_ALLOWED_DOWNLOAD_HOSTS = ("github.com",)
+_ALLOWED_DOWNLOAD_SUFFIXES = (".githubusercontent.com",)
+
+
+def _download_url_ok(url: str) -> bool:
+    """下载地址只允许 github.com / *.githubusercontent.com 的 https（审查 P2-11）。"""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return False
+    if parts.scheme.lower() != "https":
+        return False
+    host = (parts.hostname or "").lower()
+    return host in _ALLOWED_DOWNLOAD_HOSTS or host.endswith(_ALLOWED_DOWNLOAD_SUFFIXES)
+
+
+class _HttpsOnlyRedirect(urllib.request.HTTPRedirectHandler):
+    """只跟随到受信任主机的 https 重定向：拒绝被降到 http:// 或跳去任意主机（审查 P2-11）。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D102, ANN001
+        if not _download_url_ok(newurl):
+            raise UpdateError(f"拒绝重定向到不受信任的地址：{newurl}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _open_download(request: urllib.request.Request, timeout: float):
+    opener = urllib.request.build_opener(_HttpsOnlyRedirect())
+    return opener.open(request, timeout=timeout)
+
+
+def _sidecar_digest(
+    asset_name: str, assets: list[dict[str, Any]] | None, timeout: float
+) -> str:
+    """在资产列表里找 ``<name>.sha256`` 旁路校验文件并读出哈希（审查 P2-11）。"""
+    if not assets:
+        return ""
+    want_name = (asset_name + ".sha256").lower()
+    sidecar = next(
+        (
+            item
+            for item in assets
+            if isinstance(item, dict)
+            and str(item.get("name") or "").lower() == want_name
+        ),
+        None,
+    )
+    if sidecar is None:
+        return ""
+    url = str(sidecar.get("browser_download_url") or "")
+    if not _download_url_ok(url):
+        return ""
+    request = urllib.request.Request(url, headers={"User-Agent": "campusnet"})
+    try:
+        with _open_download(request, timeout) as response:
+            text = response.read(4096).decode("utf-8", "replace")
+    except Exception:  # noqa: BLE001 - 旁路文件取不到按「没有 digest」处理
+        return ""
+    match = re.search(r"\b([0-9a-fA-F]{64})\b", text)
+    return match.group(1).lower() if match else ""
 
 
 class UpdateError(RuntimeError):
@@ -116,31 +180,54 @@ def download_asset(
     *,
     timeout: float = 60.0,
     on_progress: Callable[[int, int], None] | None = None,
+    assets: list[dict[str, Any]] | None = None,
+    allow_unverified: bool = False,
 ) -> dict[str, Any]:
-    """下载资产到 dest_dir 并校验 sha256，返回 {path, size, sha256, verified}。"""
+    """下载资产到 dest_dir 并校验 sha256，返回 {path, size, sha256, verified}。
+
+    审查 P2-11：没有 digest 时默认拒绝落盘（除非显式 allow_unverified=True）；
+    传入 assets 时可回退到同名的 ``*.sha256`` 旁路资产；只允许受信任主机的
+    https 地址、重定向不降级到 http，并有字节数上限。
+    """
     name = Path(str(asset.get("name") or "")).name
     url = str(asset.get("browser_download_url") or "")
-    if not name or not url.lower().startswith("https://"):
-        raise UpdateError("资产缺少文件名或 https 下载地址")
+    if not name or name in (".", "..") or not _download_url_ok(url):
+        raise UpdateError("资产缺少文件名，或下载地址不是受信任的 https 地址")
+    want = expected_digest(asset)
+    if not want:
+        want = _sidecar_digest(name, assets, min(timeout, TIMEOUT))
+    if not want and not allow_unverified:
+        raise UpdateError(
+            "资产缺少 sha256 digest，已拒绝保存未经校验的文件"
+            "（确需保存请显式传 allow_unverified=True）"
+        )
     dest = Path(dest_dir)
     dest.mkdir(parents=True, exist_ok=True)
     target = dest / name
     partial = dest / (name + ".part")
     request = urllib.request.Request(url, headers={"User-Agent": "campusnet"})
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response, open(
-            partial, "wb"
-        ) as handle:
+        with _open_download(request, timeout) as response, open(partial, "wb") as handle:
             total = int(response.headers.get("Content-Length") or 0)
+            if total > MAX_ASSET_BYTES:
+                raise UpdateError(f"资产过大（{total} 字节，上限 {MAX_ASSET_BYTES}）")
             done = 0
             while True:
                 chunk = response.read(CHUNK)
                 if not chunk:
                     break
-                handle.write(chunk)
                 done += len(chunk)
+                if done > MAX_ASSET_BYTES:
+                    raise UpdateError(f"下载超过上限 {MAX_ASSET_BYTES} 字节，已中止")
+                handle.write(chunk)
                 if on_progress is not None:
                     on_progress(done, total)
+    except UpdateError:
+        try:
+            partial.unlink()
+        except OSError:
+            pass
+        raise
     except Exception as exc:  # noqa: BLE001
         try:
             partial.unlink()
@@ -148,7 +235,6 @@ def download_asset(
             pass
         raise UpdateError(f"下载失败：{type(exc).__name__}: {exc}") from exc
     digest = sha256_file(partial)
-    want = expected_digest(asset)
     if want and digest != want:
         try:
             partial.unlink()

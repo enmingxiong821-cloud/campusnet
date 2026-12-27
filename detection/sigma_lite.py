@@ -82,13 +82,15 @@ def validate_rule(rule: dict[str, Any]) -> list[str]:
         if not isinstance(body, (dict, list)):
             issues.append(f"selection {name} 必须是映射或列表")
     base_condition = str(detection["condition"]).split("|", 1)[0]
+    # 审查 P2-68：token 正则必须含 `*`，否则 `1 of selection_*` 会被截成
+    # `selection_` 而误报不存在；量词模式本身也要能匹配到至少一个 selection。
     referenced = set(
-        re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", base_condition)
+        re.findall(r"[A-Za-z_][A-Za-z0-9_*]*", base_condition)
     ) - {"and", "or", "not", "of", "all", "them", "count", "by"}
     for token in referenced:
         if token in names:
             continue
-        if "*" in token or token.isdigit():
+        if token.isdigit():
             continue
         if any(fnmatch(name, token) for name in names):
             continue

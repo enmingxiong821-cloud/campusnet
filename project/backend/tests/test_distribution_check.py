@@ -167,6 +167,25 @@ def test_distribution_source_excludes_repo_only_files():
         assert not scanner.is_distribution_source(Path(relative)), relative
 
 
+def test_config_example_matches_real_settings_and_says_not_read():
+    """审查 P2-52：示例配置必须与真实 settings 白名单一一对应，并写明当前版本不读取。
+
+    原来的键名（interval_seconds / probe_urls / portal_reference…）源码里根本不认，
+    文件头却写着「复制后按需修改」，用户改完静默无效；interval_seconds: 60 也和
+    实际默认 15 秒矛盾。这份文件随发布包与镜像分发，写错就是在误导用户。
+    """
+    yaml = pytest.importorskip("yaml")
+    from campusnet import monitor, server
+
+    text = (ROOT / "database" / "config.example.yml").read_text(encoding="utf-8")
+    assert "不读取" in text
+    assert "复制为" not in text
+    data = yaml.safe_load(text)
+    assert isinstance(data, dict)
+    assert set(data) == set(server._SETTING_KINDS), "键名应与 server._SETTING_KINDS 完全一致"
+    assert data["interval"] == monitor.DEFAULT_INTERVAL
+
+
 def test_private_list_skipped_for_changelog_but_other_rules_still_apply(tmp_path):
     """更新日志不套本机私有清单，明文凭据那几条照旧生效。
 

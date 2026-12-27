@@ -31,6 +31,11 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_response(204)
             self.send_header("Content-Length", "0")
             self.end_headers()
+        elif path == "/empty":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
         elif path == "/portal-redirect":
             self.send_response(302)
             self.send_header("Location", "http://10.0.0.1/eportal/portal/login")
@@ -200,6 +205,41 @@ def test_probe_never_raises() -> None:
     assert result.online is False
     # 只断言「没抛」说明不了是「被 scheme 校验挡下来了」还是「碰巧成了别的状态」
     assert result.status == "unsupported_scheme"
+
+
+def test_probe_bad_url_never_raises() -> None:
+    """审查 P2-10：畸形 URL（Invalid IPv6 URL）要降级成 bad_url，不能抛 ValueError。"""
+    result = probe_mod.probe("http://[::1", timeout=1)
+
+    assert result.online is False
+    assert result.status == "bad_url"
+    assert probe_mod.probe_configured("http://[::1", timeout=1).status == "bad_url"
+    assert probe_mod.detect_portal_url("http://[::1", timeout=1) is None
+
+
+def test_probe_canary_rejects_empty_200_body(server: str) -> None:
+    """审查 P2-24：msftconnecttest 这类 canary 收到 200 空正文不能判「已在线」。"""
+    result = probe_mod.probe(f"{server}/empty", timeout=3, _canary=True)
+
+    assert result.online is False
+    assert result.status == "captive_unknown"
+
+
+def test_probe_canary_allows_empty_body_only_for_204_probes(server: str) -> None:
+    # HTTP 204 本来就没有正文，放行
+    assert probe_mod.probe(f"{server}/no-content", timeout=3, _canary=True).online
+    # generate_204 类 URL 的空正文放行；msftconnecttest 的空正文拒绝
+    assert probe_mod._canary_matches(
+        "", "http://connectivitycheck.gstatic.com/generate_204", 200
+    )
+    assert not probe_mod._canary_matches(
+        "", "http://www.msftconnecttest.com/connecttest.txt", 200
+    )
+    assert probe_mod._canary_matches(
+        "Microsoft Connect Test",
+        "http://www.msftconnecttest.com/connecttest.txt",
+        200,
+    )
 
 
 def test_probe_any_stops_on_first_online(server: str) -> None:

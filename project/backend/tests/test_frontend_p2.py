@@ -1,0 +1,137 @@
+"""前端 / 扩展 / 移动端 P2 修复的静态回归断言。
+
+这些文件是纯静态资源（内联 JS / HTML / Dart），后端 pytest 不会执行它们，
+但每条修复都有明确的代码特征，用文本断言钉住，防止后续改动悄悄回退。
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[3]
+INDEX = ROOT / "project/frontend/index.html"
+BACKGROUND = ROOT / "project/frontend/extension/background.js"
+POPUP = ROOT / "project/frontend/extension/popup.html"
+API_DART = ROOT / "project/mobile/lib/api.dart"
+
+
+def _read(path: Path) -> str:
+    return path.read_text(encoding="utf-8")
+
+
+# ---------------------------------------------------------------- P2-35
+
+
+def test_p2_35_progress_baseline_and_inflight_guard() -> None:
+    src = _read(INDEX)
+    assert "/api/progress?latest=1" in src, "resetProgress 应先取 latest=1 的 seq 作为基线"
+    assert "function syncProgressBase" in src
+    assert "progress.synced" in src
+    # 并发 poll 复用同一个在途 Promise，避免重复 push
+    assert re.search(r"if \(_progressReq\) return _progressReq;", src)
+    # reset 后的过期响应按 gen 丢弃
+    assert "gen !== progress.gen" in src
+    # 两个调用方都先 await 基线再开始拉进度
+    assert re.search(r"await resetProgress\(\);", src)
+
+
+# ---------------------------------------------------------------- P2-36 / 37
+
+
+def test_p2_36_pause_tip_not_overwritten_by_frozen_update() -> None:
+    src = _read(INDEX)
+    assert "sub-time pause-tip" in src, "暂停提示要用独立类名"
+    assert ".sub-time:not(.pause-tip)" in src, "冻结路径不能覆盖暂停提示"
+    assert "自动重连暂停至" in src
+
+
+def test_p2_37_pause_uses_server_pause_remaining() -> None:
+    src = _read(INDEX)
+    assert "function pauseLeftSec" in src
+    assert "a.pause_remaining != null" in src
+    assert "pauseLeftSec(a) > 0 ? 1 : 0" in src, "accountSig 应使用 pause_remaining 判暂停"
+    # 不能再拿本机时钟直接比 paused_until 决定暂停
+    assert "paused_until > Date.now() / 1000" not in src
+    assert "paused_until > nowSec" not in src
+
+
+# ---------------------------------------------------------------- P2-38
+
+
+def test_p2_38_mobile_tables_are_scrollable() -> None:
+    src = _read(INDEX)
+    containers = [
+        "speedItems",
+        "speedTestDetail",
+        "speedHistory",
+        "ipv6Result",
+        "failoverResult",
+        "wifiScanResult",
+        "egressResult",
+        "usageResult",
+        "usageToday",
+        "usageHistory",
+        "ddnsResult",
+        "powerPrepResult",
+    ]
+    # 取 @media(max-width:640px) 段里的 overflow-x 声明集合
+    media = re.search(
+        r"@media\(max-width:640px\)\{(.*?)\n  \}", src, re.S
+    )
+    assert media, "找不到移动端媒体查询段"
+    block = media.group(1)
+    assert "#accountTable,#wakePlanList,#deviceList,#eventList{overflow-x:auto}" in block
+    for cid in containers:
+        assert f"#{cid}" in block and "overflow-x:auto" in block, f"缺少 #{cid} 的横向滚动"
+    # 新表格要有下限宽度，避免被压成换行竖条
+    assert "#failoverResult table" in block
+    assert "min-width:480px" in block
+
+
+# ---------------------------------------------------------------- P2-39
+
+
+def test_p2_39_notify_secrets_are_masked_inputs() -> None:
+    src = _read(INDEX)
+    for fid in ("setNotifyKey", "setNotifyUrl"):
+        m = re.search(rf'<input[^>]*id="{fid}"[^>]*>', src)
+        assert m, f"找不到 #{fid} 输入框"
+        tag = m.group(0)
+        assert 'type="password"' in tag, f"#{fid} 应为密码输入框"
+        assert 'autocomplete="off"' in tag, f"#{fid} 应关闭自动填充"
+
+
+# ---------------------------------------------------------------- P2-40
+
+
+def test_p2_40_extension_manual_check_forces_when_monitor_off() -> None:
+    bg = _read(BACKGROUND)
+    assert "async function checkOnce(opts)" in bg
+    assert "opts && opts.force" in bg
+    assert "(!settings.enabled && !force)" in bg, "force 时才绕过 enabled 判断"
+    assert "checkOnce({ force: !!(msg && msg.force) })" in bg
+
+    popup = _read(POPUP)
+    assert "type: 'checkNow', force: true" in popup, "popup 手动检测应带 force"
+    assert "r.result.skipped" in popup, "skipped 时要在 UI 上明确提示"
+
+
+# ---------------------------------------------------------------- P2-41 / 42
+
+
+def test_p2_41_ping_catches_tls_io_exception() -> None:
+    src = _read(API_DART)
+    ping_body = src[src.index("Future<bool> ping(") : src.index("enum RelayOutcome")]
+    assert "on IOException" in ping_body, "ping 必须捕获 IOException（含 TLS 握手异常）"
+    assert "catch (_)" in ping_body, "兜底 catch 防止任何异常漏给 UI"
+    assert "on SocketException" not in ping_body
+    assert "on HttpException" not in ping_body
+
+
+def test_p2_42_ping_uses_origin_health_uri() -> None:
+    src = _read(API_DART)
+    assert "_healthUri(baseUrl)" in src
+    assert "Uri _healthUri(String baseUrl)" in src
+    assert "'$baseUrl/api/health'" not in src, "不能再直接字符串拼接 baseUrl 路径"
+    assert "path: '/api/health'" in src

@@ -42,6 +42,137 @@ _DROP_HEADERS = {
     "cookie",
 }
 
+# 审查 P2-8：认证/会话类请求头不进模板。Authorization（含 Basic base64(user:pw)）、
+# X-...-Token、X-Api-Key 这类值要么是会话令牌，要么是编码后的凭据，写进模板就等于
+# 以明文落进账号 extra_fields，还会随 /api/accounts 回显；回放时由账号配置或
+# CookieJar 提供，这里直接丢弃并在 notes 里点名。
+_SENSITIVE_HEADER_HINTS = (
+    "authorization",
+    "token",
+    "secret",
+    "api-key",
+    "apikey",
+    "api_key",
+    "cookie",
+    "session",
+    "password",
+    "passwd",
+)
+
+# 字段名/查询参数里像凭据的提示词：模板里出现这些名字且值不是占位符时打码（审查 P2-8）。
+_SENSITIVE_VALUE_HINTS = (
+    "token",
+    "secret",
+    "api-key",
+    "apikey",
+    "api_key",
+    "password",
+    "passwd",
+    "upass",
+    "pwd",
+    "sessionid",
+    "session_id",
+    "authorization",
+    "credential",
+)
+
+# 文本（URL / 正文 / 请求头值）里 `token=...`、`pwd: ...` 这类片段（审查 P2-8）。
+_SENSITIVE_KV_RE = re.compile(
+    r"(?i)(?P<prefix>^|[?&\s;])"
+    r"(?P<key>[A-Za-z0-9_.-]*(?:token|secret|api[_-]?key|apikey|session[_-]?id|"
+    r"password|passwd|upass|authorization)|pwd)"
+    r"(?P<sep>\s*[=:]\s*)"
+    r"(?P<val>\[\[[A-Za-z0-9_]+\]\]|[^\s&;,#\"']+)"
+)
+
+_PLACEHOLDERS = ("[[USER]]", "[[PW]]", "[[PW_B64]]", "[[PW_MD5]]", "[[PW_MD5_B64]]")
+
+
+def _has_placeholder(text: str) -> bool:
+    return any(item in text for item in _PLACEHOLDERS)
+
+
+def _is_sensitive_header(name: str) -> bool:
+    low = name.lower()
+    return any(hint in low for hint in _SENSITIVE_HEADER_HINTS)
+
+
+def _secret_forms(username: str, password: str) -> list[tuple[str, str]]:
+    """已知凭据的各种编码形态 → 占位符，长的在前避免短串先吃掉长串（审查 P2-8）。"""
+    forms: list[tuple[str, str]] = []
+    if username and password:
+        # HTTP Basic 的 `Authorization: Basic base64(user:pw)` 不是明文密码替换能
+        # 覆盖的编码凭据（复核员补充第 2 条）：整串打码，不落模板。
+        forms.append((_b64(username + ":" + password), "***"))
+    if password:
+        forms.extend(
+            (
+                (_b64(_md5(password)), PH_PW_MD5_B64),
+                (_b64(password), PH_PW_B64),
+                (_md5(password), PH_PW_MD5),
+                (password, PH_PW),
+            )
+        )
+    seen: set[str] = set()
+    out: list[tuple[str, str]] = []
+    for needle, placeholder in forms:
+        if needle and needle not in seen:
+            seen.add(needle)
+            out.append((needle, placeholder))
+    return out
+
+
+def _scrub_text(text: str, forms: list[tuple[str, str]]) -> str:
+    out = str(text)
+    for needle, placeholder in forms:
+        if needle and needle in out:
+            out = out.replace(needle, placeholder)
+    return out
+
+
+def _scrub_kv(text: str) -> tuple[str, bool]:
+    """URL/正文里敏感参数的值打码；占位符与已打码的不动（审查 P2-8）。"""
+    changed = False
+
+    def repl(match: re.Match[str]) -> str:
+        nonlocal changed
+        value = match.group("val")
+        if value.startswith("[[") or value == "***":
+            return match.group(0)
+        changed = True
+        return match.group("prefix") + match.group("key") + match.group("sep") + "***"
+
+    out = _SENSITIVE_KV_RE.sub(repl, text)
+    return out, changed
+
+
+def _scrub_mapping(
+    value: Any,
+    forms: list[tuple[str, str]],
+    masked: list[str],
+    key: str = "",
+) -> Any:
+    """递归扫模板结构：敏感键的值打码，其余字符串替换已知凭据形态（审查 P2-8）。"""
+    if isinstance(value, dict):
+        return {
+            str(k): _scrub_mapping(v, forms, masked, str(k)) for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [_scrub_mapping(item, forms, masked, key) for item in value]
+    if not isinstance(value, str):
+        return value
+    low = key.lower()
+    if low and any(hint in low for hint in _SENSITIVE_VALUE_HINTS):
+        if value not in ("", "***") and not _has_placeholder(value):
+            masked.append(key)
+            return "***"
+        return value
+    text = _scrub_text(value, forms)
+    text, hit = _scrub_kv(text)
+    if hit:
+        masked.append(key or "正文")
+    return text
+
 # 字段名里常见的账号 / 密码提示词（与 portal 的识别保持一致，补了 pw / passwd）。
 _USER_HINTS = ("user", "name", "account", "login", "dddd", "uid", "student")
 _PW_HINTS = ("pass", "pwd", "pw", "upass", "0mkkey", "upwd", "secret")
@@ -222,8 +353,10 @@ def parse_curl(text: str) -> ParsedCurl:
         except ValueError:
             loaded = None
         if isinstance(loaded, dict) and loaded and all(
-            isinstance(value, (str, int, float, bool)) for value in loaded.values()
+            isinstance(value, (str, int, float, bool, dict, list))
+            for value in loaded.values()
         ):
+            # 嵌套 JSON 也认（审查 P2-8）：交给 build_capture 递归替换占位符
             parsed.json_body = loaded
             parsed.fields = {}
             return parsed
@@ -423,27 +556,57 @@ def build_capture(
     if not pass_field:
         notes.append("没认出密码字段，可用 --password-field 指定")
 
-    def templated(mapping: dict[str, Any], *, is_json: bool) -> dict[str, Any]:
-        out: dict[str, Any] = {}
-        for key, value in mapping.items():
-            if key == user_field:
-                out[key] = PH_USER
-            elif key == pass_field:
+    def scalar(value: Any) -> Any:
+        if not isinstance(value, str) or value in _PLACEHOLDERS:
+            return value
+        if password:
+            for needle, placeholder in (
+                (password, pass_placeholder or PH_PW),
+                (_b64(password), PH_PW_B64),
+                (_md5(password), PH_PW_MD5),
+                (_b64(_md5(password)), PH_PW_MD5_B64),
+            ):
+                if value == needle:
+                    return placeholder
+        if username and value == username:
+            return PH_USER
+        return value
+
+    def templated(mapping: dict[str, Any]) -> dict[str, Any]:
+        def walk(value: Any, key: str, top: bool) -> Any:
+            # 审查 P2-8：嵌套 JSON 递归替换，不能只处理顶层
+            if isinstance(value, dict):
+                return {str(k): walk(v, str(k), False) for k, v in value.items()}
+            if isinstance(value, list):
+                return [walk(item, key, False) for item in value]
+            if top and key == user_field:
+                return PH_USER
+            if top and key == pass_field:
                 # 只有按值认出的那种编码才用对应占位符；手动指定时按默认 PH_PW
-                out[key] = pass_placeholder if pass_placeholder else PH_PW
-            elif isinstance(value, str) and password and value == password:
-                out[key] = PH_PW
-            else:
-                out[key] = value  # 非字符串（JSON 数字/布尔）保持原类型
-        return out
+                return pass_placeholder if pass_placeholder else PH_PW
+            return scalar(value)  # 非字符串（JSON 数字/布尔）保持原类型
+
+        return {key: walk(value, key, True) for key, value in mapping.items()}
+
+    secret_forms = _secret_forms(username, password)
+    masked: list[str] = []
 
     if json_body is not None:
+        template_obj = _scrub_mapping(templated(json_body), secret_forms, masked)
         template_fields: dict[str, Any] = {}
-        template_json: dict[str, Any] | None = templated(json_body, is_json=True)
-        template_body = ""
+        if all(not isinstance(v, (dict, list)) for v in template_obj.values()):
+            template_json: dict[str, Any] | None = template_obj
+            template_body = ""
+        else:
+            # 嵌套 JSON 序列化成 body 字符串保存，占位符仍由 render_value 替换；
+            # 回放走 portal.capture_login 的 body 分支，无需改 portal（审查 P2-8）。
+            template_json = None
+            template_body = json.dumps(template_obj, ensure_ascii=False)
         content_type = parsed.content_type or "application/json"
     else:
-        template_fields = templated(fields, is_json=False) if fields else {}
+        template_fields = (
+            _scrub_mapping(templated(fields), secret_forms, masked) if fields else {}
+        )
         template_json = None
         template_body = parsed.body
         content_type = parsed.content_type or (
@@ -457,24 +620,46 @@ def build_capture(
                 ) if username else rendered
             if pass_field and password:
                 rendered = rendered.replace(password, pass_placeholder or PH_PW)
+            rendered = _scrub_text(rendered, secret_forms)
+            rendered, hit = _scrub_kv(rendered)
+            if hit:
+                masked.append("正文")
             template_body = rendered
 
     headers_out: dict[str, str] = {}
+    dropped_headers: list[str] = []
     for key, value in parsed.headers.items():
         if key.lower() in _DROP_HEADERS:
             continue
-        text_value = value
-        if password:
-            text_value = text_value.replace(password, PH_PW)
+        if _is_sensitive_header(key):
+            # 审查 P2-8：认证头与令牌头不落模板（含 Basic base64(user:pw) 编码凭据）
+            dropped_headers.append(key)
+            continue
+        text_value = _scrub_text(value, secret_forms)
+        text_value, hit = _scrub_kv(text_value)
+        if hit:
+            masked.append(key)
         headers_out[key] = text_value
 
     url_template = _templated_url(parsed.url, username, password, pass_placeholder)
-    if password:
-        url_template = url_template.replace(password, PH_PW)
+    url_template = _scrub_text(url_template, secret_forms)
     if username and PH_USER not in url_template:
         # 账号放在查询串里（GET 登录）也能回放
         url_template = re.sub(
             r"([?&][^=&#]+=)" + re.escape(username) + r"(?=&|#|$)", r"\1" + PH_USER, url_template
+        )
+    url_template, hit = _scrub_kv(url_template)
+    if hit:
+        masked.append("URL")
+    if dropped_headers:
+        notes.append(
+            "已丢弃可能含凭据的敏感请求头（不写进模板，回放时不会携带）："
+            + "、".join(dict.fromkeys(dropped_headers))
+        )
+    if masked:
+        notes.append(
+            "模板中疑似凭据的内容已打码（***），回放前如需该值请手动补回："
+            + "、".join(dict.fromkeys(masked))
         )
 
     capture: dict[str, Any] = {

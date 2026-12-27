@@ -1,35 +1,57 @@
-# 示例配置：复制为 database/ 下的本地配置后按需修改
+# 仅作参考 —— 当前版本的 campusnet 不读取本文件（审查 P2-52）。
 #
-# 本文件只列可选项。数据库结构见 database/schema.sql，
-# 账号信息在 Web 控制台或用 `python utils/run.py add` 添加，不要手写进仓库。
+# 以前这份文件头写着「拷到 database/ 下按需修改即可生效」，但源码里没有
+# 任何解析 YAML 的代码，复制过去改完不会生效；键名（interval_seconds /
+# probe_urls / portal_reference 等）也和程序真实用的设置对不上，默认间隔还写着
+# 60 秒（实际默认 15 秒）。与其误导，不如把这里改成真实设置的速查表：
+#
+#   * 真实设置存在 SQLite 的 settings 表里（数据库见 database/）：
+#     在 Web 控制台「设置」页修改，或 PUT /api/settings（要控制台令牌）。
+#     直接改这份 YAML 不会生效。
+#   * 下面列的是 server.py 的 _SETTING_KINDS 白名单里的全部键：键名、类型与默认值
+#     与代码一致（type: 值 = 默认值）。写错类型会被 API 拒绝。
+#   * 监听地址与端口不是 settings 键：由 `serve --host/--port` 或环境变量
+#     CAMPUSNET_API_HOST / CAMPUSNET_API_PORT 决定（默认 127.0.0.1:2268）。
+#   * 账号（含密码/登录方式/探针地址）在 Web 控制台或用 `python utils/run.py add`
+#     添加，不要手写进仓库。
 
-# 服务端口（1001-2000 前端 / 2001-3000 后端，此项目前后端同端口托管）
-port: 2268
-host: 127.0.0.1
+# ---------- 监控 ----------
+interval: 15                    # 掉线检测间隔（秒），范围 10-3600，默认 15
+headless: true                  # 浏览器登录是否无头运行
+autostart: true                 # 服务启动时是否自动开启监控
+max_events: 2000                # 事件日志保留条数，超出自动裁剪
 
-# 监控
-interval_seconds: 60        # 探活间隔，最小 10
-max_retries: 3              # 掉线后登录重试次数
-max_events: 2000            # 事件日志保留条数，超出自动裁剪
-autostart: true             # 服务启动时是否自动开启监控
-headless: true              # 浏览器登录是否无头运行
+# ---------- 通知（webhook） ----------
+notify_channel: generic         # generic / toast / bark / serverchan / pushplus / wecom / dingtalk / feishu / telegram / ntfy / gotify
+notify_url: ""                  # 通用 Webhook 地址（generic 渠道）
+notify_key: ""                  # 非 generic 渠道的密钥
+notify_after_failures: 3        # 连续失败几次后发掉线通知
+notify_events:                  # 哪些事件分类发通知；空列表 = 一个都不发
+  - recovered                   # 恢复在线
+  - failing                     # 掉线（还可填 power / pair / auth / quality / ddns / test）
 
-# 探测地址：任一放行即视为在线，按顺序尝试
-probe_urls:
-  - http://www.msftconnecttest.com/connecttest.txt
-  - http://connectivitycheck.gstatic.com/generate_204
+# ---------- 隐身 / 反检测 ----------
+stealth_profile: chrome         # 请求指纹档位：chrome / edge / firefox / random
+stealth_jitter_pct: 15          # 轮询节奏抖动百分比（0-100），默认 15
+stealth_redact: true            # 日志 / 事件里脱敏密文、查询串、Cookie、Authorization 等
+stealth_mask_network: false     # 额外把 IP / MAC 打码
 
-# 常见门户参考值，实际以 `python utils/run.py discover` 的输出为准
-portal_reference:
-  Dr.COM:
-    path: /eportal/portal/login
-    username_field: DDDDD
-    password_field: upass
-    password_mode: base64
-    hidden_fields: [0MKKey, user_ip, user_mac]
-  深菱:
-    path: /sportal/authorize/index
-    password_mode: plain
-  H3C新网:
-    path: /eportal/portal/login
-    password_mode: plain
+# ---------- 网络质量 ----------
+quality_enabled: true           # 后台是否定时采样
+quality_interval: 60            # 采样间隔（秒），最小 5
+quality_alert_score: 50         # 低于该分数算一次低分
+quality_alert_after: 3          # 连续低分几次后写告警事件
+
+# ---------- 登录节流与会话保活 ----------
+daily_login_limit: 60           # 单账号每日登录尝试上限，0 = 不限
+session_keepalive: true         # 在线时定期碰一下门户会话
+session_keepalive_interval: 300 # 保活间隔（秒），最小 30
+quiet_hours: ""                 # 暂停时段 HH:MM-HH:MM（如 "23:30-07:00"），窗口内不自动登录；空 = 关闭
+
+# ---------- 会话用量采样与告警（SRUN 门户） ----------
+usage_sample_interval: 1800     # 自动采样间隔（秒）；0 = 关闭，正数下限 60
+usage_alert_balance: 0          # 余额低于该值告警（原始单位），0 = 关闭
+usage_alert_used_gb: 0          # 今日已用超过该 GB 数告警，0 = 关闭
+
+# ---------- 测速 ----------
+speedtest_url: ""               # 下载测速地址；留空用内置地址

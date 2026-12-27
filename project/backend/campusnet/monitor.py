@@ -81,6 +81,17 @@ DEFAULT_DAILY_LOGIN_LIMIT = 60
 DEFAULT_SESSION_KEEPALIVE = True
 DEFAULT_SESSION_KEEPALIVE_INTERVAL = 300
 UNKNOWN_ESCALATE_AFTER = 3
+# stop() 等待监控线程退出的默认上限。旧值固定 5 秒，小于单个阻塞步骤的最坏
+# 时长（多目标探活 5s/目标、Captive Portal API 6s、质量采样 ipconfig 10s），
+# join 超时就误报「没停下来」，restart 随之拒绝重启（审查 P2-26）。
+DEFAULT_STOP_TIMEOUT = 15.0
+
+# CheckOutcome.reason 取值：区分 STATE_UNKNOWN 的不同来源，避免静默时段/检测
+# 异常被当成「门户有会话但连通未确认」而触发 5 秒轮询升级（审查 P2-25）。
+UNKNOWN_REASON_PORTAL_SESSION = "portal_session"
+UNKNOWN_REASON_QUIET_HOURS = "quiet_hours"
+UNKNOWN_REASON_CHECK_ERROR = "check_error"
+UNKNOWN_REASON_MATCH_SKIP = "match_skip"
 
 
 @dataclass
@@ -117,6 +128,8 @@ class CheckOutcome:
     elapsed: float = 0.0
     # 按 match_ssid / match_gateway 跳过（不算失败，也不参与「连通未确认」升级）。
     skipped: bool = False
+    # 状态来源标记（见 UNKNOWN_REASON_*）；升级判定只看门户会话导致的 UNKNOWN。
+    reason: str = ""
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -129,14 +142,29 @@ class CheckOutcome:
             "attempts": self.attempts,
             "elapsed": round(self.elapsed, 3),
             "skipped": self.skipped,
+            "reason": self.reason,
         }
 
 
 def _all_unknown(results: list[dict[str, Any]]) -> bool:
-    """这一轮是否全是「连通未确认」——按网络规则跳过的账号不算。"""
-    return bool(results) and all(
-        r.get("state") == STATE_UNKNOWN and not r.get("online") and not r.get("skipped")
+    """这一轮是否全是「门户会话存在导致的连通未确认」（唯一触发升级的情形）。
+
+    按网络规则跳过的行不参与统计（也不能一票否决其它真正的 UNKNOWN 行）；
+    静默时段（quiet_hours）与单账号检测异常（check_error）构造的 UNKNOWN 不是
+    连通未确认，排除后不再误触发 5 秒轮询升级（审查 P2-25）。
+    """
+    relevant = [
+        r
         for r in results
+        if not r.get("skipped")
+        and r.get("reason")
+        not in (UNKNOWN_REASON_QUIET_HOURS, UNKNOWN_REASON_CHECK_ERROR)
+    ]
+    return bool(relevant) and all(
+        r.get("state") == STATE_UNKNOWN
+        and not r.get("online")
+        and (r.get("reason") or "") in ("", UNKNOWN_REASON_PORTAL_SESSION)
+        for r in relevant
     )
 
 
@@ -193,6 +221,11 @@ class Monitor:
         self._wake = threading.Event()
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
+        # 按账号的操作互斥锁：手动登录/注销（HTTP 线程）与自动检测（监控线程）
+        # 对同一账号串行执行，避免并发向门户认证互相顶掉会话（审查 P2-28）。
+        # 与 self._lock 分开：_lock 是 check_all 的非阻塞重入保护，复用会死锁。
+        self._account_locks: dict[int, threading.RLock] = {}
+        self._account_locks_guard = threading.Lock()
         self._progress: list[ProgressItem] = []
         self._progress_seq = 0
         self._progress_lock = threading.Lock()
@@ -301,7 +334,13 @@ class Monitor:
             self._thread.start()
             return True
 
-    def stop(self, timeout: float = 5.0) -> bool:
+    def stop(self, timeout: float = DEFAULT_STOP_TIMEOUT) -> bool:
+        """请求停止并等待循环线程退出（审查 P2-26）。
+
+        默认等待上限按最坏单步取 15 秒（探活 5s/目标、Captive Portal API 6s、
+        质量采样 ipconfig 10s），不再用固定 5 秒 join 误报「没停下来」；
+        正常停在 _wake.wait / 退避里的线程会被立刻叫醒，不会真的等满。
+        """
         with self._lifecycle_lock:
             self._stop.set()
             self._wake.set()  # 叫醒还在 sleep 的循环，尽快退出
@@ -368,6 +407,10 @@ class Monitor:
                 # 先清叫醒标志再检测：检测期间到来的接口变化会留在标志上，
                 # 本轮结束时 wait 立即返回，下一轮马上再查，不会被清掉。
                 self._wake.clear()
+                # while 判断与 clear 之间可能有 stop() 置位：clear 会把停止时
+                # set 的叫醒标志一并清掉，不复查就会完整再跑一轮（审查 P2-26）。
+                if self._stop.is_set():
+                    break
                 ok = True
                 try:
                     results = self.check_all()
@@ -663,6 +706,10 @@ class Monitor:
         base = (account.portal_url or "").strip()
         if not base:
             return None, "未配置门户地址"
+        # 后台循环已被要求停止时不再发起任何门户复核请求（SRUN 5 秒 /
+        # 通用会话复核 1.5 秒都可能把 stop() 拖过等待上限，审查 P2-26）。
+        if self._stop.is_set() and self.running_loop:
+            return None, "收到停止指令，跳过门户复核"
         try:
             from . import srun as srun_mod
         except ImportError:  # pragma: no cover - 同包模块，正常不会缺
@@ -670,12 +717,6 @@ class Monitor:
         if not (account.login_mode == "srun" or srun_mod.is_srun_portal(base)):
             # 非 SRUN：带持久化 Cookie 打开门户页看是否仍返回登录表单。
             return portal.session_state(account, store=self.store, timeout=1.5)
-
-        # stop() 只等 5 秒，这里最多再花 AUTH_STATE_TIMEOUT。
-        # 已被要求停止时不要再发起新请求，否则 stop() 会超时返回 False，
-        # 留下一个还在发包的僵尸线程。
-        if self._stop.is_set() and self.running_loop:
-            return None, "收到停止指令，跳过门户复核"
 
         config = portal.srun_config_for(account, timeout=AUTH_STATE_TIMEOUT)
         try:
@@ -715,13 +756,35 @@ class Monitor:
             )
         return ok
 
+    def account_lock(self, account_id: int) -> threading.RLock:
+        """某账号的手动操作/自动检测共用互斥锁（可重入，审查 P2-28）。"""
+        with self._account_locks_guard:
+            lock = self._account_locks.get(account_id)
+            if lock is None:
+                lock = threading.RLock()
+                self._account_locks[account_id] = lock
+            return lock
+
     def check_account(self, account: Account, force_login: bool = False) -> CheckOutcome:
         """探活一次并把结果喂给通知出口；真正的检测在 _check_account。
 
         force_login=True 时无视「探活已放行」的短路与手动下线暂停，
         强制走一遍真实登录，用于在不拔网线的条件下验证门户登录链路
         （CLI 的 check --force-login）。
+        与手动登录/注销共用按账号互斥锁（审查 P2-28）：同一账号不会同时被
+        后台检测与人工操作打门户。
         """
+        with self.account_lock(account.id):
+            outcome = self._check_account_serialized(
+                account, force_login=force_login
+            )
+        # 通知（可能是网络请求）放在账号锁外，别让慢 webhook 拖住手动登录/注销。
+        self._notify(account, outcome)
+        return outcome
+
+    def _check_account_serialized(
+        self, account: Account, force_login: bool = False
+    ) -> CheckOutcome:
         try:
             from . import logout as logout_mod
         except Exception:  # noqa: BLE001 - 暂停表模块坏了按未暂停处理
@@ -758,9 +821,7 @@ class Monitor:
                     STATE_PAUSED,
                     f"手动下线暂停中（{remaining} 秒后恢复检测）",
                 )
-        outcome = self._check_account(account, force_login=force_login)
-        self._notify(account, outcome)
-        return outcome
+        return self._check_account(account, force_login=force_login)
 
     def _notify(self, account: Account, outcome: CheckOutcome) -> None:
         """按结果发通知；通知出任何问题都不能影响检测本身。"""
@@ -867,6 +928,7 @@ class Monitor:
             0,
             0.0,
             skipped=True,
+            reason=UNKNOWN_REASON_MATCH_SKIP,
         )
         self.store.set_state(account.id, STATE_UNKNOWN)
         self.emit_progress(account, "wait", message)
@@ -884,6 +946,77 @@ class Monitor:
             )
         return outcome
 
+    def _quiet_hours_outcome(
+        self, account: Account, check: Any, started: float
+    ) -> CheckOutcome | None:
+        """暂停时段窗口内返回 UNKNOWN（reason=quiet_hours）；否则 None。
+
+        前移到探活失败之后、写 offline 告警与门户复核之前（审查 P2-25）：
+        窗口内每轮只探活，不再打门户、也不刷「探活失败」warning 事件。
+        """
+        try:
+            quiet_spec = self.store.get_setting("quiet_hours", "")
+        except Exception:  # noqa: BLE001 - 设置读不到按未设置处理
+            quiet_spec = ""
+        if not (
+            isinstance(quiet_spec, str)
+            and quiet_spec.strip()
+            and quiet_mod.in_window(quiet_spec)
+        ):
+            return None
+        quiet_spec = quiet_spec.strip()
+        remain = quiet_mod.remaining_seconds(quiet_spec)
+        minutes = max(1, (remain + 59) // 60)
+        message = f"暂停时段（{quiet_spec}）内不自动登录，约 {minutes} 分钟后恢复"
+        outcome = CheckOutcome(
+            account.id,
+            account.name,
+            False,
+            STATE_UNKNOWN,
+            message,
+            check.detail,
+            0,
+            time.perf_counter() - started,
+            reason=UNKNOWN_REASON_QUIET_HOURS,
+        )
+        self.store.set_state(account.id, STATE_UNKNOWN)
+        self.emit_progress(account, "wait", message)
+        today = time.strftime("%Y-%m-%d")
+        key = (account.id, quiet_spec, today)
+        if key not in self._quiet_announced:
+            self._quiet_announced.add(key)
+            self.store.add_event(
+                f"{account.name}: {message}",
+                level="info",
+                stage="quiet_hours",
+                state=STATE_UNKNOWN,
+                account_id=account.id,
+            )
+        return outcome
+
+    def _abort_interrupted(
+        self, account: Account, started: float, detail: str = "", attempts: int = 0
+    ) -> CheckOutcome:
+        """后台循环收到停止指令时的统一结果，不报成重连失败（审查 P2-26）。"""
+        self.store.set_state(account.id, STATE_OFFLINE)
+        self.store.add_event(
+            f"{account.name}: 检测已中断（收到停止指令），未执行登录",
+            level="warning",
+            stage="login",
+            state=STATE_OFFLINE,
+            account_id=account.id,
+        )
+        return CheckOutcome(
+            account.id,
+            account.name,
+            False,
+            STATE_OFFLINE,
+            "检测已中断：收到停止指令",
+            detail,
+            attempts,
+            time.perf_counter() - started,
+        )
+
     def _check_account_inner(
         self, account: Account, force_login: bool = False, identity_checked: bool = False
     ) -> CheckOutcome:
@@ -894,6 +1027,12 @@ class Monitor:
         started = time.perf_counter()
         self.emit_progress(account, "start", f"开始检测 {account.name}")
         forced = bool(force_login)
+
+        # 后台循环已被要求停止：别再发起探活/门户请求。stop() 的等待上限有限，
+        # 卡在 5~6 秒的探活或门户复核里会让它误报「没停下来」（审查 P2-26）。
+        if self.running_loop and self._stop.is_set():
+            self.emit_progress(account, "abort", "收到停止指令，跳过本轮检测")
+            return self._abort_interrupted(account, started)
 
         # 先问「连的是不是校园网」，再问「有没有网」。
         # 顺序反了会在热点上误判：手机热点同样放行 canary，
@@ -1015,6 +1154,13 @@ class Monitor:
                 account, "warn", "探活已放行；--force-login 指定，仍执行一次真实登录"
             )
         else:
+            # 暂停时段判定前移到探活失败之后、写 offline 告警与门户复核之前
+            # （审查 P2-25）：窗口内直接返回 UNKNOWN，跳过门户复核，也不再每轮
+            # 写一条「探活失败」warning。--force-login 是人工动作，不受限。
+            if not forced:
+                quiet_outcome = self._quiet_hours_outcome(account, check, started)
+                if quiet_outcome is not None:
+                    return quiet_outcome
             self.store.set_state(account.id, STATE_OFFLINE)
             self.store.add_event(
                 f"{account.name}: 探活失败 {check.status} - {check.detail}",
@@ -1048,6 +1194,7 @@ class Monitor:
                     STATE_UNKNOWN,
                     f"门户会话存在，但网络连通未确认：{auth_detail}",
                     check.detail,
+                    reason=UNKNOWN_REASON_PORTAL_SESSION,
                 )
                 self.store.set_state(account.id, STATE_UNKNOWN)
                 self.store.add_event(
@@ -1068,44 +1215,6 @@ class Monitor:
             self.emit_progress(
                 account, "offline", f"检测到掉线（{check.status}），准备登录重连"
             )
-
-        # 暂停时段：窗口内不自动登录（探活照常）。状态记 unknown 而不是 offline，
-        # 这样不计入连续失败、也不会在深夜发出一串「连续失败」通知；窗口过了
-        # 下一轮自然恢复登录。--force-login 是显式人工动作，不受限制。
-        if not forced:
-            try:
-                quiet_spec = self.store.get_setting("quiet_hours", "")
-            except Exception:  # noqa: BLE001 - 设置读不到按未设置处理
-                quiet_spec = ""
-            if isinstance(quiet_spec, str) and quiet_spec.strip() and quiet_mod.in_window(quiet_spec):
-                quiet_spec = quiet_spec.strip()
-                remain = quiet_mod.remaining_seconds(quiet_spec)
-                minutes = max(1, (remain + 59) // 60)
-                message = f"暂停时段（{quiet_spec}）内不自动登录，约 {minutes} 分钟后恢复"
-                outcome = CheckOutcome(
-                    account.id,
-                    account.name,
-                    False,
-                    STATE_UNKNOWN,
-                    message,
-                    check.detail,
-                    0,
-                    time.perf_counter() - started,
-                )
-                self.store.set_state(account.id, STATE_UNKNOWN)
-                self.emit_progress(account, "wait", message)
-                today = time.strftime("%Y-%m-%d")
-                key = (account.id, quiet_spec, today)
-                if key not in self._quiet_announced:
-                    self._quiet_announced.add(key)
-                    self.store.add_event(
-                        f"{account.name}: {message}",
-                        level="info",
-                        stage="quiet_hours",
-                        state=STATE_UNKNOWN,
-                        account_id=account.id,
-                    )
-                return outcome
 
         # 凭据被门户拒绝后进入冷却：再试也是同样的结果，只会把无效请求灌给门户
         # （有些学校 5 次就锁号）。冷却期内跳过登录、只保留探活，改对密码后随
@@ -1185,6 +1294,10 @@ class Monitor:
             max_retries = max(1, min(int(account.max_retries or 3), 20))
         except (TypeError, ValueError):
             max_retries = 3
+        try:
+            from . import logout as logout_mod
+        except Exception:  # noqa: BLE001 - 暂停表模块坏了按未暂停处理
+            logout_mod = None  # type: ignore[assignment]
         for attempt in range(1, max_retries + 1):
             if self._stop.is_set():
                 # 只在后台循环里才响应停止指令。
@@ -1194,6 +1307,25 @@ class Monitor:
                     self.emit_progress(account, "abort", "收到停止指令，中断重连")
                     aborted = True
                     break
+            if not forced and logout_mod is not None:
+                # 手动下线暂停可能在探活/复核途中才写入（审查 P2-28）：发登录前
+                # 再查一次，避免在途轮次把刚注销的账号又登回去。
+                try:
+                    paused_now = logout_mod.pause_remaining(self.store, account.id) > 0
+                except Exception:  # noqa: BLE001 - 暂停表坏了按未暂停处理
+                    paused_now = False
+                if paused_now:
+                    self.emit_progress(account, "wait", "检测期间账号被手动下线，放弃登录")
+                    return CheckOutcome(
+                        account.id,
+                        account.name,
+                        False,
+                        STATE_PAUSED,
+                        "手动下线暂停中，已放弃本轮登录",
+                        check.detail,
+                        0,
+                        time.perf_counter() - started,
+                    )
             if remaining_budget is not None:
                 if remaining_budget <= 0:
                     # 上限是「硬」的：进循环前查过一次，循环里每发一次请求前再扣预算，
@@ -1298,23 +1430,8 @@ class Monitor:
             # 而状态被置成 failed，前端把 offline/failed 一起算进「需要关注」，
             # 于是用户主动停一次监控，账号就凭空多出一个红标。
             # 状态保持 offline：探活确实没放行，这是事实，不该掩盖。
-            self.store.set_state(account.id, STATE_OFFLINE)
-            self.store.add_event(
-                f"{account.name}: 检测已中断（收到停止指令），未执行登录",
-                level="warning",
-                stage="login",
-                state=STATE_OFFLINE,
-                account_id=account.id,
-            )
-            return CheckOutcome(
-                account.id,
-                account.name,
-                False,
-                STATE_OFFLINE,
-                "检测已中断：收到停止指令",
-                last.detail,
-                attempts,
-                elapsed,
+            return self._abort_interrupted(
+                account, started, detail=last.detail, attempts=attempts
             )
 
         state = STATE_FAILED if last.state == "failed" else STATE_OFFLINE
@@ -1368,6 +1485,7 @@ class Monitor:
                         False,
                         STATE_UNKNOWN,
                         f"检测异常：{type(exc).__name__}: {exc}",
+                        reason=UNKNOWN_REASON_CHECK_ERROR,
                     )
                 results.append(outcome.as_dict())
                 if self.on_event:

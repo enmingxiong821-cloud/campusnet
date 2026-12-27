@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import mimetypes
 import os
+import socket
 import sys
 import threading
 import time
@@ -184,13 +186,19 @@ def _account_from_payload(
     if not account.portal_url and not link_mode:
         raise ApiError(HTTPStatus.BAD_REQUEST, "门户地址不能为空")
     if account.portal_url:
-        parsed = urllib.parse.urlsplit(account.portal_url)
+        try:
+            parsed = urllib.parse.urlsplit(account.portal_url)
+        except ValueError:
+            raise ApiError(HTTPStatus.BAD_REQUEST, "门户地址格式不合法") from None
         if parsed.scheme not in ("http", "https"):
             raise ApiError(
                 HTTPStatus.BAD_REQUEST, "门户地址必须以 http:// 或 https:// 开头"
             )
     if account.probe_url:
-        probe_parts = urllib.parse.urlsplit(account.probe_url)
+        try:
+            probe_parts = urllib.parse.urlsplit(account.probe_url)
+        except ValueError:
+            raise ApiError(HTTPStatus.BAD_REQUEST, "探活地址格式不合法") from None
         if probe_parts.scheme not in ("http", "https") or not probe_parts.netloc:
             raise ApiError(
                 HTTPStatus.BAD_REQUEST, "探活地址必须是 http(s):// 开头的绝对地址"
@@ -331,7 +339,16 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     # ---------- 路由分发 ----------
     def _dispatch(self, method: str) -> None:
-        parsed = urllib.parse.urlsplit(self.path)
+        # 畸形请求目标（如绝对 URI 里的非法 IPv6 字面量）会让 urlsplit 抛
+        # ValueError：不接住就是连接重置/整段 traceback，按 400 降级（审查 P2-10）。
+        try:
+            parsed = urllib.parse.urlsplit(self.path)
+        except ValueError:
+            self.close_connection = True
+            self._send(
+                HTTPStatus.BAD_REQUEST, {"ok": False, "error": "请求路径格式不合法"}
+            )
+            return
         path = parsed.path.rstrip("/") or "/"
         query = urllib.parse.parse_qs(parsed.query)
         handler = self.routes.get((method, path))
@@ -511,6 +528,27 @@ def _clamped_float(value: Any, default: float, low: float, high: float) -> float
         return default
 
 
+def _confirm_ok(payload: dict[str, Any]) -> bool:
+    """确认位只认 JSON true：字符串 "false"/"0" 或数字 1 都不算确认（审查 P2-32）。"""
+    return payload.get("confirm") is True
+
+
+def _bool_field(payload: dict[str, Any], key: str, default: bool = False) -> bool:
+    """严格布尔参数：只认 JSON true/false（兼容整数 0/1），字符串 "false" 不再当真。
+
+    此前直接 bool(payload.get(key))，脚本客户端发 {"restore": "false"} 会被当成
+    真并真的执行恢复默认（审查 P2-32）。非法类型按 400 拒绝。
+    """
+    if key not in payload or payload[key] is None:
+        return default
+    value = payload[key]
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    raise ApiError(HTTPStatus.BAD_REQUEST, f"{key} 必须是 true/false")
+
+
 def routes_actions(
     store: Store, manager: MonitorManager
 ) -> dict[tuple[str, str], Handler]:
@@ -565,40 +603,43 @@ def routes_actions(
         account = store.get_account(account_id)
         if account is None:
             raise ApiError(HTTPStatus.NOT_FOUND, f"账号 {account_id} 不存在")
-        # 手动登录 = 用户现在就要联网：把之前的「下线暂停」清掉，
-        # 否则登录成功后监控仍然跳过它，界面也一直挂着「已下线」。
-        if logout_mod.clear_pause(store, account_id):
+        monitor = manager.ensure(store)
+        # 与后台检测共用按账号互斥锁（审查 P2-28）：手动登录期间后台轮次不会对
+        # 同一账号并发登录/复检，避免同一出口 IP 双认证请求互相顶掉会话。
+        with monitor.account_lock(account_id):
+            # 手动登录 = 用户现在就要联网：把之前的「下线暂停」清掉，
+            # 否则登录成功后监控仍然跳过它，界面也一直挂着「已下线」。
+            if logout_mod.clear_pause(store, account_id):
+                store.add_event(
+                    f"手动登录 {account.name}，清除手动下线暂停",
+                    level="info",
+                    stage="logout",
+                    account_id=account_id,
+                )
+            # 手动登录也吐进度：浏览器模式下可能要等十几秒，不能让前端干等
+            try:
+                bind_ip, _ = bind_mod.resolve(account.interface)
+            except bind_mod.BindError as exc:
+                raise ApiError(
+                    HTTPStatus.BAD_REQUEST, f"网卡绑定失败：{exc}"
+                ) from exc
+            with bind_mod.using(bind_ip):
+                result = portal.login(
+                    account,
+                    headless=monitor.headless,
+                    on_progress=lambda stage, message: monitor.emit_progress(
+                        account, stage, message
+                    ),
+                    store=store,
+                )
             store.add_event(
-                f"手动登录 {account.name}，清除手动下线暂停",
-                level="info",
-                stage="logout",
+                f"手动登录 {account.name}: {result.state} - {result.message}",
+                level="info" if result.ok else "warning",
+                stage="manual_login",
+                state=result.state,
                 account_id=account_id,
             )
-        monitor = manager.ensure(store)
-        # 手动登录也吐进度：浏览器模式下可能要等十几秒，不能让前端干等
-        try:
-            bind_ip, _ = bind_mod.resolve(account.interface)
-        except bind_mod.BindError as exc:
-            raise ApiError(
-                HTTPStatus.BAD_REQUEST, f"网卡绑定失败：{exc}"
-            ) from exc
-        with bind_mod.using(bind_ip):
-            result = portal.login(
-                account,
-                headless=monitor.headless,
-                on_progress=lambda stage, message: monitor.emit_progress(
-                    account, stage, message
-                ),
-                store=store,
-            )
-        store.add_event(
-            f"手动登录 {account.name}: {result.state} - {result.message}",
-            level="info" if result.ok else "warning",
-            stage="manual_login",
-            state=result.state,
-            account_id=account_id,
-        )
-        store.set_state(account_id, "logged_in" if result.ok else "failed")
+            store.set_state(account_id, "logged_in" if result.ok else "failed")
         h._send(
             HTTPStatus.OK,
             {
@@ -626,23 +667,33 @@ def routes_actions(
         except (TypeError, ValueError):
             raise ApiError(HTTPStatus.BAD_REQUEST, "pause_seconds 必须是整数") from None
         monitor = manager.ensure(store)
-        try:
-            bind_ip, _ = bind_mod.resolve(account.interface)
-        except bind_mod.BindError as exc:
-            raise ApiError(
-                HTTPStatus.BAD_REQUEST, f"网卡绑定失败：{exc}"
-            ) from exc
-        # 注销请求也要从绑定网卡发出：门户按源 IP 找会话，从默认路由发出去
-        # 注销的是另一块网卡上的账号。
-        with bind_mod.using(bind_ip):
-            result = logout_mod.logout_account(
-                account,
-                store=store,
-                pause_seconds=pause,
-                on_progress=lambda stage, message: monitor.emit_progress(
-                    account, stage, message
-                ),
-            )
+        # 与后台检测共用按账号互斥锁（审查 P2-28）：注销期间后台轮次不会对同一
+        # 账号并发登录/复检。
+        with monitor.account_lock(account_id):
+            try:
+                bind_ip, _ = bind_mod.resolve(account.interface)
+            except bind_mod.BindError as exc:
+                raise ApiError(
+                    HTTPStatus.BAD_REQUEST, f"网卡绑定失败：{exc}"
+                ) from exc
+            # 先写暂停再发注销请求（审查 P2-28）：在途检测轮次（入口暂停检查已过）
+            # 会在登录前复查暂停并被拦下，避免注销刚成功又被后台登回去。
+            if pause > 0:
+                try:
+                    logout_mod.set_pause(store, account_id, pause)
+                except Exception:  # noqa: BLE001 - 写暂停失败不阻断注销本身
+                    pass
+            # 注销请求也要从绑定网卡发出：门户按源 IP 找会话，从默认路由发出去
+            # 注销的是另一块网卡上的账号。
+            with bind_mod.using(bind_ip):
+                result = logout_mod.logout_account(
+                    account,
+                    store=store,
+                    pause_seconds=pause,
+                    on_progress=lambda stage, message: monitor.emit_progress(
+                        account, stage, message
+                    ),
+                )
         # 外层 ok 是「请求处理成功」，注销本身的成败在 logout.ok：
         # 前端 api() 把 ok:false 当整次调用失败，会丢掉 message 只显示 HTTP 200。
         h._send(HTTPStatus.OK, {"ok": True, "logout": result})
@@ -723,13 +774,21 @@ def routes_monitor(
         if "interval" in payload:
             from .monitor import Monitor
 
-            monitor.interval = Monitor._clamp(int(payload["interval"]))
+            raw_interval = payload["interval"]
+            if isinstance(raw_interval, bool):
+                raise ApiError(HTTPStatus.BAD_REQUEST, "interval 必须是整数")
+            try:
+                interval_val = int(raw_interval)
+            except (TypeError, ValueError):
+                # 以前 int() 抛 ValueError 会被兜成 500 并写事件，按 400 才对（审查 P2-32）。
+                raise ApiError(HTTPStatus.BAD_REQUEST, "interval 必须是整数") from None
+            monitor.interval = Monitor._clamp(interval_val)
             store.set_setting("interval", monitor.interval)
         if "headless" in payload:
-            monitor.headless = bool(payload["headless"])
+            monitor.headless = _bool_field(payload, "headless")
             store.set_setting("headless", monitor.headless)
         if "autostart" in payload:
-            store.set_setting("autostart", bool(payload["autostart"]))
+            store.set_setting("autostart", _bool_field(payload, "autostart"))
         started = monitor.start()
         store.add_event(
             f"监控{'已启动' if started else '已在运行中'}，间隔 {monitor.interval} 秒",
@@ -742,7 +801,16 @@ def routes_monitor(
 
     def stop(_: dict[str, Any], h: ApiHandler) -> None:
         stopped = manager.monitor.stop() if manager.monitor else True
-        store.add_event("监控已停止", level="info", stage="monitor")
+        if stopped:
+            store.add_event("监控已停止", level="info", stage="monitor")
+        else:
+            # 线程还在收尾（正卡在探活/采样步骤）：别再写「监控已停止」误导用户，
+            # 响应保留 stopped=false 供前端展示「正在停止」（审查 P2-26）。
+            store.add_event(
+                "监控停止请求已发出，后台线程仍在收尾",
+                level="warning",
+                stage="monitor",
+            )
         h._send(HTTPStatus.OK, {"ok": True, "stopped": stopped})
 
     return {
@@ -926,6 +994,22 @@ def routes_system(store: Store) -> dict[tuple[str, str], Handler]:
         if mode == "task" and bootstart.platform_name() != "windows":
             # install() 也会拒绝，但那会走成 500——请求本身就不对，该是 400。
             raise ApiError(HTTPStatus.BAD_REQUEST, "计划任务模式只支持 Windows")
+        if mode == "task" and password:
+            # 计划任务模式会把 Windows 登录密码交给系统注册计划任务；明文 HTTP 上
+            # 传输等于把它暴露给同网段抓包。只接受 HTTPS（TLS 直连或反代声明）或
+            # 本机回环来源，其余按 400 拒绝（审查 P2 复核补充）。
+            client = getattr(h, "client_address", None)
+            client_ip = client[0] if isinstance(client, tuple) and client else ""
+            try:
+                is_loopback = bool(client_ip) and ipaddress.ip_address(client_ip).is_loopback
+            except ValueError:
+                is_loopback = False
+            if not h._is_https() and not is_loopback:
+                raise ApiError(
+                    HTTPStatus.BAD_REQUEST,
+                    "计划任务模式携带密码只接受 HTTPS 或本机回环访问；"
+                    "请启用 --tls，或在本机用 127.0.0.1 / localhost 操作",
+                )
         try:
             if (
                 not isinstance(host, str)
@@ -988,7 +1072,7 @@ def routes_system(store: Store) -> dict[tuple[str, str], Handler]:
         if action not in ("off", "reboot"):
             raise ApiError(HTTPStatus.NOT_FOUND, f"不支持的电源操作：{action}")
         payload = h._read_body()
-        if not payload.get("confirm"):
+        if not _confirm_ok(payload):
             raise ApiError(
                 HTTPStatus.BAD_REQUEST, "关机/重启需要显式确认（confirm=true）"
             )
@@ -1015,7 +1099,7 @@ def routes_system(store: Store) -> dict[tuple[str, str], Handler]:
         from . import powerprep as powerprep_mod
 
         payload = h._read_body()
-        if not payload.get("confirm"):
+        if not _confirm_ok(payload):
             raise ApiError(
                 HTTPStatus.BAD_REQUEST, "修复系统设置需要显式确认（confirm=true）"
             )
@@ -1100,7 +1184,7 @@ def routes_wake(store: Store) -> dict[tuple[str, str], Handler]:
             broadcast=broadcast,
             port=port,
             schedule=schedule,
-            enabled=bool(payload.get("enabled", True)),
+            enabled=_bool_field(payload, "enabled", True),
         )
 
     def _path_id(ctx: dict[str, Any], label: str) -> int:
@@ -1242,8 +1326,11 @@ def routes_pair(
             datetime.now() + timedelta(seconds=pair_mod.PAIR_TTL_SECONDS)
         ).strftime("%Y-%m-%d %H:%M:%S")
         store.add_pair_code(pair_mod.code_hash(code), expires_at)
-        host = h.headers.get("Host", "127.0.0.1")
-        url = f"http://{host}/#pair={code}"
+        # TLS/反代 HTTPS 下链接必须是 https（否则手机把明文打到 TLS 端口永远
+        # 连不上）；Host 头也只接受回环/局域网 IP/本机主机名（审查 P2-4）。
+        scheme = "https" if h._is_https() else "http"
+        host = _pair_public_host(h)
+        url = f"{scheme}://{host}/#pair={code}"
         store.add_event("生成了一个扫码配对码", level="info", stage="pair")
         h._send(
             HTTPStatus.OK,
@@ -1368,14 +1455,14 @@ def routes_ddns(store: Store) -> dict[tuple[str, str], Handler]:
 
     def update_(_: dict[str, Any], h: ApiHandler) -> None:
         payload = h._read_body()
-        dry_run = bool(payload.get("dry_run"))
-        if not dry_run and not payload.get("confirm"):
+        dry_run = _bool_field(payload, "dry_run")
+        if not dry_run and not _confirm_ok(payload):
             raise ApiError(
                 HTTPStatus.BAD_REQUEST, "更新 DNS 记录需要显式确认（confirm=true）"
             )
         try:
             result = ddns_mod.update(
-                store, dry_run=dry_run, force=bool(payload.get("force"))
+                store, dry_run=dry_run, force=_bool_field(payload, "force")
             )
         except ddns_mod.DdnsError as exc:
             raise ApiError(HTTPStatus.BAD_REQUEST, str(exc)) from exc
@@ -1409,12 +1496,13 @@ def routes_failover(store: Store) -> dict[tuple[str, str], Handler]:
 
     def switch_(ctx: dict[str, Any], h: ApiHandler) -> None:
         payload = h._read_body()
-        if not payload.get("confirm") and not payload.get("dry_run"):
+        dry_run = _bool_field(payload, "dry_run")
+        if not _confirm_ok(payload) and not dry_run:
             raise ApiError(HTTPStatus.BAD_REQUEST, "切换默认出口需要 confirm=true")
         target_spec = str(payload.get("target") or failover_mod.DEFAULT_PROBE_TARGET)
-        include_virtual = bool(payload.get("all"))
+        include_virtual = _bool_field(payload, "all")
         try:
-            if payload.get("auto"):
+            if _bool_field(payload, "auto"):
                 chosen, reason = failover_mod.select(
                     str(payload.get("primary") or ""),
                     str(payload.get("backup") or ""),
@@ -1437,7 +1525,7 @@ def routes_failover(store: Store) -> dict[tuple[str, str], Handler]:
             result = failover_mod.switch_to(
                 chosen,
                 store,
-                dry_run=bool(payload.get("dry_run")),
+                dry_run=dry_run,
                 include_virtual=include_virtual,
             )
         except failover_mod.FailoverError as exc:
@@ -1447,10 +1535,11 @@ def routes_failover(store: Store) -> dict[tuple[str, str], Handler]:
 
     def restore_(ctx: dict[str, Any], h: ApiHandler) -> None:
         payload = h._read_body()
-        if not payload.get("confirm") and not payload.get("dry_run"):
+        dry_run = _bool_field(payload, "dry_run")
+        if not _confirm_ok(payload) and not dry_run:
             raise ApiError(HTTPStatus.BAD_REQUEST, "恢复度量需要 confirm=true")
         try:
-            result = failover_mod.restore(store, dry_run=bool(payload.get("dry_run")))
+            result = failover_mod.restore(store, dry_run=dry_run)
         except failover_mod.FailoverError as exc:
             _handle_error(exc)
         h._send(HTTPStatus.OK, {"ok": True, "result": result})
@@ -1550,9 +1639,15 @@ def routes_quality(
             raise ApiError(HTTPStatus.BAD_REQUEST, "url 必须是字符串")
         streams = int(_clamped_float(payload.get("streams", 4), 4, 1, 16))
         seconds = _clamped_float(payload.get("seconds", 6), 6.0, 1.0, 30.0)
-        multi = bool(payload.get("multi"))
+        multi = _bool_field(payload, "multi")
+        both_flag = _bool_field(payload, "both")
+        upload_flag = _bool_field(payload, "upload")
+        ipv6_flag = _bool_field(payload, "ipv6")
+        per_interface_flag = _bool_field(payload, "per_interface")
+        bufferbloat_flag = _bool_field(payload, "bufferbloat")
+        squeeze_flag = _bool_field(payload, "max")
         bind = str(payload.get("bind") or "").strip()
-        if payload.get("both"):
+        if both_flag:
             down_urls = [url.strip()] if url.strip() else None
             if multi:
                 down = speedup.speedtest_multi(urls=down_urls, streams=streams, seconds=seconds)
@@ -1567,15 +1662,15 @@ def routes_quality(
                 "upload": up,
                 "both": True,
             }
-        elif payload.get("upload"):
+        elif upload_flag:
             # 上行：POST 灌数据到 __up 端点
             result = speedup.speedtest_upload(streams=streams, seconds=seconds)
-        elif payload.get("ipv6"):
+        elif ipv6_flag:
             # 强制走 IPv6：只解析 AAAA 再连
             result = speedup.speedtest_ipv6(
                 urls=[url.strip()] if url.strip() else None, streams=streams, seconds=seconds
             )
-        elif payload.get("per_interface"):
+        elif per_interface_flag:
             result = speedup.speedtest_interfaces(
                 urls=[url.strip()] if url.strip() else None, streams=streams, seconds=seconds
             )
@@ -1583,7 +1678,7 @@ def routes_quality(
             result = speedup.speedtest_bound(
                 bind, urls=[url.strip()] if url.strip() else None, streams=streams, seconds=seconds
             )
-        elif payload.get("bufferbloat"):
+        elif bufferbloat_flag:
             # bufferbloat：空载 ping 网关 → 边下载边 ping → 延迟增量分级
             result = speedup.bufferbloat(
                 urls=[url.strip()] if url.strip() else None,
@@ -1591,7 +1686,7 @@ def routes_quality(
                 seconds=seconds,
                 multi=multi,
             )
-        elif payload.get("max"):
+        elif squeeze_flag:
             # 榨干模式：并发流 4→8→16 逐档加码，直到吞吐不再上涨
             result = speedup.speedtest_squeeze(
                 urls=[url.strip()] if url.strip() else None, seconds=seconds, multi=multi
@@ -1696,21 +1791,22 @@ def routes_quality(
 
     def speed_fix(_: dict[str, Any], h: ApiHandler) -> None:
         payload = h._read_body()
-        if not payload.get("confirm"):
+        if not _confirm_ok(payload):
             raise ApiError(
                 HTTPStatus.BAD_REQUEST, "修改系统网络设置需要显式确认（confirm=true）"
             )
-        restore = bool(payload.get("restore"))
-        aggressive = bool(payload.get("max"))
+        restore = _bool_field(payload, "restore")
+        aggressive = _bool_field(payload, "max")
+        include_dns = _bool_field(payload, "dns")
         if restore:
             saved = str(store.get_setting("tune_dns_interface", "") or "")
             results = speedup.restore_defaults(dns_interface=saved, aggressive=aggressive)
             label = "恢复默认"
         else:
             results = speedup.apply_fixes(
-                include_dns=bool(payload.get("dns")), aggressive=aggressive
+                include_dns=include_dns, aggressive=aggressive
             )
-            if payload.get("dns"):
+            if include_dns:
                 alias = speedup.dns_target_interface()
                 if alias:
                     store.set_setting("tune_dns_interface", alias)
@@ -1859,6 +1955,55 @@ def _host_without_port(host_header: str) -> str:
     return host.rsplit(":", 1)[0]
 
 
+def _pair_public_host(h: ApiHandler) -> str:
+    """配对链接里可使用的主机（含端口，审查 P2-4）。
+
+    只接受回环、私网/链路本地 IP、本机主机名，避免异常 Host 头（反代写错或
+    Host 注入）把带一次性配对码的链接指到外部地址；不接受时退回监听地址，
+    监听在通配地址上则退回回环。
+    """
+    raw = (h.headers.get("Host") or "").strip()
+    if raw and not any(ch in raw for ch in "/\\?#@ \t\r\n"):
+        host = ""
+        port = ""
+        if raw.startswith("["):
+            end = raw.find("]")
+            if end > 0:
+                rest = raw[end + 1 :]
+                if not rest or (rest.startswith(":") and rest[1:].isdigit()):
+                    host, port = raw[1:end], rest
+        elif raw.count(":") == 1:
+            name, _, maybe_port = raw.partition(":")
+            if maybe_port.isdigit():
+                host, port = name, ":" + maybe_port
+        else:
+            host = raw
+        if host:
+            low = host.lower()
+            allowed = low in LOOPBACK_HOSTS
+            if not allowed:
+                try:
+                    ip = ipaddress.ip_address(host)
+                except ValueError:
+                    ip = None
+                if ip is not None:
+                    allowed = ip.is_loopback or ip.is_private or ip.is_link_local
+                else:
+                    try:
+                        allowed = low == socket.gethostname().lower()
+                    except OSError:
+                        allowed = False
+            if allowed:
+                return f"[{host}]{port}" if ":" in host else f"{host}{port}"
+    addr = getattr(getattr(h, "server", None), "server_address", None)
+    fallback = addr[0] if isinstance(addr, tuple) and addr else "127.0.0.1"
+    if fallback in ("", "0.0.0.0", "::"):
+        fallback = "127.0.0.1"
+    port_num = addr[1] if isinstance(addr, tuple) and len(addr) > 1 else None
+    host_part = f"[{fallback}]" if ":" in fallback else fallback
+    return f"{host_part}:{port_num}" if port_num else host_part
+
+
 def _host_is_loopback(host_header: str) -> bool:
     """Host 头（可能带端口）是否指向本机回环。"""
     return _host_without_port(host_header).lower() in LOOPBACK_HOSTS
@@ -1972,7 +2117,15 @@ def _install_dispatch(handler: type[ApiHandler]) -> None:
         except ApiError as exc:
             self._send(exc.status, {"ok": False, "error": exc.message})
             return
-        parsed = urllib.parse.urlsplit(self.path)
+        try:
+            parsed = urllib.parse.urlsplit(self.path)
+        except ValueError:
+            # 同 ApiHandler._dispatch：畸形请求目标按 400 处理（审查 P2-10）。
+            self.close_connection = True
+            self._send(
+                HTTPStatus.BAD_REQUEST, {"ok": False, "error": "请求路径格式不合法"}
+            )
+            return
         path = parsed.path
         # RFC 9112 的 origin-form 必须以 / 开头，但 stdlib 的 parse_request 不校验
         # （它只把开头的 // 折叠成一个 /），而下面 _match_route 用的是 strip("/") 匹配

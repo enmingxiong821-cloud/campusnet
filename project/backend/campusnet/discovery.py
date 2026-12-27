@@ -121,6 +121,10 @@ def _fetch(url: str, timeout: float, method: str = "GET", data: bytes | None = N
     发现流程对这类门户等于全程瞎着走。portal/probe 早就在用 charset 嗅探，
     这里跟上。
     """
+    # 审查 P2-9：opener 默认挂着 FileHandler，file:// 会把本地文件当页面读出来；
+    # 无论调用方是谁（302 Location / scan_urls / 内层跳转），非 http(s) 一律不请求。
+    if not is_url(url):
+        return None
     opener = _fetch_opener()
     request = urllib.request.Request(
         url, data=data, method=method,
@@ -277,7 +281,11 @@ def detect_dns_hijack(hostname: str) -> str | None:
     校园网常见做法是劫持 DNS，把任何域名都解析到门户服务器的内网 IP，
     从而把用户「拦」在认证页。这个 IP 就是最直接的门户线索。
     """
-    host = (urlsplit("http://" + hostname).hostname or "").strip()
+    try:
+        host = (urlsplit("http://" + hostname).hostname or "").strip()
+    except ValueError:
+        # 审查 P2-10：畸形主机名（如带半截方括号）当作无法解析
+        return None
     if not host:
         return None
     # 回环与 IP 字面量都谈不上「域名被劫持」：前者就是本机，后者压根没有域名。
@@ -452,7 +460,8 @@ def _analyze_deep(
         and hopped < 3
     ):
         jump = urljoin(url, hdrs["location"])
-        if jump == url:
+        # 审查 P2-9：Location 可以是任意 scheme（file:// 等），非 http(s) 不跟
+        if not is_url(jump) or jump == url:
             break
         got = _fetch(jump, timeout=timeout)
         if got is None:
@@ -472,7 +481,12 @@ def _analyze_deep(
         cur_url, body, level = frontier.pop(0)
         if level <= 0:
             continue
-        for target in portal_mod.portal_frame_urls(body, cur_url):
+        try:
+            targets = portal_mod.portal_frame_urls(body, cur_url)
+        except ValueError:
+            # 审查 P2-10：页内畸形地址（如 //[::1）解析失败当作没有候选，不往上抛
+            targets = []
+        for target in targets:
             if target in seen:
                 continue
             seen.add(target)
@@ -490,7 +504,8 @@ def _analyze_deep(
                 and hops < 3
             ):
                 jump = urljoin(sub_url, hdrs["location"])
-                if jump in seen:
+                # 审查 P2-9：内层 302 同样只跟 http(s)
+                if not is_url(jump) or jump in seen:
                     break
                 seen.add(jump)
                 hops += 1
@@ -517,10 +532,14 @@ def _tcp_reachable(url: str, timeout: float) -> bool:
     给路径扫描提前止损用：同一 host:port 下的 20 多条候选路径共用同一个
     TCP 连接结果，连都连不上时逐条去试只是把同一个失败重复 20 多遍。
     """
-    parts = urlsplit(url)
-    if not parts.hostname:
+    try:
+        parts = urlsplit(url)
+        if not parts.hostname:
+            return False
+        port = parts.port or (443 if parts.scheme == "https" else 80)
+    except ValueError:
+        # 审查 P2-10：畸形 URL / 非法端口按不可达处理
         return False
-    port = parts.port or (443 if parts.scheme == "https" else 80)
     try:
         with socket.create_connection((parts.hostname, port), timeout=timeout):
             return True
@@ -584,7 +603,7 @@ def scan_urls(urls: tuple[str, ...] | list[str], timeout: float = 5.0) -> list[P
     """直接分析一组已知地址（例如从 302 跳转里拿到的）。"""
     out: list[PortalCandidate] = []
     for url in urls:
-        if not url:
+        if not url or not is_url(url):  # 审查 P2-9：入口也只认 http(s)
             continue
         got = _fetch(url, timeout=timeout)
         if got is None:
@@ -640,7 +659,10 @@ def discover(
         seeds.append(detected)
 
     # DNS 劫持判定：域名被解析到内网地址，多半被门户劫持，内网 IP 即门户线索。
-    seed_host = urlsplit(seed).hostname
+    try:
+        seed_host = urlsplit(seed).hostname
+    except ValueError:  # 审查 P2-10：畸形 URL 不拦发现流程
+        seed_host = None
     if seed_host:
         hijack_ip = detect_dns_hijack(seed_host)
         if hijack_ip:
@@ -712,5 +734,9 @@ def dump(report: dict[str, Any]) -> str:
 
 
 def is_url(value: str) -> bool:
-    parts = urlsplit(value)
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        # 审查 P2-10：http://[::1 这类畸形 URL 抛 ValueError，不能让它冒到 API/CLI
+        return False
     return parts.scheme in ("http", "https") and bool(parts.netloc)

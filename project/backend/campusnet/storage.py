@@ -212,12 +212,16 @@ class Store:
         try:
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA foreign_keys = ON")
+            # 审查 P2-29：-wal / -shm 不是 connect 时就存在，要等第一次真正碰库文件
+            # 才按 umask（通常 0644）建出来——原来 chmod 发生在它们落盘之前，等于
+            # 没收紧。这里先读一行 sqlite_master 触发旁挂文件创建，再收紧权限。
+            conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
         except BaseException:
             conn.close()
             raise
         # -wal / -shm 会在最后一个连接干净关闭时被 SQLite 删掉，下一次打开又以
-        # umask（通常 0644）重建——只在 __init__ 收一次权限不够，重建出来的旁挂
-        # 文件里落着事件正文与 settings，同机其他用户读得到。每次建连接补一次。
+        # umask 重建——只在 __init__ 收一次权限不够，重建出来的旁挂文件里落着
+        # 事件正文与 settings，同机其他用户读得到。每次建连接、旁挂文件落盘后补一次。
         self._restrict_permissions()
         return conn
 
@@ -263,6 +267,9 @@ class Store:
             if version < 9:
                 self._migrate_v9(conn)
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            # 审查 P2-29：建库 / 迁移的写事务让 -wal/-shm 按 umask 落了盘，事务没结束
+            # 前它们一直敞着；连接关闭时虽会被删掉，这里仍在事务内补一次收紧。
+            self._restrict_permissions()
 
     @staticmethod
     def _migrate_v2(conn: sqlite3.Connection) -> None:
@@ -812,22 +819,42 @@ class Store:
         return rows[0] if rows else None
 
     def prune_usage_samples(self, keep: int = 2000) -> int:
+        """每个账号各保留最新 keep 条采样。
+
+        审查 P2-30：原来不分账号只留全局最新 keep 条——采样下限 60 秒时单个账号
+        一天就有 1440 条，两个启用账号 2880 条/天 > 2000，每小时裁剪会把当天最早
+        的样本删掉，daily_usage 的「今日增量」基线就丢了（用量被静默低估）。改成
+        按账号分区保留：单账号 1440 条/天 < 2000，当天的基线至少留得住。
+        """
         keep = max(1, int(keep))
         with _WRITE_LOCK, self._connection() as conn:
-            cur = conn.execute(
-                "DELETE FROM usage_samples WHERE id NOT IN "
-                "(SELECT id FROM usage_samples ORDER BY id DESC LIMIT ?)",
-                (keep,),
-            )
-            return max(0, cur.rowcount or 0)
+            account_ids = [
+                int(row[0])
+                for row in conn.execute("SELECT DISTINCT account_id FROM usage_samples")
+            ]
+            removed = 0
+            for account_id in account_ids:
+                # (account_id, id DESC) 索引正好给这个子查询用
+                cur = conn.execute(
+                    "DELETE FROM usage_samples WHERE account_id = ? AND id NOT IN "
+                    "(SELECT id FROM usage_samples WHERE account_id = ? "
+                    "ORDER BY id DESC LIMIT ?)",
+                    (account_id, account_id, keep),
+                )
+                removed += max(0, cur.rowcount or 0)
+            return removed
 
     def usage_samples_since(
-        self, since: str = "", account_id: int = 0, limit: int = 5000
+        self, since: str = "", account_id: int = 0, limit: int = 20000
     ) -> list[dict[str, Any]]:
         """按时间正序取采样，用于算「今日增量」。
 
         ts 是 `YYYY-MM-DD HH:MM:SS` 本地时间字符串，字符串比较即可筛选。
         正序是必须的：增量要按相邻两条做差，倒序会把方向算反。
+
+        审查 P2-30：先按 id 倒序截出最近 limit 条再翻回正序——原来是正序 LIMIT，
+        跨账号当天超过 limit 行时被截掉的反而是尾部最新样本。默认 20000 条：
+        按 60 秒采样下限 1440 条/账号/天，够当天十几个账号的全量。
         """
         clauses: list[str] = []
         args: list[Any] = []
@@ -840,7 +867,7 @@ class Store:
         sql = "SELECT * FROM usage_samples"
         if clauses:
             sql += " WHERE " + " AND ".join(clauses)
-        sql += " ORDER BY id ASC LIMIT ?"
+        sql = f"SELECT * FROM ({sql} ORDER BY id DESC LIMIT ?) ORDER BY id ASC"
         args.append(max(1, min(int(limit), 50000)))
         with self._connection() as conn:
             return [dict(row) for row in conn.execute(sql, tuple(args))]

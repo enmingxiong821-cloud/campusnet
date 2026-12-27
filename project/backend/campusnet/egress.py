@@ -132,7 +132,13 @@ def parse_binding_response(data: bytes, txid: bytes) -> dict[str, Any]:
 
 
 def _resolve(host: str, port: int) -> tuple[int, Any]:
-    infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_DGRAM)
+    except OSError as exc:
+        # 审查 P2-34：socket.gaierror 是 OSError 子类。原来没包，--server 给了
+        # 解析不了的主机名时异常一路穿出 stun_exchange / nat_mapping（它们只接
+        # EgressError），CLI 直出 traceback。这里统一转成 EgressError 交给调用方。
+        raise EgressError(f"解析不到 {host}：{exc}") from exc
     if not infos:
         raise EgressError(f"解析不到 {host}")
     return infos[0][0], infos[0][4]

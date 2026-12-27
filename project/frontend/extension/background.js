@@ -395,9 +395,12 @@ async function checkViaLocalService(settings, timeoutMs = 2000) {
 }
 
 
-async function checkOnce() {
+async function checkOnce(opts) {
+  // 审查 P2-40：popup 的「立即检测」带 force 绕过 enabled 判断（保留 checking 互斥），
+  // 定时/开启监控的调用不带参数，行为不变。
+  const force = !!(opts && opts.force);
   const settings = await load();
-  if (!settings.enabled || state.checking) {
+  if ((!settings.enabled && !force) || state.checking) {
     return { skipped: true };
   }
 
@@ -544,7 +547,8 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         return;
       }
       case 'checkNow': {
-        const result = await checkOnce();
+        // 审查 P2-40：手动检测把 force 透传给 checkOnce
+        const result = await checkOnce({ force: !!(msg && msg.force) });
         sendResponse({ ok: true, result, state });
         return;
       }

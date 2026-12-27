@@ -195,10 +195,15 @@ $('btnCheck').onclick = async () => {
   btn.disabled = true;
   say('检测中…');
   try {
-    const r = await send({ type: 'checkNow' });
+    // 审查 P2-40：手动检测带 force，监控未开启时也探活（后台只保留 checking 互斥）
+    const r = await send({ type: 'checkNow', force: true });
     if (!r || !r.ok) {
       say(why(r, '检测失败'), 'err', 5000);
       return;
+    }
+    if (r.result && r.result.skipped) {
+      // 被跳过（已有检测进行中）时给明确提示，别让按钮看起来没反应
+      say('已有检测正在进行，请稍候', '', 5000);
     }
     await refresh();
   } finally {

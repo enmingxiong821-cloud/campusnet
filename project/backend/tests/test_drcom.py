@@ -21,13 +21,15 @@ class _DrcomHandler(BaseHTTPRequestHandler):
     rcn_mismatch = False
     legacy = False
     no_config = False
+    # 旧式表单型 Dr.COM：没有 portal/login 的 JSON 接口，POST 回一整页 HTML 登录表单
+    form_portal = False
     seen_config = 0
     seen_login: dict = {}
 
-    def _send(self, payload: str, status: int = 200) -> None:
+    def _send(self, payload: str, status: int = 200, content_type: str = "application/json; charset=utf-8") -> None:
         raw = payload.encode("utf-8")
         self.send_response(status)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         self.wfile.write(raw)
@@ -47,7 +49,17 @@ class _DrcomHandler(BaseHTTPRequestHandler):
         query = {k: v[0] for k, v in urllib.parse.parse_qs(parsed.query).items()}
         type(self).seen_login = query
         if parsed.path.endswith("/eportal/portal/login"):
-            if type(self).legacy:
+            if type(self).form_portal:
+                self._send(
+                    '<html><body><form action="/eportal/portal/login" method="post">'
+                    '<input name="DDDDD" type="text">'
+                    '<input name="password" name="upass">'
+                    "</form></body></html>",
+                    200,
+                    content_type="text/html; charset=utf-8",
+                )
+                return
+            elif type(self).legacy:
                 payload = (
                     {"result": 1, "msg": "认证成功"}
                     if type(self).login_ok
@@ -71,7 +83,8 @@ class _DrcomHandler(BaseHTTPRequestHandler):
 def drcom_server():
     handler = type("H", (_DrcomHandler,), {"rcn": "RCN-TEST-1", "login_ok": True,
                                            "rcn_mismatch": False, "legacy": False,
-                                           "no_config": False, "seen_config": 0, "seen_login": {}})
+                                           "no_config": False, "form_portal": False,
+                                           "seen_config": 0, "seen_login": {}})
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
     thread.start()
@@ -208,14 +221,34 @@ def test_portal_drcom_login_failure_marks_terminal(monkeypatch: pytest.MonkeyPat
     assert result.state == "failed" and result.terminal is True
 
 
-def test_portal_drcom_login_falls_back_to_http_form(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_portal_drcom_login_falls_back_to_http_form(
+    monkeypatch: pytest.MonkeyPatch, drcom_server
+) -> None:  # noqa: ANN001
+    """旧式表单型 Dr.COM：loadConfig 取不到 rcn、portal/login 回 HTML → 回退表单登录（P2-12）。"""
+    base, handler = drcom_server
+    handler.no_config = True
+    handler.form_portal = True
     called: dict = {}
 
     def fake_http(account, **kwargs):  # noqa: ANN001, ANN003
         called["used"] = True
         return LoginResult("success", "form-fallback")
 
-    monkeypatch.setattr(drcom, "login", lambda *a, **k: ("error", "门户未下发 rcn 令牌", ""))
     monkeypatch.setattr(portal, "http_login", fake_http)
-    result = portal.login(_account("http://10.0.0.1/eportal/portal/login"))
+    result = portal.login(_account(f"{base}/eportal/portal/login"))
     assert result.message == "form-fallback" and called.get("used") is True
+
+
+def test_portal_drcom_legacy_json_rejection_not_fallback(
+    monkeypatch: pytest.MonkeyPatch, drcom_server
+) -> None:  # noqa: ANN001
+    """旧版直登拿到合法 JSON 的拒绝仍按 failed/terminal，不能吞掉去撞表单登录。"""
+    base, handler = drcom_server
+    handler.no_config = True
+    handler.legacy = True
+    handler.login_ok = False
+    monkeypatch.setattr(
+        portal, "http_login", lambda *a, **k: pytest.fail("JSON 拒绝不应回退表单登录")
+    )
+    result = portal.login(_account(f"{base}/eportal/portal/login"))
+    assert result.state == "failed" and result.terminal is True

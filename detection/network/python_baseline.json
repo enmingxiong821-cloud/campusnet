@@ -1,0 +1,12 @@
+{
+  "_note": "实测的 Python/OpenSSL 客户端栈 JA3 哈希列表（审查 P2-63）；换 Python/OpenSSL 大版本会旋转。新增：在目标环境跑 `python -c \"import sys;sys.path.insert(0,'detection/network');import ja3;print(ja3.python_ja3())\"` 后追加，并改上面的 _note 记录版本。此表只用于 python-ssl 分类，browser 标签仍看 browser_baseline.json。",
+  "_fixture_only": false,
+  "python": [
+    "93c7d42c0df602fb91589311534831f5",
+    "e8df55bdfa49d878dc07891c00a025ce"
+  ],
+  "_measured": {
+    "93c7d42c0df602fb91589311534831f5": "Python 3.13.9 / OpenSSL 3.0.18 (Windows)",
+    "e8df55bdfa49d878dc07891c00a025ce": "Python 3.11.15 / 3.12.15 / OpenSSL 3.5.5 / 3.5.9 (Windows)"
+  }
+}

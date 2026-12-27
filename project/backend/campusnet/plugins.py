@@ -162,6 +162,11 @@ def _plugin_interpreter() -> str:
     return override or sys.executable
 
 
+def _no_window_flags() -> int:
+    """审查 P2-61：pythonw 宿主没有控制台，子进程不传 CREATE_NO_WINDOW 会弹黑窗。"""
+    return 0x08000000 if os.name == "nt" else 0
+
+
 def run_plugin(
     plugin: Plugin,
     payload: dict[str, Any] | None = None,
@@ -195,6 +200,7 @@ def run_plugin(
             stderr=subprocess.PIPE,
             cwd=str(plugin.directory),
             env=_child_env(),
+            creationflags=_no_window_flags(),
         )
     except OSError as exc:
         return PluginResult(

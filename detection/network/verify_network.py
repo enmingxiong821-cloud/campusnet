@@ -50,7 +50,36 @@ def _any_endswith(value: str, suffixes: list[str]) -> bool:
     return any(value.casefold().endswith(s.casefold()) for s in suffixes)
 
 
+# 审查 P2（复核 9）：match 只认这些键；拼错的键（如 path_sufix）静默忽略会
+# 让签名悄悄放宽成恒真，必须在加载/调用时直接报错。
+MATCH_KEYS = frozenset({
+    "method",
+    "host",
+    "host_suffix",
+    "path_suffix",
+    "path_re",
+    "query_contains_all",
+    "query_contains_any",
+    "body_contains_all",
+    "body_contains_any",
+    "user_agent_contains",
+    "accept_encoding",
+    "headers_contains",
+    "headers_absent",
+})
+
+
+def validate_match(match: dict[str, Any]) -> None:
+    unknown = sorted(str(k) for k in match if k not in MATCH_KEYS)
+    if unknown:
+        raise ValueError(
+            f"match 含未知键：{', '.join(unknown)}"
+            f"（可用：{', '.join(sorted(MATCH_KEYS))}）"
+        )
+
+
 def match_request(match: dict[str, Any], request: dict[str, Any]) -> bool:
+    validate_match(match)
     method = str(request.get("method", "")).upper()
     host = str(request.get("host", "")).casefold()
     path = str(request.get("path", ""))
@@ -162,41 +191,53 @@ def evaluate_beacon(fixtures: list[dict[str, Any]]) -> list[dict]:
     return failures
 
 
-def synth_browser_ja3() -> str:
-    """夹具用的合成浏览器基线：交换前两个密码套件，保证与 Python 指纹不同。"""
-    hello = ja3_mod.parse_client_hello(ja3_mod.python_client_hello())
-    ciphers = list(hello["ciphers"])
-    ciphers[0], ciphers[1] = ciphers[1], ciphers[0]
-    hello["ciphers"] = ciphers
-    return ja3_mod.ja3_hash(hello)
-
-
-def _resolve_token(value: str, tokens: dict[str, str]) -> str:
-    return tokens.get(value, value)
-
-
 def evaluate_tls(fixtures: list[dict[str, Any]], baseline: dict[str, list[str]]) -> list[dict]:
-    tokens = {
-        "$PYTHON_JA3": ja3_mod.python_ja3(),
-        "$SYNTH_BROWSER_JA3": synth_browser_ja3(),
-    }
-    # 用基线里的真实浏览器指纹做正例；三档都空时由 main 报缺基线
-    for name in ("chrome", "edge", "firefox"):
-        values = baseline.get(name) or []
-        if values:
-            tokens[f"${name.upper()}_JA3"] = values[0]
+    """回放 TLS 夹具（审查 P2-63）。
+
+    两类行：
+    - 黄金向量：固定 ClientHello 十六进制捕获 + 期望 JA3 string/hash/SNI，
+      直接断言 parse_client_hello → ja3_string → ja3_hash 整条计算链；
+    - 分类行：夹具里写死 JA3 哈希字面量，只用记录在案的基线（python_baseline
+      + browser_baseline）判定，不再把运行时当前解释器的指纹当答案（自证循环）。
+    """
     failures = []
     for idx, row in enumerate(fixtures, 1):
-        digest = _resolve_token(str(row.get("ja3", "")), tokens)
+        case = row.get("_case", "")
+        if "client_hello_hex" in row:
+            try:
+                hello = ja3_mod.parse_client_hello(bytes.fromhex(str(row["client_hello_hex"])))
+            except ValueError as exc:
+                failures.append(
+                    {"line": idx, "case": case,
+                     "expected": "可解析的 ClientHello", "actual": f"{type(exc).__name__}: {exc}"}
+                )
+                continue
+            actual = {
+                "sni": hello["sni"],
+                "ja3_string": ja3_mod.ja3_string(hello),
+                "ja3_hash": ja3_mod.ja3_hash(hello),
+            }
+            expected = {
+                "sni": row.get("expect_sni", ""),
+                "ja3_string": row.get("expect_ja3_string", ""),
+                "ja3_hash": row.get("expect_ja3_hash", ""),
+            }
+            if actual != expected:
+                failures.append(
+                    {"line": idx, "case": case, "expected": expected, "actual": actual}
+                )
+            continue
+        digest = str(row.get("ja3", ""))
         ua = str(row.get("user_agent", ""))
-        cls = ja3_mod.classify(digest, baseline=baseline, python=tokens["$PYTHON_JA3"])
+        # python=[]：只用记录在案的 python_baseline 列表，不掺本机解释器指纹
+        cls = ja3_mod.classify(digest, baseline=baseline, python=[])
         browser_ua = any(s in ua for s in ("Chrome/", "Firefox/", "Edg/"))
         flagged = browser_ua and cls == "python-ssl"
         if cls != row.get("expect_class") or flagged != bool(row.get("expect_flagged")):
             failures.append(
                 {
                     "line": idx,
-                    "case": row.get("_case", ""),
+                    "case": case,
                     "expected": [row.get("expect_class"), bool(row.get("expect_flagged"))],
                     "actual": [cls, flagged],
                 }
@@ -211,6 +252,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     signatures = json.loads(SIGNATURES.read_text(encoding="utf-8"))["signatures"]
+    for sig in signatures:
+        try:
+            validate_match(sig.get("match") or {})
+        except ValueError as exc:
+            print(f"signatures.json {sig.get('id', '?')}: {exc}", file=sys.stderr)
+            return 2
     ids = [sig["id"] for sig in signatures]
     duplicates = sorted({sid for sid in ids if ids.count(sid) > 1})
     if duplicates:
@@ -229,6 +276,11 @@ def main(argv: list[str] | None = None) -> int:
     if missing_baseline:
         tls_failures.append(
             {"line": 0, "case": f"browser_baseline.json 缺少基线：{','.join(missing_baseline)}",
+             "expected": ["non-empty"], "actual": []}
+        )
+    if not ja3_mod.load_python_baseline():
+        tls_failures.append(
+            {"line": 0, "case": "python_baseline.json 缺少 Python/OpenSSL 基线（异机部署会漏报 python-ssl）",
              "expected": ["non-empty"], "actual": []}
         )
 

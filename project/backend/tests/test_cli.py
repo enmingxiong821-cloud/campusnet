@@ -1664,3 +1664,344 @@ def test_add_eportal_mode(isolated_store, capsys: pytest.CaptureFixture) -> None
 
     account = next(a for a in Store().list_accounts() if a.name == "ACSetting")
     assert account.login_mode == "eportal"
+
+
+# ---------- P2-50：ddns / egress / failover 的用户可见分支 ----------
+
+
+def test_ddns_configure_missing_zone_and_key_id_returns_two(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    """审查 P2-33：缺 zone/key-id 时 configured() 为 False，不能再报「DDNS 已配置」并退出 0。"""
+    from campusnet import ddns as ddns_mod
+
+    monkeypatch.setattr(ddns_mod.crypto, "obfuscate", lambda text: f"obf:{text}")
+    monkeypatch.setenv("CAMPUSNET_DDNS_TOKEN", "tok-1")
+    monkeypatch.delenv("CAMPUSNET_DDNS_KEY_ID", raising=False)
+
+    rc = cli.main(["ddns", "--configure", "--domain", "home.example.com"])  # cloudflare 没给 --zone
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert "DDNS 已配置" not in captured.out
+    assert "缺少 --zone" in captured.err
+
+    rc = cli.main(
+        [
+            "ddns", "--configure", "--provider", "aliyun", "--domain", "home.example.com",
+            "--zone", "example.com", "--token", "sk",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert "DDNS 已配置" not in captured.out
+    assert "缺少 --key-id" in captured.err
+
+    # 补齐 --zone 后才打印成功文案并退出 0
+    rc = cli.main(["ddns", "--configure", "--domain", "home.example.com", "--zone", "zone1"])
+    captured = capsys.readouterr()
+    assert rc == 0 and "DDNS 已配置" in captured.out and captured.err == ""
+
+
+def test_ddns_configure_rejects_bad_domain(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    monkeypatch.setenv("CAMPUSNET_DDNS_TOKEN", "tok-1")
+    rc = cli.main(["ddns", "--configure", "--domain", "nodot", "--zone", "z"])
+    captured = capsys.readouterr()
+    assert rc == 2 and "配置失败" in captured.err
+
+
+def test_ddns_update_json_skipped_and_success_text(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:  # noqa: ANN001
+    from campusnet import ddns as ddns_mod
+
+    monkeypatch.setattr(
+        ddns_mod,
+        "update",
+        lambda *a, **k: {
+            "ok": True,
+            "provider": "cloudflare",
+            "domain": "home.example.com",
+            "ip": "203.0.113.9",
+            "action": "updated",
+            "type": "A",
+            "planned": {"ttl": 600},
+        },
+    )
+    rc = cli.main(["ddns", "--update"])
+    assert rc == 0
+    assert "已更新 home.example.com → 203.0.113.9（updated）" in capsys.readouterr().out
+
+    monkeypatch.setattr(
+        ddns_mod,
+        "update",
+        lambda *a, **k: {"ok": True, "skipped": True, "ip": "203.0.113.9"},
+    )
+    rc = cli.main(["ddns", "--update"])
+    assert rc == 0
+    assert "IP 未变化（203.0.113.9），跳过" in capsys.readouterr().out
+
+    monkeypatch.setattr(
+        ddns_mod,
+        "update",
+        lambda *a, **k: {
+            "ok": True,
+            "results": [
+                {"domain": "a.example.com", "ip": "203.0.113.9", "action": "updated"},
+                {"domain": "b.example.com", "skipped": True},
+            ],
+        },
+    )
+    rc = cli.main(["ddns", "--update"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "a.example.com → 203.0.113.9（updated）" in out
+    assert "b.example.com：IP 未变化，跳过" in out
+
+    payload = {"ok": True, "domain": "home.example.com", "ip": "203.0.113.9"}
+    monkeypatch.setattr(ddns_mod, "update", lambda *a, **k: payload)
+    rc = cli.main(["ddns", "--update", "--json"])
+    assert rc == 0 and json.loads(capsys.readouterr().out) == payload
+
+
+def test_ddns_status_prints_current_last_and_error(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:  # noqa: ANN001
+    from campusnet import ddns as ddns_mod
+
+    monkeypatch.setattr(
+        ddns_mod,
+        "status",
+        lambda store: {
+            "ok": False,
+            "enabled": True,
+            "configured": False,
+            "provider": "cloudflare",
+            "domain": "home.example.com",
+            "domains": [],
+            "record_type": "A",
+            "zone_set": False,
+            "token_set": True,
+            "key_id_set": False,
+            "source": "local",
+            "source_arg_set": False,
+            "interface": "",
+            "ttl": 600,
+            "interval": 300,
+            "last": {"at": "2026-12-26T08:00:00+08:00", "ip": "203.0.113.5"},
+            "current": {"ip": "203.0.113.9", "source": "local"},
+            "error": "取 IP 超时",
+        },
+    )
+    rc = cli.main(["ddns"])
+    out = capsys.readouterr().out
+    assert rc == 1
+    assert "状态：未配置" in out and "域名：home.example.com" in out
+    assert "当前 IP：203.0.113.9（local）" in out
+    assert "上次更新：2026-12-26T08:00:00+08:00 → 203.0.113.5" in out
+    assert "取 IP 失败：取 IP 超时" in out
+
+
+def test_egress_text_output_and_server_parsing(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:  # noqa: ANN001
+    from campusnet import egress as egress_mod
+
+    monkeypatch.setattr(
+        egress_mod,
+        "status",
+        lambda **kwargs: {
+            "ok": True,
+            "local_ipv4": "10.0.0.9",
+            "public_ip": "203.0.113.1",
+            "public_source": "stun",
+            "stun": {
+                "behavior": "endpoint-independent",
+                "mapped": [
+                    {"server": "stun:a", "ip": "203.0.113.1", "port": 5000, "latency_ms": 12.5}
+                ],
+                "errors": [],
+            },
+            "note": "打洞成功率高",
+        },
+    )
+    rc = cli.main(["egress"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "本地 IPv4: 10.0.0.9" in out
+    assert "公网 IPv4: 203.0.113.1（stun）" in out
+    assert "stun:a → 203.0.113.1:5000（12.5 ms）" in out
+    assert "NAT 映射行为: endpoint-independent — 打洞成功率高" in out
+
+    # 合法 --server 原样传给 status；非法格式返回 2
+    seen: dict = {}
+
+    def fake_status(servers=None, timeout=1.5):  # noqa: ANN001, ANN202
+        seen.update(servers=servers, timeout=timeout)
+        return {
+            "ok": False, "local_ipv4": "", "public_ip": "", "public_source": "",
+            "stun": {"behavior": "blocked", "mapped": [], "errors": ["超时"]},
+            "note": "UDP 被拦截",
+        }
+
+    monkeypatch.setattr(egress_mod, "status", fake_status)
+    rc = cli.main(["egress", "--server", "stun.example.test:3479", "--timeout", "0.5"])
+    out = capsys.readouterr().out
+    assert rc == 1 and seen == {"servers": [("stun.example.test", 3479)], "timeout": 0.5}
+    assert "本地 IPv4: 未知" in out and "公网 IPv4: 未知（无来源）" in out
+    assert "STUN 映射: 不可用（超时）" in out
+
+    rc = cli.main(["egress", "--server", "只给主机"])
+    captured = capsys.readouterr()
+    assert rc == 2 and "--server 需要 host:port" in captured.err
+
+    rc = cli.main(["egress", "--server", "host.example:notaport"])
+    captured = capsys.readouterr()
+    assert rc == 2 and "端口非法" in captured.err
+
+
+def test_failover_status_text_json_and_empty(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:  # noqa: ANN001
+    from campusnet import failover
+
+    adapters = [
+        failover.Adapter(
+            name="以太网", ip="10.0.0.5", gateway="10.0.0.1", index=7, metric=25,
+            health={"ok": True, "latency_ms": 12.0},
+        ),
+        failover.Adapter(
+            name="WLAN", ip="10.0.1.5", gateway="", index=8, metric=50,
+            is_virtual=True, health={"ok": False},
+        ),
+        failover.Adapter(name="蓝牙", ip="10.0.2.5", index=9, metric=999),
+    ]
+    monkeypatch.setattr(
+        failover,
+        "status",
+        lambda probe=False, target="", include_virtual=False: {
+            "adapters": [a.as_dict() for a in adapters]
+        },
+    )
+    rc = cli.main(["failover"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "[OK  ] 以太网  10.0.0.5  gw=10.0.0.1  ifIndex=7  metric=25  12.0 ms" in out
+    assert "[FAIL] WLAN（虚拟）  10.0.1.5  gw=无网关" in out
+    assert "[-   ] 蓝牙" in out
+
+    rc = cli.main(["failover", "--json"])
+    payload = json.loads(capsys.readouterr().out)
+    assert rc == 0 and [item["name"] for item in payload["adapters"]] == ["以太网", "WLAN", "蓝牙"]
+
+    monkeypatch.setattr(
+        failover, "status", lambda probe=False, target="", include_virtual=False: {"adapters": []}
+    )
+    rc = cli.main(["failover"])
+    out = capsys.readouterr().out
+    assert rc == 1 and "没有可用的 IPv4 出口" in out
+
+
+def test_failover_switch_auto_restore_text(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:  # noqa: ANN001
+    from campusnet import failover
+
+    eth = failover.Adapter(name="以太网", ip="10.0.0.5", index=7, metric=25)
+    wlan = failover.Adapter(name="WLAN", ip="10.0.1.5", index=8, metric=50)
+    monkeypatch.setattr(failover, "adapters", lambda include_virtual=False: [eth, wlan])
+    switched: dict = {}
+
+    def fake_switch(chosen, store, dry_run=False, demote_others=True, include_virtual=False):  # noqa: ANN001, ANN202
+        switched.update(
+            name=chosen.name, dry_run=dry_run, demote_others=demote_others,
+            include_virtual=include_virtual,
+        )
+        return {"ok": True, "commands": ["netsh interface ipv4 set interface 8 metric=5"]}
+
+    monkeypatch.setattr(failover, "switch_to", fake_switch)
+    rc = cli.main(["failover", "--switch", "WLAN", "--dry-run", "--no-demote"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert switched == {"name": "WLAN", "dry_run": True, "demote_others": False, "include_virtual": False}
+    assert "[dry-run] 切到 WLAN（10.0.1.5）：指定 WLAN" in out
+    assert "[dry-run] netsh interface ipv4 set interface 8 metric=5" in out
+    assert "度量只影响新连接" in out
+
+    # 找不到出口 / --auto 缺参数 / 自动选择没有可用出口
+    rc = cli.main(["failover", "--switch", "不存在的网卡", "--dry-run"])
+    assert rc == 1 and "找不到出口" in capsys.readouterr().err
+
+    rc = cli.main(["failover", "--auto", "--dry-run"])
+    assert rc == 2 and "至少需要 --primary 或 --backup" in capsys.readouterr().err
+
+    monkeypatch.setattr(
+        failover,
+        "select",
+        lambda primary, backup, target="", include_virtual=False: (None, "都不通"),
+    )
+    rc = cli.main(["failover", "--auto", "--primary", "以太网", "--dry-run"])
+    assert rc == 1 and "没有可切换的出口：都不通" in capsys.readouterr().err
+
+    # --auto 选中后 --json 把 reason 一起带出
+    monkeypatch.setattr(
+        failover,
+        "select",
+        lambda primary, backup, target="", include_virtual=False: (eth, "主用可用"),
+    )
+    monkeypatch.setattr(failover, "switch_to", lambda chosen, store, **k: {"ok": True, "commands": ["cmd"]})
+    rc = cli.main(["failover", "--auto", "--primary", "以太网", "--dry-run", "--json"])
+    payload = json.loads(capsys.readouterr().out)
+    assert rc == 0 and payload["reason"] == "主用可用"
+
+    # restore：有恢复项打命令、空恢复项打提示、--json 输出结构化
+    monkeypatch.setattr(
+        failover,
+        "restore",
+        lambda store, dry_run=False: {"ok": True, "restored": ["netsh metric=auto"]},
+    )
+    rc = cli.main(["failover", "--restore", "--dry-run"])
+    assert rc == 0 and "[dry-run] netsh metric=auto" in capsys.readouterr().out
+
+    monkeypatch.setattr(
+        failover,
+        "restore",
+        lambda store, dry_run=False: {"ok": True, "restored": [], "message": "没有需要恢复的度量记录"},
+    )
+    rc = cli.main(["failover", "--restore", "--dry-run"])
+    assert rc == 0 and "没有需要恢复的度量记录" in capsys.readouterr().out
+
+    monkeypatch.setattr(
+        failover, "restore", lambda store, dry_run=False: {"ok": True, "restored": ["cmd"]}
+    )
+    rc = cli.main(["failover", "--restore", "--dry-run", "--json"])
+    assert rc == 0 and json.loads(capsys.readouterr().out)["restored"] == ["cmd"]
+
+
+def test_failover_error_paths(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:  # noqa: ANN001
+    from campusnet import failover
+
+    monkeypatch.setattr(
+        failover, "adapters", lambda include_virtual=False: [failover.Adapter(name="以太网", ip="10.0.0.5")]
+    )
+
+    def need_admin(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+        raise failover.FailoverError("需要管理员权限", needs_admin=True)
+
+    monkeypatch.setattr(failover, "switch_to", need_admin)
+    rc = cli.main(["failover", "--switch", "以太网", "--dry-run"])
+    err = capsys.readouterr().err
+    assert rc == 1 and "需要管理员： 需要管理员权限" in err
+    assert "可用管理员终端重跑" in err
+
+    monkeypatch.setattr(
+        failover,
+        "switch_to",
+        lambda *a, **k: (_ for _ in ()).throw(failover.FailoverError("切换失败")),
+    )
+    rc = cli.main(["failover", "--switch", "以太网", "--dry-run"])
+    err = capsys.readouterr().err
+    assert rc == 1 and "失败： 切换失败" in err

@@ -28,22 +28,41 @@ Future<bool> ping(
   final client = HttpClient()..connectionTimeout = timeout;
   try {
     final request = await client
-        .getUrl(Uri.parse('$baseUrl/api/health'))
+        .getUrl(_healthUri(baseUrl))
         .timeout(timeout);
     final response = await request.close().timeout(timeout);
     await response.drain<void>();
     return response.statusCode == 200;
-  } on SocketException {
-    return false; // 连不上（关机、不在同一网段、地址写错）
+  } on IOException {
+    // 审查 P2-41：TlsException / HandshakeException / CertificateException 都是
+    // IOException（不是 SocketException/HttpException）。https 证书不被信任时
+    // 原来会漏出去，调用方 UI 永久卡在加载态；这里一律按「连不上」处理。
+    // 同时覆盖关机、不在同一网段、地址写错等连接失败。
+    return false;
   } on TimeoutException {
     return false; // 丢包挂起——校园网常见，按「不通」处理
-  } on HttpException {
-    return false;
   } on FormatException {
     return false; // 地址本身不合法
+  } catch (_) {
+    return false; // 其它意外（如不支持的 scheme）也不能把异常抛给 UI
   } finally {
     client.close(force: true);
   }
+}
+
+/// 探活目标：只用 baseUrl 的 origin 拼 `/api/health`。（审查 P2-42）
+///
+/// normalizeBaseUrl 会保留路径（用户从地址栏复制的 `/index.html`、或反代前缀），
+/// 直接 `$baseUrl/api/health` 会打到 `/index.html/api/health` 吃 404，把可达的
+/// 服务判成不可达。后端只在根路径注册了 `/api/health`。
+Uri _healthUri(String baseUrl) {
+  final base = Uri.parse(baseUrl);
+  return Uri(
+    scheme: base.scheme,
+    host: base.host,
+    port: base.hasPort ? base.port : null,
+    path: '/api/health',
+  );
 }
 
 /// 请中转设备代发唤醒包的结果。

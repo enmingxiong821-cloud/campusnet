@@ -16,9 +16,22 @@ from campusnet.storage import Account
 
 class _EportalHandler(BaseHTTPRequestHandler):
     response = "<script>Msg=00;time=0;msga=''</script>"
+    response_status = 200
+    redirect_location = ""
     seen_query: dict = {}
     seen_body: dict = {}
     seen_referer = ""
+    seen_get_paths: list = []
+
+    def _send_body(self, status: int, body: str) -> None:
+        raw = body.encode("utf-8")
+        self.send_response(status)
+        if status in (301, 302, 303, 307, 308) and type(self).redirect_location:
+            self.send_header("Location", type(self).redirect_location)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
 
     def do_POST(self):  # noqa: N802
         parsed = urllib.parse.urlsplit(self.path)
@@ -31,12 +44,16 @@ class _EportalHandler(BaseHTTPRequestHandler):
             k: v[0] for k, v in urllib.parse.parse_qs(raw, keep_blank_values=True).items()
         }
         type(self).seen_referer = self.headers.get("Referer", "")
-        body = type(self).response.encode("utf-8")
-        self.send_response(200)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        self._send_body(type(self).response_status, type(self).response)
+
+    def do_GET(self):  # noqa: N802
+        parsed = urllib.parse.urlsplit(self.path)
+        type(self).seen_get_paths.append(parsed.path)
+        if parsed.path == "/landing":
+            # 302 重定向落点：再回一份成功应答
+            self._send_body(200, "<script>Msg=00;time=0;msga=''</script>")
+            return
+        self._send_body(type(self).response_status, type(self).response)
 
     def log_message(self, *args):  # noqa: ANN002
         return
@@ -49,9 +66,12 @@ def eportal_server():
         (_EportalHandler,),
         {
             "response": "<script>Msg=00;time=0;msga=''</script>",
+            "response_status": 200,
+            "redirect_location": "",
             "seen_query": {},
             "seen_body": {},
             "seen_referer": "",
+            "seen_get_paths": [],
         },
     )
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
@@ -284,3 +304,77 @@ def test_eportal_login_explicit_ip_overrides_redirect_hint(
         assert seen["options"]["wlanacname"] == "AC"
     finally:
         portal._PAGE_HINTS.clear()
+
+
+def test_eportal_login_explicit_user_ip_overrides_redirect_hint(
+    monkeypatch: pytest.MonkeyPatch, store
+) -> None:  # noqa: ANN001
+    """user_ip 是 ip 的别名：显式写了也要覆盖抓到的 wlanuserip 并真正传给登录（审查 P2-18）。"""
+    portal._PAGE_HINTS.clear()
+    try:
+        portal.remember_redirect_hints(
+            "http://10.0.0.1/eportal/index.jsp?wlanuserip=10.7.7.7&wlanacname=AC"
+        )
+        acc = Account(
+            name="e",
+            portal_url="http://10.0.0.1/eportal/",
+            username="u",
+            password="p",
+            login_mode="eportal",
+            extra_fields={"user_ip": "10.8.8.8"},
+        )
+        seen: dict = {}
+
+        def fake_login(base, user, pw, **kwargs):  # noqa: ANN001, ARG001
+            seen.update(kwargs)
+            return ("success", "ok", "")
+
+        monkeypatch.setattr(eportal, "login", fake_login)
+        monkeypatch.setattr(
+            portal.probe_mod, "probe", lambda *a, **k: ProbeResult(True, "online", "ok", "")
+        )
+        portal.eportal_login(acc, store=store)
+        assert seen["ip"] == "10.8.8.8"
+        assert "wlanuserip" not in seen["options"]
+        assert seen["options"]["ip"] == "10.8.8.8"
+        assert seen["options"]["wlanacname"] == "AC"
+    finally:
+        portal._PAGE_HINTS.clear()
+
+
+def test_eportal_login_http_500_reports_failed(eportal_server) -> None:  # noqa: ANN001
+    """门户回 500 时 _request 的 HTTPError 分支不能抛异常，要折成失败（审查 P2-51）。"""
+    base, handler = eportal_server
+    handler.response_status = 500
+    handler.response = "internal error"
+    state, message, _ = eportal.login(
+        f"{base}/eportal/", "u", "p", ip="10.0.0.9", mac="aabbccddeeff", timeout=5
+    )
+    assert state == "failed" and "500" in message
+
+
+def test_eportal_login_follows_302_to_success(eportal_server) -> None:  # noqa: ANN001
+    """ACSetting 响应 302 时跟随 Location 落到 landing 页再判结果（审查 P2-51）。"""
+    base, handler = eportal_server
+    handler.response_status = 302
+    handler.redirect_location = "/landing"
+    state, message, detail = eportal.login(
+        f"{base}/eportal/", "u", "p", ip="10.0.0.9", mac="aabbccddeeff", timeout=5
+    )
+    assert state == "success", message
+    assert "/landing" in handler.seen_get_paths
+    assert handler.seen_body.get("DDDDD") == "u"
+
+
+def test_request_unreachable_returns_zero() -> None:
+    """_request 的 URLError/OSError 分支：连不上返回 (0, '') 而不是抛异常（审查 P2-51）。"""
+    import socket
+
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+    status, text = eportal._request(
+        eportal._opener(False), f"http://127.0.0.1:{port}/eportal/", timeout=1
+    )
+    assert status == 0 and text == ""

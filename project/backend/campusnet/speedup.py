@@ -6,7 +6,7 @@
   （自动调谐 / RSS / ECN / 启发式）、Windows 网络限流与保留带宽注册表、
   无线网卡节能模式、当前 DNS 与各候选 DNS 的响应延迟。
 - `apply_fixes(include_dns=False)`：逐项应用可逆的提速设置；`restore_defaults()`
-  把它们恢复成 Windows 默认值。
+  把它们恢复成 Windows 默认值（DNS 会按改前记录的原始配置回滚，见审查 P2-57）。
 - `speedtest()`：多线程并发下载测峰值吞吐（Mbps）。
 
 能改的是本机协议栈与系统策略；账号在校园网侧被限速多少，软件改不了，
@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import http.client
 import ipaddress
+import os
 import platform
 import re
 import socket
@@ -115,10 +116,17 @@ def is_windows() -> bool:
     return platform.system().lower() == "windows"
 
 
+def _no_window_flags() -> int:
+    """审查 P2-61：pythonw 宿主没有控制台，子进程不传 CREATE_NO_WINDOW 会弹黑窗。"""
+    return 0x08000000 if os.name == "nt" else 0
+
+
 def _run(args: list[str], timeout: float = 20.0) -> tuple[int, str]:
     """跑一条系统命令；非 0 返回码也把输出带回来（netsh 失败原因在输出里）。"""
     try:
-        proc = subprocess.run(args, capture_output=True, timeout=timeout)
+        proc = subprocess.run(
+            args, capture_output=True, timeout=timeout, creationflags=_no_window_flags()
+        )
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
         return -1, f"{type(exc).__name__}: {exc}"
     text = _decode_text(proc.stdout or b"") + _decode_text(proc.stderr or b"")
@@ -365,6 +373,93 @@ def _dns_is_auto(alias: str) -> bool:
     if rc != 0:
         return True
     return "DHCP" in out.upper() or "自动" in out
+
+
+#: 审查 P2-57：tune --dns 改前记录的原始 DNS 配置（按接口名索引）。
+DNS_BACKUP_SETTING = "tune_dns_backup"
+_IPV4_RE = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])")
+
+
+def _dns_snapshot(alias: str) -> dict[str, Any] | None:
+    """读接口当前 IPv4 DNS 配置：自动获取，还是静态服务器列表。
+
+    读不到（命令失败）返回 None，调用方按「无法保证可回滚」处理。
+    """
+    rc, out = _run(["netsh", "interface", "ipv4", "show", "dnsservers", "name=" + alias])
+    if rc != 0:
+        return None
+    auto = "DHCP" in out.upper() or "自动" in out
+    servers: list[str] = []
+    if not auto:
+        for item in dns_servers():
+            if item.get("interface") == alias:
+                servers = [str(s).strip() for s in item.get("servers") or [] if str(s).strip()]
+                break
+        if not servers:
+            servers = _IPV4_RE.findall(out)
+    return {"auto": auto, "servers": servers}
+
+
+def _load_dns_backup() -> dict[str, dict[str, Any]]:
+    """读回 tune --dns 前记录的原 DNS 配置；读不到或格式不对按空处理。"""
+    try:
+        from .storage import Store
+
+        raw = Store().get_setting(DNS_BACKUP_SETTING, {})
+    except Exception:  # noqa: BLE001 - 设置读不到时按没有备份处理
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    return {str(key): value for key, value in raw.items() if isinstance(value, dict)}
+
+
+def _save_dns_backup(backup: dict[str, dict[str, Any]]) -> bool:
+    try:
+        from .storage import Store
+
+        Store().set_setting(DNS_BACKUP_SETTING, backup)
+        return True
+    except Exception:  # noqa: BLE001 - 存不下就别改 DNS，交给调用方报错
+        return False
+
+
+def _prepare_dns_change(alias: str, allow_static: bool) -> FixResult | None:
+    """审查 P2-57：改 DNS 前备份原配置；静态 DNS 未经确认拒绝覆盖。
+
+    返回 None 表示可以继续改；返回 FixResult 表示这次 DNS 修改被拦下（ok=False）。
+    """
+    snapshot = _dns_snapshot(alias)
+    if snapshot is None:
+        return FixResult(
+            "dns",
+            f"切换 DNS（{alias}）",
+            "",
+            False,
+            "读不到接口当前 DNS 配置，无法记录回滚信息，未修改",
+        )
+    if not snapshot["auto"] and not allow_static:
+        current = "、".join(snapshot["servers"]) or "未读取到地址"
+        return FixResult(
+            "dns",
+            f"切换 DNS（{alias}）",
+            "",
+            False,
+            f"检测到接口当前是静态 DNS（{current}）：覆盖后校内域名解析可能异常，"
+            "需要显式确认（allow_static_dns_overwrite=True）后才覆盖；未修改",
+        )
+    backup = _load_dns_backup()
+    # 同一接口多次 --dns 只保留第一次的原配置，否则第二次会把公网 DNS 当成「原始值」。
+    if alias not in backup:
+        backup[alias] = snapshot
+        if not _save_dns_backup(backup):
+            return FixResult(
+                "dns",
+                f"记录原 DNS 配置（{alias}）",
+                "",
+                False,
+                "回滚信息保存失败，为避免无法恢复未修改 DNS",
+            )
+    return None
 
 
 def _reg_get_text(path: str, name: str) -> str:
@@ -734,11 +829,16 @@ def apply_fixes(
     *,
     dns_servers_to_set: list[str] | None = None,
     aggressive: bool = False,
+    allow_static_dns_overwrite: bool = False,
 ) -> list[FixResult]:
     """应用提速设置；每项独立，失败不拦后续。dry_run 只回报要做什么。
 
     aggressive=True（CLI 的 `tune --max`）再加两项低延迟设置：
     关闭网卡节能、关闭每接口的延迟 ACK/Nagle（TcpAckFrequency/TCPNoDelay）。
+
+    include_dns=True 时（审查 P2-57）：改前把原接口的 DNS 配置（自动获取还是
+    静态列表）记进 settings 供 restore 回滚；接口当前是静态 DNS 时必须显式
+    传 allow_static_dns_overwrite=True 才覆盖，避免悄悄换掉校内 DNS。
     """
     results: list[FixResult] = []
 
@@ -811,11 +911,18 @@ def apply_fixes(
             if not alias:
                 results.append(FixResult("dns", "切换 DNS", "", False, "读不到网卡名"))
             else:
-                run_cmd("dns", f"首选 DNS → {servers[0]}（{alias}）",
-                        ["netsh", "interface", "ipv4", "set", "dnsservers", "name=" + alias, "static", servers[0], "primary"])
-                if len(servers) > 1:
-                    run_cmd("dns", f"备用 DNS → {servers[1]}（{alias}）",
-                            ["netsh", "interface", "ipv4", "add", "dnsservers", "name=" + alias, servers[1], "index=2"])
+                # 审查 P2-57：先备份原 DNS 配置；静态 DNS 要显式确认才覆盖。
+                blocked = (
+                    None if dry_run else _prepare_dns_change(alias, allow_static_dns_overwrite)
+                )
+                if blocked is not None:
+                    results.append(blocked)
+                else:
+                    run_cmd("dns", f"首选 DNS → {servers[0]}（{alias}）",
+                            ["netsh", "interface", "ipv4", "set", "dnsservers", "name=" + alias, "static", servers[0], "primary"])
+                    if len(servers) > 1:
+                        run_cmd("dns", f"备用 DNS → {servers[1]}（{alias}）",
+                                ["netsh", "interface", "ipv4", "add", "dnsservers", "name=" + alias, servers[1], "index=2"])
     return results
 
 
@@ -827,8 +934,10 @@ def restore_defaults(
 ) -> list[FixResult]:
     """把 apply_fixes 改过的项恢复成 Windows 默认值。
 
-    DNS 只恢复 `dns_interface` 指定的接口；没指定时只恢复当前是静态 DNS 的接口，
-    不动用户本来就用自动获取的网络（原来会把所有网卡的静态 DNS 一起清掉）。
+    DNS 按 tune --dns 改前记录的原始配置回滚（审查 P2-57）：原本是静态列表就
+    恢复静态列表，只有原本是自动获取才 source=dhcp。没有记录 `dns_interface`
+    时也不再碰本机其他手动配置的静态 DNS 接口（审查 P2-57 复核补充），只恢复
+    自己改过、留有备份的接口；旧版本只记了接口名没备份时保留 source=dhcp 兜底。
     """
     results: list[FixResult] = []
 
@@ -892,20 +1001,49 @@ def restore_defaults(
             ["netsh", "int", "tcp", "set", "global", "maxsynretransmissions=4"],
         )
 
+    # 审查 P2-57：DNS 恢复优先按改前备份回滚原始静态列表 / 自动获取。
+    backup = _load_dns_backup()
     if dns_interface:
         aliases = [dns_interface]
-    elif dry_run:
-        # dry-run 只查询不动系统：不去跑 netsh show，按全部接口列出来
-        aliases = [item["interface"] for item in dns_servers() if item["interface"]]
     else:
-        aliases = [
-            item["interface"]
-            for item in dns_servers()
-            if item["interface"] and not _dns_is_auto(item["interface"])
-        ]
+        # 没记录 tune_dns_interface 时绝不把本机所有静态 DNS 接口重置成 DHCP
+        # （从未跑过 tune --dns 的用户跑一次 --restore 会被静默改掉校内 DNS）：
+        # 只恢复自己改过、留有备份的接口。
+        aliases = list(backup)
+    if not aliases:
+        results.append(FixResult(
+            "dns",
+            "DNS 未改动",
+            "",
+            True,
+            "跳过：未记录到 tune --dns 改过的接口，不动手动配置的静态 DNS",
+        ))
     for alias in aliases:
-        run_cmd("dns", f"DNS 恢复自动获取（{alias}）",
-                ["netsh", "interface", "ipv4", "set", "dnsservers", "name=" + alias, "source=dhcp"])
+        entry = backup.get(alias)
+        if isinstance(entry, dict):
+            auto = bool(entry.get("auto", True))
+            servers = [str(s).strip() for s in entry.get("servers") or [] if str(s).strip()]
+            if auto:
+                run_cmd("dns", f"DNS 恢复自动获取（{alias}）",
+                        ["netsh", "interface", "ipv4", "set", "dnsservers", "name=" + alias, "source=dhcp"])
+            elif servers:
+                run_cmd("dns", f"DNS 恢复原静态首选 {servers[0]}（{alias}）",
+                        ["netsh", "interface", "ipv4", "set", "dnsservers", "name=" + alias, "static", servers[0], "primary"])
+                for index, server in enumerate(servers[1:], start=2):
+                    run_cmd("dns", f"DNS 恢复原静态备用 {server}（{alias}）",
+                            ["netsh", "interface", "ipv4", "add", "dnsservers", "name=" + alias, server, f"index={index}"])
+            else:
+                results.append(FixResult(
+                    "dns",
+                    f"DNS 原配置没有记录到服务器地址（{alias}）",
+                    "",
+                    True,
+                    "跳过：无法恢复原静态 DNS 列表",
+                ))
+        elif dns_interface:
+            # 旧版本只记了接口名、没存原始配置：保留原来的「恢复自动获取」兜底。
+            run_cmd("dns", f"DNS 恢复自动获取（{alias}）",
+                    ["netsh", "interface", "ipv4", "set", "dnsservers", "name=" + alias, "source=dhcp"])
     return results
 
 

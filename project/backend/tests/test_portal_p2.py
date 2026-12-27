@@ -1,0 +1,386 @@
+"""portal.py 审查 P2 回归：页面提示、探活统一、会话复核、嵌套登录、302、802.1X 等。"""
+
+from __future__ import annotations
+
+import threading
+import urllib.parse
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+
+from campusnet import portal
+from campusnet.probe import ProbeResult
+from campusnet.storage import Account
+
+
+@contextmanager
+def _server(handler_cls):
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{httpd.server_address[1]}"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=5)
+
+
+# ---------- P2-10：畸形 URL 不能让解析抛异常 ----------
+
+
+def test_usable_portal_url_malformed_url_returns_empty() -> None:
+    assert portal._usable_portal_url("http://[::1", "http://10.0.0.1/") == ""
+    assert portal._usable_portal_url("http://[bad]/x", "http://10.0.0.1/") == ""
+    html = '<iframe src="http://[::1"></iframe>'
+    assert portal.portal_frame_urls(html, "http://10.0.0.1/") == []
+
+
+# ---------- P2-12：Dr.COM 旧式表单回退判定 ----------
+
+
+def test_drcom_form_portal_detection() -> None:
+    assert portal._drcom_led_to_form_portal("<html><body>login</body></html>") is True
+    assert portal._drcom_led_to_form_portal("HTTP 404: not found") is True
+    assert portal._drcom_led_to_form_portal("账号或密码错误") is False
+    assert portal._drcom_led_to_form_portal('dr1003({"result":0})') is False
+
+
+# ---------- P2-13：SRUN 页面提示抓取跟 302 / 绑卡也抓提示 ----------
+
+
+class _Portal302Handler(BaseHTTPRequestHandler):
+    hits: list = []
+
+    def do_GET(self):  # noqa: N802
+        type(self).hits.append(self.path)
+        if self.path == "/":
+            self.send_response(302)
+            self.send_header("Location", "/srun_portal_pc?ac_id=8")
+            self.end_headers()
+            return
+        body = (
+            '<html><script>var CONFIG = { ip:"10.110.3.4", ac_id:"8", '
+            "enc:'srun_bx1' };</script></html>"
+        ).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):  # noqa: ANN002
+        return
+
+
+def test_ip_from_portal_page_follows_302_entry() -> None:
+    portal._PAGE_HINTS.clear()
+    try:
+        handler = type("H", (_Portal302Handler,), {"hits": []})
+        with _server(handler) as base:
+            ip = portal._ip_from_portal_page(base + "/")
+            assert ip == "10.110.3.4"
+            assert "/srun_portal_pc?ac_id=8" in handler.hits
+            hints = portal._page_hints(base + "/")
+            assert hints.get("ac_id") == "8" and hints.get("enc") == "srun_bx1"
+    finally:
+        portal._PAGE_HINTS.clear()
+
+
+def test_bound_interface_still_collects_page_hints(monkeypatch: pytest.MonkeyPatch) -> None:
+    from campusnet import bind as bind_mod
+
+    portal._PAGE_HINTS.clear()
+    try:
+        body = '<html>var CONFIG = { ip:"10.110.3.4", ac_id:"8", enc:"srun_bx1" };</html>'
+        monkeypatch.setattr(portal, "_fetch_portal_page", lambda url, timeout=6.0: body)
+        url = "http://10.0.0.1/srun_portal_pc"
+        with bind_mod.using("10.7.8.9"):
+            assert portal._local_ip_for_portal(url) == "10.7.8.9"
+            hints = portal._page_hints(url)
+            assert hints["ac_id"] == "8" and hints["enc"] == "srun_bx1"
+    finally:
+        portal._PAGE_HINTS.clear()
+
+
+# ---------- P2-17：dot1x_login 触发不等于成功 ----------
+
+
+def _dot1x_account() -> Account:
+    return Account(
+        name="802.1X",
+        portal_url="",
+        probe_url="http://p",
+        username="学号",
+        password="pw",
+        login_mode="dot1x",
+        extra_fields={"dot1x_interface": "以太网"},
+    )
+
+
+def test_dot1x_login_offline_after_trigger_is_not_success(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from campusnet import dot1x
+
+    monkeypatch.setattr(portal, "DOT1X_RECHECK_WAIT", 0.0)
+    monkeypatch.setattr(portal.time, "sleep", lambda *_a: pytest.fail("等待为 0 不应 sleep"))
+    monkeypatch.setattr(dot1x, "connect_lan", lambda interface, **kw: (True, "ok"))
+    monkeypatch.setattr(
+        portal.probe_mod,
+        "probe",
+        lambda url, **_k: ProbeResult(False, "redirected", "portal", url),
+    )
+    result = portal.dot1x_login(_dot1x_account())
+    assert result.ok is False
+    assert result.state == "error"
+    assert "复检未放行" in result.message
+
+
+def test_dot1x_login_success_only_after_probe_released(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from campusnet import dot1x
+
+    monkeypatch.setattr(portal, "DOT1X_RECHECK_WAIT", 0.0)
+    monkeypatch.setattr(dot1x, "connect_lan", lambda interface, **kw: (True, "ok"))
+    monkeypatch.setattr(
+        portal.probe_mod,
+        "probe",
+        lambda url, **_k: ProbeResult(True, "online", "ok", url),
+    )
+    result = portal.dot1x_login(_dot1x_account())
+    assert result.ok and result.state == "success"
+
+
+def test_dot1x_login_polls_until_released(monkeypatch: pytest.MonkeyPatch) -> None:
+    from campusnet import dot1x
+
+    monkeypatch.setattr(portal, "DOT1X_RECHECK_WAIT", 1.0)
+    monkeypatch.setattr(portal.time, "sleep", lambda *_a: None)
+    monkeypatch.setattr(dot1x, "connect_lan", lambda interface, **kw: (True, "ok"))
+    calls = {"n": 0}
+
+    def fake_probe(url, **_k):  # noqa: ANN001, ANN202
+        calls["n"] += 1
+        online = calls["n"] >= 2
+        return ProbeResult(online, "online" if online else "redirected", "d", url)
+
+    monkeypatch.setattr(portal.probe_mod, "probe", fake_probe)
+    result = portal.dot1x_login(_dot1x_account())
+    assert result.ok and calls["n"] == 2
+
+
+def test_dot1x_login_credential_failure_is_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
+    from campusnet import dot1x
+
+    monkeypatch.setattr(
+        dot1x, "connect_lan", lambda interface, **kw: (False, "EAP authentication failed")
+    )
+    result = portal.dot1x_login(_dot1x_account())
+    assert result.state == "failed" and result.terminal is True
+
+
+# ---------- P2-20：session_state 不被脚本文案误判 ----------
+
+
+def _patch_fetch(monkeypatch: pytest.MonkeyPatch, result) -> None:  # noqa: ANN001
+    monkeypatch.setattr(portal, "_fetch", lambda *a, **k: result)
+
+
+def test_session_state_ignores_success_marker_inside_script(
+    monkeypatch: pytest.MonkeyPatch, account: Account
+) -> None:
+    html = "<html><script>var tips = '登录成功';</script><div>请登录</div></html>"
+    _patch_fetch(monkeypatch, (200, html, "http://10.0.0.1/eportal/x", {}))
+    ok, _detail = portal.session_state(account)
+    assert ok is None
+
+
+def test_session_state_visible_marker_with_password_input_not_authenticated(
+    monkeypatch: pytest.MonkeyPatch, account: Account
+) -> None:
+    html = (
+        '<html><body><div>登录成功</div>'
+        '<input type="password" name="pwd"></body></html>'
+    )
+    _patch_fetch(monkeypatch, (200, html, "http://10.0.0.1/eportal/x", {}))
+    assert portal.session_state(account)[0] is None
+
+
+# ---------- P2-21 / P2-51：嵌套 iframe + 302 跟随 + 302 登录响应 ----------
+
+
+class _FlowHandler(BaseHTTPRequestHandler):
+    seen: list = []
+    posted: dict = {}
+
+    def _send(self, status: int, body: str, location: str = "") -> None:
+        raw = body.encode("utf-8")
+        self.send_response(status)
+        if location:
+            self.send_header("Location", location)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self):  # noqa: N802
+        parsed = urllib.parse.urlsplit(self.path)
+        type(self).seen.append(("GET", parsed.path))
+        if parsed.path == "/shell":
+            self._send(200, '<html><body><iframe src="/frame"></iframe></body></html>')
+        elif parsed.path == "/frame":
+            self._send(302, "", "/login?from=frame")
+        elif parsed.path == "/login":
+            self._send(
+                200,
+                '<html><body><form action="/submit" method="post">'
+                '<input name="username" type="text">'
+                '<input type="password" name="password">'
+                '<button type="submit">go</button></form></body></html>',
+            )
+        else:
+            self._send(404, "not found")
+
+    def do_POST(self):  # noqa: N802
+        parsed = urllib.parse.urlsplit(self.path)
+        type(self).seen.append(("POST", parsed.path))
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(length).decode("utf-8")
+        type(self).posted.update(
+            {k: v[0] for k, v in urllib.parse.parse_qs(raw).items()}
+        )
+        if parsed.path == "/submit":
+            # 提交后 302 跳成功页：登录响应本身的 302+Location 判定（审查 P2-51）
+            self._send(302, "", "/portal_success")
+        else:
+            self._send(404, "not found")
+
+    def log_message(self, *args):  # noqa: ANN002
+        return
+
+
+def test_http_login_nested_iframe_follows_302_and_302_login_response(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    handler = type("H", (_FlowHandler,), {"seen": [], "posted": {}})
+    with _server(handler) as base:
+        acc = Account(
+            name="nested",
+            portal_url=base + "/shell",
+            probe_url="http://probe.invalid/x",
+            username="u1",
+            password="pw1",
+            login_mode="http",
+        )
+        monkeypatch.setattr(
+            portal.probe_mod,
+            "probe",
+            lambda url, **_k: ProbeResult(True, "online", "ok", url),
+        )
+        result = portal.http_login(acc, timeout=3.0)
+    assert result.ok, result
+    assert handler.posted["username"] == "u1" and handler.posted["password"] == "pw1"
+    assert ("GET", "/frame") in handler.seen
+    assert ("GET", "/login") in handler.seen
+    assert ("POST", "/submit") in handler.seen
+
+
+# ---------- P2-22：登录后复检统一走 probe_configured ----------
+
+
+def test_manual_mode_uses_probe_configured_for_multiple_urls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    acc = Account(
+        name="手动",
+        portal_url="http://x",
+        probe_url="http://p1.example/ok http://p2.example/ok",
+        username="u",
+        password="p",
+        login_mode="manual",
+    )
+
+    def fake_probe(url, timeout=5.0, insecure=False):  # noqa: ANN001, ANN202
+        online = url == "http://p2.example/ok"
+        return ProbeResult(online, "online" if online else "unreachable", "d", url)
+
+    monkeypatch.setattr(portal.probe_mod, "probe", fake_probe)
+    result = portal._login_by_mode("manual", acc)
+    assert result.state == "already_online"
+
+
+def test_http_login_probe_uses_insecure_scheme_for_https_portal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    form = (
+        '<form action="/do" method="post">'
+        '<input name="username" type="text">'
+        '<input type="password" name="password"></form>'
+    )
+    acc = Account(
+        name="https",
+        portal_url="https://10.0.0.1/login",
+        probe_url="http://probe.example/ok",
+        username="u",
+        password="p",
+        login_mode="http",
+    )
+    monkeypatch.setattr(
+        portal, "_fetch_follow", lambda *a, **k: (200, form, acc.portal_url, {})
+    )
+    monkeypatch.setattr(
+        portal, "_fetch", lambda *a, **k: (200, '{"result":1}', "https://10.0.0.1/ok", {})
+    )
+    captured: dict = {}
+
+    def fake_probe_configured(raw, timeout=5.0, insecure=False):  # noqa: ANN001, ANN202
+        captured.update(raw=raw, timeout=timeout, insecure=insecure)
+        return ProbeResult(True, "online", "ok", raw)
+
+    monkeypatch.setattr(portal.probe_mod, "probe_configured", fake_probe_configured)
+    result = portal.http_login(acc, timeout=2.0, insecure=False)
+    assert result.ok
+    assert captured["raw"] == "http://probe.example/ok"
+    assert captured["insecure"] is True
+
+
+# ---------- P2-23：默认 802.1X 接口不依赖 IPv4 ----------
+
+
+def test_default_dot1x_interface_falls_back_to_netsh_lan_without_ipv4(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from campusnet import access as access_mod
+    from campusnet import dot1x
+
+    monkeypatch.setattr(access_mod, "physical_ipv4_addresses", lambda: [])
+    monkeypatch.setattr(
+        dot1x,
+        "lan_interfaces",
+        lambda: (
+            True,
+            "There is 1 interface on the system:\n\n"
+            "    Name                   : Ethernet\n"
+            "    Description            : Intel(R) Ethernet\n"
+            "    Type                   : Dedicated",
+        ),
+    )
+    assert portal._default_dot1x_interface() == "Ethernet"
+
+
+def test_default_dot1x_interface_parses_localized_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from campusnet import access as access_mod
+    from campusnet import dot1x
+
+    monkeypatch.setattr(access_mod, "physical_ipv4_addresses", lambda: [])
+    monkeypatch.setattr(
+        dot1x,
+        "lan_interfaces",
+        lambda: (True, "系统上有 1 个接口:\n\n    名称                   : 以太网\n    描述 : Intel"),
+    )
+    assert portal._default_dot1x_interface() == "以太网"

@@ -24,6 +24,7 @@ from .paths import API_HOST, API_PORT, ROOT, frozen_prefix
 
 TASK_NAME = "campusnet"
 LAUNCH_AGENT_LABEL = "com.campusnet.autostart"
+LAUNCHDAEMON_LABEL = "com.campusnet.daemon"
 SYSTEMD_UNIT = "campusnet.service"
 WINDOWS_LAUNCHER = "campusnet-autostart.cmd"
 LOG_NAME = "autostart.log"
@@ -213,9 +214,9 @@ def _run_powershell_script(
         )
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         return False, f"{type(exc).__name__}: {exc}"
-    output = ((proc.stdout or b"") + (proc.stderr or b"")).decode(
-        "utf-8", "replace"
-    ).strip()
+    # 审查 P2-55：Windows PowerShell 5.1 写管道的是控制台代码页（中文机上是
+    # GBK），UTF-8 硬解会把「拒绝访问」毁成 U+FFFD，权限判定永远不命中。
+    output = (decode_bytes(proc.stdout or b"") + decode_bytes(proc.stderr or b"")).strip()
     return proc.returncode == 0, output
 
 
@@ -426,12 +427,22 @@ def _linux_unit_path() -> Path:
     return _linux_config_dir() / "systemd" / "user" / SYSTEMD_UNIT
 
 
+def _linux_system_unit_path() -> Path:
+    """系统级 systemd 单元落点（README「无需登录」装的 packaging/campusnet.service）。"""
+    return Path("/etc/systemd/system") / SYSTEMD_UNIT
+
+
 def _linux_desktop_path() -> Path:
     return _linux_config_dir() / "autostart" / f"{TASK_NAME}.desktop"
 
 
 def _macos_plist_path() -> Path:
     return Path.home() / "Library" / "LaunchAgents" / f"{LAUNCH_AGENT_LABEL}.plist"
+
+
+def _macos_daemon_plist_path() -> Path:
+    """系统级 LaunchDaemon 落点（README「无需登录」装的 packaging 里的 plist）。"""
+    return Path("/Library/LaunchDaemons") / f"{LAUNCHDAEMON_LABEL}.plist"
 
 
 def _windows_launcher_path() -> Path:
@@ -777,6 +788,78 @@ def uninstall() -> BootStatus:
     return BootStatus(True, False, None, "未安装开机自启动")
 
 
+def _linux_system_unit_status() -> BootStatus | None:
+    """探测系统级单元 /etc/systemd/system/campusnet.service（审查 P2-54）。
+
+    README 的「无需登录」路径装的是它（packaging/campusnet.service），不是
+    用户级载体。只认用户级位置会把已经生效的系统级部署报成「未安装」。
+    文件不存在返回 None。
+    """
+    unit = _linux_system_unit_path()
+    if not unit.exists():
+        return None
+    systemctl = shutil.which("systemctl")
+    if not systemctl:
+        return BootStatus(
+            True,
+            False,
+            unit,
+            "系统级单元存在，但无法确认启用状态：未找到 systemctl",
+            True,
+            effective=False,
+        )
+    ok, message = _run_quiet([systemctl, "is-enabled", SYSTEMD_UNIT])
+    enabled = ok and message.strip() == "enabled"
+    active_ok, active_message = _run_quiet([systemctl, "is-active", SYSTEMD_UNIT])
+    active = active_ok and active_message.strip() == "active"
+    if enabled:
+        detail = (
+            "已启用系统级 systemd 单元（开机即运行，无需登录）"
+            if active
+            else "系统级 systemd 单元已启用，但当前未在运行（systemctl status campusnet.service 查看）"
+        )
+    elif active:
+        detail = "系统级 systemd 单元正在运行，但未设为开机启用（sudo systemctl enable campusnet）"
+    else:
+        detail = f"系统级单元存在但未确认启用：{message or active_message}"
+    return BootStatus(True, enabled or active, unit, detail, True, effective=enabled)
+
+
+def _macos_daemon_status() -> BootStatus | None:
+    """探测系统级 LaunchDaemon（审查 P2-54）；文件不存在返回 None。"""
+    path = _macos_daemon_plist_path()
+    if not path.exists():
+        return None
+    launchctl = shutil.which("launchctl")
+    if not launchctl:
+        return BootStatus(
+            True,
+            True,
+            path,
+            "已安装系统级 LaunchDaemon，但未找到 launchctl，无法确认加载状态",
+            True,
+            effective=False,
+        )
+    ok, message = _run_quiet([launchctl, "print", f"system/{LAUNCHDAEMON_LABEL}"])
+    if ok:
+        return BootStatus(
+            True,
+            True,
+            path,
+            "已启用系统级 LaunchDaemon（开机即运行，无需登录）",
+            True,
+            effective=True,
+        )
+    return BootStatus(
+        True,
+        True,
+        path,
+        f"已安装系统级 LaunchDaemon，但当前未加载：{message or 'launchctl print 失败'}",
+        True,
+        effective=False,
+    )
+
+
 def status() -> BootStatus:
     """查询当前是否已注册。"""
     name = platform_name()
@@ -792,6 +875,10 @@ def status() -> BootStatus:
             effective=True,
         )
     if name == "linux":
+        # 审查 P2-54：系统级单元（开机即运行）优先于用户级载体。
+        system = _linux_system_unit_status()
+        if system is not None and system.installed and system.effective:
+            return system
         desktop = _linux_desktop_path()
         if desktop.exists():
             effective = has_desktop_session()
@@ -821,6 +908,9 @@ def status() -> BootStatus:
                 else f"单元未确认启用：{message}"
             )
             return BootStatus(True, enabled, unit, detail, True, effective=enabled)
+        if system is not None:
+            # 系统级单元存在但未启用/未在运行：如实报它的状态，别说「未安装」。
+            return system
         hint = "未安装开机自启动"
         if is_wsl() and not shutil.which("systemctl"):
             hint = (
@@ -828,6 +918,9 @@ def status() -> BootStatus:
                 "装 XDG autostart 也不会被执行"
             )
         return BootStatus(True, False, _linux_unit_path(), hint, True, effective=False)
+    daemon = _macos_daemon_status() if name == "darwin" else None
+    if daemon is not None and daemon.effective:
+        return daemon
     path = entry_path()
     if path.exists():
         detail = "已注册开机自启动"
@@ -838,7 +931,31 @@ def status() -> BootStatus:
             # 图形会话里跑——两处口径不一致，用户会以为重启后无人登录也能连上。
             detail = f"已注册 LaunchAgent（登录后才会运行；{unattended_hint()}）"
         return BootStatus(True, True, path, detail)
+    if daemon is not None:
+        return daemon
     return BootStatus(True, False, path, "未安装开机自启动", True, effective=False)
+
+
+def _verify_linux_system_unit() -> tuple[bool, str]:
+    """用运行事实验证系统级单元是否真的在开机后拉起（审查 P2-54）。"""
+    systemctl = shutil.which("systemctl")
+    if not systemctl:
+        return False, "系统级单元已安装，但未找到 systemctl，暂无法确认是否生效"
+    ok_enabled, enabled_out = _run_quiet([systemctl, "is-enabled", SYSTEMD_UNIT])
+    enabled = ok_enabled and enabled_out.strip() == "enabled"
+    ok_active, active_out = _run_quiet([systemctl, "is-active", SYSTEMD_UNIT])
+    active = ok_active and active_out.strip() == "active"
+    if enabled and active:
+        return True, "系统级 systemd 单元已启用并在运行——无需登录自启已生效"
+    if enabled:
+        return False, "系统级单元已启用，但当前未在运行（systemctl status campusnet.service）——排查进程为何退出"
+    if active:
+        return False, "系统级单元在运行，但未设为开机启用——执行 sudo systemctl enable campusnet"
+    tail = enabled_out or active_out
+    return False, (
+        "系统级单元存在但未启用也未运行——执行 sudo systemctl enable --now campusnet"
+        + (f"（{tail}）" if tail else "")
+    )
 
 
 def verify() -> tuple[bool, str]:
@@ -850,7 +967,8 @@ def verify() -> tuple[bool, str]:
     - Windows task 模式：对比计划任务的「上次运行时间」与「系统开机时间」，
       任务在开机后跑过，才证明它确实是开机触发、没等任何人登录。
     - Linux systemd：linger 打开后 user 管理器才会在开机时启动并常驻，
-      这是「未登录也运行」的前提；否则只是登录时启动。
+      这是「未登录也运行」的前提；否则只是登录时启动。系统级单元本身就是
+      开机启动，看 is-enabled / is-active 即可（审查 P2-54）。
     - macOS：LaunchDaemon（system 域）才不依赖图形会话，LaunchAgent 做不到。
 
     返回 (是否已验证生效, 一句话结论)。查不到事实时宁可说「未证实」，不假装成功。
@@ -890,6 +1008,9 @@ def verify() -> tuple[bool, str]:
         return False, "任务上一次运行早于本次开机——很可能没有按预期触发，请重新安装"
 
     if name == "linux":
+        # 审查 P2-54：README 装的是系统级单元，先认它（不依赖 linger）。
+        if _linux_system_unit_path().exists():
+            return _verify_linux_system_unit()
         unit = _linux_unit_path()
         if not unit.exists():
             return False, "未安装 systemd 单元（先跑 bootstart install）"
@@ -904,6 +1025,19 @@ def verify() -> tuple[bool, str]:
         return False, "systemd 单元已装，但 linger 未开启（登录后才启动）——用 loginctl enable-linger 开启"
 
     if name == "darwin":
+        # 审查 P2-54：README 装的是系统级 LaunchDaemon，先认它。
+        daemon = _macos_daemon_plist_path()
+        if daemon.exists():
+            launchctl = shutil.which("launchctl")
+            if not launchctl:
+                return False, "已安装 LaunchDaemon，但未找到 launchctl，暂无法自证"
+            ok, _output = _run_quiet([launchctl, "print", f"system/{LAUNCHDAEMON_LABEL}"])
+            if ok:
+                return True, "系统级 LaunchDaemon 已加载——无需登录自启已生效"
+            return False, (
+                "已安装 LaunchDaemon，但当前未加载——执行 "
+                "sudo launchctl load -w /Library/LaunchDaemons/com.campusnet.daemon.plist"
+            )
         plist = _macos_plist_path()
         if plist.exists():
             # LaunchAgent 写在 ~/Library/LaunchAgents，只在图形会话里跑；

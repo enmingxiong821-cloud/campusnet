@@ -13,6 +13,13 @@ on:
 permissions:
   contents: read
 
+# 审查 P2（复核员补充）：同一个 tag 的两次触发（重跑 / 补推）不能同时往同一个
+# Release 传资产，否则后一轮会把前一轮传了一半的状态当成已完成。排队等前一轮
+# 结束，不 cancel：发到一半被砍掉既白跑构建，也会留下残缺的 draft。
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   verify:
     name: 发布前校验
@@ -38,7 +45,8 @@ jobs:
         # 与 ci.yml 同款门禁：tag 不一定打在 main 的绿色提交上（补发旧版本、
         # 直接往 tag 推提交都会绕过 CI），发布前这一遍是最后一道网。
         run: |
-          python -m pip install --upgrade pip pytest pytest-cov pyyaml
+          # 依赖版本钉在 utils/requirements-dev.txt（审查 P2-44），不在 workflow 里内联。
+          python -m pip install --upgrade pip -r utils/requirements-dev.txt
           python -m pytest project/backend/tests detection audit -q --cov=campusnet --cov-fail-under=90
 
       - name: 扩展测试
@@ -197,8 +205,8 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: 安装 PyInstaller
-        run: python -m pip install pyinstaller
+      - name: 安装 PyInstaller（版本钉在 utils/requirements-dev.txt；审查 P2-44）
+        run: python -m pip install -r utils/requirements-dev.txt
 
       - name: 构建单文件
         run: python -m PyInstaller packaging/campusnet.spec --noconfirm
@@ -387,6 +395,20 @@ jobs:
           push: ${{ startsWith(github.ref, 'refs/tags/v') }}
           tags: ${{ steps.image_tags.outputs.tags }}
 
+      # 审查 P2-43：镜像构建成功 ≠ 镜像里的解释器能把程序跑起来。基础镜像曾跟着
+      # dependabot 蹦到 CI 从未执行过的 3.15，构建照样绿、用户 docker compose up
+      # 才炸。这里把 amd64 那份 --load 回本地真跑一次：--version 证明解释器 +
+      # 包导入正常，profiles --validate 证明数据文件进镜像了，doctor --no-probe
+      # 不判退出码（反映的是机器状态而非构建成败，与 build-binary 的冒烟同理）。
+      - name: 冒烟验证镜像（amd64）
+        run: |
+          set -e
+          docker buildx build --platform linux/amd64 --load -t campusnet-smoke:ci .
+          docker run --rm campusnet-smoke:ci --version
+          docker run --rm campusnet-smoke:ci profiles --validate | tee /tmp/image-profiles.txt
+          grep -q '^\[OK  \]' /tmp/image-profiles.txt
+          docker run --rm campusnet-smoke:ci doctor --no-probe || true
+
   release:
     name: 创建 Release
     needs: [verify, build-binary, build-image, build-apk]
@@ -439,10 +461,51 @@ jobs:
             echo "::error::缺少安卓安装包 campusnet-${VERSION}.apk"
             exit 1
           fi
-          gh release create "$GITHUB_REF_NAME" \
+          if ! ls dist/campusnet-${VERSION}.zip dist/campusnet-${VERSION}.zip.sha256 >/dev/null 2>&1; then
+            echo "::error::缺少源码包或校验文件 campusnet-${VERSION}.zip(.sha256)"
+            exit 1
+          fi
+          TAG="$GITHUB_REF_NAME"
+          # 审查 P2（复核员补充）：原来 gh release create 一步就把公开 Release 建了
+          # 出来、资产再逐个上传——中途失败（网络抖动、资产过大等）会在仓库首页留下
+          # 一个对外可见的半成品 Release，用户已经能点进去下载残缺资产。改成 draft
+          # 流程：先建草稿 → 上传全部资产 → 按名字核对齐全 → 才 --draft=false 公开。
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            if [ "$(gh release view "$TAG" --json isDraft -q .isDraft)" != "true" ]; then
+              echo "::error::Release ${TAG} 已对外发布，拒绝覆盖"
+              exit 1
+            fi
+            # 上一轮失败遗留的 draft：删掉重建，避免旧资产 / 旧说明混进来。
+            echo "删除上一轮遗留的 draft Release ${TAG}，重新创建"
+            gh release delete "$TAG" --yes
+          fi
+          gh release create "$TAG" --draft \
+            --title "校园网自连 v${VERSION}" \
+            --generate-notes
+          gh release upload "$TAG" \
             dist/campusnet-*.zip \
             dist/campusnet-*.zip.sha256 \
             dist/bin/* \
             dist/apk/* \
-            --title "校园网自连 v${VERSION}" \
-            --generate-notes
+            --clobber
+          # 上传完按名字核对：资产没齐全就绝不公开（draft 对外不可见，可放心重跑）。
+          assets="$(gh release view "$TAG" --json assets -q '.assets[].name')"
+          for name in "campusnet-${VERSION}.zip" "campusnet-${VERSION}.zip.sha256" "campusnet-${VERSION}.apk"; do
+            if ! printf '%s\n' "$assets" | grep -qxF "$name"; then
+              echo "::error::draft Release 缺少资产 ${name}，不公开"
+              exit 1
+            fi
+          done
+          for target in windows-x64 linux-x64 linux-arm64 macos-arm64; do
+            if ! printf '%s\n' "$assets" | grep -qF "campusnet-${VERSION}-${target}"; then
+              echo "::error::draft Release 缺少 ${target} 单文件产物，不公开"
+              exit 1
+            fi
+          done
+          # 预发布（v2.1.0-rc1 这类带连字符的）不抢 latest，与 build-image 的标签规则一致。
+          case "$VERSION" in
+            *-*) latest="" ;;
+            *) latest="--latest" ;;
+          esac
+          gh release edit "$TAG" --draft=false $latest
+          gh release view "$TAG" --json url,isDraft,isLatest -q '"已公开：\(.url) draft=\(.isDraft) latest=\(.isLatest)"'

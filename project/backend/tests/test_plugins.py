@@ -250,3 +250,23 @@ def test_cli_plugin_empty_dir_and_errors(
     assert cli.main(["plugin", "run", "fail"]) == 1
     out = capsys.readouterr().out
     assert "[FAIL] fail" in out and "error:" in out
+
+
+def test_run_plugin_passes_create_no_window_flags(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """审查 P2-61：pythonw 宿主下插件子进程不能弹控制台窗口。"""
+    root = tmp_path / "plugins"
+    _make_plugin(root, "echo", "notify", ECHO)
+    _use_dir(monkeypatch, root)
+    seen: dict = {}
+
+    def fake_popen(args, **kwargs):  # noqa: ANN001, ANN003, ANN202
+        seen.update(kwargs)
+        raise OSError("stop here")
+
+    monkeypatch.setattr(plugins_mod, "_no_window_flags", lambda: 0x08000000)
+    monkeypatch.setattr(plugins_mod.subprocess, "Popen", fake_popen)
+    result = plugins_mod.run_kind("notify", {})[0]
+    assert seen.get("creationflags") == 0x08000000
+    assert result.ok is False

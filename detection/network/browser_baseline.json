@@ -1,5 +1,5 @@
 {
-  "_note": "2026-12-23 在本机用 _tmp/review/capture_ja3.py 抓真实浏览器 ClientHello 后计算（Chrome 159.0.8154.113 / Edge 159.0.4402.72 / Firefox 162.0.1，Windows）。换浏览器大版本后可用同一脚本重抓更新。",
+  "_note": "2026-12-23 在本机抓真实浏览器 ClientHello 后计算（Chrome 159.0.8154.113 / Edge 159.0.4402.72 / Firefox 162.0.1，Windows）。仅用于 browser 标签，Python/OpenSSL 指纹见 python_baseline.json（审查 P2-63）。版本失效策略：浏览器大版本升级后旧指纹会旋转，表现为 tls_fixtures 的 browser 夹具失败；按 README「部署」一节重抓三档 ClientHello，更新本文件并把新哈希同步进 tls_fixtures.jsonl 的字面量。",
   "_fixture_only": false,
   "chrome": [
     "f494989af19c4763d6045f3ea53cacb4"

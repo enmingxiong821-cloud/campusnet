@@ -248,7 +248,13 @@ def create_windows_elevated(
 def create_posix(
     shortcuts: tuple[Shortcut, ...], directory: Path, *, darwin: bool
 ) -> tuple[bool, str]:
-    directory.mkdir(parents=True, exist_ok=True)
+    # 审查 P2-56：Linux/macOS 桌面不可写（sudo 运行、只读 home、XDG 指向不可写
+    # 路径）时 mkdir/write_text/chmod 会抛 OSError；这里逐个接住并返回
+    # (False, 原因)，别让 setup / 菜单直接 traceback 中断后续自检步骤。
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        return False, f"无法创建快捷方式目录（{directory}）：{type(exc).__name__}: {exc}"
     created: list[str] = []
     for item in shortcuts:
         # 冻结运行时没有 utils/run.py 可指，前缀必须走 frozen_prefix()（= 单文件自身）。
@@ -258,13 +264,10 @@ def create_posix(
         command = " ".join(shlex.quote(part) for part in [*prefix, *item.args])
         if darwin:
             path = directory / f"{item.name}.command"
-            path.write_text(
-                f"#!/bin/sh\ncd {shlex.quote(str(ROOT))}\n{command}\n",
-                encoding="utf-8",
-            )
+            body = f"#!/bin/sh\ncd {shlex.quote(str(ROOT))}\n{command}\n"
         else:
             path = directory / f"{item.name}.desktop"
-            path.write_text(
+            body = (
                 "[Desktop Entry]\n"
                 "Type=Application\n"
                 f"Name={item.name}\n"
@@ -274,10 +277,15 @@ def create_posix(
                 # 桌面环境就会拿着一个带单引号的路径去启动，双击毫无反应。
                 f"Exec={' '.join(desktop_arg(part) for part in [*prefix, *item.args])}\n"
                 f"Path={ROOT}\n"
-                "Terminal=true\n",
-                encoding="utf-8",
+                "Terminal=true\n"
             )
-        path.chmod(0o755)
+        try:
+            path.write_text(body, encoding="utf-8")
+            path.chmod(0o755)
+        except OSError as exc:
+            return False, (
+                f"创建快捷方式 {item.name} 失败（{directory}）：{type(exc).__name__}: {exc}"
+            )
         created.append(path.name)
     return True, f"已创建 {len(created)} 个快捷方式：{directory}"
 
@@ -297,7 +305,11 @@ def create(
             message += f"（顺手清理了 {len(removed)} 个旧快捷方式）"
         return ok, message
     if name in ("darwin", "linux"):
-        ok, message = create_posix(DEFAULT_SHORTCUTS, target, darwin=name == "darwin")
+        try:
+            ok, message = create_posix(DEFAULT_SHORTCUTS, target, darwin=name == "darwin")
+        except OSError as exc:
+            # 审查 P2-56：create() 对外契约是 (bool, str)，再兜最后一层。
+            return False, f"创建快捷方式失败：{type(exc).__name__}: {exc}"
         if ok and removed:
             message += f"（顺手清理了 {len(removed)} 个旧快捷方式）"
         return ok, message

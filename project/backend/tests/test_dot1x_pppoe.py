@@ -431,6 +431,149 @@ def test_wlan_set_eap_userdata_non_windows(monkeypatch: pytest.MonkeyPatch) -> N
     assert ok is False and "Windows" in out
 
 
+# ---------------------------------------------------------------- WLAN API 假对象（审查 P2-45）
+
+
+class _FakeWlanApi:
+    """假 wlanapi：按配置返回错误码，记录句柄/内存释放，验证 ctypes 结构体读写。"""
+
+    def __init__(self, *, items: int = 1, open_rc: int = 0, enum_rc: int = 0, set_rc: int = 0) -> None:
+        self.items = items
+        self.open_rc = open_rc
+        self.enum_rc = enum_rc
+        self.set_rc = set_rc
+        self.opened: list[int] = []
+        self.closed: list[object] = []
+        self.freed: list[object] = []
+        self.set_args: list[tuple] = []
+        self._keepalive = None
+
+    def WlanOpenHandle(self, version, reserved, negotiated, handle):  # noqa: ANN001, ANN201
+        self.opened.append(version)
+        if self.open_rc == 0:
+            handle._obj.value = 0x1234
+            negotiated._obj.value = 2
+        return self.open_rc
+
+    def WlanCloseHandle(self, handle, reserved):  # noqa: ANN001, ANN201
+        self.closed.append(handle)
+        return 0
+
+    def WlanEnumInterfaces(self, handle, reserved, iface_list_ptr):  # noqa: ANN001, ANN201
+        if self.enum_rc != 0:
+            return self.enum_rc
+        lst = dot1x._WLAN_INTERFACE_INFO_LIST()
+        lst.dwNumberOfItems = self.items
+        lst.dwIndex = 0
+        if self.items:
+            lst.InterfaceInfo[0].InterfaceGuid.Data1 = 0x11223344
+            lst.InterfaceInfo[0].InterfaceGuid.Data2 = 0x5566
+            lst.InterfaceInfo[0].InterfaceGuid.Data3 = 0x7788
+            for index in range(8):
+                lst.InterfaceInfo[0].InterfaceGuid.Data4[index] = index
+        self._keepalive = lst  # 保持内存存活，模拟系统分配的结构体
+        ptr = iface_list_ptr._obj
+        slot = ctypes.cast(ctypes.addressof(ptr), ctypes.POINTER(ctypes.c_void_p))
+        slot[0] = ctypes.addressof(lst)
+        return 0
+
+    def WlanSetProfileEapXmlUserData(  # noqa: ANN001, ANN201
+        self, handle, guid_ref, profile, flags, xml_text, reserved
+    ):
+        self.set_args.append((guid_ref._obj, profile, flags, xml_text, reserved))
+        return self.set_rc
+
+    def WlanFreeMemory(self, memory):  # noqa: ANN001, ANN201
+        self.freed.append(memory)
+
+
+def _fake_wlan(monkeypatch: pytest.MonkeyPatch, **kw) -> _FakeWlanApi:  # noqa: ANN003
+    monkeypatch.setattr(dot1x.os, "name", "nt")
+    return _FakeWlanApi(**kw)
+
+
+def test_wlan_set_eap_userdata_success_sets_guid_flags_and_cleans_up(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    api = _fake_wlan(monkeypatch)
+    ok, out = dot1x._wlan_set_eap_userdata("eduroam", "<EAPConfig/>", all_users=True, wlanapi=api)
+    assert ok is True and "eduroam" in out and "EAP" in out
+    assert api.opened == [2]  # WLAN_CLIENT_VERSION_LONGHORN=2
+    assert len(api.set_args) == 1
+    guid, profile, flags, xml_text, reserved = api.set_args[0]
+    assert (profile, flags, xml_text, reserved) == (
+        "eduroam",
+        dot1x.WLAN_SET_EAPHOST_DATA_ALL_USERS,
+        "<EAPConfig/>",
+        None,
+    )
+    # 传进去的 GUID 来自枚举结构体（验证结构体布局与字段读取）
+    assert (guid.Data1, guid.Data2, guid.Data3) == (0x11223344, 0x5566, 0x7788)
+    assert list(guid.Data4) == list(range(8))
+    # finally 释放：接口列表内存 Free 一次，句柄 Close 一次且拿到的是打开后的句柄值
+    assert len(api.freed) == 1
+    assert api.freed[0].contents.dwNumberOfItems == 1
+    assert len(api.closed) == 1 and api.closed[0].value == 0x1234
+
+    # all_users=False 时不带 WLAN_SET_EAPHOST_DATA_ALL_USERS 标志
+    api2 = _fake_wlan(monkeypatch)
+    ok, _ = dot1x._wlan_set_eap_userdata("eduroam", "<x/>", wlanapi=api2)
+    assert ok is True and api2.set_args[0][2] == 0
+
+
+@pytest.mark.parametrize(
+    "rc, hint",
+    [(5, "权限不足"), (87, "XML"), (1168, "找不到该无线配置")],
+)
+def test_wlan_set_eap_userdata_maps_win32_errors(
+    monkeypatch: pytest.MonkeyPatch, rc: int, hint: str
+) -> None:
+    api = _fake_wlan(monkeypatch, set_rc=rc)
+    ok, out = dot1x._wlan_set_eap_userdata("eduroam", "<x/>", wlanapi=api)
+    assert ok is False
+    assert f"Win32 错误 {rc}" in out and hint in out
+    # 失败路径同样要释放接口列表内存并关闭句柄
+    assert len(api.freed) == 1 and len(api.closed) == 1
+
+
+def test_wlan_set_eap_userdata_open_failure_skips_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
+    api = _fake_wlan(monkeypatch, open_rc=5)
+    ok, out = dot1x._wlan_set_eap_userdata("eduroam", "<x/>", wlanapi=api)
+    assert ok is False and "WlanOpenHandle" in out and "Win32 错误 5" in out
+    assert api.closed == [] and api.freed == [] and api.set_args == []
+
+
+def test_wlan_set_eap_userdata_enum_failure_closes_handle(monkeypatch: pytest.MonkeyPatch) -> None:
+    api = _fake_wlan(monkeypatch, enum_rc=87)
+    ok, out = dot1x._wlan_set_eap_userdata("eduroam", "<x/>", wlanapi=api)
+    assert ok is False and "WlanEnumInterfaces" in out and "Win32 错误 87" in out
+    assert api.freed == [] and len(api.closed) == 1 and api.set_args == []
+
+
+def test_wlan_set_eap_userdata_no_interfaces(monkeypatch: pytest.MonkeyPatch) -> None:
+    api = _fake_wlan(monkeypatch, items=0)
+    ok, out = dot1x._wlan_set_eap_userdata("eduroam", "<x/>", wlanapi=api)
+    assert ok is False and "没有无线接口" in out
+    assert len(api.freed) == 1 and len(api.closed) == 1 and api.set_args == []
+
+
+def test_wlan_set_eap_userdata_wlanapi_load_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(dot1x.os, "name", "nt")
+
+    def boom(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+        raise OSError("wlanapi 不存在")
+
+    monkeypatch.setattr(dot1x.ctypes, "WinDLL", boom, raising=False)
+    ok, out = dot1x._wlan_set_eap_userdata("eduroam", "<x/>")
+    assert ok is False and "加载 wlanapi 失败" in out and "wlanapi 不存在" in out
+
+
+def test_wlan_set_eap_userdata_missing_exports(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(dot1x.os, "name", "nt")
+    ok, out = dot1x._wlan_set_eap_userdata("eduroam", "<x/>", wlanapi=SimpleNamespace())
+    assert ok is False and "缺少导出函数" in out
+
+
 def test_connect_wlan_with_credentials_writes_userdata(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[str] = []
 

@@ -43,9 +43,51 @@ def test_usage_samples_roundtrip_and_prune(store: Store, account: Account) -> No
     assert len(rows) == 2 and rows[0]["online"] == 0
 
     store.add_usage_sample(account_id + 1, {"online": True})
+    # 审查 P2-30：按账号分区各留最新 keep 条——这个账号 2 条删 1 条，另一个账号
+    # 只有 1 条，不会因为「全表只留 1 条」被挤掉。
     removed = store.prune_usage_samples(keep=1)
-    assert removed >= 1
-    assert len(store.list_usage_samples(limit=10)) == 1
+    assert removed == 1
+    rows = store.list_usage_samples(limit=10)
+    assert len(rows) == 2
+    assert {row["account_id"] for row in rows} == {account_id, account_id + 1}
+
+
+def test_prune_usage_samples_keeps_latest_per_account(store: Store, account: Account) -> None:
+    """审查 P2-30：全局裁剪会删掉当天早期样本；按账号分区后每个账号的基线各自保住。"""
+    first = store.add_account(account)
+    second = store.add_account(
+        Account(name="第二", portal_url="http://b", username="u2", password="p")
+    )
+    for i in range(5):
+        store.add_usage_sample(first, {"online": True, "sum_bytes": i * 100})
+        store.add_usage_sample(second, {"online": True, "sum_bytes": i * 200})
+
+    # 两个账号共 10 条，keep=5：旧实现只留全表最新 5 条（第一个账号全被删），
+    # 新实现每个账号各留 5 条，一条都不该删。
+    assert store.prune_usage_samples(keep=5) == 0
+    assert [r["sum_bytes"] for r in store.usage_samples_since(account_id=first)] == [
+        0, 100, 200, 300, 400,
+    ]
+    assert len(store.usage_samples_since(account_id=second)) == 5
+
+    store.add_usage_sample(first, {"online": True, "sum_bytes": 500})
+    store.add_usage_sample(second, {"online": True, "sum_bytes": 1000})
+    assert store.prune_usage_samples(keep=5) == 2
+    assert len(store.usage_samples_since(account_id=first)) == 5
+    assert len(store.usage_samples_since(account_id=second)) == 5
+    assert store.usage_samples_since(account_id=first)[-1]["sum_bytes"] == 500
+    assert store.usage_samples_since(account_id=second)[-1]["sum_bytes"] == 1000
+
+
+def test_usage_samples_since_limit_keeps_newest_in_ascending_order(
+    store: Store, account: Account
+) -> None:
+    """审查 P2-30：超过 limit 时保留最近 N 条再正序返回，不能截掉尾部最新样本。"""
+    account_id = store.add_account(account)
+    for i in range(5):
+        store.add_usage_sample(account_id, {"online": True, "sum_bytes": i})
+    rows = store.usage_samples_since(account_id=account_id, limit=2)
+    assert [row["sum_bytes"] for row in rows] == [3, 4]
 
 
 def test_usage_samples_since_filters_and_orders(store: Store, account: Account) -> None:
@@ -400,16 +442,37 @@ def test_setting_string_roundtrip_keeps_type(store: Store) -> None:
     assert store.get_setting("blank") == "null"
 
 
+def test_connect_makes_wal_sidecars_land_before_returning(tmp_db) -> None:  # noqa: ANN001
+    """审查 P2-29：connect() 先读一行让 -wal/-shm 落盘，后面的 chmod 才有对象可收紧。
+
+    旁挂文件在最后一个连接关闭时会被 SQLite 删掉，所以断言必须在连接仍开着时做。
+    """
+    store = Store(tmp_db)
+    conn = store.connect()
+    try:
+        assert Path(f"{tmp_db}-wal").exists()
+        assert Path(f"{tmp_db}-shm").exists()
+    finally:
+        conn.close()
+
+
 @pytest.mark.skipif(os.name != "posix", reason="Windows 不看 POSIX 权限位")
 def test_store_restricts_db_permissions_to_0600(tmp_db) -> None:  # noqa: ANN001
-    """库里存着加密后的账号密码与通知密钥，库文件（含 WAL 旁挂文件）要收紧到 0600。"""
-    Store(tmp_db)
+    """库里存着加密后的账号密码与通知密钥，库文件（含 WAL 旁挂文件）要收紧到 0600。
 
+    审查 P2-29：旁挂文件是 connect() 之后才按 umask 建出来的，旧用例连接都不开、
+    写 `if side.exists()` 恒假，等于没测。现在开着连接断言它们真的存在且是 0600。
+    """
+    store = Store(tmp_db)
     assert stat.S_IMODE(tmp_db.stat().st_mode) == 0o600
-    for suffix in ("-wal", "-shm"):
-        side = Path(f"{tmp_db}{suffix}")
-        if side.exists():  # 旁挂文件按访问时序出现，存在就必须是 0600
+    conn = store.connect()
+    try:
+        for suffix in ("-wal", "-shm"):
+            side = Path(f"{tmp_db}{suffix}")
+            assert side.exists(), f"旁挂文件 {suffix} 没落盘，断言会落空"
             assert stat.S_IMODE(side.stat().st_mode) == 0o600
+    finally:
+        conn.close()
 
 
 @pytest.mark.skipif(os.name != "posix", reason="Windows 不看 POSIX 权限位")

@@ -169,3 +169,20 @@ def test_diagnose_mtu_with_target(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(diag_mod, "mtu_probe", lambda target: {"ok": True, "target": target, "mtu": 1500})
     result = diag_mod.diagnose(status="online", with_mtu=True, mtu_target="10.0.0.1")
     assert result.mtu and result.mtu["mtu"] == 1500
+
+
+def test_ping_ok_passes_create_no_window_flags(monkeypatch: pytest.MonkeyPatch) -> None:
+    """审查 P2-61：pythonw 宿主下 ping 子进程不能弹控制台窗口。"""
+    seen: dict = {}
+
+    class _Done:
+        returncode = 0
+
+    def fake_run(cmd, **kwargs):  # noqa: ANN001, ANN003, ANN202
+        seen.update(kwargs)
+        return _Done()
+
+    monkeypatch.setattr(diag_mod, "_no_window_flags", lambda: 0x08000000)
+    monkeypatch.setattr(diag_mod.subprocess, "run", fake_run)
+    assert diag_mod._ping_ok("10.0.0.1", 64, 1.0) is True
+    assert seen.get("creationflags") == 0x08000000

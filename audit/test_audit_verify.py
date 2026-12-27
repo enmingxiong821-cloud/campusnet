@@ -5,6 +5,8 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import socket
+import subprocess
 import sys
 from pathlib import Path
 
@@ -83,30 +85,84 @@ def test_load_spec_accepts_valid(tmp_path):
     assert spec["categories"][0]["checks"][0]["id"] == "T-01"
 
 
-def test_load_spec_rejects_missing_field(tmp_path):
+def test_load_spec_rejects_missing_field(tmp_path, capsys):
     ck = _check()
     del ck["impact"]
     with pytest.raises(SystemExit) as exc:
         av.load_spec(_write(tmp_path, "s.json", _spec(ck)))
-    assert "缺字段 impact" in str(exc.value)
+    assert exc.value.code == 2
+    assert "缺字段 impact" in capsys.readouterr().err
 
 
-def test_load_spec_rejects_duplicate_id(tmp_path):
+def test_load_spec_rejects_duplicate_id(tmp_path, capsys):
     with pytest.raises(SystemExit) as exc:
         av.load_spec(_write(tmp_path, "s.json", _spec(_check(), _check())))
-    assert "ID 重复" in str(exc.value)
+    assert exc.value.code == 2
+    assert "ID 重复" in capsys.readouterr().err
 
 
-def test_load_spec_rejects_bad_regex(tmp_path):
+def test_load_spec_rejects_bad_regex(tmp_path, capsys):
     with pytest.raises(SystemExit) as exc:
         av.load_spec(_write(tmp_path, "s.json", _spec(_check(pass_on="(unclosed"))))
-    assert "正则非法" in str(exc.value)
+    assert exc.value.code == 2
+    assert "正则非法" in capsys.readouterr().err
 
 
-def test_load_spec_rejects_unknown_platform(tmp_path):
+def test_load_spec_rejects_unknown_platform(tmp_path, capsys):
     with pytest.raises(SystemExit) as exc:
         av.load_spec(_write(tmp_path, "s.json", _spec(_check(platforms=["solaris"]))))
-    assert "未知取值" in str(exc.value)
+    assert exc.value.code == 2
+    assert "未知取值" in capsys.readouterr().err
+
+
+def test_load_spec_missing_id_or_command_no_keyerror(tmp_path, capsys):
+    """审查 P2-67：缺 id/command 时收集为配置错误（退出码 2），不能抛 KeyError。"""
+    no_id = _check()
+    del no_id["id"]
+    with pytest.raises(SystemExit) as exc:
+        av.load_spec(_write(tmp_path, "s.json", _spec(no_id)))
+    assert exc.value.code == 2
+    assert "缺字段 id" in capsys.readouterr().err
+
+    no_cmd = _check()
+    del no_cmd["command"]
+    with pytest.raises(SystemExit) as exc:
+        av.load_spec(_write(tmp_path, "s.json", _spec(no_cmd)))
+    assert exc.value.code == 2
+    assert "缺字段 command" in capsys.readouterr().err
+
+
+def test_load_spec_rejects_empty_criteria(tmp_path, capsys):
+    """审查 P2-67：空 pass_on/fail_on 会让任意输出 PASS，必须当配置错误拒绝。"""
+    with pytest.raises(SystemExit) as exc:
+        av.load_spec(_write(tmp_path, "s.json", _spec(_check(pass_on=""))))
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert "pass_on" in err and "不能为空" in err
+
+    with pytest.raises(SystemExit) as exc:
+        av.load_spec(_write(tmp_path, "s.json", _spec(_check(fail_on="  "))))
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert "fail_on" in err and "不能为空" in err
+
+
+def test_cli_config_errors_exit_2(tmp_path, capsys):
+    spec_path = _write(tmp_path, "s.json", _spec(_check()))
+    with pytest.raises(SystemExit) as exc:
+        av.main([
+            "--spec", str(spec_path), "--target", str(tmp_path / "none.json"),
+            "--out-dir", str(tmp_path), "--var", "BAD_FORMAT",
+        ])
+    assert exc.value.code == 2
+    assert "KEY=VALUE" in capsys.readouterr().err
+
+    bad_target = tmp_path / "bad.json"
+    bad_target.write_text("{not json", encoding="utf-8")
+    with pytest.raises(SystemExit) as exc:
+        av.load_target(bad_target)
+    assert exc.value.code == 2
+    assert "合法 JSON" in capsys.readouterr().err
 
 
 # ---------------------------------------------------------------- 平台过滤
@@ -176,6 +232,202 @@ def test_run_check_uses_cwd(tmp_path):
     )
     assert res["status"] == "PASS"
     assert str(tmp_path) in res["output_tail"]
+
+
+def test_run_check_fail_on_wins_over_pass_on(tmp_path):
+    """审查 P2-65：pass_on 与 fail_on 同时命中时判 FAIL（fail_on 优先）。"""
+    ck = _check(command=[sys.executable, "-c", "print('ok bad')"])
+    res = av.run_check(ck, 10, tmp_path)
+    assert res["status"] == "FAIL"
+    assert "fail_on" in res["note"]
+
+
+def test_run_check_nonzero_exit_cannot_pass(tmp_path):
+    """审查 P2-65：退出码非 0 时输出里带 pass 关键字也判 ERROR，不判 PASS。"""
+    ck = _check(command=[sys.executable, "-c", "import sys;print('ok');sys.exit(1)"])
+    res = av.run_check(ck, 10, tmp_path)
+    assert res["status"] == "ERROR"
+    assert "exit=1" in res["note"]
+
+    ck2 = _check(command=[sys.executable, "-c", "import sys;print('bad');sys.exit(3)"])
+    assert av.run_check(ck2, 10, tmp_path)["status"] == "FAIL"
+
+
+# ---------------------------------------------------------------- 真实模板判据
+
+
+def _real_checks() -> dict:
+    spec = av.load_spec(HERE / "checks.spec.json")
+    return {ck["id"]: ck for cat in spec["categories"] for ck in cat["checks"]}
+
+
+def _probe_run(script: str, *args: str) -> tuple[int, str]:
+    proc = subprocess.run(
+        [sys.executable, str(HERE / "probes" / script), *args],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
+    )
+    return proc.returncode, (proc.stdout or "") + (proc.stderr or "")
+
+
+def test_real_spec_c5_01_requires_three_stage_lines():
+    """审查 P2-65：C5-01 必须同时看到 probe/portal_state/login 三条 stage 行。"""
+    ck = _real_checks()["C5-01"]
+    lines = (
+        "2026-12-22 16:03:33 [info   ] probe        校园网账号: 探活已放行\n"
+        "2026-12-22 16:03:34 [info   ] portal_state 校园网账号: 门户会话存在\n"
+        "2026-12-22 16:03:35 [info   ] login        校园网账号: 第 1 次登录 -> success\n"
+    )
+    assert av.judge(ck, lines, 0)[0] == "PASS"
+    assert av.judge(ck, lines.splitlines(True)[0], 0)[0] == "INCONCLUSIVE"
+    assert av.judge(ck, lines.replace("portal_state", "session"), 0)[0] == "INCONCLUSIVE"
+    assert av.judge(ck, lines + "Traceback (most recent call last):\n", 0)[0] == "FAIL"
+
+
+def test_real_spec_c4_02_requires_restart_on_failure():
+    """审查 P2-65：C4-02 不只查 ExecutionTimeLimit，还要 RestartOnFailure Count/Interval。"""
+    ck = _real_checks()["C4-02"]
+    good = (
+        "<Task><Settings>\n"
+        "  <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\n"
+        "  <RestartOnFailure><Count>3</Count><Interval>PT1M</Interval></RestartOnFailure>\n"
+        "</Settings></Task>"
+    )
+    assert av.judge(ck, good, 0)[0] == "PASS"
+    no_restart = "<Task><Settings><ExecutionTimeLimit>PT0S</ExecutionTimeLimit></Settings></Task>"
+    assert av.judge(ck, no_restart, 0)[0] != "PASS"
+    assert av.judge(ck, good.replace("<Count>3</Count>", "<Count>0</Count>"), 0)[0] == "FAIL"
+    assert av.judge(ck, good.replace("PT0S", "P3D"), 0)[0] == "FAIL"
+
+
+def test_real_template_marks_side_effect_checks():
+    """复核 8：会触网/读生产库的检查必须带 side_effects，--run 默认跳过。"""
+    checks = _real_checks()
+    for cid in ("C2-01", "C3-01", "C5-01"):
+        assert av.side_effects_of(checks[cid]), cid
+
+
+def test_srun_params_probe_passes_on_current_srun_py():
+    """审查 P2-64：探针跟随当前 srun.py 的 config.double_stack 形态，C2-02 在 HEAD 上 PASS。"""
+    ck = _real_checks()["C2-02"]
+    srun_py = HERE.parent / "project" / "backend" / "campusnet" / "srun.py"
+    rc, out = _probe_run("srun_params.py", str(srun_py))
+    assert rc == 0, out
+    assert "double_stack=0" in out and "captchaVal=" in out
+    assert av.judge(ck, out, rc)[0] == "PASS"
+
+
+def test_srun_params_probe_accepts_literal_dict(tmp_path):
+    p = tmp_path / "srun.py"
+    p.write_text('def f(config):\n    return {"double_stack": "1", "captchaVal": ""}\n', encoding="utf-8")
+    rc, out = _probe_run("srun_params.py", str(p))
+    assert rc == 0, out
+    assert "double_stack=1 captchaVal=" in out
+
+
+def test_cooldown_probe_offline_passes_on_head():
+    """审查 P2-62：探针离线（会话复核替身 + 禁 socket），C4-01 在 HEAD 上 PASS。"""
+    ck = _real_checks()["C4-01"]
+    backend = HERE.parent / "project" / "backend"
+    rc, out = _probe_run("cooldown_probe.py", "--backend", str(backend))
+    assert rc == 0, out
+    assert av.judge(ck, out, rc)[0] == "PASS"
+
+
+# ---------------------------------------------------------------- 脱敏 / 元数据 / 安全默认
+
+
+def test_redactor_hides_sid_hostname_and_user_paths():
+    host = socket.gethostname()
+    red = av.Redactor({"redact": {"extra": [["secret-\\d+", "<SECRET>"]]}})
+    raw = (
+        "<UserId>S-1-5-21-4097961392-3268929887-1172605926-1001</UserId>"
+        f"<UserId>{host}\\user</UserId>"
+        r" C:\Users\alice\Desktop\x /home/bob/y secret-42"
+    )
+    out = red(raw)
+    assert "S-1-5-21-" not in out and "<SID>" in out
+    assert host not in out and "<HOST>" in out
+    assert "alice" not in out and "<user>" in out
+    assert "bob" not in out and "secret-42" not in out and "<SECRET>" in out
+    assert av.Redactor({"redact": False})("S-1-5-21-1-2-3-1001") == "S-1-5-21-1-2-3-1001"
+
+
+def test_cli_run_redacts_evidence_and_records_meta(tmp_path):
+    code = (
+        "import socket;print('S-1-5-21-111-222-333-1001',"
+        " 'C:\\\\Users\\\\alice\\\\Desktop', 'host=' + socket.gethostname())"
+    )
+    ck = _check(id="A-01", command=[sys.executable, "-c", code],
+                pass_on="S-1-5-21", fail_on="Traceback")
+    spec_path = _write(tmp_path, "s.json", _spec(ck))
+    rc = av.main([
+        "--spec", str(spec_path), "--target", str(tmp_path / "none.json"),
+        "--out-dir", str(tmp_path), "--run",
+    ])
+    assert rc == 0
+    ev = json.loads((tmp_path / "evidence.json").read_text(encoding="utf-8"))
+    tail = ev["A-01"]["output_tail"]
+    host = socket.gethostname()
+    assert "S-1-5-21-111" not in tail and "<SID>" in tail
+    assert "alice" not in tail and "<user>" in tail
+    assert host not in tail and "<HOST>" in tail
+    meta = ev["_meta"]
+    assert meta["redacted"] is True
+    assert "commit" in meta and "version" in meta
+    assert len(meta["spec_sha256"]) == 64
+    assert host not in meta["workdir"]
+
+
+def test_side_effect_checks_skipped_by_default(tmp_path):
+    """复核 8：带 side_effects 的检查默认跳过；显式 --only / --allow-side-effects 才执行。"""
+    marker = tmp_path / "live.txt"
+    ck = _check(
+        id="A-01",
+        command=[sys.executable, "-c", f"open(r'{marker}', 'w').write('x');print('ok')"],
+        side_effects=["network"],
+    )
+    spec_path = _write(tmp_path, "s.json", _spec(ck))
+    base = ["--spec", str(spec_path), "--target", str(tmp_path / "none.json"),
+            "--out-dir", str(tmp_path)]
+    assert av.main(base + ["--run"]) == 0
+    ev = json.loads((tmp_path / "evidence.json").read_text(encoding="utf-8"))
+    assert ev["A-01"]["status"] == "SKIPPED"
+    assert "side_effects=network" in ev["A-01"]["note"]
+    assert not marker.exists()
+
+    assert av.main(base + ["--run", "--only", "A-01", "--fresh"]) == 0
+    ev = json.loads((tmp_path / "evidence.json").read_text(encoding="utf-8"))
+    assert ev["A-01"]["status"] == "PASS"
+    assert marker.exists()
+
+    marker.unlink()
+    assert av.main(base + ["--run", "--allow-side-effects", "--fresh"]) == 0
+    ev = json.loads((tmp_path / "evidence.json").read_text(encoding="utf-8"))
+    assert ev["A-01"]["status"] == "PASS"
+    assert marker.exists()
+
+
+def test_cli_full_run_regenerates_instead_of_merging(tmp_path):
+    """审查 P2-66：全量 --run 整份重生成，不把旧 commit 的条目混写进 evidence。"""
+    spec1 = _write(tmp_path, "s1.json", _spec(_check(id="A-01")))
+    base = ["--target", str(tmp_path / "none.json"), "--out-dir", str(tmp_path), "--run"]
+    assert av.main(["--spec", str(spec1)] + base) == 0
+    ev = json.loads((tmp_path / "evidence.json").read_text(encoding="utf-8"))
+    assert set(ev) - {"_meta"} == {"A-01"}
+    spec2 = _write(tmp_path, "s2.json", _spec(_check(id="A-02")))
+    assert av.main(["--spec", str(spec2)] + base) == 0
+    ev = json.loads((tmp_path / "evidence.json").read_text(encoding="utf-8"))
+    assert set(ev) - {"_meta"} == {"A-02"}
+
+
+def test_default_out_dir_not_inside_repo(tmp_path, monkeypatch):
+    target = json.loads((HERE / "target.json").read_text(encoding="utf-8"))
+    assert "out_dir" not in target
+    monkeypatch.setattr(av.tempfile, "gettempdir", lambda: str(tmp_path))
+    spec_path = _write(tmp_path, "s.json", _spec(_check()))
+    rc = av.main(["--spec", str(spec_path), "--target", str(tmp_path / "none.json")])
+    assert rc == 0
+    assert (tmp_path / "audit-verify" / "workpaper.md").is_file()
 
 
 # ---------------------------------------------------------------- 渲染

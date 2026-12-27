@@ -106,15 +106,22 @@ def test_fetch_latest_and_errors(monkeypatch: pytest.MonkeyPatch) -> None:
         updater.fetch_latest()
 
 
+GH_URL = "https://github.com/enmingxiong821-cloud/campusnet/releases/download/v9.9.9/"
+
+
+def _patch_download(monkeypatch: pytest.MonkeyPatch, opener) -> None:  # noqa: ANN001
+    monkeypatch.setattr(updater, "_open_download", opener)
+
+
 def test_download_asset_verifies_digest(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
     payload = b"binary-content"
     digest = hashlib.sha256(payload).hexdigest()
     asset = {
         "name": "campusnet-x.exe",
-        "browser_download_url": "https://example.test/campusnet-x.exe",
+        "browser_download_url": GH_URL + "campusnet-x.exe",
         "digest": "sha256:" + digest,
     }
-    monkeypatch.setattr(updater.urllib.request, "urlopen", lambda *a, **k: _Resp(payload))
+    _patch_download(monkeypatch, lambda request, timeout=60.0: _Resp(payload))
     progress: list[tuple[int, int]] = []
     result = updater.download_asset(asset, tmp_path, on_progress=lambda d, t: progress.append((d, t)))
     assert result["verified"] is True and result["size"] == len(payload)
@@ -125,18 +132,23 @@ def test_download_asset_verifies_digest(tmp_path, monkeypatch: pytest.MonkeyPatc
 def test_download_asset_digest_mismatch_and_no_digest(tmp_path, monkeypatch) -> None:
     asset = {
         "name": "campusnet-x.exe",
-        "browser_download_url": "https://example.test/campusnet-x.exe",
+        "browser_download_url": GH_URL + "campusnet-x.exe",
         "digest": "sha256:" + "0" * 64,
     }
-    monkeypatch.setattr(updater.urllib.request, "urlopen", lambda *a, **k: _Resp(b"data"))
+    _patch_download(monkeypatch, lambda request, timeout=60.0: _Resp(b"data"))
     with pytest.raises(updater.UpdateError) as excinfo:
         updater.download_asset(asset, tmp_path)
     assert "sha256 校验失败" in str(excinfo.value)
     assert not (tmp_path / "campusnet-x.exe").exists()
     assert not (tmp_path / "campusnet-x.exe.part").exists()
 
+    # 审查 P2-11：缺 digest 默认拒绝落盘，只有显式 allow_unverified 才保存
     asset["digest"] = ""
-    result = updater.download_asset(asset, tmp_path)
+    with pytest.raises(updater.UpdateError) as excinfo:
+        updater.download_asset(asset, tmp_path)
+    assert "缺少 sha256 digest" in str(excinfo.value)
+    assert not (tmp_path / "campusnet-x.exe").exists()
+    result = updater.download_asset(asset, tmp_path, allow_unverified=True)
     assert result["verified"] is False and (tmp_path / "campusnet-x.exe").exists()
 
 
@@ -145,16 +157,117 @@ def test_download_asset_rejects_bad_url_and_download_error(tmp_path, monkeypatch
         updater.download_asset({"name": "x", "browser_download_url": "http://insecure/x"}, tmp_path)
     with pytest.raises(updater.UpdateError):
         updater.download_asset({"name": "x", "browser_download_url": "https://x/y"}, tmp_path)
+    # 审查 P2-11：只认 github.com / *.githubusercontent.com，后缀伪装与 http 都拒绝
+    for bad in (
+        "https://notgithub.com/y",
+        "https://github.com.evil.test/y",
+        "https://evilgithubusercontent.com/y",
+        "http://github.com/y",
+        "ftp://github.com/y",
+    ):
+        with pytest.raises(updater.UpdateError):
+            updater.download_asset(
+                {"name": "x", "browser_download_url": bad, "digest": "sha256:" + "a" * 64},
+                tmp_path,
+            )
 
-    def boom(*a, **k):  # noqa: ANN002
+    def boom(request, timeout=60.0):  # noqa: ANN001, ARG001
         raise OSError("reset")
 
-    monkeypatch.setattr(updater.urllib.request, "urlopen", boom)
+    _patch_download(monkeypatch, boom)
     with pytest.raises(updater.UpdateError):
         updater.download_asset(
-            {"name": "x", "browser_download_url": "https://x/y", "digest": ""}, tmp_path
+            {
+                "name": "x",
+                "browser_download_url": GH_URL + "x",
+                "digest": "sha256:" + hashlib.sha256(b"data").hexdigest(),
+            },
+            tmp_path,
         )
     assert not (tmp_path / "x.part").exists()
+
+
+def test_download_asset_uses_sha256_sidecar(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """审查 P2-11：资产没有 digest 时回退到同名 .sha256 旁路文件校验。"""
+    payload = b"zip-payload"
+    digest = hashlib.sha256(payload).hexdigest()
+    asset = {"name": "campusnet-9.9.9.zip", "browser_download_url": GH_URL + "campusnet-9.9.9.zip"}
+    sidecar = {
+        "name": "campusnet-9.9.9.zip.sha256",
+        "browser_download_url": GH_URL + "campusnet-9.9.9.zip.sha256",
+    }
+    seen: list[str] = []
+
+    def opener(request, timeout=60.0):  # noqa: ANN001, ARG001
+        seen.append(request.full_url)
+        if request.full_url.endswith(".sha256"):
+            return _Resp(f"{digest}  campusnet-9.9.9.zip\n".encode())
+        return _Resp(payload)
+
+    _patch_download(monkeypatch, opener)
+    result = updater.download_asset(asset, tmp_path, assets=[asset, sidecar])
+    assert result["verified"] is True
+    assert (tmp_path / "campusnet-9.9.9.zip").read_bytes() == payload
+    assert any(url.endswith(".sha256") for url in seen)
+
+    # 旁路文件里的哈希对不上 → 拒绝落盘
+    bad = {"name": "campusnet-9.9.9.zip", "browser_download_url": GH_URL + "campusnet-9.9.9.zip",
+           "digest": ""}
+    _patch_download(
+        monkeypatch,
+        lambda request, timeout=60.0: _Resp(
+            (f"{'0' * 64}  x\n" if request.full_url.endswith(".sha256") else payload).encode()
+        ),
+    )
+    with pytest.raises(updater.UpdateError):
+        updater.download_asset(bad, tmp_path / "bad", assets=[bad, sidecar])
+    assert not (tmp_path / "bad" / "campusnet-9.9.9.zip").exists()
+
+
+def test_download_asset_rejects_untrusted_redirect(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """审查 P2-11：重定向只允许受信任主机的 https，禁止 http 降级。"""
+    import urllib.request
+
+    handler = updater._HttpsOnlyRedirect()
+    req = urllib.request.Request(GH_URL + "x")
+    for bad in ("http://github.com/x", "https://evil.example/x", "http://objects.githubusercontent.com/x"):
+        with pytest.raises(updater.UpdateError):
+            handler.redirect_request(req, None, 302, "Found", {}, bad)
+    ok = handler.redirect_request(
+        req, None, 302, "Found", {}, "https://objects.githubusercontent.com/x"
+    )
+    assert ok.full_url == "https://objects.githubusercontent.com/x"
+
+
+def test_download_asset_size_limit(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """审查 P2-11：下载有字节上限，超限中止且不留 .part。"""
+    asset = {
+        "name": "big.exe",
+        "browser_download_url": GH_URL + "big.exe",
+        "digest": "sha256:" + hashlib.sha256(b"x" * 32).hexdigest(),
+    }
+    monkeypatch.setattr(updater, "MAX_ASSET_BYTES", 16)
+    _patch_download(monkeypatch, lambda request, timeout=60.0: _Resp(b"x" * 32))
+    with pytest.raises(updater.UpdateError):
+        updater.download_asset(asset, tmp_path)
+    assert not (tmp_path / "big.exe.part").exists() and not (tmp_path / "big.exe").exists()
+
+    class _NoLength:
+        headers: dict = {}
+
+        def read(self, n: int = -1) -> bytes:  # noqa: ARG002
+            return b"x" * 32
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):  # noqa: ANN002
+            return False
+
+    _patch_download(monkeypatch, lambda request, timeout=60.0: _NoLength())
+    with pytest.raises(updater.UpdateError):
+        updater.download_asset(asset, tmp_path)
+    assert not (tmp_path / "big.exe.part").exists()
 
 
 def test_cli_update_check_and_json(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture) -> None:

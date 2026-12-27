@@ -262,15 +262,20 @@ def test_login_result_ok_flag() -> None:
 
 
 def test_local_ip_for_portal_prefers_bound_interface(monkeypatch) -> None:  # noqa: ANN001
-    """绑定了网卡时，SRUN 的 ip 参数直接用绑定地址，不再抓页面猜。"""
+    """绑定了网卡时 SRUN 的 ip 用绑定地址，但页面仍要抓一次拿 ac_id/enc 提示。"""
     from campusnet import bind as bind_mod
     from campusnet import portal as portal_mod
 
-    monkeypatch.setattr(
-        portal_mod, "_ip_from_portal_page", lambda url: pytest.fail("不应抓门户页面")
-    )
+    seen: list[str] = []
+
+    def fake_page(url: str) -> str:
+        seen.append(url)
+        return "10.7.8.10"
+
+    monkeypatch.setattr(portal_mod, "_ip_from_portal_page", fake_page)
     with bind_mod.using("10.7.8.9"):
         assert portal_mod._local_ip_for_portal("http://portal.invalid/") == "10.7.8.9"
+    assert seen == ["http://portal.invalid/"]
 
 
 def test_local_ip_for_portal_falls_back_to_page(monkeypatch) -> None:  # noqa: ANN001
@@ -406,3 +411,37 @@ def test_remember_page_hints_empty_clears_derived_keys() -> None:
         assert portal_mod._page_hints("http://10.0.0.1/eportal/") == {}
     finally:
         portal_mod._PAGE_HINTS.clear()
+
+
+# ---------- 响应分类：规则标记优先级（审查 P2-19 / P2-51） ----------
+
+
+def test_classify_profile_credential_failure_beats_success_marker_echo() -> None:
+    """失败后回显登录页：同页有「登录成功」指导文案与「密码错误」时必须判失败且终态。"""
+    body = "<html><p>登录成功后请关闭此页面</p><p>密码错误，请重试</p></html>"
+    r = classify_response(body, 200, "http://10.0.0.1/eportal/portal/login")
+    assert r.state == "failed" and r.ok is False
+    assert r.terminal is True
+
+
+def test_classify_profile_failure_marker_beats_success_marker() -> None:
+    """规则层 failure_markers 先于 success_markers。"""
+    r = classify_response(
+        "<html>login_ok sign_error</html>", 200, "http://10.0.0.1/srun_portal_pc?ac_id=1"
+    )
+    assert r.state == "failed"
+
+
+@pytest.mark.parametrize(
+    "body,url",
+    [
+        ("login_ok", "http://10.0.0.1/srun_portal_pc?ac_id=1"),
+        ("<html>登录成功</html>", "http://10.0.0.1/eportal/portal/login"),
+        ("<script>Msg=00;time=0;msga=''</script>", "http://10.0.0.1/eportal/?c=ACSetting&a=Login"),
+        ("<html>登录成功</html>", "http://10.0.0.1/webauth/login"),
+    ],
+)
+def test_classify_profile_success_markers(body: str, url: str) -> None:
+    """命中内置规则 success_markers 的路径（审查 P2-51）。"""
+    r = classify_response(body, 200, url)
+    assert r.state == "success" and r.ok

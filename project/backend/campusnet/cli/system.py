@@ -47,9 +47,16 @@ def cmd_bootstart(args: argparse.Namespace) -> int:
         if args.mode == "task" and bootstart_mod.platform_name() == "windows":
             from getpass import getpass
 
-            password = getpass(
-                "输入当前 Windows 账户密码（只交给任务计划程序保存；直接回车 = 不保存密码，用 S4U 方式）："
-            )
+            try:
+                password = getpass(
+                    "输入当前 Windows 账户密码（只交给任务计划程序保存；直接回车 = 不保存密码，用 S4U 方式）："
+                )
+            except (EOFError, KeyboardInterrupt):
+                # 审查 P2-31：重定向 stdin、计划任务、无控制台宿主下 getpass 抛
+                # EOFError，Ctrl+C 抛 KeyboardInterrupt——以前整条 traceback 直出。
+                # 读不到密码不等于「回车 = 不保存密码」，按取消算，退出码 2。
+                print("\n已取消：没有读到账户密码，未做任何改动。", file=sys.stderr)
+                return 2
         result = bootstart_mod.install(
             host=args.host, port=args.port, mode=args.mode, password=password
         )

@@ -1,9 +1,15 @@
 """TLS ClientHello 的 JA3 计算与来源分类（零第三方依赖，仅标准库）。
 
-检测逻辑：UA 声称 Chrome/Edge/Firefox，但 JA3 等于本机 Python/OpenSSL 栈
-（urllib/requests 走的就是它）→ 脚本伪装浏览器。基线由同一主机抓一次真实
-浏览器握手得到（`tshark -r browser.pcap -Y "tls.handshake.type==1" -T fields
--e tls.handshake.ja3`），填进 browser_baseline.json。
+检测逻辑：UA 声称 Chrome/Edge/Firefox，但 JA3 命中已知 Python/OpenSSL 客户端栈
+（urllib/requests 走的就是它）→ 脚本伪装浏览器。
+
+- python_baseline.json：实测的 Python+OpenSSL JA3 列表（审查 P2-63）。换
+  Python/OpenSSL 大版本指纹会旋转，新环境用 `python detection/network/ja3.py`
+  现算后追加；classify 默认还会并入当前解释器的 python_ja3()，但异机部署
+  （Zeek/传感器）不依赖分类器所在主机的 OpenSSL 指纹。
+- browser_baseline.json：浏览器基线，仅用于 `browser` 标签。由同一主机抓一次
+  真实浏览器握手得到（`tshark -r browser.pcap -Y "tls.handshake.type==1"
+  -T fields -e tls.handshake.ja3`）；浏览器升级后旧值会失效，需重抓更新。
 """
 
 from __future__ import annotations
@@ -130,6 +136,9 @@ def python_ja3(server_hostname: str = "example.com") -> str:
     return ja3_hash(parse_client_hello(python_client_hello(server_hostname)))
 
 
+PYTHON_BASELINE_FILE = Path(__file__).with_name("python_baseline.json")
+
+
 def load_baseline(path: Path | str | None = None) -> dict[str, list[str]]:
     if path is None:
         path = Path(__file__).with_name("browser_baseline.json")
@@ -141,19 +150,55 @@ def load_baseline(path: Path | str | None = None) -> dict[str, list[str]]:
     }
 
 
+def load_python_baseline(path: Path | str | None = None) -> list[str]:
+    """读实测的 Python/OpenSSL JA3 列表；文件缺失或损坏时返回空表。"""
+    if path is None:
+        path = PYTHON_BASELINE_FILE
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    values = data.get("python", []) if isinstance(data, dict) else data
+    return [str(v).strip().lower() for v in (values or []) if str(v).strip()]
+
+
+def python_hashes(python: str | Iterable[str] | None = None) -> set[str]:
+    """python-ssl 判定用的指纹集合：记录在案的基线 + 显式/本机指纹（审查 P2-63）。"""
+    known = set(load_python_baseline())
+    if isinstance(python, str):
+        known.add(python.strip().lower())
+    elif python is not None:
+        known.update(str(p).strip().lower() for p in python if str(p).strip())
+    else:
+        try:
+            known.add(python_ja3())
+        except Exception:  # pragma: no cover - 极少数没有 ssl 的环境
+            pass
+    known.discard("")
+    return known
+
+
 def classify(
     ja3: str,
     *,
     baseline: dict[str, list[str]] | None = None,
-    python: str | None = None,
+    python: str | Iterable[str] | None = None,
 ) -> str:
-    """把 JA3 归到 python-ssl / browser / unknown 三类。"""
+    """把 JA3 归到 python-ssl / browser / unknown 三类。
+
+    `python=None` 时判定集合 = python_baseline.json + 当前解释器指纹；
+    显式传入字符串/列表时只比较「基线 + 传入值」（夹具与异机部署用）。
+    """
     baseline = baseline if baseline is not None else load_baseline()
-    python = python if python is not None else python_ja3()
-    if ja3 == python:
+    digest = str(ja3).strip().lower()
+    if digest in python_hashes(python):
         return "python-ssl"
-    known = set(baseline.get("chrome", []) + baseline.get("edge", []) + baseline.get("firefox", []))
-    return "browser" if ja3 in known else "unknown"
+    known = {
+        str(v).strip().lower()
+        for name in ("chrome", "edge", "firefox")
+        for v in baseline.get(name, [])
+    }
+    return "browser" if digest in known else "unknown"
 
 
 def main() -> int:

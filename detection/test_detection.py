@@ -63,6 +63,36 @@ def test_condition_parser_handles_quantifiers_and_not() -> None:
     assert not sigma_lite._eval_condition("selection_a and filter", selections, event)
 
 
+def test_validate_rule_accepts_quantifier_wildcard() -> None:
+    """审查 P2-68：校验器必须接受评估器支持的 `1 of selection_*` 语法。"""
+    rule = {
+        "id": "T-1",
+        "title": "quantifier",
+        "description": "d",
+        "logsource": {"category": "web", "product": "proxy"},
+        "detection": {
+            "selection_a": {"method": "GET"},
+            "selection_b": {"method": "POST"},
+            "filter": {"host": "ok.example"},
+            "condition": "1 of selection_* and not filter",
+        },
+        "level": "low",
+        "tags": ["attack.t1071.001"],
+        "falsepositives": ["none"],
+    }
+    assert sigma_lite.validate_rule(rule) == []
+    assert sigma_lite.validate_rule(
+        dict(rule, detection=dict(rule["detection"], condition="all of selection_*"))
+    ) == []
+    events = [
+        {"logsource": {"category": "web", "product": "proxy"},
+         "fields": {"method": "GET", "host": "x.example"}},
+    ]
+    assert sigma_lite.evaluate_rule(rule, events) == {0}
+    bad = dict(rule, detection=dict(rule["detection"], condition="1 of missing_*"))
+    assert any("不存在的 selection" in msg for msg in sigma_lite.validate_rule(bad))
+
+
 def test_http_signatures_pass_fixtures() -> None:
     signatures = __import__("json").loads(net.SIGNATURES.read_text(encoding="utf-8"))["signatures"]
     assert net.evaluate_http(signatures, net.load_jsonl(net.HTTP_FIXTURES)) == []
@@ -81,6 +111,15 @@ def test_http_match_requires_all_conditions() -> None:
     assert not net.match_request(sig_row, dict(good, method="GET"))
     assert not net.match_request(sig_row, dict(good, query="callback=dr1003&login_method=1"))
     assert not net.match_request(sig_row, dict(good, path="/eportal/portal/login/extra"))
+
+
+def test_http_match_rejects_unknown_keys() -> None:
+    """复核 9：拼错的 match 键（如 path_sufix）必须报错而不是静默忽略。"""
+    bad = {"method": ["POST"], "path_sufix": ["/eportal/portal/login"]}
+    with pytest.raises(ValueError, match="path_sufix"):
+        net.match_request(bad, {"method": "POST", "path": "/eportal/portal/login"})
+    with pytest.raises(ValueError, match="未知键"):
+        net.validate_match({"query_contains_al": ["x"]})
 
 
 def test_beacon_cv_boundaries() -> None:
@@ -128,6 +167,33 @@ def test_tls_classification_and_fixtures() -> None:
     assert ja3_mod.classify(py, baseline=baseline, python=py) == "python-ssl"
     assert ja3_mod.classify("deadbeef", baseline=baseline, python=py) == "unknown"
     assert net.evaluate_tls(net.load_jsonl(net.TLS_FIXTURES), baseline) == []
+
+
+def test_ja3_golden_vectors_parse_to_fixed_string_and_hash() -> None:
+    """审查 P2-63：固定 ClientHello 捕获必须算出写死的 JA3 string/hash（打破自证循环）。"""
+    rows = [r for r in net.load_jsonl(net.TLS_FIXTURES) if "client_hello_hex" in r]
+    assert len(rows) >= 2
+    hashes = set()
+    for row in rows:
+        hello = ja3_mod.parse_client_hello(bytes.fromhex(row["client_hello_hex"]))
+        assert hello["sni"] == row["expect_sni"]
+        assert ja3_mod.ja3_string(hello) == row["expect_ja3_string"]
+        assert ja3_mod.ja3_hash(hello) == row["expect_ja3_hash"]
+        hashes.add(row["expect_ja3_hash"])
+    assert "93c7d42c0df602fb91589311534831f5" in hashes
+
+
+def test_python_ssl_uses_recorded_baseline_not_only_local_interpreter(monkeypatch) -> None:
+    """审查 P2-63：分类不绑定当前解释器指纹；异机部署用 python_baseline 列表命中。"""
+    baseline = ja3_mod.load_baseline()
+    recorded = ja3_mod.load_python_baseline()
+    assert len(recorded) >= 2
+    monkeypatch.setattr(ja3_mod, "python_ja3", lambda *a, **k: "ffffffffffffffffffffffffffffffff")
+    for digest in recorded:
+        assert ja3_mod.classify(digest, baseline=baseline) == "python-ssl"
+    # 夹具分类只认记录在案的基线（python=[]），不掺当前解释器指纹
+    assert ja3_mod.classify(recorded[-1], baseline=baseline, python=[]) == "python-ssl"
+    assert ja3_mod.classify(recorded[-1], baseline=baseline) == "python-ssl"
 
 
 def test_cli_entrypoints_exit_zero(capsys: pytest.CaptureFixture[str]) -> None:

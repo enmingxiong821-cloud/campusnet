@@ -137,13 +137,17 @@ def looks_like_portal_body(text: str) -> bool:
     return any(marker in low for marker in PORTAL_BODY_MARKERS)
 
 
-def _canary_matches(body: str) -> bool:
+def _canary_matches(body: str, url: str = "", status: int = 0) -> bool:
     """默认探针的正文是不是预期内容（RFC 8952 的 canary 语义）。
 
-    空正文放行：generate_204 这类探针本来就只回状态码，没有正文可核。
+    空正文只对 204 类探针放行（HTTP 204 或 generate_204 本来就没有正文可核）；
+    msftconnecttest 这类有明确文案的探针收到 200 空正文一律判未命中，否则
+    门户/透明代理回 200 空页会被误判成「已在线」（审查 P2-24）。
     """
     lowered = body.strip().lower()
-    return not lowered or any(marker in lowered for marker in ONLINE_MARKERS)
+    if lowered:
+        return any(marker in lowered for marker in ONLINE_MARKERS)
+    return status == 204 or "generate_204" in (url or "").lower()
 
 
 def probe(
@@ -174,7 +178,11 @@ def probe(
     # 只认 http/https。urllib 的 opener 默认挂着 FileHandler，喂 file:// 进去会把
     # 本地文件读出来当正文（online 分支的 detail 就是正文前 120 字节），而 API 的
     # url 参数是外部可控的；ftp:// 同理。这里挡在发请求之前。
-    scheme = urlsplit(url).scheme.lower()
+    try:
+        scheme = urlsplit(url).scheme.lower()
+    except ValueError:
+        # 审查 P2-10：畸形 URL（如 http://[::1）不能让「永不抛异常」的探活炸掉
+        return ProbeResult(False, "bad_url", f"URL 无法解析：{url}", url)
     if scheme not in ("http", "https"):
         return ProbeResult(
             False, "unsupported_scheme", f"只支持 http/https，收到 {scheme or '空'}", url
@@ -202,7 +210,7 @@ def probe(
             # 拿这张表去卡它只会把正常网络判成掉线。
             if (
                 _canary or final in DEFAULT_PROBES
-            ) and not _canary_matches(body):
+            ) and not _canary_matches(body, final, getattr(resp, "status", 0)):
                 return ProbeResult(
                     False,
                     "captive_unknown",
@@ -307,7 +315,11 @@ def probe_configured(
 
 def detect_portal_url(start_url: str, timeout: float = 5.0) -> str | None:
     """从普通网址的 302 跳转里找出认证门户地址。"""
-    parts = urlsplit(start_url)
+    try:
+        parts = urlsplit(start_url)
+    except ValueError:
+        # 审查 P2-10：畸形 URL 直接当作找不到门户，不往上抛
+        return None
     if parts.scheme not in ("http", "https"):
         return None
     opener = _build_opener(insecure=parts.scheme == "https")
@@ -319,7 +331,11 @@ def detect_portal_url(start_url: str, timeout: float = 5.0) -> str | None:
         location = exc.headers.get("Location", "") if exc.headers else ""
         if exc.code in (301, 302, 303, 307, 308) and location:
             location = urljoin(exc.geturl() or start_url, location)
-            if urlsplit(location).scheme in ("http", "https") and is_portal_url(location):
+            try:
+                ok_scheme = urlsplit(location).scheme in ("http", "https")
+            except ValueError:
+                ok_scheme = False
+            if ok_scheme and is_portal_url(location):
                 return location
         return None
     except Exception:  # noqa: BLE001

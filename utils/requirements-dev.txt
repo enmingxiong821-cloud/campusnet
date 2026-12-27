@@ -1,5 +1,17 @@
 # 开发与测试依赖；运行本体不需要安装这些包。
-pytest>=9.2.0
-pytest-cov>=7.1.0
+#
+# 审查 P2-44：全部钉死版本。ci.yml / release.yml 统一 `pip install -r utils/requirements-dev.txt`，
+# workflow 里不再内联包名与版本——发布二进制的内容由这里钉的 pyinstaller 版本决定，
+# 不能由 tag 当天 PyPI 的最新版决定。dependabot 的 pip 扫描目录就是 /utils，升级（含安全
+# 更新）只改这一个文件、由它开 PR；workflow 里内联的版本它看不见（ruff 以前就漏在那）。
+pytest==9.2.0
+pytest-cov==7.1.0
 # 检测工装（detection/）的 Sigma 规则加载需要；缺了它 test_detection_tooling 会整条 skip
-pyyaml>=6.0.5
+pyyaml==6.0.5
+# ci.yml 的 lint 作业用（python -m ruff check）
+ruff==0.17.8
+# ci.yml 的 console-browser 作业用；这只是 Python 包，浏览器由 playwright install 另装
+playwright==1.66.1
+# release.yml 的 build-binary 用：四个发布平台都有 6.22.3 的 wheel
+# （win_amd64 / manylinux x86_64 与 aarch64 / macos universal2）
+pyinstaller==6.22.3

@@ -680,3 +680,61 @@ def test_login_defaults_to_http(monkeypatch: pytest.MonkeyPatch) -> None:
 )
 def test_classify_response_matrix(content: str, status: int, url: str, expected: str) -> None:
     assert classify_response(content, status, url).state == expected
+
+
+# ---------- P2-14 / P2-15 回归 ----------
+
+
+def test_browser_login_skips_hidden_and_capture_extra_fields(
+    monkeypatch: pytest.MonkeyPatch, account: Account
+) -> None:
+    """隐藏域（不可见）与 capture 等非表单配置键不能被 page.fill 盲试（审查 P2-14）。"""
+    hidden = tuple(portal._candidate_selectors("user_ip"))
+    account.extra_fields = {"user_ip": "1.1.1.1", "capture": '{"url": "http://x/"}'}
+    page = _Page(content='{"result":1}', url="http://10.0.0.1/ok", hidden_selectors=hidden)
+    _install_fake_playwright(monkeypatch, page, {})
+    _patch_probe(monkeypatch, online=True)
+
+    assert browser_login(account).state == "success"
+    fills = [c[1] for c in page.calls if c[0] == "fill"]
+    assert not any("user_ip" in selector for selector in fills)
+    assert not any("capture" in selector for selector in fills)
+
+
+def test_browser_login_goto_exception_becomes_login_result(
+    monkeypatch: pytest.MonkeyPatch, account: Account
+) -> None:
+    """page.goto 超时/网络错误要折成 LoginResult('error')，不能冒到调用方（审查 P2-15）。"""
+    page = _Page(content='{"result":1}', url="http://10.0.0.1/ok")
+    captured: dict = {}
+
+    def boom(*_a, **_k):  # noqa: ANN002, ANN003
+        raise RuntimeError("Page.goto: Timeout 30000ms exceeded")
+
+    page.goto = boom  # type: ignore[method-assign]
+    _install_fake_playwright(monkeypatch, page, captured)
+    _patch_probe(monkeypatch, online=True)
+
+    result = browser_login(account, timeout=1.0)
+    assert result.state == "error"
+    assert "打开门户失败" in result.message
+    assert captured["browser"].closed is True
+
+
+def test_browser_login_content_exception_becomes_login_result(
+    monkeypatch: pytest.MonkeyPatch, account: Account
+) -> None:
+    page = _Page(content='{"result":1}', url="http://10.0.0.1/ok")
+    captured: dict = {}
+
+    def boom():  # noqa: ANN202
+        raise RuntimeError("Target closed")
+
+    page.content = boom  # type: ignore[method-assign]
+    _install_fake_playwright(monkeypatch, page, captured)
+    _patch_probe(monkeypatch, online=True)
+
+    result = browser_login(account)
+    assert result.state == "error"
+    assert "打开门户失败" in result.message
+    assert captured["browser"].closed is True

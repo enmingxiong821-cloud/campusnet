@@ -29,6 +29,18 @@ def fake_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("APPDATA", str(appdata))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(config))
     monkeypatch.setattr(Path, "home", staticmethod(lambda: home))
+    # 系统级载体（/etc/systemd/system、/Library/LaunchDaemons）也隔离到临时目录，
+    # 避免本机真的装有系统级服务时干扰 status/verify 用例。
+    monkeypatch.setattr(
+        boot_mod,
+        "_linux_system_unit_path",
+        lambda: tmp_path / "etc-systemd" / boot_mod.SYSTEMD_UNIT,
+    )
+    monkeypatch.setattr(
+        boot_mod,
+        "_macos_daemon_plist_path",
+        lambda: tmp_path / "launchdaemons" / f"{boot_mod.LAUNCHDAEMON_LABEL}.plist",
+    )
     return tmp_path
 
 
@@ -1325,3 +1337,178 @@ def test_cli_bootstart_install_prints_login_only_detail(
     out = capsys.readouterr().out
     assert "说明: " in out
     assert "--mode task" in out
+
+
+# ---------- 审查 P2-54：README 的系统级单元 / LaunchDaemon 也要认 ----------
+
+
+def test_linux_status_and_verify_recognise_system_unit(
+    fake_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _force(monkeypatch, "linux")
+    unit = boot_mod._linux_system_unit_path()
+    unit.parent.mkdir(parents=True, exist_ok=True)
+    unit.write_text("[Service]\nExecStart=/usr/bin/python3 /opt/campusnet/utils/run.py\n", encoding="utf-8")
+    monkeypatch.setattr(boot_mod.shutil, "which", lambda name: f"/usr/bin/{name}")
+
+    def fake_run(args, **kwargs):  # noqa: ANN001, ANN201
+        return (True, "enabled" if "is-enabled" in args else "active")
+
+    monkeypatch.setattr(boot_mod, "_run_quiet", fake_run)
+
+    st = boot_mod.status()
+    assert st.installed is True and st.effective is True
+    assert st.path == unit
+    assert "系统级" in st.detail and "无需登录" in st.detail
+
+    ok, detail = boot_mod.verify()
+    assert ok is True and "系统级" in detail
+
+
+def test_verify_linux_system_unit_enabled_but_inactive(
+    fake_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _force(monkeypatch, "linux")
+    unit = boot_mod._linux_system_unit_path()
+    unit.parent.mkdir(parents=True, exist_ok=True)
+    unit.write_text("[Unit]\n", encoding="utf-8")
+    monkeypatch.setattr(boot_mod.shutil, "which", lambda name: f"/usr/bin/{name}")
+
+    def fake_run(args, **kwargs):  # noqa: ANN001, ANN201
+        if "is-enabled" in args:
+            return (True, "enabled")
+        return (False, "inactive")
+
+    monkeypatch.setattr(boot_mod, "_run_quiet", fake_run)
+
+    ok, detail = boot_mod.verify()
+    assert ok is False and "未在运行" in detail
+
+
+def test_linux_system_unit_disabled_is_not_reported_missing(
+    fake_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _force(monkeypatch, "linux")
+    unit = boot_mod._linux_system_unit_path()
+    unit.parent.mkdir(parents=True, exist_ok=True)
+    unit.write_text("[Unit]\n", encoding="utf-8")
+    monkeypatch.setattr(boot_mod.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(
+        boot_mod,
+        "_run_quiet",
+        lambda args, **kwargs: (False, "disabled" if "is-enabled" in args else "inactive"),
+    )
+
+    st = boot_mod.status()
+    assert st.installed is False
+    assert st.path == unit
+    assert "系统级单元存在但未确认启用" in st.detail
+
+    ok, detail = boot_mod.verify()
+    assert ok is False and "systemctl enable" in detail
+
+
+def test_linux_system_unit_without_systemctl(
+    fake_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _force(monkeypatch, "linux")
+    unit = boot_mod._linux_system_unit_path()
+    unit.parent.mkdir(parents=True, exist_ok=True)
+    unit.write_text("[Unit]\n", encoding="utf-8")
+    monkeypatch.setattr(boot_mod.shutil, "which", lambda _name: None)
+
+    st = boot_mod.status()
+    assert st.installed is False and st.path == unit
+    assert "未找到 systemctl" in st.detail
+
+    ok, detail = boot_mod.verify()
+    assert ok is False and "未找到 systemctl" in detail
+
+
+def test_darwin_status_and_verify_recognise_launchdaemon(
+    fake_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _force(monkeypatch, "darwin")
+    daemon = boot_mod._macos_daemon_plist_path()
+    daemon.parent.mkdir(parents=True, exist_ok=True)
+    daemon.write_text("<plist/>", encoding="utf-8")
+    monkeypatch.setattr(boot_mod.shutil, "which", lambda name: f"/bin/{name}")
+    calls: list[list[str]] = []
+
+    def fake_run(args, **kwargs):  # noqa: ANN001, ANN201
+        calls.append(list(args))
+        return (True, "system/com.campusnet.daemon = {state = running}")
+
+    monkeypatch.setattr(boot_mod, "_run_quiet", fake_run)
+
+    st = boot_mod.status()
+    assert st.installed is True and st.effective is True
+    assert st.path == daemon and "LaunchDaemon" in st.detail
+
+    ok, detail = boot_mod.verify()
+    assert ok is True and "LaunchDaemon" in detail
+    assert any(
+        call[:2] == ["/bin/launchctl", "print"]
+        and "system/com.campusnet.daemon" in call
+        for call in calls
+    )
+
+
+def test_darwin_launchdaemon_not_loaded_is_installed_but_ineffective(
+    fake_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _force(monkeypatch, "darwin")
+    daemon = boot_mod._macos_daemon_plist_path()
+    daemon.parent.mkdir(parents=True, exist_ok=True)
+    daemon.write_text("<plist/>", encoding="utf-8")
+    monkeypatch.setattr(boot_mod.shutil, "which", lambda name: f"/bin/{name}")
+    monkeypatch.setattr(
+        boot_mod, "_run_quiet", lambda args, **kwargs: (False, "Could not find service")
+    )
+
+    st = boot_mod.status()
+    assert st.installed is True and st.effective is False
+    assert "未加载" in st.detail
+
+    ok, detail = boot_mod.verify()
+    assert ok is False and "未加载" in detail
+
+
+def test_darwin_launchdaemon_without_launchctl(
+    fake_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _force(monkeypatch, "darwin")
+    daemon = boot_mod._macos_daemon_plist_path()
+    daemon.parent.mkdir(parents=True, exist_ok=True)
+    daemon.write_text("<plist/>", encoding="utf-8")
+    monkeypatch.setattr(boot_mod.shutil, "which", lambda _name: None)
+
+    st = boot_mod.status()
+    assert st.installed is True and st.effective is False
+    assert "未找到 launchctl" in st.detail
+
+    ok, detail = boot_mod.verify()
+    assert ok is False and "launchctl" in detail
+
+
+# ---------- 审查 P2-55：PowerShell 输出按控制台代码页解码 ----------
+
+
+def test_run_powershell_script_decodes_gbk_error_output(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(boot_mod.shutil, "which", lambda name: f"/usr/bin/{name}")
+
+    class Result:
+        returncode = 1
+        stdout = b""
+        stderr = "Register-ScheduledTask : 拒绝访问".encode("gbk")
+
+    monkeypatch.setattr(boot_mod.subprocess, "run", lambda *a, **k: Result())
+
+    ok, output = boot_mod._run_powershell_script("Register-ScheduledTask")
+
+    assert ok is False
+    assert "拒绝访问" in output
+    assert "\ufffd" not in output
+    assert boot_mod._looks_like_permission_denied(output) is True

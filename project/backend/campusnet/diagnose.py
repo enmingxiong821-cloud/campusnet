@@ -11,6 +11,7 @@ Linux `ping -M do -s <payload>`，macOS `ping -D -s <payload>`；
 
 from __future__ import annotations
 
+import os
 import platform
 import re
 import socket
@@ -125,6 +126,11 @@ def classify(
     return Diagnosis(cause, _SUMMARY[cause], evidence)
 
 
+def _no_window_flags() -> int:
+    """审查 P2-61：pythonw 宿主没有控制台，子进程不传 CREATE_NO_WINDOW 会弹黑窗。"""
+    return 0x08000000 if os.name == "nt" else 0
+
+
 def _ping_ok(target: str, payload: int, timeout_s: float) -> bool:
     system = platform.system().lower()
     if system == "windows":
@@ -137,7 +143,12 @@ def _ping_ok(target: str, payload: int, timeout_s: float) -> bool:
         cmd = ["ping", "-c", "1", "-W", str(max(1, int(round(timeout_s)))),
                "-M", "do", "-s", str(payload), target]
     try:
-        proc = subprocess.run(cmd, capture_output=True, timeout=timeout_s + 2)
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            timeout=timeout_s + 2,
+            creationflags=_no_window_flags(),
+        )
     except (OSError, subprocess.SubprocessError):
         return False
     return proc.returncode == 0

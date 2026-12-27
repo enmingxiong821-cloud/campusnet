@@ -401,12 +401,22 @@ def cmd_egress(args: argparse.Namespace) -> int:
             if not host:
                 print(f"--server 需要 host:port，收到 {item!r}", file=sys.stderr)
                 return 2
+            # 审查 P2-34：STUN 探测只走 AF_INET（IPv4）。带方括号的 IPv6 字面量
+            # （[::1]:3478）或裸 IPv6 拆出来的 host 含冒号，说清楚比抛 traceback 强。
+            if ":" in host:
+                print(f"--server 只支持 IPv4 的 host:port，收到 {item!r}", file=sys.stderr)
+                return 2
             try:
                 servers.append((host, int(port)))
             except ValueError:
                 print(f"--server 端口非法：{item!r}", file=sys.stderr)
                 return 2
-    report = egress_mod.status(servers=servers, timeout=args.timeout)
+    try:
+        report = egress_mod.status(servers=servers, timeout=args.timeout)
+    except egress_mod.EgressError as exc:
+        # 审查 P2-34：兜一层 EgressError，失败给一行中文而不是整段 traceback
+        print(f"出口体检失败：{exc}", file=sys.stderr)
+        return 1
     if getattr(args, "json", False):
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 0 if report.get("ok") else 1
@@ -563,6 +573,26 @@ def cmd_ddns(args: argparse.Namespace) -> int:
         except ddns_mod.DdnsError as exc:
             print(f"配置失败：{exc}", file=sys.stderr)
             return 2
+        # 审查 P2-33：存进去不等于能更新——configured() 对 Cloudflare 还要求 zone、
+        # 对阿里云/DNSPod 还要求 key_id，缺一项 update() 就抛「DDNS 未配置」。这里
+        # 用同一判据把缺的项报出来并返回 2；成功文案只在真正可更新时才打印。
+        if not ddns_mod.configured(config):
+            provider = str(config.get("provider") or "")
+            missing: list[str] = []
+            if not config.get("token_obf"):
+                missing.append("--token 或 CAMPUSNET_DDNS_TOKEN")
+            if provider == "cloudflare" and not config.get("zone"):
+                missing.append("--zone（Cloudflare Zone ID）")
+            elif provider in ("aliyun", "dnspod") and not config.get("key_id"):
+                missing.append("--key-id 或 CAMPUSNET_DDNS_KEY_ID")
+            print(
+                "配置已保存，但还不能自动更新：缺少 " + ("、".join(missing) or "必要字段"),
+                file=sys.stderr,
+            )
+            if not config.get("token_obf"):
+                # 保留原来的提示语，文档与脚本按「还没有令牌」匹配
+                print("注意：还没有令牌，--token 或 CAMPUSNET_DDNS_TOKEN 给一个。", file=sys.stderr)
+            return 2
         print(
             f"DDNS 已配置：{config['provider']} "
             f"{', '.join(config.get('domains') or [config['domain']])} "
@@ -570,9 +600,6 @@ def cmd_ddns(args: argparse.Namespace) -> int:
             f"source={_ddns_source_text(config)} · ttl={config['ttl']} · "
             f"interval={config['interval']}s · enabled={config['enabled']}"
         )
-        if not config["token_obf"]:
-            print("注意：还没有令牌，--token 或 CAMPUSNET_DDNS_TOKEN 给一个。", file=sys.stderr)
-            return 2
         return 0
     if getattr(args, "update", False):
         try:

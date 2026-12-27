@@ -450,3 +450,64 @@ def test_cli_logs_without_file(capsys) -> None:  # noqa: ANN001
     assert cli_mod.main(["logs"]) == 0
 
     assert "还没有日志文件" in capsys.readouterr().out
+
+
+# ---------- 审查 P2-56：桌面不可写时返回 (False, 原因) ----------
+
+
+def test_create_posix_mkdir_oserror_returns_false(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def boom(self, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003, ANN202
+        raise PermissionError("只读桌面")
+
+    monkeypatch.setattr(Path, "mkdir", boom)
+
+    ok, message = shortcuts_mod.create_posix(
+        shortcuts_mod.DEFAULT_SHORTCUTS, tmp_path / "desk", darwin=False
+    )
+
+    assert ok is False and "PermissionError" in message
+
+
+def test_create_posix_write_oserror_returns_false(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def boom(self, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003, ANN202
+        raise PermissionError("只读桌面")
+
+    monkeypatch.setattr(Path, "write_text", boom)
+
+    ok, message = shortcuts_mod.create_posix(
+        shortcuts_mod.DEFAULT_SHORTCUTS, tmp_path, darwin=False
+    )
+
+    assert ok is False and "创建快捷方式" in message
+
+
+def test_create_posix_chmod_oserror_returns_false(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def boom(self, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003, ANN202
+        raise PermissionError("只读桌面")
+
+    monkeypatch.setattr(Path, "chmod", boom)
+
+    ok, message = shortcuts_mod.create_posix(
+        shortcuts_mod.DEFAULT_SHORTCUTS, tmp_path, darwin=True
+    )
+
+    assert ok is False and "创建快捷方式" in message
+
+
+def test_create_catches_oserror_from_create_posix(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def boom(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+        raise OSError("桌面不可写")
+
+    monkeypatch.setattr(shortcuts_mod, "create_posix", boom)
+
+    ok, message = shortcuts_mod.create(tmp_path, platform="linux")
+
+    assert ok is False and "OSError" in message

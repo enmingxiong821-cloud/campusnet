@@ -422,6 +422,9 @@ def test_apply_fixes_runs_commands_and_dns(monkeypatch: pytest.MonkeyPatch) -> N
 
     def fake_run(args, timeout=20.0):  # noqa: ANN001, ANN201
         commands.append(args)
+        if "show" in args:
+            # 审查 P2-57：改 DNS 前会读原配置；这里是自动获取，可正常覆盖。
+            return (0, "通过 DHCP 配置的 DNS 服务器: 10.0.0.2")
         return (0, "ok")
 
     monkeypatch.setattr(sp, "_run", fake_run)
@@ -436,7 +439,7 @@ def test_apply_fixes_runs_commands_and_dns(monkeypatch: pytest.MonkeyPatch) -> N
     assert (sp.SYS_PROFILE_KEY, "NetworkThrottlingIndex", sp.NET_THROTTLING_OFF) in reg_sets
     assert (sp.SYS_PROFILE_KEY, "SystemResponsiveness", 0) in reg_sets
     assert (sp.PSCHED_KEY, "NonBestEffortLimit", 0) in reg_sets
-    dns_cmds = [c for c in commands if "dnsservers" in c]
+    dns_cmds = [c for c in commands if "dnsservers" in c and "show" not in c]
     assert dns_cmds[0] == [
         "netsh", "interface", "ipv4", "set", "dnsservers", "name=以太网", "static",
         "223.5.5.5", "primary",
@@ -459,7 +462,14 @@ def test_apply_fixes_dns_without_alias_or_candidates(monkeypatch: pytest.MonkeyP
 def test_apply_fixes_dns_falls_back_to_first_interface(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(sp.platform, "system", lambda: "Windows")
     cmds: list[list[str]] = []
-    monkeypatch.setattr(sp, "_run", lambda args, timeout=20.0: cmds.append(args) or (0, ""))
+
+    def fake_run(args, timeout=20.0):  # noqa: ANN001, ANN201
+        cmds.append(args)
+        if "show" in args:
+            return (0, "DNS servers configured through DHCP: 127.0.0.1")
+        return (0, "")
+
+    monkeypatch.setattr(sp, "_run", fake_run)
     monkeypatch.setattr(sp, "_reg_set", lambda *a, **k: (True, "ok"))
     monkeypatch.setattr(sp, "dns_servers", lambda: [{"interface": "Loopback Pseudo-Interface 1", "servers": ["127.0.0.1"]}])
     results = sp.apply_fixes(include_dns=True, dns_servers_to_set=["223.5.5.5"])
@@ -492,7 +502,9 @@ def test_restore_defaults_dry_run_and_real(monkeypatch: pytest.MonkeyPatch) -> N
     assert all(r.ok for r in real)
     cmds = [c for c in called if isinstance(c, list) and c]
     assert any(c[-1] == "rss=default" for c in cmds)
-    assert any(c[-1] == "source=dhcp" and "name=以太网" in c for c in cmds)
+    # 审查 P2-57 复核补充：没记录 tune_dns_interface 时不再把静态 DNS 重置成 DHCP
+    assert not any(c[:3] == ["netsh", "interface", "ipv4"] for c in cmds)
+    assert any(r.key == "dns" and "跳过" in r.detail for r in real)
     assert any(c[-1] == "1" for c in cmds if c[:1] == ["powercfg"])
 
 
@@ -854,7 +866,10 @@ def test_restore_dns_only_touches_recorded_interface(monkeypatch: pytest.MonkeyP
     assert len(dns_cmds) == 1 and "name=以太网" in dns_cmds[0]
 
 
-def test_restore_dns_skips_auto_interfaces_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_restore_dns_without_recorded_interface_keeps_static_dns(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """审查 P2-57 复核补充：从未跑过 tune --dns 就 --restore，不能动手动静态 DNS。"""
     monkeypatch.setattr(sp.platform, "system", lambda: "Windows")
     called: list = []
 
@@ -873,9 +888,10 @@ def test_restore_dns_skips_auto_interfaces_by_default(monkeypatch: pytest.Monkey
             {"interface": "WLAN", "servers": ["10.0.0.1"]},
         ]
     )
-    sp.restore_defaults()
-    dns_cmds = [c for c in called if c[:3] == ["netsh", "interface", "ipv4"] and c[-1] == "source=dhcp"]
-    assert len(dns_cmds) == 1 and "name=以太网" in dns_cmds[0]
+    results = sp.restore_defaults()
+    dns_cmds = [c for c in called if c[:3] == ["netsh", "interface", "ipv4"]]
+    assert dns_cmds == []
+    assert any(r.key == "dns" and r.ok and "跳过" in r.detail for r in results)
 
 
 def test_dns_target_interface_prefers_last_non_loopback(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1321,3 +1337,168 @@ def test_speed_record_upload_and_speed_records_both() -> None:
 
     partial = {"ok": True, "download": {"ok": False, "errors": ["x"]}, "upload": {"ok": True, "mbps": 66.0, "upload": True, "url": "u"}}
     assert [r["kind"] for r in sp.speed_records(partial)] == ["upload"]
+
+
+# ---------------------------------------------------------------- 审查 P2-57：DNS 回滚与静态 DNS 保护
+
+
+def test_dns_snapshot_reads_static_dhcp_and_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    outputs = {
+        "static": (0, "静态配置的 DNS 服务器: 10.0.0.2\n                                    10.0.0.3"),
+        "dhcp": (0, "通过 DHCP 配置的 DNS 服务器: 10.0.0.1"),
+        "fail": (1, "错误"),
+    }
+    monkeypatch.setattr(sp, "_run", lambda args, timeout=20.0: outputs[args[-1].split("=")[-1]])
+    monkeypatch.setattr(sp, "dns_servers", lambda: [{"interface": "static", "servers": ["10.0.0.2", "10.0.0.3"]}])
+    assert sp._dns_snapshot("static") == {"auto": False, "servers": ["10.0.0.2", "10.0.0.3"]}
+    assert sp._dns_snapshot("dhcp") == {"auto": True, "servers": []}
+    assert sp._dns_snapshot("fail") is None
+
+
+def test_apply_fixes_dns_backs_up_static_and_restore_restores_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sp.platform, "system", lambda: "Windows")
+    commands: list[list[str]] = []
+
+    def fake_run(args, timeout=20.0):  # noqa: ANN001, ANN201
+        commands.append(args)
+        if "show" in args:
+            return (0, "静态配置的 DNS 服务器: 10.0.0.2\n                                    10.0.0.3")
+        return (0, "ok")
+
+    monkeypatch.setattr(sp, "_run", fake_run)
+    monkeypatch.setattr(sp, "_reg_set", lambda *a, **k: (True, "ok"))
+    monkeypatch.setattr(sp, "_reg_delete", lambda *a, **k: (True, "ok"))
+    monkeypatch.setattr(sp, "dns_servers", lambda: [{"interface": "以太网", "servers": ["10.0.0.2", "10.0.0.3"]}])
+    monkeypatch.setattr(sp, "dns_target_interface", lambda: "以太网")
+
+    # 静态 DNS 没有显式确认时拒绝覆盖，也不写备份
+    blocked = sp.apply_fixes(include_dns=True, dns_servers_to_set=["223.5.5.5"])
+    assert any(r.key == "dns" and r.ok is False and "静态 DNS" in r.detail for r in blocked)
+    assert not any("223.5.5.5" in c for c in commands)
+    assert sp._load_dns_backup() == {}
+
+    applied = sp.apply_fixes(
+        include_dns=True,
+        dns_servers_to_set=["223.5.5.5", "119.29.29.29"],
+        allow_static_dns_overwrite=True,
+    )
+    assert all(r.ok for r in applied), [r for r in applied if not r.ok]
+    assert sp._load_dns_backup() == {"以太网": {"auto": False, "servers": ["10.0.0.2", "10.0.0.3"]}}
+    assert any("223.5.5.5" in c and c[-1] == "primary" for c in commands)
+
+    commands.clear()
+    restored = sp.restore_defaults(dns_interface="以太网")
+    assert all(r.ok for r in restored)
+    dns_cmds = [c for c in commands if c[:3] == ["netsh", "interface", "ipv4"]]
+    assert dns_cmds[0] == [
+        "netsh", "interface", "ipv4", "set", "dnsservers", "name=以太网", "static",
+        "10.0.0.2", "primary",
+    ]
+    assert dns_cmds[1] == [
+        "netsh", "interface", "ipv4", "add", "dnsservers", "name=以太网", "10.0.0.3", "index=2",
+    ]
+    assert not any(c[-1] == "source=dhcp" for c in commands)
+
+
+def test_apply_fixes_dns_keeps_first_backup_on_second_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sp.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(sp, "_run", lambda *a, **k: (0, "ok"))
+    monkeypatch.setattr(sp, "_reg_set", lambda *a, **k: (True, "ok"))
+    monkeypatch.setattr(sp, "dns_servers", lambda: [])
+    monkeypatch.setattr(sp, "dns_target_interface", lambda: "以太网")
+    snapshots = iter([
+        {"auto": False, "servers": ["10.0.0.2"]},
+        {"auto": False, "servers": ["223.5.5.5"]},
+    ])
+    monkeypatch.setattr(sp, "_dns_snapshot", lambda alias: next(snapshots))
+    saved: dict = {}
+    monkeypatch.setattr(sp, "_load_dns_backup", lambda: {k: dict(v) for k, v in saved.items()})
+    monkeypatch.setattr(sp, "_save_dns_backup", lambda backup: saved.update(backup) or True)
+
+    for _ in range(2):
+        results = sp.apply_fixes(
+            include_dns=True,
+            dns_servers_to_set=["223.5.5.5"],
+            allow_static_dns_overwrite=True,
+        )
+        assert any(r.key == "dns" and r.ok for r in results)
+    assert saved == {"以太网": {"auto": False, "servers": ["10.0.0.2"]}}
+
+
+def test_apply_fixes_dns_skips_when_snapshot_unreadable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sp.platform, "system", lambda: "Windows")
+    commands: list[list[str]] = []
+    monkeypatch.setattr(sp, "_run", lambda args, timeout=20.0: commands.append(args) or (0, "ok"))
+    monkeypatch.setattr(sp, "_reg_set", lambda *a, **k: (True, "ok"))
+    monkeypatch.setattr(sp, "dns_servers", lambda: [])
+    monkeypatch.setattr(sp, "dns_target_interface", lambda: "以太网")
+    monkeypatch.setattr(sp, "_dns_snapshot", lambda alias: None)
+
+    results = sp.apply_fixes(include_dns=True, dns_servers_to_set=["223.5.5.5"])
+    dns_results = [r for r in results if r.key == "dns"]
+    assert len(dns_results) == 1 and dns_results[0].ok is False
+    assert "回滚" in dns_results[0].detail
+    assert not any("223.5.5.5" in c for c in commands)
+
+
+def test_apply_fixes_dns_skips_when_backup_cannot_save(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sp.platform, "system", lambda: "Windows")
+    commands: list[list[str]] = []
+    monkeypatch.setattr(sp, "_run", lambda args, timeout=20.0: commands.append(args) or (0, "ok"))
+    monkeypatch.setattr(sp, "_reg_set", lambda *a, **k: (True, "ok"))
+    monkeypatch.setattr(sp, "dns_servers", lambda: [])
+    monkeypatch.setattr(sp, "dns_target_interface", lambda: "以太网")
+    monkeypatch.setattr(sp, "_dns_snapshot", lambda alias: {"auto": True, "servers": []})
+    monkeypatch.setattr(sp, "_load_dns_backup", lambda: {})
+    monkeypatch.setattr(sp, "_save_dns_backup", lambda backup: False)
+
+    results = sp.apply_fixes(include_dns=True, dns_servers_to_set=["223.5.5.5"])
+    assert any(r.key == "dns" and r.ok is False and "回滚信息保存失败" in r.detail for r in results)
+    assert not any("223.5.5.5" in c for c in commands)
+
+
+def test_restore_defaults_uses_own_backup_when_interface_not_recorded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sp.platform, "system", lambda: "Windows")
+    commands: list[list[str]] = []
+    monkeypatch.setattr(sp, "_run", lambda args, timeout=20.0: commands.append(args) or (0, "ok"))
+    monkeypatch.setattr(sp, "_reg_delete", lambda *a, **k: (True, "ok"))
+    assert sp._save_dns_backup({"WLAN": {"auto": True, "servers": []}})
+
+    results = sp.restore_defaults()
+    assert all(r.ok for r in results)
+    dns_cmds = [c for c in commands if c[:3] == ["netsh", "interface", "ipv4"]]
+    assert dns_cmds == [
+        ["netsh", "interface", "ipv4", "set", "dnsservers", "name=WLAN", "source=dhcp"]
+    ]
+
+
+# ---------------------------------------------------------------- 审查 P2-61：pythonw 下不弹黑窗
+
+
+def test_run_passes_create_no_window_flags(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict = {}
+
+    class _Done:
+        returncode = 0
+        stdout = b"ok"
+        stderr = b""
+
+    def fake_run(args, **kwargs):  # noqa: ANN001, ANN201
+        seen.update(kwargs)
+        return _Done()
+
+    monkeypatch.setattr(sp, "_no_window_flags", lambda: 0x08000000)
+    monkeypatch.setattr(sp.subprocess, "run", fake_run)
+    rc, out = sp._run(["netsh", "interface", "show", "interfaces"])
+    assert rc == 0 and out == "ok"
+    assert seen.get("creationflags") == 0x08000000

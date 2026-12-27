@@ -67,6 +67,32 @@ def test_mask_username_and_redaction_helpers() -> None:
     assert account["extra_fields"]["match_ssid"] == "CAMPUS"
 
 
+def test_redact_account_masks_name_and_url_query() -> None:
+    """审查 P2-7：备注名与 username 同样打码；门户/探活 URL 去掉查询串与 userinfo。"""
+    account = bundle._redact_account(
+        {
+            "name": "2023123456",
+            "username": "2023123456",
+            "portal_url": "http://10.0.0.1/eportal/?token=abc&x=1",
+            "probe_url": "https://user:pw@example.com/check?key=secret#frag",
+            "extra_fields": {"match_ssid": "CAMPUS"},
+        }
+    )
+    blob = json.dumps(account, ensure_ascii=False)
+    assert account["name"] == bundle._mask_username("2023123456")
+    assert "2023123456" not in blob
+    assert account["portal_url"] == "http://10.0.0.1/eportal/"
+    assert account["probe_url"] == "https://example.com/check"
+    assert "token" not in blob and "abc" not in blob
+    assert "secret" not in blob and "frag" not in blob and "user:pw" not in blob
+    assert account["extra_fields"]["match_ssid"] == "CAMPUS"
+    # 畸形 URL 也不能让排查包生成失败
+    broken = bundle._redact_account(
+        {"username": "u1", "name": "x", "portal_url": "http://[::1", "probe_url": ""}
+    )
+    assert broken["portal_url"] == "***" and broken["probe_url"] == ""
+
+
 def test_build_bundle_zips_redacted_files(store, tmp_path, monkeypatch) -> None:  # noqa: ANN001
     logs = tmp_path / "logs"
     logs.mkdir()
@@ -110,6 +136,8 @@ def test_build_bundle_zips_redacted_files(store, tmp_path, monkeypatch) -> None:
     assert info["version"]
     accounts = json.loads(files["accounts.json"])
     assert accounts[0]["username"] == "20****01"
+    assert accounts[0]["name"] == "**"
+    assert "token" not in accounts[0]["portal_url"]
     assert accounts[0]["extra_fields"]["capture"] == "***"
     assert accounts[0]["extra_fields"]["match_ssid"] == "CAMPUS"
     assert "pw-secret" not in files["accounts.json"] and "20240001" not in files["accounts.json"]

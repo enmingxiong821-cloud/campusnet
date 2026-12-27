@@ -199,32 +199,14 @@ def test_parse_portal_page_hints_empty() -> None:
     assert portal._parse_portal_page_hints("") == {}
 
 
-class _FakeResponse:
-    headers: dict[str, str] = {}
-
-    def __init__(self, body: str) -> None:
-        self._body = body.encode("utf-8")
-
-    def read(self, _n: int = -1) -> bytes:
-        return self._body
-
-    def __enter__(self):  # noqa: ANN204
-        return self
-
-    def __exit__(self, *a):  # noqa: ANN002
-        return False
-
-
 def test_page_hints_feed_srun_config(monkeypatch: pytest.MonkeyPatch) -> None:
     body = (
         '<html><script>var CONFIG = { ip:"10.110.3.4", ac_id:"8", enc:"srun_bx1" };</script></html>'
     )
 
-    class _FakeOpener:
-        def open(self, request, timeout=0):  # noqa: ANN001, ARG002
-            return _FakeResponse(body)
-
-    monkeypatch.setattr(portal.probe_mod, "_build_opener", lambda insecure=False: _FakeOpener())
+    monkeypatch.setattr(
+        portal, "_fetch_portal_page", lambda url, timeout=6.0: body
+    )
     acc = _account(portal_url="http://10.0.0.1/srun_portal_pc")
 
     ip = portal._local_ip_for_portal(acc.portal_url)
@@ -238,11 +220,9 @@ def test_page_hints_feed_srun_config(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_page_hints_respect_explicit_extra(monkeypatch: pytest.MonkeyPatch) -> None:
     body = '<html>var CONFIG = { ip:"10.110.3.4", ac_id:"8", enc:"srun_bx1" };</html>'
 
-    class _FakeOpener:
-        def open(self, request, timeout=0):  # noqa: ANN001, ARG002
-            return _FakeResponse(body)
-
-    monkeypatch.setattr(portal.probe_mod, "_build_opener", lambda insecure=False: _FakeOpener())
+    monkeypatch.setattr(
+        portal, "_fetch_portal_page", lambda url, timeout=6.0: body
+    )
     acc = _account(
         portal_url="http://10.0.0.2/srun_portal_pc",
         extra_fields={"ac_id": "3", "enc": "srun_custom"},
@@ -257,3 +237,38 @@ def test_page_hints_expire() -> None:
     portal._PAGE_HINTS[url] = (time.monotonic() - portal._PAGE_HINT_TTL - 1, {"ac_id": "8"})
     assert portal._page_hints(url) == {}
     assert url not in portal._PAGE_HINTS
+
+
+def test_auto_login_capture_template_keeps_plain_password_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    """带抓包模板时不能按 profile 改写 pw_mode：[[PW]] 要按抓包原编码渲染（复核补充）。"""
+    import json
+
+    from campusnet import profiles as profiles_mod
+
+    acc = _account(
+        portal_url="http://10.0.0.1/eportal/portal/login",
+        extra_fields={
+            "capture": json.dumps(
+                {
+                    "url": "http://10.0.0.1/eportal/portal/login",
+                    "fields": {"DDDDD": "[[USER]]", "upass": "[[PW]]"},
+                }
+            )
+        },
+    )
+    _patch_page(monkeypatch, "<html>drcom eportal loadConfig</html>")
+    profile = profiles_mod.Profile(
+        id="fake", name="假门户", login_mode="drcom", password_mode="base64"
+    )
+    monkeypatch.setattr(profiles_mod, "identify", lambda *a, **k: (profile, "token"))
+    captured: dict[str, str] = {}
+
+    def fake(mode, account, **_kw):  # noqa: ANN001
+        captured["mode"] = mode
+        captured["password_mode"] = account.password_mode
+        return LoginResult("success", "ok", "")
+
+    monkeypatch.setattr(portal, "_login_by_mode", fake)
+    result = portal.auto_login(acc)
+    assert result.ok
+    assert captured == {"mode": "http", "password_mode": "plain"}

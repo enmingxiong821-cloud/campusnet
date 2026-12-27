@@ -12,10 +12,12 @@
 
 from __future__ import annotations
 
+import ctypes
 import os
 import shutil
 import subprocess
 import tempfile
+from ctypes import wintypes
 from pathlib import Path
 from typing import Any
 from xml.sax.saxutils import escape
@@ -317,70 +319,99 @@ def connect_lan(
 WLAN_SET_EAPHOST_DATA_ALL_USERS = 0x00000001
 
 
-def _wlan_set_eap_userdata(profile: str, xml_text: str, all_users: bool = False) -> tuple[bool, str]:
+# 审查 P2-45：WLAN API 结构体提到模块级，测试可以用假 wlanapi 填充接口列表。
+class _GUID(ctypes.Structure):
+    _fields_ = [
+        ("Data1", wintypes.DWORD),
+        ("Data2", wintypes.WORD),
+        ("Data3", wintypes.WORD),
+        ("Data4", ctypes.c_ubyte * 8),
+    ]
+
+
+class _WLAN_INTERFACE_INFO(ctypes.Structure):
+    _fields_ = [
+        ("InterfaceGuid", _GUID),
+        ("strInterfaceDescription", wintypes.WCHAR * 256),
+        ("isState", wintypes.DWORD),
+    ]
+
+
+class _WLAN_INTERFACE_INFO_LIST(ctypes.Structure):
+    _fields_ = [
+        ("dwNumberOfItems", wintypes.DWORD),
+        ("dwIndex", wintypes.DWORD),
+        ("InterfaceInfo", _WLAN_INTERFACE_INFO * 1),
+    ]
+
+
+def _bind_wlanapi(wlanapi: Any) -> bool:
+    """给 wlanapi 的五个函数钉上 ctypes 签名（审查 P2-45）。
+
+    缺少导出函数返回 False；测试假对象（绑定方法）设不了 argtypes 就跳过——
+    Python 假函数本身不做 ctypes 类型校验，不影响调用。
+    """
+    try:
+        open_handle = wlanapi.WlanOpenHandle
+        close_handle = wlanapi.WlanCloseHandle
+        enum_interfaces = wlanapi.WlanEnumInterfaces
+        set_userdata = wlanapi.WlanSetProfileEapXmlUserData
+        free_memory = wlanapi.WlanFreeMemory
+    except AttributeError:
+        return False
+    try:
+        open_handle.argtypes = [
+            wintypes.DWORD,
+            ctypes.c_void_p,
+            ctypes.POINTER(wintypes.DWORD),
+            ctypes.POINTER(wintypes.HANDLE),
+        ]
+        open_handle.restype = wintypes.DWORD
+        close_handle.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
+        close_handle.restype = wintypes.DWORD
+        enum_interfaces.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.POINTER(_WLAN_INTERFACE_INFO_LIST)),
+        ]
+        enum_interfaces.restype = wintypes.DWORD
+        set_userdata.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(_GUID),
+            wintypes.LPCWSTR,
+            wintypes.DWORD,
+            wintypes.LPCWSTR,
+            ctypes.c_void_p,
+        ]
+        set_userdata.restype = wintypes.DWORD
+        free_memory.argtypes = [ctypes.c_void_p]
+        free_memory.restype = None
+    except (AttributeError, TypeError):
+        pass
+    return True
+
+
+def _wlan_set_eap_userdata(
+    profile: str,
+    xml_text: str,
+    all_users: bool = False,
+    wlanapi: Any = None,
+) -> tuple[bool, str]:
     """调 wlanapi 的 WlanSetProfileEapXmlUserData，把 EAP 用户数据绑到无线配置。
 
     netsh wlan 没有写 EAP 凭据的子命令，只能走 WLAN API。返回 (成功, 说明)；
     失败时带 Win32 错误码（87=XML 不合法，1168=配置不存在，5=权限不足）。
+    wlanapi 参数供测试注入假 API（照 netwatch.start(iphlpapi=...)），正常调用不用传。
     """
     if os.name != "nt":
         return False, "仅支持 Windows"
-    import ctypes
-    from ctypes import wintypes
-
-    class GUID(ctypes.Structure):
-        _fields_ = [
-            ("Data1", wintypes.DWORD),
-            ("Data2", wintypes.WORD),
-            ("Data3", wintypes.WORD),
-            ("Data4", ctypes.c_ubyte * 8),
-        ]
-
-    class WLAN_INTERFACE_INFO(ctypes.Structure):
-        _fields_ = [
-            ("InterfaceGuid", GUID),
-            ("strInterfaceDescription", wintypes.WCHAR * 256),
-            ("isState", wintypes.DWORD),
-        ]
-
-    class WLAN_INTERFACE_INFO_LIST(ctypes.Structure):
-        _fields_ = [
-            ("dwNumberOfItems", wintypes.DWORD),
-            ("dwIndex", wintypes.DWORD),
-            ("InterfaceInfo", WLAN_INTERFACE_INFO * 1),
-        ]
-
-    try:
-        wlanapi = ctypes.WinDLL("wlanapi")
-    except OSError as exc:
-        return False, f"加载 wlanapi 失败: {exc}"
-
-    wlanapi.WlanOpenHandle.argtypes = [
-        wintypes.DWORD,
-        ctypes.c_void_p,
-        ctypes.POINTER(wintypes.DWORD),
-        ctypes.POINTER(wintypes.HANDLE),
-    ]
-    wlanapi.WlanOpenHandle.restype = wintypes.DWORD
-    wlanapi.WlanCloseHandle.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
-    wlanapi.WlanCloseHandle.restype = wintypes.DWORD
-    wlanapi.WlanEnumInterfaces.argtypes = [
-        wintypes.HANDLE,
-        ctypes.c_void_p,
-        ctypes.POINTER(ctypes.POINTER(WLAN_INTERFACE_INFO_LIST)),
-    ]
-    wlanapi.WlanEnumInterfaces.restype = wintypes.DWORD
-    wlanapi.WlanSetProfileEapXmlUserData.argtypes = [
-        wintypes.HANDLE,
-        ctypes.POINTER(GUID),
-        wintypes.LPCWSTR,
-        wintypes.DWORD,
-        wintypes.LPCWSTR,
-        ctypes.c_void_p,
-    ]
-    wlanapi.WlanSetProfileEapXmlUserData.restype = wintypes.DWORD
-    wlanapi.WlanFreeMemory.argtypes = [ctypes.c_void_p]
-    wlanapi.WlanFreeMemory.restype = None
+    if wlanapi is None:
+        try:
+            wlanapi = ctypes.WinDLL("wlanapi")  # type: ignore[attr-defined]
+        except (OSError, AttributeError) as exc:
+            return False, f"加载 wlanapi 失败: {exc}"
+    if not _bind_wlanapi(wlanapi):  # 审查 P2-45
+        return False, "加载 wlanapi 失败: 缺少导出函数"
 
     negotiated = wintypes.DWORD()
     handle = wintypes.HANDLE()
@@ -388,7 +419,7 @@ def _wlan_set_eap_userdata(profile: str, xml_text: str, all_users: bool = False)
     if rc != 0:
         return False, f"WlanOpenHandle 失败: Win32 错误 {rc}"
     try:
-        iface_list = ctypes.POINTER(WLAN_INTERFACE_INFO_LIST)()
+        iface_list = ctypes.POINTER(_WLAN_INTERFACE_INFO_LIST)()
         rc = wlanapi.WlanEnumInterfaces(handle, None, ctypes.byref(iface_list))
         if rc != 0:
             return False, f"WlanEnumInterfaces 失败: Win32 错误 {rc}"

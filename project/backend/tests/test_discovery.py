@@ -549,6 +549,71 @@ def test_discover_never_raises_on_garbage_seed() -> None:
     assert report["hints"]
 
 
+# ---------- P2-9/P2-10：scheme 白名单与畸形 URL ----------
+
+
+def test_fetch_and_scan_urls_reject_non_http_scheme(tmp_path) -> None:  # noqa: ANN001
+    """审查 P2-9：_fetch 不能把 file:// 本地文件当页面读出来。"""
+    secret = tmp_path / "secret.html"
+    secret.write_text(NESTED_LOGIN_HTML.replace("内层登录页", "SECRET"), encoding="utf-8")
+    uri = secret.as_uri()
+
+    assert discovery._fetch(uri, timeout=1.0) is None
+    assert discovery.scan_urls((uri,)) == []
+
+
+def test_analyze_deep_ignores_file_redirect(portal_server, tmp_path) -> None:  # noqa: ANN001
+    """审查 P2-9：302 Location: file:// 不能被跟随并解析回显本地文件。"""
+    base, _handler = portal_server
+    secret = tmp_path / "secret.html"
+    secret.write_text(NESTED_LOGIN_HTML.replace("内层登录页", "SECRET"), encoding="utf-8")
+
+    candidate = discovery._analyze_deep(
+        f"{base}/go",
+        REDIRECT_SHELL_HTML,
+        timeout=3.0,
+        status=302,
+        headers={"location": secret.as_uri()},
+    )
+
+    assert candidate.username_field == ""
+    assert candidate.password_field == ""
+    assert "SECRET" not in candidate.title
+    assert candidate.url.startswith("http://")
+    assert "file:" not in candidate.url
+
+
+def test_analyze_deep_ignores_file_redirect_in_nested_page(portal_server, tmp_path) -> None:  # noqa: ANN001
+    base, handler = portal_server
+    secret = tmp_path / "secret.html"
+    secret.write_text(NESTED_LOGIN_HTML.replace("内层登录页", "SECRET"), encoding="utf-8")
+    handler.pages["/shell"] = IFRAME_SHELL_HTML
+    handler.redirects["/login"] = secret.as_uri()
+
+    candidates = discovery.scan_urls((f"{base}/shell",))
+
+    assert len(candidates) == 1
+    assert candidates[0].username_field == ""
+    assert "SECRET" not in candidates[0].title
+    assert "file:" not in candidates[0].url
+
+
+def test_malformed_urls_never_raise() -> None:
+    """审查 P2-10：带方括号的畸形 URL / 非法端口不能把发现流程抛崩。"""
+    assert discovery.is_url("http://[::1") is False
+    assert discovery.is_url("http://[::1/") is False
+    assert discovery.is_url("") is False
+    assert discovery.detect_dns_hijack("[::1") is None
+    assert discovery._tcp_reachable("http://[::1", 0.1) is False
+    assert discovery._tcp_reachable("http://127.0.0.1:notaport/", 0.1) is False
+    assert discovery.scan_urls(("http://[::1",)) == []
+
+    report = discovery.discover(seed="http://[::1", timeout=1.0, include_gateway_scan=False)
+    assert isinstance(report, dict)
+    assert any("忽略非 http/https" in hint for hint in report["hints"])
+
+
+
 def test_discover_candidates_sorted_by_credibility(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

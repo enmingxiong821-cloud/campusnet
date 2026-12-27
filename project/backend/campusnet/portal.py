@@ -238,6 +238,8 @@ _JS_REDIRECT_RE = re.compile(
 
 NESTED_PAGE_LIMIT = 6
 NESTED_DEPTH = 2
+# 壳页里的 iframe/meta/JS 目标自己再 302 时最多跟几跳（审查 P2-21）
+NESTED_REDIRECT_HOPS = 3
 
 
 def _usable_portal_url(raw: str, base_url: str) -> str:
@@ -245,8 +247,12 @@ def _usable_portal_url(raw: str, base_url: str) -> str:
     raw = html.unescape((raw or "").strip())
     if not raw or raw.startswith(("#", "javascript:", "about:", "data:", "mailto:")):
         return ""
-    target = urllib.parse.urljoin(base_url, raw)
-    parts = urllib.parse.urlsplit(target)
+    try:
+        target = urllib.parse.urljoin(base_url, raw)
+        parts = urllib.parse.urlsplit(target)
+    except ValueError:
+        # 畸形 URL（如未闭合的 IPv6 方括号）不能让登录流程抛异常（审查 P2-10）
+        return ""
     if parts.scheme not in ("http", "https") or not parts.netloc:
         return ""
     return urllib.parse.urlunsplit(parts._replace(fragment=""))
@@ -310,10 +316,29 @@ def _nested_login_page(
                 continue
             seen.add(target)
             fetched += 1
-            status, sub, sub_final, _hdrs = _fetch(opener, target, referer=url, timeout=timeout)
+            status, sub, sub_final, hdrs = _fetch(opener, target, referer=url, timeout=timeout)
+            # 子页自己也会 302（如 /login → /login?xxx）：_fetch 不跟随重定向
+            # （刻意保留 Location 给登录提交判定用），这里顺着 Location 再跟
+            # 最多 NESTED_REDIRECT_HOPS 跳，同一 CookieJar 继续携带（审查 P2-21）。
+            current = target
+            hops = 0
+            while (
+                status in (301, 302, 303, 307, 308)
+                and hdrs.get("location")
+                and hops < NESTED_REDIRECT_HOPS
+            ):
+                nxt = urllib.parse.urljoin(current, hdrs["location"])
+                if nxt in seen:
+                    break
+                seen.add(nxt)
+                hops += 1
+                current = nxt
+                status, sub, sub_final, hdrs = _fetch(
+                    opener, current, referer=url, timeout=timeout
+                )
             if status == 0 or not sub:
                 continue
-            page_url = sub_final or target
+            page_url = sub_final or current
             forms = parse_forms(sub)
             profile, _ = profiles_mod.identify(sub, page_url)
             form = pick_login_form(forms, profile)
@@ -512,13 +537,28 @@ def classify_response(body: str, status: int, final_url: str) -> LoginResult:
     from . import profiles as profiles_mod
 
     profile, _ = profiles_mod.identify(text, final_url)
+    # 规则层「失败标记优先于成功标记」：门户失败时常把原登录页连同模板/JS 里的
+    # 「登录成功」指导文案一起回显，先看成功标记会把错密码判成成功——又不带
+    # terminal，600 秒冷却起不来，程序拿着错密码一轮轮重登（审查 P2-19）。
+    if profile is not None:
+        for marker in profile.failure_markers:
+            if marker.lower() in low:
+                return LoginResult(
+                    "failed", "门户返回登录失败", marker, terminal=_is_credential_failure(marker)
+                )
+
+    # 通用终态失败同样排在规则成功标记之前（审查 P2-19）。
+    for token in ("passworderror", "密码错误", "密码不正确", "wrongpassword", "invalidpassword"):
+        if token in low:
+            return LoginResult("failed", "门户提示密码错误", token, terminal=True)
+
+    if "userdeny" in low:
+        return LoginResult("failed", "门户拒绝（账号被禁用或凭据无效）", "userdeny", terminal=True)
+
     if profile is not None:
         for marker in profile.success_markers:
             if marker.lower() in low:
                 return LoginResult("success", "门户返回成功", marker)
-        for marker in profile.failure_markers:
-            if marker.lower() in low:
-                return LoginResult("failed", "门户返回登录失败", marker)
 
     # result 必须带边界匹配。
     # 简单 `"result":1` in body 会把 result:10 / result:12 当成功——
@@ -532,13 +572,6 @@ def classify_response(body: str, status: int, final_url: str) -> LoginResult:
     for token in ('"success":true', 'success":true'):
         if token in low.replace(" ", ""):
             return LoginResult("success", "门户返回成功", token)
-
-    for token in ("passworderror", "密码错误", "密码不正确", "wrongpassword", "invalidpassword"):
-        if token in low:
-            return LoginResult("failed", "门户提示密码错误", token, terminal=True)
-
-    if "userdeny" in low:
-        return LoginResult("failed", "门户拒绝（账号被禁用或凭据无效）", "userdeny", terminal=True)
 
     # 「已在线」必须排在两条凭据失败之后：它是「没登上但看着没事」的兜底判定，
     # 排在前面就会盖住明确的密码错误——被盖住的那次不落 terminal，600 秒冷却
@@ -711,7 +744,8 @@ def capture_login(
         emit("done", f"门户拒绝抓包回放：{result.message}")
         return result
     emit("verify", "门户已受理，正在复检网络是否放行")
-    check = probe_mod.probe(account.probe_url, timeout=timeout, insecure=insecure_scheme)
+    # 与 monitor 保持同一判定函数：支持多地址 probe_url 与 probe 插件（审查 P2-22）
+    check = probe_mod.probe_configured(account.probe_url, timeout=timeout, insecure=insecure_scheme)
     if check.online:
         emit("done", "登录成功，网络已放行")
         session_mod.save(store, landing or url, account.username, cookies)
@@ -837,7 +871,9 @@ def http_login(
         return result
 
     emit("verify", "门户已受理，正在复检网络是否放行")
-    check = probe_mod.probe(account.probe_url, timeout=timeout, insecure=insecure)
+    # 用 probe_configured 与 monitor 同一判定（多地址 probe_url / probe 插件）；
+    # insecure 要传算好的 insecure_scheme（https 门户自签探针也要跳过校验，审查 P2-22）。
+    check = probe_mod.probe_configured(account.probe_url, timeout=timeout, insecure=insecure_scheme)
     if check.online:
         emit("done", "登录成功，网络已放行")
         session_mod.save(store, portal, account.username, cookies)
@@ -960,10 +996,22 @@ def browser_login(
                             selector + (f" screenshot={shot}" if shot else ""),
                         )
 
+            # 只填真实存在且可编辑的控件，并给附加字段总预算：对每个键盲试
+            # 5 个选择器 × 1.5s 超时，隐藏域（user_ip/user_mac）与不存在的键
+            # （capture 等配置项）会白等十几秒到一分钟（审查 P2-14）。
+            extra_deadline = time.monotonic() + 3.0
             for key, value in account.extra_fields.items():
+                if key == "capture" or value is None:
+                    continue
+                if time.monotonic() >= extra_deadline:
+                    break
                 for selector in _candidate_selectors(key):
+                    if time.monotonic() >= extra_deadline:
+                        break
+                    if not _is_fillable(page, selector):
+                        continue
                     try:
-                        page.fill(selector, value, timeout=1500)
+                        page.fill(selector, str(value), timeout=1500)
                         break
                     except Exception:  # noqa: BLE001
                         continue
@@ -989,11 +1037,15 @@ def browser_login(
             content = page.content()
             final_url = page.url
             ctx.close()
+        except Exception as exc:  # noqa: BLE001 - goto/content/建上下文的 Playwright 异常折成结果（审查 P2-15）
+            emit("fail", f"浏览器打开门户失败：{exc}")
+            return LoginResult("error", f"打开门户失败: {exc}", f"url={portal}")
         finally:
             browser.close()
 
     result = classify_response(content, 200, final_url)
-    check = probe_mod.probe(account.probe_url, timeout=timeout / 6 or 5.0)
+    # 与 monitor 同用 probe_configured：多地址 probe_url 不再被当成单条 URL 判 offline（审查 P2-22）
+    check = probe_mod.probe_configured(account.probe_url, timeout=timeout / 6 or 5.0)
     credential_rejected = (
         result.terminal
         or _is_credential_failure(result.message)
@@ -1268,7 +1320,8 @@ def _login_by_mode(
     if mode == "dot1x":
         return dot1x_login(account, on_progress=on_progress)
     if mode == "manual":
-        check = probe_mod.probe(account.probe_url)
+        # probe_configured：多地址 probe_url 按「任一放行即在线」判定（审查 P2-22）
+        check = probe_mod.probe_configured(account.probe_url)
         if check.online:
             return LoginResult("already_online", "网络已放行，无需登录", check.detail)
         return LoginResult("error", "当前为人工模式：请在浏览器里手动完成认证", check.detail)
@@ -1312,12 +1365,15 @@ def auto_login(
 
     profile, _ = profiles_mod.identify(page, final_url or portal)
     if (
-        profile is not None
+        capture_mod.load(account.extra_fields) is None
+        and profile is not None
         and (account.password_mode or "plain") == "plain"
         and profile.password_mode
         and profile.password_mode != "plain"
     ):
         # 规则说这类门户要 base64/md5 提交密码，而账号没显式指定时跟随规则。
+        # 带抓包模板时不能按规则改写：回放要按抓包原请求的编码渲染 [[PW]]，
+        # 改成 base64/md5 会让回放必被拒（审查 P2 复核补充）。
         account = dataclasses_replace(account, password_mode=profile.password_mode)
 
     candidates = _auto_mode_candidates(account, page, final_url)
@@ -1368,6 +1424,26 @@ def login(
     )
 
 
+_SCRIPT_STYLE_BLOCK_RE = re.compile(r"<(script|style)\b[^>]*>.*?</\1\s*>", re.I | re.S)
+_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.S)
+_HTML_TAG_RE = re.compile(r"<[^>]+>")
+_PASSWORD_INPUT_RE = re.compile(
+    r"""<input\b[^>]*\btype\s*=\s*["']?password""", re.I
+)
+
+
+def _page_visible_text(page_html: str) -> str:
+    """页面可见文案：剥掉 script/style/注释与标签（审查 P2-20）。
+
+    判断「登录成功」这类文案标记前先去掉不可见内容，脚本/模板里的提示串
+    不能当成门户真的认了这台机器。
+    """
+    text = _HTML_COMMENT_RE.sub(" ", page_html or "")
+    text = _SCRIPT_STYLE_BLOCK_RE.sub(" ", text)
+    text = _HTML_TAG_RE.sub(" ", text)
+    return html.unescape(text)
+
+
 def session_state(
     account: Account, store: Any = None, timeout: float = 1.5
 ) -> tuple[bool | None, str]:
@@ -1401,10 +1477,14 @@ def session_state(
         return False, "门户仍返回登录表单"
     if _nested_login_page(opener, page, final_url or base, timeout=timeout) is not None:
         return False, "门户嵌套页仍返回登录表单"
-    low = (page or "").lower()
-    for marker in ("登录成功", "认证成功", "已在线", "already online", "already_authenticated"):
-        if marker in low:
-            return True, "门户页面显示已认证"
+    # 只采信页面「可见文案」里的成功标记：JS 登录页的 <script>/<style> 里常带
+    # 「登录成功」「认证成功」提示串，对整页源码做子串匹配会把登录页判成已认证
+    # （探活失败时被当成门户会话还在，STATE_UNKNOWN 跳过重连，审查 P2-20）。
+    visible = _page_visible_text(page).lower()
+    if not _PASSWORD_INPUT_RE.search(page or ""):
+        for marker in ("登录成功", "认证成功", "已在线", "already online", "already_authenticated"):
+            if marker in visible:
+                return True, "门户页面显示已认证"
     return None, "门户页面无法判读（既无登录表单也无成功标记）"
 
 
@@ -1516,12 +1596,31 @@ def srun_login(account: Account, on_progress: ProgressCallback | None = None) ->
     if not ok:
         return LoginResult("failed", reason, f"ip={ip}", terminal=_is_credential_failure(reason))
 
-    check = probe_mod.probe(account.probe_url)
+    # probe_configured：支持多地址 probe_url 与 probe 插件（审查 P2-22）
+    check = probe_mod.probe_configured(account.probe_url)
     if check.online:
         emit("done", "登录成功，网络已放行")
         return LoginResult("success", "登录成功且网络已放行", check.detail)
     emit("warn", "门户已受理，但复检仍未放行")
     return LoginResult("success", f"门户返回成功（{reason}），但复检未放行", check.detail)
+
+
+_HTML_SNIPPET_RE = re.compile(
+    r"<\s*(?:!doctype|html|head|body|form|script|div|p|title|meta)\b", re.I
+)
+
+
+def _drcom_led_to_form_portal(message: str) -> bool:
+    """Dr.COM 旧版直登的失败原因是否说明门户根本不是 JSON 接口（审查 P2-12）。
+
+    只在「loadConfig 没取到 rcn（drcom.login 已改走旧版 JSONP）+ portal/login
+    回的不是 JSON（HTML 片段或 HTTP 4xx/5xx）」时回退通用表单登录；合法 JSON
+    的拒绝（密码错等）不能触发回退，否则会吞掉终态判定并拿错密码再撞一次。
+    """
+    text = (message or "").strip()
+    if text.startswith("HTTP 4") or text.startswith("HTTP 5"):
+        return True
+    return bool(_HTML_SNIPPET_RE.search(text))
 
 
 def drcom_login(
@@ -1550,16 +1649,25 @@ def drcom_login(
         emit("fail", str(exc))
         return LoginResult("error", str(exc), "")
     if state == "error":
-        if "rcn" in message:
-            # 旧式表单型 Dr.COM：没有 loadConfig 接口，退回通用表单登录
-            emit("parse", "未取到 rcn，按旧式表单门户处理")
-            return http_login(account, on_progress=emit, store=store)
         return LoginResult("error", message, detail)
     if state == "failed":
+        # 旧式表单型 Dr.COM 没有 loadConfig/portal/login 的 JSON 接口：drcom.login
+        # 会在没取到 rcn 时改走旧版 JSONP 直登，拿回的是 HTML/404 而不是 JSON
+        # （detail 里 rcn=no）。这种情况退回通用表单登录，而不是把截断的 HTML
+        # 当失败原因报给用户；合法 JSON 的拒绝（密码错等）仍按 failed/terminal
+        # 处理，绝不吞掉终态判定（审查 P2-12）。
+        if (
+            "rcn=no" in detail
+            and not _is_credential_failure(message)
+            and _drcom_led_to_form_portal(message)
+        ):
+            emit("parse", "旧式 Dr.COM 门户（无 JSON 接口），退回通用表单登录")
+            return http_login(account, on_progress=emit, store=store)
         return LoginResult("failed", message, detail, terminal=_is_credential_failure(message))
 
     session_mod.save(store, base, account.username, cookies)
-    check = probe_mod.probe(account.probe_url)
+    # probe_configured：支持多地址 probe_url 与 probe 插件（审查 P2-22）
+    check = probe_mod.probe_configured(account.probe_url)
     if check.online:
         emit("done", "登录成功，网络已放行")
         return LoginResult("success", "登录成功且网络已放行", check.detail)
@@ -1586,6 +1694,10 @@ def eportal_login(
     # 否则「附加字段 / --option 覆盖」的承诺就落空了。
     extra = dict(account.extra_fields)
     hints = _page_hints(base)
+    # user_ip 是 ip 的别名，先归一成 ip：只删 hints 却从不读 user_ip 会让 ip
+    # 变空回落 local_ip（VPN/多网卡下猜错出口），门户报源 IP 不一致（审查 P2-18）。
+    if not extra.get("ip") and extra.get("user_ip"):
+        extra["ip"] = str(extra.get("user_ip") or "").strip()
     if "wlanuserip" not in extra and (extra.get("ip") or extra.get("user_ip")):
         hints.pop("wlanuserip", None)
         hints.pop("ip", None)
@@ -1595,7 +1707,12 @@ def eportal_login(
             base,
             account.username,
             account.password,
-            ip=str(options.get("wlanuserip") or options.get("ip") or ""),
+            ip=str(
+                options.get("wlanuserip")
+                or options.get("ip")
+                or options.get("user_ip")
+                or ""
+            ),
             mac=str(options.get("mac") or ""),
             options=options,
             timeout=10.0,
@@ -1611,7 +1728,8 @@ def eportal_login(
         return LoginResult("failed", message, detail, terminal=_is_credential_failure(message))
 
     session_mod.save(store, base, account.username, cookies)
-    check = probe_mod.probe(account.probe_url)
+    # probe_configured：支持多地址 probe_url 与 probe 插件（审查 P2-22）
+    check = probe_mod.probe_configured(account.probe_url)
     if check.online:
         emit("done", "登录成功，网络已放行")
         return LoginResult("success", "登录成功且网络已放行", check.detail)
@@ -1658,7 +1776,8 @@ def ruijie_login(
         return LoginResult("failed", message, detail, terminal=_is_credential_failure(message))
 
     session_mod.save(store, base, account.username, cookies)
-    check = probe_mod.probe(account.probe_url)
+    # probe_configured：支持多地址 probe_url 与 probe 插件（审查 P2-22）
+    check = probe_mod.probe_configured(account.probe_url)
     if check.online:
         emit("done", "登录成功，网络已放行")
         return LoginResult("success", "登录成功且网络已放行", check.detail)
@@ -1835,6 +1954,27 @@ def remember_redirect_hints(url: str) -> dict[str, str]:
     return hints
 
 
+def _fetch_portal_page(portal_url: str, timeout: float = 6.0) -> str:
+    """抓门户页正文（最多跟随 3 跳 302），抓不到返回空串（审查 P2-13）。
+
+    probe._build_opener 挂着 _NoRedirect，而账户门户地址常见是 302 入口
+    （http://10.0.0.1/ → /srun_portal_pc?ac_id=8），不跟跳就永远拿不到页面
+    CONFIG 里的 ip/ac_id/enc。这里用 portal 自己的 opener（同一套 bind/stealth
+    头、带 CookieJar）逐跳跟随重定向。
+    """
+    insecure = portal_url.lower().startswith("https")
+    opener = _opener(CookieJar(), insecure=insecure)
+    try:
+        status, body, _final, _hdrs = _fetch_follow(
+            opener, portal_url, referer="", timeout=timeout, max_redirects=3
+        )
+    except Exception:  # noqa: BLE001 - 读不到就退回猜测，不能因此中断登录
+        return ""
+    if status == 0 or status >= 400:
+        return ""
+    return body
+
+
 def _ip_from_portal_page(portal_url: str, timeout: float = 6.0) -> str:
     """从门户页面注入的 CONFIG 里读本机 IP。
 
@@ -1846,18 +1986,16 @@ def _ip_from_portal_page(portal_url: str, timeout: float = 6.0) -> str:
     """
     from urllib.parse import urlsplit
 
-    parts = urlsplit(portal_url)
+    try:
+        parts = urlsplit(portal_url)
+    except ValueError:
+        return ""
     if parts.scheme not in ("http", "https"):
         return ""
 
-    opener = probe_mod._build_opener(insecure=parts.scheme == "https")
-    request = urllib.request.Request(portal_url, headers={"Cache-Control": "no-cache"})
-    try:
-        with opener.open(request, timeout=timeout) as resp:
-            body = probe_mod._decode_body(resp.read(200_000), resp.headers)
-    except Exception:  # noqa: BLE001 - 读不到就退回猜测，不能因此中断登录
+    body = _fetch_portal_page(portal_url, timeout=timeout)
+    if not body:
         return ""
-
     hints = _parse_portal_page_hints(body)
     _remember_page_hints(portal_url, hints)
     return hints.get("ip", "")
@@ -1866,15 +2004,16 @@ def _ip_from_portal_page(portal_url: str, timeout: float = 6.0) -> str:
 def _local_ip_for_portal(portal_url: str) -> str:
     """确定 SRUN 认证要用的本机 IPv4。
 
-    当前账号绑定了网卡时直接用绑定地址：本次请求本来就从那块网卡发出，
-    门户看到的源 IP 就是它。没绑定才读门户页面注入的 CONFIG.ip，
-    再读不到退回 UDP connect 猜测——后者取默认路由接口地址，
-    走 VPN 或虚拟网卡时会拿到非校园网地址。
+    当前账号绑定了网卡时用绑定地址：本次请求本来就从那块网卡发出，
+    门户看到的源 IP 就是它；但页面仍要抓一次——ac_id / enc 提示与网卡无关，
+    短路后绑卡账号永远只能用默认值（审查 P2-13）。
+    没绑定才读门户页面注入的 CONFIG.ip，再读不到退回 UDP connect 猜测——
+    后者取默认路由接口地址，走 VPN 或虚拟网卡时会拿到非校园网地址。
     """
     bound = bind_mod.current()
+    ip = _ip_from_portal_page(portal_url)
     if bound:
         return bound
-    ip = _ip_from_portal_page(portal_url)
     if ip:
         return ip
     return _guess_ip_by_route(portal_url)
@@ -1890,7 +2029,10 @@ def _guess_ip_by_route(portal_url: str) -> str:
     import socket
     from urllib.parse import urlsplit
 
-    parts = urlsplit(portal_url)
+    try:
+        parts = urlsplit(portal_url)
+    except ValueError:
+        return ""
     host = parts.hostname
     if not host:
         return ""
@@ -1908,14 +2050,63 @@ def _guess_ip_by_route(portal_url: str) -> str:
         sock.close()
 
 
+_WIRELESS_NAME_HINTS = ("wlan", "wi-fi", "wifi", "wireless", "无线")
+# netsh lan show interfaces 各语言输出里「接口名」行的键名（小写比较）
+_DOT1X_INTERFACE_NAME_KEYS = {
+    "name",
+    "interface",
+    "interface name",
+    "名称",
+    "接口",
+    "接口名",
+    "接口名称",
+    "名稱",
+}
+
+
+def _is_wireless_interface(name: str) -> bool:
+    low = (name or "").lower()
+    return any(hint in low for hint in _WIRELESS_NAME_HINTS)
+
+
+def _wired_lan_interface_names() -> list[str]:
+    """从 `netsh lan show interfaces` 抠接口名（不依赖 IPv4，审查 P2-23）。
+
+    802.1X 未认证时有线口通常没有可路由 IPv4（或只有 169.254），
+    physical_ipv4_addresses() 会把它漏掉。netsh lan 的标签随系统语言变化，
+    这里只认常见键名；取不到返回空列表，由调用方退回 IPv4 枚举。
+    """
+    from . import dot1x as dot1x_mod
+
+    ok, text = dot1x_mod.lan_interfaces()
+    if not ok or not text:
+        return []
+    names: list[str] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if ":" not in stripped:
+            continue
+        key, _, value = stripped.partition(":")
+        value = value.strip()
+        if value and key.strip().lower() in _DOT1X_INTERFACE_NAME_KEYS:
+            names.append(value)
+    return names
+
+
 def _default_dot1x_interface() -> str:
-    """挑一块有线物理网卡当 802.1X 接口：优先名字不像无线的第一块。"""
+    """挑一块有线物理网卡当 802.1X 接口：优先名字不像无线的第一块。
+
+    先看 IPv4 枚举（快、无子进程）；为空说明可能处于未认证状态（有线口
+    没有可路由 IPv4），再退回 netsh lan 枚举，不依赖 IPv4（审查 P2-23）。
+    """
     from . import access as access_mod
 
     items = access_mod.physical_ipv4_addresses()
     for name, _ip in items:
-        low = name.lower()
-        if "wlan" not in low and "wi-fi" not in low and "无线" not in name:
+        if not _is_wireless_interface(name):
+            return name
+    for name in _wired_lan_interface_names():
+        if not _is_wireless_interface(name):
             return name
     return items[0][0] if items else ""
 
@@ -1937,12 +2128,51 @@ def pppoe_login(account: Account, on_progress: ProgressCallback | None = None) -
             out[:500],
             terminal=pppoe_mod.ERROR_BAD_CREDENTIALS in out,
         )
-    check = probe_mod.probe(account.probe_url)
+    # probe_configured：支持多地址 probe_url 与 probe 插件（审查 P2-22）
+    check = probe_mod.probe_configured(account.probe_url)
     if check.online:
         emit("done", "PPPoE 已拨通，网络已放行")
         return LoginResult("success", "PPPoE 已拨通且网络已放行", check.detail)
     emit("warn", "PPPoE 已拨通，但复检仍未放行")
     return LoginResult("success", "PPPoE 已拨通，但复检未放行", check.detail)
+
+
+# 802.1X 触发后等 MSCHAPv2 握手结果的最长等待与轮询间隔（审查 P2-17）
+DOT1X_RECHECK_WAIT = 6.0
+DOT1X_RECHECK_INTERVAL = 1.5
+# 触发输出里出现这些词说明是凭据/账号问题，重试不会变结果
+_DOT1X_CREDENTIAL_HINTS = (
+    "密码错误",
+    "密码不正确",
+    "凭据无效",
+    "凭据错误",
+    "用户名或密码",
+    "authentication failed",
+    "bad credentials",
+)
+
+
+def _dot1x_output_is_terminal(out: str) -> bool:
+    low = (out or "").lower()
+    return _is_credential_failure(out) or any(
+        hint.lower() in low for hint in _DOT1X_CREDENTIAL_HINTS
+    )
+
+
+def _probe_until_released(account: Account, wait: float | None = None) -> "probe_mod.ProbeResult":
+    """802.1X 触发后轮询探活，直到放行或超时（审查 P2-17）。
+
+    netsh 只负责发起认证，MSCHAPv2 结果异步产生；立刻探活多半还没放行，
+    但错误密码同样会走到「命令已触发」，所以既不能立刻报成功，也不能把
+    等待超时当成功。
+    """
+    budget = DOT1X_RECHECK_WAIT if wait is None else wait
+    check = probe_mod.probe_configured(account.probe_url)
+    deadline = time.monotonic() + max(0.0, budget)
+    while not check.online and time.monotonic() < deadline:
+        time.sleep(min(DOT1X_RECHECK_INTERVAL, max(0.0, deadline - time.monotonic())))
+        check = probe_mod.probe_configured(account.probe_url)
+    return check
 
 
 def dot1x_login(account: Account, on_progress: ProgressCallback | None = None) -> LoginResult:
@@ -1976,10 +2206,19 @@ def dot1x_login(account: Account, on_progress: ProgressCallback | None = None) -
         )
     if not ok:
         emit("fail", f"802.1X 失败：{out[:200]}")
-        return LoginResult("failed", "802.1X 认证失败", out[:500])
-    check = probe_mod.probe(account.probe_url)
+        return LoginResult(
+            "failed", "802.1X 认证失败", out[:500], terminal=_dot1x_output_is_terminal(out)
+        )
+    # 命令返回成功只代表「已触发认证」，要等探活确认放行才算登录成功（审查 P2-17）。
+    check = _probe_until_released(account, wait=DOT1X_RECHECK_WAIT)
     if check.online:
         emit("done", "802.1X 已认证，网络已放行")
         return LoginResult("success", "802.1X 已认证且网络已放行", check.detail)
     emit("warn", "802.1X 已触发，但复检仍未放行")
-    return LoginResult("success", "802.1X 已触发，但复检未放行", check.detail)
+    detail = out[:300] + (f" | {check.detail}" if check.detail else "")
+    return LoginResult(
+        "error",
+        "802.1X 已触发，但复检未放行（未确认认证通过）",
+        detail[:500],
+        terminal=_dot1x_output_is_terminal(out),
+    )

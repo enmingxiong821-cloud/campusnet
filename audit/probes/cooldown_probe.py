@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """C4-01 探针：在临时库里离线复现「凭据被拒 → 冷却 → 跳过登录 → 冷却清除」。
 
-不碰生产库、不发网络请求：探活结果与 portal.login 都换成替身。
-被测的是产品自己的 Monitor 状态机，输出一行机器可判的结论：
+不碰生产库、不发网络请求：探活结果、portal.login 与门户会话复核
+（Monitor._portal_recheck / portal.session_state）都换成替身，并临时禁止创建
+网络套接字（审查 P2-62）。被测的是产品自己的 Monitor 状态机，输出一行机器可判的结论：
 
     VERDICT terminal_retries=1 cooldown_written=yes cooldown_skip=yes cooldown_cleared=yes
 
@@ -19,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import socket
 import sys
 import tempfile
 from pathlib import Path
@@ -61,14 +63,21 @@ def main(argv: list[str] | None = None) -> int:
             state["online"] = True  # 登录成功后复检探活放行
             return LoginResult("success", "登录成功")
 
+        def fake_recheck(*_a, **_k):
+            return None, "stub"
+
         monitor_mod.probe_mod.probe = fake_probe
         monitor_mod.portal.login = fake_login
+        # 审查 P2-62：非 SRUN 的 _portal_recheck 会走 portal.session_state 发真实
+        # HTTP 请求；会话复核两处都换成替身，且整轮禁止创建网络套接字。
+        Monitor._portal_recheck = fake_recheck
+        monitor_mod.portal.session_state = fake_recheck
 
         store = Store(Path(tmp) / "probe.db")
         acc_id = store.add_account(
             Account(
                 name="probe",
-                portal_url="http://10.0.0.1/eportal/portal/login",  # 非 SRUN：会话复核短路，不走网络
+                portal_url="http://10.0.0.1/eportal/portal/login",  # 非 SRUN：会话复核被替身短路，不走网络
                 username="probe-user",
                 password="probe-pw",
                 login_mode="http",
@@ -78,23 +87,32 @@ def main(argv: list[str] | None = None) -> int:
         mon = Monitor(store, interval=10)
         acc = store.get_account(acc_id)
 
-        first = mon.check_account(acc)
-        login_calls_after_first = calls["login"]
-        events = [str(e.get("message", "")) for e in store.list_events(limit=50)]
-        cooldown_written = any("冷却" in m and "不再反复提交登录" in m for m in events)
-        terminal_retries = first.attempts if login_calls_after_first == first.attempts else -1
+        real_socket = socket.socket
 
-        second = mon.check_account(acc)
-        cooldown_skip = calls["login"] == login_calls_after_first and second.attempts == 0
+        def forbid_socket(*_a, **_k):
+            raise AssertionError("离线探针不得发起网络连接")
 
-        cleared_first = mon.clear_credential_cooldown(acc_id)
-        state["mode"] = "success"
-        third = mon.check_account(store.get_account(acc_id))
-        cooldown_cleared = (
-            cleared_first
-            and third.state == STATE_LOGGED_IN
-            and mon.clear_credential_cooldown(acc_id) is False
-        )
+        socket.socket = forbid_socket
+        try:
+            first = mon.check_account(acc)
+            login_calls_after_first = calls["login"]
+            events = [str(e.get("message", "")) for e in store.list_events(limit=50)]
+            cooldown_written = any("冷却" in m and "不再反复提交登录" in m for m in events)
+            terminal_retries = first.attempts if login_calls_after_first == first.attempts else -1
+
+            second = mon.check_account(acc)
+            cooldown_skip = calls["login"] == login_calls_after_first and second.attempts == 0
+
+            cleared_first = mon.clear_credential_cooldown(acc_id)
+            state["mode"] = "success"
+            third = mon.check_account(store.get_account(acc_id))
+            cooldown_cleared = (
+                cleared_first
+                and third.state == STATE_LOGGED_IN
+                and mon.clear_credential_cooldown(acc_id) is False
+            )
+        finally:
+            socket.socket = real_socket
 
         yes = lambda b: "yes" if b else "no"  # noqa: E731
         print(f"first.state={first.state} first.attempts={first.attempts} login_calls={login_calls_after_first}")

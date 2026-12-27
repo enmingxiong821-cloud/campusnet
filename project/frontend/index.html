@@ -204,6 +204,15 @@
        而 .panel 是 overflow:hidden——最右边那列「操作」会被整列裁掉，
        删除按钮根本点不到。让表格自己横向滚动，够不到至少还划得到。 */
     #accountTable,#wakePlanList,#deviceList,#eventList{overflow-x:auto}
+    /* 审查 P2-38：v2.9–v2.13 新增的网络页表格也直接放在 .panel 里，
+       同样会被 overflow:hidden 裁掉右侧列与操作按钮；一并加滚动容器。 */
+    #speedItems,#speedTestDetail,#speedHistory,#ipv6Result,#failoverResult,
+    #wifiScanResult,#egressResult,#usageResult,#usageToday,#usageHistory,
+    #ddnsResult,#powerPrepResult{overflow-x:auto}
+    /* 多列表格给个下限宽度，别为了挤进窄屏把每列压成一条换行竖条。 */
+    #speedItems table,#speedTestDetail table,#speedHistory table,#ipv6Result table,
+    #failoverResult table,#wifiScanResult table,#egressResult table,#usageResult table,
+    #usageToday table,#usageHistory table{min-width:480px}
     /* 行内小按钮在手机上要够得着，32px 太矮。 */
     .row-actions button{min-height:38px}
     /* 手机上表单改成单列，避免 210px 的两列挤成窄条 */
@@ -476,10 +485,12 @@
             </select>
           </label>
           <label id="notifyUrlLabel"><span class="lbl">Webhook 地址</span>
-            <input id="setNotifyUrl" placeholder="通用渠道填完整 webhook URL">
+            <!-- 审查 P2-39：webhook 地址常内嵌 key/token，按敏感输入处理，不明文显示 -->
+            <input id="setNotifyUrl" type="password" autocomplete="off" placeholder="通用渠道填完整 webhook URL">
           </label>
           <label id="notifyKeyLabel" hidden><span class="lbl">渠道 Key</span>
-            <input id="setNotifyKey" placeholder="Bark 填设备 key；Telegram 填 bot_token/chat_id；Gotify 填 host/app_token">
+            <!-- 审查 P2-39：渠道密钥用 password 输入框，不回显明文 -->
+            <input id="setNotifyKey" type="password" autocomplete="off" placeholder="Bark 填设备 key；Telegram 填 bot_token/chat_id；Gotify 填 host/app_token">
           </label>
           <label><span class="lbl">连续失败几次后通知</span>
             <input type="number" id="setNotifyAfter" min="1" max="99" placeholder="3">
@@ -884,7 +895,22 @@ async function initAuth() {
 
 /* ---------------- 实时进度 ---------------- */
 
-const progress = { seq: 0, items: [], active: false };
+// 审查 P2-35：加 gen（reset 代数）与 synced（是否已对齐服务端基线），
+// 配合 _progressReq 在途锁，避免把历史进度拉回面板或并发 poll 重复 push。
+const progress = { seq: 0, items: [], active: false, gen: 0, synced: false };
+let _progressReq = null;
+
+// 审查 P2-35：以服务端当前 seq 作为基线。页面刚打开或刚 reset 时先走这一步，
+// 不把环形缓冲里上一轮/后台监控的历史条目当新消息渲染。
+async function syncProgressBase() {
+  try {
+    const base = await api('/api/progress?latest=1&limit=1', { timeout: 5000 });
+    if (base && typeof base.seq === 'number') progress.seq = Math.max(progress.seq, base.seq);
+    progress.synced = true;
+  } catch {
+    // 拿不到基线就保持未同步，下一轮 pollProgress 再试
+  }
+}
 
 function fmtClock(ts) {
   const d = new Date(ts * 1000);
@@ -912,30 +938,51 @@ function renderProgress() {
 /**
  * 增量拉进度。带 seq 只取新增，断线重连不丢消息也不重复。
  * 完成后面板淡出，不长期占屏。
+ *
+ * 审查 P2-35：同一时刻只允许一个请求在途（并发调用复用同一个 Promise），
+ * reset 期间返回的旧响应按键号 gen 丢弃；尚未对齐基线时先只取最新 seq。
  */
 async function pollProgress() {
-  try {
-    const data = await api(`/api/progress?seq=${progress.seq}`);
-    progress.seq = data.seq;
-    if (data.items && data.items.length) {
-      progress.items.push(...data.items);
-      if (progress.items.length > 120) progress.items.splice(0, progress.items.length - 120);
-      progress.active = true;
-      renderProgress();
-    } else if (!data.checking && progress.active) {
-      progress.active = false;
-      renderProgress();
+  if (_progressReq) return _progressReq;
+  const gen = progress.gen;
+  _progressReq = (async () => {
+    try {
+      if (!progress.synced) {
+        await syncProgressBase();
+        return;
+      }
+      const data = await api(`/api/progress?seq=${progress.seq}`);
+      if (gen !== progress.gen) return; // 期间被 reset，丢弃过期响应
+      const fresh = (data.items || []).filter(it => it.seq > progress.seq);
+      if (typeof data.seq === 'number') progress.seq = Math.max(progress.seq, data.seq);
+      if (fresh.length) {
+        progress.items.push(...fresh);
+        if (progress.items.length > 120) progress.items.splice(0, progress.items.length - 120);
+        progress.active = true;
+        renderProgress();
+      } else if (!data.checking && progress.active) {
+        progress.active = false;
+        renderProgress();
+      }
+    } catch {
+      // 进度轮询失败不该影响主流程，等下一轮
+    } finally {
+      _progressReq = null;
     }
-  } catch {
-    // 进度轮询失败不该影响主流程，等下一轮
-  }
+  })();
+  return _progressReq;
 }
 
-function resetProgress() {
+async function resetProgress() {
+  // 审查 P2-35：清空面板前先把服务端当前 seq 取作基线，否则 seq=0 会把
+  // 环形缓冲里的历史进度整段拉回来；同时推进 gen 让在途的旧响应作废。
+  progress.gen += 1;
   progress.seq = 0;
+  progress.synced = false;
   progress.items = [];
   progress.active = true;
   renderProgress();
+  await syncProgressBase();
 }
 
 /**
@@ -1124,6 +1171,13 @@ function acctTime(a) {
 
 let _acctSig = '';
 
+// 审查 P2-37：暂停判据以服务端按自己时钟算好的 pause_remaining 为准；
+// 手机时钟快/慢或时区不同时，拿本机 Date.now() 去比 paused_until 会提前/延后恢复。
+function pauseLeftSec(a) {
+  if (a.pause_remaining != null) return Math.max(0, +a.pause_remaining || 0);
+  return a.paused_until ? Math.max(0, a.paused_until - Date.now() / 1000) : 0;
+}
+
 /**
  * 决定表格「长相」的字段集合。刻意不含相对时间：那串文字每 10 秒都在变，
  * 放进签名等于永远命中不了，下面那层原地更新就是白写。
@@ -1133,9 +1187,9 @@ function accountSig() {
     a.id, a.name, a.username, a.last_state,
     a.last_checked_at, a.last_ok_at,
     a.login_mode, a.password_mode, a.portal_url, a.interface,
-    // 只把「当前是否暂停」放进签名：截止时间本身不变，过期时布尔值翻转，
-    // 下一次轮询才会重建 DOM、把「恢复」按钮换回「下线」。
-    a.paused_until && a.paused_until > Date.now() / 1000 ? 1 : 0,
+    // 只把「当前是否暂停」放进签名：剩余秒数每轮都在变不能放；
+    // 过期时布尔值翻转，下一次轮询才会重建 DOM、把「恢复」按钮换回「下线」。
+    pauseLeftSec(a) > 0 ? 1 : 0,
   ].join('\u0001')).join('\u0002');
 }
 
@@ -1158,18 +1212,20 @@ function renderAccounts() {
     const trs = box.querySelectorAll('tbody tr');
     if (trs.length === state.accounts.length) {
       state.accounts.forEach((a, i) => {
-        const cell = trs[i].querySelector('.sub-time');
+        // 审查 P2-36：暂停行的 .pause-tip 是「暂停至 HH:MM:SS」，不能被 acctTime 覆盖。
+        const cell = trs[i].querySelector('.sub-time:not(.pause-tip)');
         if (cell) cell.textContent = acctTime(a);
       });
       return;
     }
   }
   _acctSig = sig;
-  const nowSec = Date.now() / 1000;
   const rows = state.accounts.map(a => {
-    const paused = a.paused_until && a.paused_until > nowSec;
+    const left = pauseLeftSec(a);
+    const paused = left > 0;
+    // 审查 P2-37：暂停时刻按本机当前时间 + 服务端剩余秒数推算，不直接换算服务端 epoch
     const pauseTip = paused
-      ? `<div class="sub-time">自动重连暂停至 ${new Date(a.paused_until * 1000).toLocaleTimeString()}</div>`
+      ? `<div class="sub-time pause-tip">自动重连暂停至 ${new Date(Date.now() + left * 1000).toLocaleTimeString()}</div>`
       : '';
     return `
     <tr>
@@ -1207,7 +1263,7 @@ async function rowAction(act, id, btn) {
   const acc = state.accounts.find(a => a.id === id);
   if (act === 'login') {
     // 手动登录也可能跑十几秒（浏览器模式），期间持续拉进度
-    resetProgress();
+    await resetProgress(); // 审查 P2-35：先对齐服务端 seq 基线再开始拉
     pollProgress();
     const watcher = setInterval(pollProgress, 900);
     try {
@@ -1437,7 +1493,7 @@ async function probeNow() {
   const probeButtons = [$('btnProbe'), $('btnQuickProbe')];
   probeButtons.forEach(b => { if (b) b.disabled = true; });
   state.monitor.checking = true; renderStatus();
-  resetProgress();               // 检测前清空进度，立刻开始拉
+  await resetProgress();         // 审查 P2-35：清空进度并先取服务端 seq 基线
   pollProgress();                // 先拉一次，避免第一条进度晚 900ms 才到
   const watcher = setInterval(pollProgress, 900);
   try {

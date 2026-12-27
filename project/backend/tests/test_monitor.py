@@ -16,6 +16,7 @@ from campusnet.storage import (
     STATE_LOGGED_IN,
     STATE_OFFLINE,
     STATE_ONLINE,
+    STATE_PAUSED,
     STATE_UNKNOWN,
     Account,
     Store,
@@ -506,6 +507,7 @@ def test_check_outcome_as_dict_shape() -> None:
         "attempts",
         "elapsed",
         "skipped",
+        "reason",
     }
 
 
@@ -1400,3 +1402,199 @@ def test_probe_redirect_url_hints_reach_eportal(store, account, monkeypatch) -> 
         assert hints["wlanuserip"] == "10.3.3.3" and hints["wlanacname"] == "AC"
     finally:
         portal_mod._PAGE_HINTS.clear()
+
+# ---------- 审查 P2-25 / P2-26 / P2-28 回归 ----------
+
+
+def test_all_unknown_only_counts_portal_session_unknowns() -> None:
+    """升级判定只认门户会话导致的 UNKNOWN（审查 P2-25）。"""
+    portal = {"online": False, "state": STATE_UNKNOWN, "reason": "portal_session"}
+    skipped = {
+        "online": False,
+        "state": STATE_UNKNOWN,
+        "skipped": True,
+        "reason": "match_skip",
+    }
+    quiet = {"online": False, "state": STATE_UNKNOWN, "reason": "quiet_hours"}
+    broken = {"online": False, "state": STATE_UNKNOWN, "reason": "check_error"}
+    offline = {"online": False, "state": STATE_OFFLINE}
+
+    assert monitor_mod._all_unknown([portal]) is True
+    # 跳过行不参与统计，也不能一票否决其它真正的 UNKNOWN
+    assert monitor_mod._all_unknown([portal, skipped]) is True
+    assert monitor_mod._all_unknown([skipped]) is False
+    # 静默时段 / 检测异常不是连通未确认
+    assert monitor_mod._all_unknown([quiet]) is False
+    assert monitor_mod._all_unknown([broken]) is False
+    assert monitor_mod._all_unknown([quiet, portal]) is True
+    assert monitor_mod._all_unknown([portal, offline]) is False
+    assert monitor_mod._all_unknown([]) is False
+
+
+def test_quiet_hours_skips_portal_recheck_and_probe_warning(
+    store, account, offline_probe, monkeypatch
+) -> None:  # noqa: ANN001
+    """静默时段探活失败直接返回 UNKNOWN：不查门户、不刷探活失败告警（审查 P2-25）。"""
+    acc_id = store.add_account(account)
+    offline_probe["online"] = False
+    store.set_setting("quiet_hours", "23:30-07:00")
+    monkeypatch.setattr(monitor_mod.quiet_mod, "in_window", lambda spec, now=None: True)
+    monkeypatch.setattr(
+        monitor_mod.quiet_mod, "remaining_seconds", lambda spec, now=None: 600
+    )
+    portal_calls: list[int] = []
+
+    def fake_session_state(*_a, **_k):  # noqa: ANN002
+        portal_calls.append(1)
+        return (None, "不该被调用")
+
+    monkeypatch.setattr(monitor_mod.portal, "session_state", fake_session_state)
+    monkeypatch.setattr(
+        monitor_mod.portal, "login", lambda *a, **k: pytest.fail("暂停时段不应登录")
+    )
+
+    mon = Monitor(store, interval=10)
+    first = mon.check_account(store.get_account(acc_id))
+    second = mon.check_account(store.get_account(acc_id))
+
+    assert first.state == STATE_UNKNOWN and first.reason == "quiet_hours"
+    assert second.state == STATE_UNKNOWN and second.reason == "quiet_hours"
+    assert portal_calls == [], "静默时段不应再向门户复核会话"
+    messages = [item["message"] for item in store.list_events(limit=100)]
+    assert sum("暂停时段" in item for item in messages) == 1
+    assert not any("探活失败" in item for item in messages), "窗口内不应刷探活失败告警"
+
+
+def test_quiet_hours_rounds_stay_on_regular_interval(store, monkeypatch) -> None:  # noqa: ANN001
+    """静默时段的 UNKNOWN 不触发 ~5 秒重试升级（审查 P2-25）。"""
+    mon = Monitor(store, interval=300, retry_interval=5, warmup_seconds=0)
+    monkeypatch.setattr(
+        mon,
+        "check_all",
+        lambda: [
+            {
+                "online": False,
+                "state": monitor_mod.STATE_UNKNOWN,
+                "reason": "quiet_hours",
+            }
+        ],
+    )
+    delays: list[float] = []
+
+    def wait(delay: float) -> None:
+        delays.append(delay)
+        if len(delays) >= 4:
+            mon._stop.set()
+
+    monkeypatch.setattr(mon._wake, "wait", wait)
+    monkeypatch.setattr(mon, "_maybe_sample_quality", lambda: None)
+    monkeypatch.setattr(mon, "_dispatch_wake_plans", lambda: None)
+    mon._loop()
+
+    assert len(delays) == 4
+    assert all(255.0 <= delay <= 345.0 for delay in delays)
+    assert not any("连通未确认" in e["message"] for e in store.list_events(limit=50))
+
+
+def test_stop_racing_wake_clear_does_not_start_another_round(
+    store, monkeypatch
+) -> None:  # noqa: ANN001
+    """stop() 恰好落在 while 判断与 _wake.clear() 之间时不能白跑一轮（审查 P2-26）。"""
+    mon = Monitor(store, interval=10, warmup_seconds=0)
+    called: list[int] = []
+    monkeypatch.setattr(mon, "check_all", lambda: called.append(1) or [])
+    monkeypatch.setattr(mon, "_maybe_sample_quality", lambda: None)
+    monkeypatch.setattr(mon, "_dispatch_wake_plans", lambda: None)
+    real_clear = mon._wake.clear
+
+    def clear_races_with_stop() -> None:
+        mon._stop.set()  # 模拟 stop() 刚置位，随后 clear 把叫醒标志一起清掉
+        real_clear()
+
+    monkeypatch.setattr(mon._wake, "clear", clear_races_with_stop)
+    mon._loop()
+
+    assert called == []
+    assert mon.running_loop is False
+
+
+def test_stop_before_round_skips_probe_and_login(store, account, monkeypatch) -> None:  # noqa: ANN001
+    """已叫停的后台轮次不再发起探活/登录，直接报中断（审查 P2-26）。"""
+    acc_id = store.add_account(account)
+    monkeypatch.setattr(
+        monitor_mod.probe_mod, "probe", lambda *a, **k: pytest.fail("不应探活")
+    )
+    monkeypatch.setattr(
+        monitor_mod.portal, "login", lambda *a, **k: pytest.fail("不应登录")
+    )
+    mon = Monitor(store, interval=10)
+    mon.running_loop = True
+    mon._stop.set()
+
+    result = mon.check_account(store.get_account(acc_id))
+
+    assert result.state == STATE_OFFLINE and result.online is False
+    assert "中断" in result.message and result.attempts == 0
+
+
+def test_stop_timeout_covers_blocking_steps() -> None:
+    """stop() 默认等待上限要覆盖最慢单步（ipconfig 10s 等，审查 P2-26）。"""
+    assert monitor_mod.DEFAULT_STOP_TIMEOUT >= 10.0
+
+
+def test_account_lock_serializes_manual_operation_and_check(
+    store, account, monkeypatch
+) -> None:  # noqa: ANN001
+    """同一账号的手动操作与自动检测共用互斥锁（审查 P2-28）。"""
+    acc_id = store.add_account(account)
+    mon = Monitor(store, interval=10)
+    entered = threading.Event()
+
+    def fake_check(acc, force_login=False):  # noqa: ANN001, ANN202
+        entered.set()
+        return CheckOutcome(acc.id, acc.name, True, STATE_ONLINE, "ok")
+
+    monkeypatch.setattr(mon, "_check_account", fake_check)
+    lock = mon.account_lock(acc_id)
+    lock.acquire()
+    thread = threading.Thread(target=lambda: mon.check_account(store.get_account(acc_id)))
+    try:
+        thread.start()
+        time.sleep(0.1)
+        assert not entered.is_set(), "持有账号锁时检测不应开始"
+    finally:
+        lock.release()
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert entered.is_set()
+    # 同一账号拿到的是同一把可重入锁
+    assert mon.account_lock(acc_id) is lock
+
+
+def test_pause_written_mid_check_aborts_before_login(
+    store, account, offline_probe, monkeypatch
+) -> None:  # noqa: ANN001
+    """检测途中被手动下线写入暂停：登录前复查命中并放弃登录（审查 P2-28）。"""
+    from campusnet import logout as logout_mod
+
+    acc_id = store.add_account(account)
+    offline_probe["online"] = False
+    login_calls: list[int] = []
+    monkeypatch.setattr(
+        monitor_mod.portal,
+        "login",
+        lambda *a, **k: login_calls.append(1) or LoginResult("success", "不该登录"),
+    )
+
+    def fake_session_state(*_a, **_k):  # noqa: ANN002
+        # 模拟用户在这轮检测途中点了「下线」：暂停在门户复核期间写入
+        logout_mod.set_pause(store, acc_id, 600)
+        return (False, "门户在线表中无本机会话")
+
+    monkeypatch.setattr(monitor_mod.portal, "session_state", fake_session_state)
+
+    result = Monitor(store, interval=10).check_account(store.get_account(acc_id))
+
+    assert result.state == STATE_PAUSED
+    assert "手动下线暂停" in result.message
+    assert login_calls == []

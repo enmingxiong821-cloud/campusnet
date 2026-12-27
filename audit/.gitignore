@@ -1,0 +1,4 @@
+# 审计运行产物：含主机路径/输出尾部，不进版本库（审查 P2-66）。
+# 需要归档时用 --out-dir 指到仓库外，或显式 `git add -f`。
+evidence.json
+workpaper.md
