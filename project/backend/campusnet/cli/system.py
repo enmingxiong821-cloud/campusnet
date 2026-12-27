@@ -75,7 +75,7 @@ def cmd_bootstart(args: argparse.Namespace) -> int:
 def cmd_notify(args: argparse.Namespace) -> int:
     """发一条测试通知，用来确认 webhook 配置真的能通。"""
     stdout_ready()
-    from ..notify import Notifier, send_test
+    from ..notify import CHANNELS, Notifier, send_test
 
     notifier = Notifier.from_store(Store())
     if args.url:
@@ -87,7 +87,12 @@ def cmd_notify(args: argparse.Namespace) -> int:
         )
         return 2
     ok = send_test(notifier)
-    print(("测试通知已发送：" if ok else "测试通知发送失败：") + notifier.url)
+    label = (
+        notifier.url
+        if notifier.channel == "generic"
+        else CHANNELS.get(notifier.channel, notifier.channel)
+    )
+    print(("测试通知已发送：" if ok else "测试通知发送失败：") + label)
     return 0 if ok else 1
 
 
