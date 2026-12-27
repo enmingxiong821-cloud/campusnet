@@ -11,16 +11,31 @@ from campusnet import ports
 
 @pytest.fixture()
 def occupied():
-    """占住一个端口，测试完自动释放。"""
+    """占住一个端口，测试完自动释放。
+
+    端口后面必须留得出可试探的空位：Windows 上动态端口范围（本机 1024 起）
+    可能紧挨着 Hyper-V/WinNAT 的排除区间（本机 3540-3639、3640-3739…）。
+    系统派号恰好落在排除区间前一格时，find_free_port(span=30) 会全数扑空——
+    那不是被测逻辑错，是选址撞墙。找不到带空位的端口就换一个再试。
+    """
     held: list[socket.socket] = []
 
     def grab() -> int:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind(("127.0.0.1", 0))
-        sock.listen(1)
-        held.append(sock)
-        return sock.getsockname()[1]
+        for _ in range(50):
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(("127.0.0.1", 0))
+            sock.listen(1)
+            port = sock.getsockname()[1]
+            try:
+                ports.find_free_port(port, span=30)
+            except OSError:
+                # 留着占位（收尾统一关），否则系统下一把可能又把这个端口派回来
+                held.append(sock)
+                continue
+            held.append(sock)
+            return port
+        raise RuntimeError("找不到后面带 30 个空位的测试端口")
 
     yield grab
     for sock in held:
