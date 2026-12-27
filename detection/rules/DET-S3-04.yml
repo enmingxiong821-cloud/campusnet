@@ -1,10 +1,11 @@
 id: DET-S3-04
-title: 认证接口请求：浏览器 UA 但 Accept-Encoding 为 identity
+title: 认证接口请求：浏览器 UA 但 Accept-Encoding 为 gzip, deflate（缺 br）
 status: experimental
 author: campusnet detection engineering
-date: 2026/12/22
-description: 登录请求的 path 落在三类门户认证接口，UA 是浏览器但编码头仍是 urllib 的 identity；单看 UA 会漏，单看 path 会混入真实浏览器，两者与编码头交叉后精度最高。
+date: 2026/12/27
+description: 登录请求的 path 落在三类门户认证接口，UA 是浏览器但编码头只有 gzip, deflate、缺真实浏览器都会带的 br；单看 UA 会漏，单看 path 会混入真实浏览器，两者与编码头交叉后精度最高。
 references:
+- https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Accept-Encoding
 - https://attack.mitre.org/techniques/T1071/001/
 tags:
 - attack.command_and_control
@@ -23,9 +24,9 @@ detection:
     - Chrome/
     - Firefox/
     - Edg/
-    accept_encoding: identity
+    accept_encoding: "gzip, deflate"
   condition: selection
 falsepositives:
 - 脚本化门户测试工具
-- 代理层剥离/改写 Accept-Encoding
+- 代理层剥离/改写 Accept-Encoding（真实浏览器从 2019 年起都带 br）
 level: high

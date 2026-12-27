@@ -83,6 +83,40 @@ def _notify_event(store: Store, category: str, text: str) -> None:
         pass
 
 
+def _host_of(url: str) -> str:
+    try:
+        return (urllib.parse.urlsplit(str(url or "")).hostname or "").lower()
+    except ValueError:
+        return ""
+
+
+def _require_pw_for_host_change(existing: Account, account: Account) -> None:
+    """已存密码的账号要改到别的门户主机（或抓包模板指向别的主机）时，必须重新填密码确认。
+
+    账号写权限不应等于「能把已存的明文密码提交到任意主机」（P1-2）：改
+    portal_url 主机、或写一个指向其它主机的 capture 模板，下一次登录就会把
+    密码送过去。请求里带了新密码（说明调用方本来就知道密码）则放行。
+    """
+    host_old = _host_of(existing.portal_url)
+    host_new = _host_of(account.portal_url)
+    if host_old and host_new != host_old:
+        raise ApiError(HTTPStatus.BAD_REQUEST, "修改门户地址的主机名需要重新填写密码确认")
+    capture: Any = None
+    try:
+        from . import capture as capture_mod
+
+        capture = capture_mod.load(account.extra_fields)
+    except Exception:  # noqa: BLE001 - 模板坏了按没有处理（回放时自然失败）
+        capture = None
+    if isinstance(capture, dict):
+        cap_host = _host_of(str(capture.get("url") or ""))
+        if cap_host and cap_host != host_new:
+            raise ApiError(
+                HTTPStatus.BAD_REQUEST,
+                "抓包回放的提交地址必须与门户地址同一主机；修改请同时填写密码确认",
+            )
+
+
 def _account_from_payload(
     payload: dict[str, Any], existing: Account | None = None
 ) -> Account:
@@ -164,6 +198,12 @@ def _account_from_payload(
         )
     if not account.password and existing is not None and not payload.get("password"):
         account.password = existing.password
+    if (
+        existing is not None
+        and existing.password
+        and not str(payload.get("password") or "").strip()
+    ):
+        _require_pw_for_host_change(existing, account)
     return account
 
 
@@ -2070,6 +2110,14 @@ def serve(
     auto_shift=True 时自动往后找一个空闲端口。
     """
     stdout_ready()
+    # TLS 证书与私钥必须成对给：只给一半时以前会把缺的那半走自签，结果把用户
+    # 指定的那个文件（证书或私钥）直接覆盖成自签内容。参数错误用退出码 2。
+    if bool(tls_cert) != bool(tls_key):
+        print(
+            "[错误] --tls-cert 与 --tls-key 必须同时提供（或都不给，自动用自签证书）。",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
     lock = SingleInstance(instance_lock_path())
     if not lock.acquire():
         holder = lock.holder_pid()
@@ -2119,9 +2167,18 @@ def serve(
 
             from . import selfcert
 
-            cert_path = Path(tls_cert) if tls_cert else store.db_path.parent / "tls" / "cert.pem"
-            key_path = Path(tls_key) if tls_key else store.db_path.parent / "tls" / "key.pem"
-            if not (tls_cert and tls_key):
+            if tls_cert and tls_key:
+                # 用户指定的证书/私钥：缺文件就报错，绝不拿自签内容写回用户路径。
+                cert_path, key_path = Path(tls_cert), Path(tls_key)
+                if not cert_path.is_file() or not key_path.is_file():
+                    print(
+                        f"[错误] TLS 证书或私钥文件不存在：{cert_path} / {key_path}",
+                        file=sys.stderr,
+                    )
+                    raise SystemExit(1)
+            else:
+                cert_path = store.db_path.parent / "tls" / "cert.pem"
+                key_path = store.db_path.parent / "tls" / "key.pem"
                 cert_path, key_path = selfcert.ensure_self_signed(cert_path, key_path)
             ctx = _ssl.SSLContext(_ssl.PROTOCOL_TLS_SERVER)
             try:

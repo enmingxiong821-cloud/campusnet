@@ -234,6 +234,20 @@ def test_classify_still_on_login_page_is_failure() -> None:
     assert "登录页" in r.message
 
 
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://10.0.0.1/srun_portal_success?ac_id=1",
+        "http://10.0.0.1/login/success.html",
+        "http://10.0.0.1/portal_success",
+    ],
+)
+def test_classify_success_page_url_is_success(url: str) -> None:
+    """成功页 URL 含 portal/login 字样也不能被判成「仍停留在登录页」（P1-5）。"""
+    r = classify_response("<html>ok</html>", 200, url)
+    assert r.state == "success"
+
+
 def test_classify_unknown_status_is_error() -> None:
     r = classify_response("<html>boom</html>", 500, "http://10.0.0.1/x")
     assert r.state == "error"

@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import argparse
+import sys
 
 from .. import __version__
 from .. import discovery as discovery_mod  # noqa: F401 - 调用方与测试按 cli.discovery_mod 取，勿删
@@ -662,10 +663,28 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+# 当前这次 CLI 调用的参数。menu 等内部入口走 cli.main(["tune", "--fix"])，
+# 进程的 sys.argv 还是启动菜单时的 ["utils/run.py", "menu"]；提权重放
+# （_relaunch_elevated）必须重放这次调用的命令而不是进程 argv。
+_ACTIVE_ARGV: list[str] = []
+
+
+def active_argv() -> list[str]:
+    """本次 CLI 调用的参数列表；没有经 main() 进入时退回 sys.argv[1:]。"""
+    if _ACTIVE_ARGV:
+        return list(_ACTIVE_ARGV)
+    return list(sys.argv[1:])
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
-    args = parser.parse_args(argv)
-    return int(args.func(args))
+    raw = list(sys.argv[1:] if argv is None else argv)
+    _ACTIVE_ARGV[:] = raw
+    try:
+        args = parser.parse_args(raw)
+        return int(args.func(args))
+    finally:
+        _ACTIVE_ARGV[:] = []
 
 
 if __name__ == "__main__":

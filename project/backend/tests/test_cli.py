@@ -874,6 +874,44 @@ def test_relaunch_tune_elevated_captures_log(
     assert "19/19 项成功" in out
 
 
+def test_relaunch_elevated_replays_cli_main_argv_not_process_argv(
+    monkeypatch: pytest.MonkeyPatch, tmp_path, capsys: pytest.CaptureFixture
+) -> None:  # noqa: ANN001
+    """主菜单经 cli.main(["tune", "--fix"]) 进入时，提权重放的是 tune（P1-7）。
+
+    进程的 sys.argv 还是 ["run.py", "menu"]；旧实现重放 sys.argv 会在 UAC 后
+    又弹一次主菜单，tune 根本没执行。
+    """
+    import subprocess as subprocess_mod
+    import sys
+
+    from campusnet import cli, powerprep
+    from campusnet.cli import net as net_mod
+
+    monkeypatch.setattr(net_mod.os, "name", "nt")
+    monkeypatch.setattr(powerprep, "_is_admin", lambda: False)
+    monkeypatch.setattr(sys, "argv", ["run.py", "menu"])
+    monkeypatch.setattr("tempfile.gettempdir", lambda: str(tmp_path))
+    monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/powershell")
+    seen: dict = {}
+
+    class _Proc:
+        returncode = 0
+
+    def fake_run(cmd, timeout=None):  # noqa: ANN001, ANN201
+        seen["cmd"] = cmd
+        return _Proc()
+
+    monkeypatch.setattr(subprocess_mod, "run", fake_run)
+    rc = cli.main(["tune", "--fix"])
+    assert rc == 0
+    script = seen["cmd"][3]
+    assert "tune" in script and "--fix" in script
+    assert "menu" not in script
+    assert cli._ACTIVE_ARGV == []
+    assert cli.active_argv() == ["menu"]  # 没有 main() 在场时退回 sys.argv[1:]
+
+
 def test_speedtest_bufferbloat_flag_prints_grade(
     isolated_store: Account, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
 ) -> None:

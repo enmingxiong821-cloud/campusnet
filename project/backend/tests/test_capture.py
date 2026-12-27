@@ -193,6 +193,26 @@ def test_build_capture_url_query_placeholder() -> None:
     assert "u1" not in draft.capture["url"]
 
 
+def test_build_capture_url_query_encoded_credentials_get_placeholders() -> None:
+    """GET 登录的查询串密码是百分号编码/编码形态时也不能留在模板里（P1-4）。"""
+    draft = capture.build_capture(
+        "curl 'http://p/login?user=u1&upass=p%40ss%2B1'", username="u1", password="p@ss+1"
+    )
+    url = draft.capture["url"]
+    assert "p%40ss" not in url and "p@ss" not in url
+    assert capture.PH_PW in url and capture.PH_USER in url
+    assert draft.password_field == "upass"
+    blob = json.dumps(draft.capture, ensure_ascii=False)
+    assert "p%40ss" not in blob and "p@ss" not in blob
+    # base64 形式的编码密码 → PH_PW_B64（回放时重新按 raw 现算）
+    b64 = _b64("s3cret")
+    text2 = f"curl 'http://p/login?user=u1&upass={urllib.parse.quote(b64, safe='')}'"
+    draft2 = capture.build_capture(text2, username="u1", password="s3cret")
+    assert capture.PH_PW_B64 in draft2.capture["url"]
+    assert b64 not in draft2.capture["url"]
+    assert draft2.password_field == "upass"
+
+
 # ---------- load / render ----------
 
 
@@ -397,6 +417,21 @@ def test_capture_login_failure_and_unreachable(replay_server, monkeypatch) -> No
         timeout=1,
     )
     assert down.state == "error"
+
+
+def test_capture_login_rejects_foreign_host(replay_server, monkeypatch) -> None:  # noqa: ANN001
+    """模板提交地址与门户地址不同主机 → 拒绝回放，不能把密码送到别处（P1-2）。"""
+    base, handler = replay_server
+    _online_probe(monkeypatch)
+    account = Account(name="cap", portal_url=f"{base}/", username="u1", password="p1")
+    foreign = {
+        "url": "http://evil.invalid/login",
+        "method": "POST",
+        "fields": {"u": capture.PH_USER, "p": capture.PH_PW},
+    }
+    result = portal.capture_login(account, foreign, timeout=2)
+    assert result.state == "error" and "同一主机" in result.message
+    assert handler.seen == []  # 连落地页都没去请求
 
 
 def test_http_login_dispatches_to_capture_login(

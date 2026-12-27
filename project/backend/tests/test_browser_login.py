@@ -448,13 +448,26 @@ def test_browser_login_password_error(monkeypatch: pytest.MonkeyPatch, account: 
 def test_browser_login_still_on_login_page_fails(
     monkeypatch: pytest.MonkeyPatch, account: Account
 ) -> None:
-    """内容无失败标记但 URL 仍在登录页，应判失败而非成功。"""
+    """内容无失败标记、URL 仍在登录页且探活未放行，应判失败而非成功。"""
+    page = _Page(content="<html>请登录</html>", url="http://10.0.0.1/eportal/portal/login")
+    _install_fake_playwright(monkeypatch, page, {})
+    _patch_probe(monkeypatch, online=False)
+
+    result = browser_login(account)
+    assert result.state == "failed"
+
+
+def test_browser_login_probe_online_overrides_failed_classify(
+    monkeypatch: pytest.MonkeyPatch, account: Account
+) -> None:
+    """页面判定 failed 但探活已放行 → 登录成功（P1-3）。"""
     page = _Page(content="<html>请登录</html>", url="http://10.0.0.1/eportal/portal/login")
     _install_fake_playwright(monkeypatch, page, {})
     _patch_probe(monkeypatch, online=True)
 
     result = browser_login(account)
-    assert result.state == "failed"
+    assert result.state == "success"
+    assert "探活通过" in result.message
 
 
 def test_browser_login_reports_probe_not_released(

@@ -1,12 +1,12 @@
 id: DET-S2-02
-title: 探测域名请求：浏览器 UA 但 Accept-Encoding 为 identity
+title: 探测域名请求：浏览器 UA 但 Accept-Encoding 为 gzip, deflate（缺 br）
 status: experimental
 author: campusnet detection engineering
-date: 2026/12/22
-description: 'stealth.headers() 伪造 Chrome/Edge/Firefox 的 UA 与 sec-ch-ua，但 urllib 默认补 Accept-Encoding: identity，且不发送真实浏览器的
-  gzip/br 组合；探测域名 + 该组合是识别「伪装浏览器的脚本」最稳的一层。'
+date: 2026/12/27
+description: 'stealth.headers() 伪造 Chrome/Edge/Firefox 的 UA 与 sec-ch-ua，也补了 Accept-Encoding: gzip, deflate——
+  但真实浏览器（Chrome/Edge/Firefox）都还会带 br（新版还带 zstd），只给 gzip, deflate 的组合是识别「伪装浏览器的脚本」最稳的一层。'
 references:
-- https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Sec-Fetch-Site
+- https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Accept-Encoding
 - https://attack.mitre.org/techniques/T1071/001/
 tags:
 - attack.command_and_control
@@ -27,9 +27,9 @@ detection:
     - Chrome/
     - Firefox/
     - Edg/
-    accept_encoding: identity
+    accept_encoding: "gzip, deflate"
   condition: selection
 falsepositives:
-- 老版本浏览器/代理改写 Accept-Encoding
+- 老版本浏览器/代理改写 Accept-Encoding（2019 年后的 Chrome/Firefox 都带 br）
 - 企业内部 HTTP 客户端
 level: medium

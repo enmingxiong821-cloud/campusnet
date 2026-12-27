@@ -987,6 +987,7 @@ def _relaunch_elevated(log_name: str, label: str) -> int:
 
     from ..bootstart import launch_command_line
     from ..shortcuts import elevate_command_line
+    from . import active_argv
 
     exe = shutil.which("powershell") or shutil.which("pwsh")
     if not exe:
@@ -997,7 +998,7 @@ def _relaunch_elevated(log_name: str, label: str) -> int:
         log.unlink(missing_ok=True)
     except OSError:
         pass
-    inner = launch_command_line(list(sys.argv[1:]), console=True) + f' > "{log}" 2>&1'
+    inner = launch_command_line(active_argv(), console=True) + f' > "{log}" 2>&1'
     script = (
         "$ErrorActionPreference = 'Stop'; try { $p = "
         + elevate_command_line("/c " + inner)

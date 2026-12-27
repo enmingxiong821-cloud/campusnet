@@ -41,15 +41,47 @@ def _mask_username(name: str) -> str:
     return text[:2] + "*" * (len(text) - 4) + text[-2:]
 
 
-def _redact_settings(settings: dict[str, Any]) -> dict[str, Any]:
+# ddns_config 是整体存在 settings 里的 dict，键名不含任何提示词，但里面有
+# token_obf（密文）、key_id（阿里云 AccessKeyId / DNSPod SecretId）、zone 与
+# 可能是带令牌 URL 或一条命令的 source_arg。按子键白名单脱敏：只有枚举/数值
+# 这类无害子键露出，其余一律打码。
+_DDNS_SAFE_KEYS = frozenset(
+    {"provider", "domain", "domains", "record_type", "ttl", "interval", "enabled", "source"}
+)
+
+
+def _redact_ddns_config(value: Any) -> Any:
+    if not isinstance(value, dict):
+        return "***"
+    source = str(value.get("source") or "")
     out: dict[str, Any] = {}
-    for key, value in settings.items():
-        low = str(key).lower()
-        if any(hint in low for hint in _SETTINGS_SECRET_HINTS):
-            out[key] = "***" if value not in ("", None) else value
+    for key, item in value.items():
+        if key in _DDNS_SAFE_KEYS:
+            out[key] = item
+        elif key == "source_arg":
+            # interface 的 source_arg 就是网卡名，可以露；api/command 可能是
+            # 带 token 的 URL 或一条命令。
+            out[key] = item if source == "interface" else ("***" if item not in ("", None) else item)
         else:
-            out[key] = value
+            out[key] = "***" if item not in ("", None) else item
     return out
+
+
+def _redact_setting(key: str, value: Any) -> Any:
+    low = str(key).lower()
+    if any(hint in low for hint in _SETTINGS_SECRET_HINTS):
+        return "***" if value not in ("", None) else value
+    if low == "ddns_config":
+        return _redact_ddns_config(value)
+    if isinstance(value, dict):
+        return {k: _redact_setting(k, v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_redact_setting(key, item) for item in value]
+    return value
+
+
+def _redact_settings(settings: dict[str, Any]) -> dict[str, Any]:
+    return {key: _redact_setting(key, value) for key, value in settings.items()}
 
 
 def _redact_account(public: dict[str, Any]) -> dict[str, Any]:

@@ -565,6 +565,12 @@ def classify_response(body: str, status: int, final_url: str) -> LoginResult:
     if eq_hit:
         return LoginResult("failed", "门户返回登录失败", eq_hit.group(0))
 
+    # 成功页的 URL 往往仍带门户字样（srun_portal_success / login/success.html /
+    # portal_success 都含 portal 或 login），probe.is_portal_url 会判真；必须先认
+    # 「跳到了成功页」再判「仍停留在登录页」，否则正确登录会被判失败（P1-5）。
+    if looks_already_authenticated(final_url):
+        return LoginResult("success", "门户跳转到登录成功页", final_url)
+
     if probe_mod.is_portal_url(final_url) and status in (200, 302, 401, 403):
         return LoginResult("failed", "提交后仍停留在登录页", f"status={status} url={final_url}")
 
@@ -608,6 +614,14 @@ def _capture_headers(
     return out
 
 
+def url_host(url: str) -> str:
+    """URL 的主机名（小写）；解析失败或空地址返回空串。"""
+    try:
+        return (urllib.parse.urlsplit(str(url or "")).hostname or "").lower()
+    except ValueError:
+        return ""
+
+
 def capture_login(
     account: Account,
     capture: dict[str, Any],
@@ -633,9 +647,17 @@ def capture_login(
     url = render(capture.get("url") or "").strip()
     if not url.lower().startswith(("http://", "https://")):
         return LoginResult("error", "抓包模板缺少有效的提交地址", "")
+    landing = (account.portal_url or "").strip()
+    if landing and url_host(url) != url_host(landing):
+        # 账号写权限不该等于能把已存密码提交到任意主机（P1-2）：抓包模板的
+        # 提交地址必须与账号门户地址同一主机，否则拒绝回放。
+        return LoginResult(
+            "error",
+            "抓包模板的提交地址与账号门户地址不在同一主机，已拒绝回放",
+            f"template={url_host(url)} portal={url_host(landing)}",
+        )
     method = str(capture.get("method") or "POST").upper()
     insecure_scheme = url.lower().startswith("https")
-    landing = (account.portal_url or "").strip()
     cookies = session_mod.load(store, landing or url, account.username)
     opener = _opener(cookies, insecure=insecure_scheme)
     emit("parse", "使用抓包回放模板登录")
@@ -972,10 +994,20 @@ def browser_login(
 
     result = classify_response(content, 200, final_url)
     check = probe_mod.probe(account.probe_url, timeout=timeout / 6 or 5.0)
-    if result.ok and not check.online:
-        return LoginResult(result.state, f"{result.message}；但探活显示未放行", check.detail)
+    credential_rejected = (
+        result.terminal
+        or _is_credential_failure(result.message)
+        or _is_credential_failure(result.detail)
+    )
+    if check.online and not credential_rejected:
+        # 探活已放行就是登上了：门户成功页的文案/URL 千差万别，classify 判 failed
+        # （非终态：仍停在登录页 / 没认出成功标记）也不能盖过「网络确实已放行」
+        # 这个事实（P1-3）。明确的凭据错误（密码错 / userdeny）仍以门户答复为准。
+        if result.ok:
+            return LoginResult("success", f"{result.message}；探活通过", check.detail)
+        return LoginResult("success", f"探活通过（页面判定：{result.message}）", check.detail)
     if result.ok:
-        return LoginResult("success", f"{result.message}；探活通过", check.detail)
+        return LoginResult(result.state, f"{result.message}；但探活显示未放行", check.detail)
     return result
 
 

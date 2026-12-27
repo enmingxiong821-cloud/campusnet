@@ -4,7 +4,7 @@
   "signatures": [
     {
       "id": "NET-S2-01",
-      "title": "探测域名请求：浏览器 UA 但 Accept-Encoding 为 identity",
+      "title": "探测域名请求：浏览器 UA 但 Accept-Encoding 为 gzip, deflate（缺 br）",
       "attack": [
         "T1071.001"
       ],
@@ -26,7 +26,7 @@
           "Edg/"
         ],
         "accept_encoding": [
-          "identity"
+          "gzip, deflate"
         ]
       },
       "falsepositives": [
@@ -175,7 +175,7 @@
     },
     {
       "id": "NET-S3-04",
-      "title": "认证接口请求：浏览器 UA 但 Accept-Encoding 为 identity",
+      "title": "认证接口请求：浏览器 UA 但 Accept-Encoding 为 gzip, deflate（缺 br）",
       "attack": [
         "T1071.001"
       ],
@@ -192,7 +192,7 @@
           "Edg/"
         ],
         "accept_encoding": [
-          "identity"
+          "gzip, deflate"
         ]
       },
       "falsepositives": [

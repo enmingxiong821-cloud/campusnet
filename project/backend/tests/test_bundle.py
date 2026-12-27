@@ -26,6 +26,35 @@ def test_mask_username_and_redaction_helpers() -> None:
     )
     assert settings["interval"] == 15 and settings["quiet_hours"] == ""
     assert settings["notify_key"] == "***" and settings["notify_url"] == "***"
+    # ddns_config 整体是一个 dict：token_obf / key_id / zone / 带令牌的 source_arg
+    # 必须打码（P1-1），只有枚举与数值类子键露出。
+    ddns = bundle._redact_settings(
+        {
+            "ddns_config": {
+                "provider": "cloudflare",
+                "domain": "home.example.com",
+                "domains": ["home.example.com"],
+                "source": "api",
+                "source_arg": "https://ip.example.com/ip?token=abc",
+                "zone": "zone123",
+                "token_obf": "obf:tok",
+                "key_id": "AKID123",
+                "ttl": 600,
+                "enabled": True,
+            }
+        }
+    )["ddns_config"]
+    assert ddns["provider"] == "cloudflare" and ddns["domain"] == "home.example.com"
+    assert ddns["ttl"] == 600 and ddns["enabled"] is True
+    assert ddns["source_arg"] == "***" and ddns["zone"] == "***"
+    assert ddns["token_obf"] == "***" and ddns["key_id"] == "***"
+    blob = json.dumps(ddns)
+    assert "abc" not in blob and "AKID123" not in blob and "obf:tok" not in blob
+    # interface 的 source_arg 是网卡名，保留
+    iface = bundle._redact_settings(
+        {"ddns_config": {"source": "interface", "source_arg": "以太网", "token_obf": "x"}}
+    )["ddns_config"]
+    assert iface["source_arg"] == "以太网" and iface["token_obf"] == "***"
     account = bundle._redact_account(
         {
             "username": "20240001",
@@ -54,6 +83,18 @@ def test_build_bundle_zips_redacted_files(store, tmp_path, monkeypatch) -> None:
     )
     store.add_account(account)
     store.set_setting("notify_key", "notify-secret")
+    store.set_setting(
+        "ddns_config",
+        {
+            "provider": "aliyun",
+            "domain": "home.example.com",
+            "zone": "zone-secret",
+            "key_id": "AKID-SECRET",
+            "token_obf": "obf:secret",
+            "source": "command",
+            "source_arg": "curl -H 'X-Token: ddns-secret' https://ip.example.com",
+        },
+    )
     store.set_setting("interval", 15)
     store.add_event("测试事件", level="info", stage="test")
 
@@ -74,6 +115,11 @@ def test_build_bundle_zips_redacted_files(store, tmp_path, monkeypatch) -> None:
     assert "pw-secret" not in files["accounts.json"] and "20240001" not in files["accounts.json"]
     settings = json.loads(files["settings.json"])
     assert settings["notify_key"] == "***" and settings["interval"] == 15
+    assert settings["ddns_config"]["key_id"] == "***"
+    assert settings["ddns_config"]["token_obf"] == "***"
+    assert settings["ddns_config"]["zone"] == "***"
+    assert settings["ddns_config"]["source_arg"] == "***"
+    assert "AKID-SECRET" not in files["settings.json"] and "ddns-secret" not in files["settings.json"]
     events = json.loads(files["events.json"])
     assert events and events[0]["message"] == "测试事件"
 

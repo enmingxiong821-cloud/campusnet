@@ -25,7 +25,7 @@ import re
 import shlex
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import parse_qsl, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, quote_plus, urlencode, urlsplit, urlunsplit
 
 PH_USER = "[[USER]]"
 PH_PW = "[[PW]]"
@@ -269,6 +269,63 @@ def _match_by_name(fields: dict[str, str], hints: tuple[str, ...]) -> str:
     return ""
 
 
+def _query_fields(url: str) -> dict[str, str]:
+    """URL 查询串解成字段字典（GET 登录的账号/密码就放在这里）。"""
+    try:
+        return {key: value for key, value in parse_qsl(urlsplit(url).query, keep_blank_values=True)}
+    except ValueError:
+        return {}
+
+
+def _templated_url(url: str, username: str, password: str, pass_placeholder: str) -> str:
+    """把 URL 查询串里的账号/密码（含百分号编码与常见编码形态）换成占位符。
+
+    GET 登录把凭据放在查询串里：``?user=u1&upass=p%40ss``。只做原始字符串
+    ``replace(password, PH_PW)`` 时，密码含 @ / + / 空格，或抓包里
+    本身就是 base64 / md5 时都匹配不上，编码后的凭据会原样留在模板里（P1-4）。
+    这里按 parse_qsl 解码后比对，命中就换成占位符再重新编码。
+    """
+    if not password and not username:
+        return url
+    try:
+        parts = urlsplit(url)
+        pairs = parse_qsl(parts.query, keep_blank_values=True)
+    except ValueError:
+        return url
+    if not pairs:
+        return url
+    pw_forms: dict[str, str] = {}
+    if password:
+        plain = pass_placeholder or PH_PW
+        for form in (
+            password,
+            quote(password, safe=""),
+            quote_plus(password),
+        ):
+            pw_forms[form] = plain
+        pw_forms[_b64(password)] = PH_PW_B64
+        pw_forms[_md5(password)] = PH_PW_MD5
+        pw_forms[_md5(password).upper()] = PH_PW_MD5
+        pw_forms[_b64(_md5(password))] = PH_PW_MD5_B64
+    changed = False
+    out_pairs: list[tuple[str, str]] = []
+    for key, value in pairs:
+        if value in pw_forms:
+            out_pairs.append((key, pw_forms[value]))
+            changed = True
+        elif username and value == username:
+            out_pairs.append((key, PH_USER))
+            changed = True
+        else:
+            out_pairs.append((key, value))
+    if not changed:
+        return url
+    query = urlencode(out_pairs, quote_via=quote_plus)
+    for placeholder in (PH_USER, PH_PW, PH_PW_B64, PH_PW_MD5, PH_PW_MD5_B64):
+        query = query.replace(quote_plus(placeholder), placeholder)
+    return urlunsplit(parts._replace(query=query))
+
+
 def _landing_from(parsed: ParsedCurl) -> str:
     """回放前先 GET 一次的门户页：优先 Referer，其次提交地址的上一级目录。"""
     referer = _header_lookup(parsed.headers, "Referer").strip()
@@ -332,8 +389,11 @@ def build_capture(
     json_body = parsed.json_body
     if json_body is not None:
         views = {key: str(value) for key, value in json_body.items()}
-    else:
+    elif fields:
         views = fields
+    else:
+        # GET 登录：凭据在 URL 查询串里，字段识别也按查询串来（P1-4）
+        views = _query_fields(parsed.url)
 
     user_field = username_field.strip()
     if not user_field and username and username in views.values():
@@ -408,7 +468,7 @@ def build_capture(
             text_value = text_value.replace(password, PH_PW)
         headers_out[key] = text_value
 
-    url_template = parsed.url
+    url_template = _templated_url(parsed.url, username, password, pass_placeholder)
     if password:
         url_template = url_template.replace(password, PH_PW)
     if username and PH_USER not in url_template:

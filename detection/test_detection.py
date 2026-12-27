@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
@@ -136,3 +137,44 @@ def test_cli_entrypoints_exit_zero(capsys: pytest.CaptureFixture[str]) -> None:
     assert net.main(["--json"]) == 0
     out = capsys.readouterr().out
     assert "DET-S1-01" in out or "NET-S3-04" in out
+
+
+def test_current_stealth_headers_hit_http_rules() -> None:
+    """用当前 stealth.headers() 生成的事件必须命中 DET-S2-02 / DET-S3-04（防规则漂移）。
+
+    v2.11 之前 stealth 不补 Accept-Encoding，urllib 发 identity；后来改成 gzip, deflate
+    后两条规则的前提悄悄失效（2026-12-27 审查 P1-8）。这里把 stealth 的真实输出接进
+    规则与签名回放：下次再改请求头导致漂移，这条用例会直接红。
+    """
+    sys.path.insert(0, str(HERE.parent / "project" / "backend"))
+    from campusnet import stealth
+
+    rules = {r["id"]: r for r in sigma_lite.load_rules(sig.DEFAULT_RULES)}
+    signatures = json.loads(net.SIGNATURES.read_text(encoding="utf-8"))["signatures"]
+    by_id = {s["id"]: s for s in signatures}
+    logsource = {"category": "web", "product": "proxy"}
+    for profile in ("chrome", "edge", "firefox"):
+        header = stealth.headers(profile)
+        probe = {
+            "src_ip": "10.0.0.5",
+            "method": "GET",
+            "host": "connectivitycheck.gstatic.com",
+            "path": "/generate_204",
+            "query": "",
+            "user_agent": header["User-Agent"],
+            "accept_encoding": header["Accept-Encoding"],
+        }
+        assert sigma_lite.evaluate_rule(
+            rules["DET-S2-02"], [{"logsource": logsource, "fields": probe}]
+        ) == {0}, profile
+        assert net.match_request(by_id["NET-S2-01"]["match"], probe), profile
+        login = dict(probe, method="POST", host="10.0.0.1", path="/eportal/portal/login")
+        assert sigma_lite.evaluate_rule(
+            rules["DET-S3-04"], [{"logsource": logsource, "fields": login}]
+        ) == {0}, profile
+        assert net.match_request(by_id["NET-S3-04"]["match"], login), profile
+        # 真浏览器会带 br / zstd：同一请求换成真浏览器的编码头后两条规则都不该命中
+        browser = dict(login, accept_encoding="gzip, deflate, br, zstd")
+        assert sigma_lite.evaluate_rule(
+            rules["DET-S3-04"], [{"logsource": logsource, "fields": browser}]
+        ) == set(), profile

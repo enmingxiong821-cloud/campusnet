@@ -998,6 +998,85 @@ def test_account_without_password_reports_has_password_false(api: _Api) -> None:
     assert "password" not in created["account"]
 
 
+def test_update_host_change_requires_password(api: _Api) -> None:
+    """已存密码的账号改到别的门户主机、没重新填密码 → 400（P1-2）。"""
+    _, created = call(
+        f"{api}/api/accounts",
+        "POST",
+        {
+            "name": "a",
+            "portal_url": "http://10.0.0.1/login",
+            "username": "u",
+            "password": "pw",
+        },
+    )
+    acc = created["id"]
+    status, data = call(
+        f"{api}/api/accounts/{acc}",
+        "PUT",
+        {"name": "a", "portal_url": "http://evil.example/login", "username": "u"},
+    )
+    assert status == 400 and "密码确认" in data["error"]
+    # 带了新密码（说明调用方本来就知道密码）→ 放行
+    status, _ = call(
+        f"{api}/api/accounts/{acc}",
+        "PUT",
+        {
+            "name": "a",
+            "portal_url": "http://evil.example/login",
+            "username": "u",
+            "password": "pw",
+        },
+    )
+    assert status == 200
+    # 同一主机内改路径不需要重填密码
+    status, _ = call(
+        f"{api}/api/accounts/{acc}",
+        "PUT",
+        {"name": "a", "portal_url": "http://evil.example/other", "username": "u"},
+    )
+    assert status == 200
+
+
+def test_update_capture_template_foreign_host_requires_password(api: _Api) -> None:
+    """抓包模板指到别的主机而没重新填密码 → 400（P1-2）。"""
+    _, created = call(
+        f"{api}/api/accounts",
+        "POST",
+        {
+            "name": "b",
+            "portal_url": "http://10.0.0.1/login",
+            "username": "u",
+            "password": "pw",
+        },
+    )
+    acc = created["id"]
+    cap = json.dumps({"url": "http://evil.example/login", "method": "POST"})
+    status, data = call(
+        f"{api}/api/accounts/{acc}",
+        "PUT",
+        {
+            "name": "b",
+            "portal_url": "http://10.0.0.1/login",
+            "username": "u",
+            "extra_fields": {"capture": cap},
+        },
+    )
+    assert status == 400 and "同一主机" in data["error"]
+    status, _ = call(
+        f"{api}/api/accounts/{acc}",
+        "PUT",
+        {
+            "name": "b",
+            "portal_url": "http://10.0.0.1/login",
+            "username": "u",
+            "extra_fields": {"capture": cap},
+            "password": "pw",
+        },
+    )
+    assert status == 200
+
+
 def test_create_validation_errors(api: _Api) -> None:
     status, data = call(f"{api}/api/accounts", "POST", {"portal_url": "http://a"})
     assert status == 400 and "名称" in data["error"]
@@ -2265,6 +2344,46 @@ def test_serve_exits_when_bind_fails(store: Store, monkeypatch, capsys) -> None:
 
     assert error.value.code == 1
     assert "绑定失败" in capsys.readouterr().err
+    assert lock.releases == 1
+
+
+def test_serve_rejects_half_tls_args_without_overwriting(
+    store: Store, tmp_path, monkeypatch, capsys
+) -> None:  # noqa: ANN001
+    """只给 --tls-cert / --tls-key 之一：退出码 2，且不能覆盖用户文件（P1-6）。"""
+    lock = _FakeLock("x")
+    _patch_serve_env(monkeypatch, lock, _FakeManager(), _BlockingServer)
+    cert = tmp_path / "my-cert.pem"
+    cert.write_text("USER CERT", encoding="ascii")
+    cases = (
+        {"tls_cert": str(cert)},
+        {"tls_key": str(cert)},
+        {"tls": True, "tls_cert": str(cert)},
+        {"tls": True, "tls_key": str(cert)},
+    )
+    for kwargs in cases:
+        with pytest.raises(SystemExit) as error:
+            server_mod.serve(store=store, host="127.0.0.1", port=12345, **kwargs)
+        assert error.value.code == 2
+        assert "必须同时提供" in capsys.readouterr().err
+    assert cert.read_text(encoding="ascii") == "USER CERT"
+    assert lock.releases == 0
+
+
+def test_serve_missing_user_tls_files_fail_without_selfsign(
+    store: Store, tmp_path, monkeypatch, capsys
+) -> None:  # noqa: ANN001
+    """两个都给了但文件不存在：直接报错，不能生成自签写回用户路径（P1-6）。"""
+    lock = _FakeLock("x")
+    _patch_serve_env(monkeypatch, lock, _FakeManager(), _BlockingServer)
+    cert, key = tmp_path / "c.pem", tmp_path / "k.pem"
+    with pytest.raises(SystemExit) as error:
+        server_mod.serve(
+            store=store, host="127.0.0.1", port=12345, tls_cert=str(cert), tls_key=str(key)
+        )
+    assert error.value.code == 1
+    assert "不存在" in capsys.readouterr().err
+    assert not cert.exists() and not key.exists()
     assert lock.releases == 1
 
 
