@@ -1935,9 +1935,11 @@ def _install_dispatch(handler: type[ApiHandler]) -> None:
         # 模板。于是 `GET api/settings` 这种目标照样命中路由，却绕开所有
         # path.startswith("/api/") 的门禁——鉴权与回环校验一起跳过，服务绑到 0.0.0.0
         # 时局域网内零令牌就能读设置（含 notify_key）、读账号、关机。
-        # 先补齐成绝对路径，让下游（门禁 / 版本别名 / 路由 / 静态）只见到一种形状。
-        if not path.startswith("/"):
-            path = "/" + path
+        # 绝对 URI 请求行（GET http://h//api/settings）经 urlsplit 后 path 是
+        # `//api/settings`，同样能命中 strip("/") 的模板，却绕开同一道门禁。
+        # 前导斜杠不论几个都折成一个，让下游（门禁 / 版本别名 / 路由 / 静态）
+        # 只见到一种形状。
+        path = "/" + path.lstrip("/")
         path = path.rstrip("/") or "/"
         if path.startswith("/api/v1/"):
             # 版本化别名：/api/v1/accounts → /api/accounts。

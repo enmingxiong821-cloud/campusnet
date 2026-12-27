@@ -1820,12 +1820,21 @@ def test_request_target_without_leading_slash_cannot_skip_auth(
             sock.sendall(request.encode("ascii"))
             return sock.recv(4096).split(b"\r\n", 1)[0]
 
-    for target in ("api/settings", "//api/settings"):
+    # 绝对 URI 请求行（RFC 9112 absolute-form）经 urlsplit 后 path 带前导 `//`，
+    # 同样命中 strip("/") 的模板却绕开 path.startswith("/api/") 门禁（P0，
+    # 2026-12-27 审查实测无令牌 200）。前导斜杠归一后必须与普通路径一样要令牌。
+    for target in (
+        "api/settings",
+        "//api/settings",
+        "http://x//api/settings",
+        "http://x///api/settings",
+    ):
         assert b" 401 " in raw_get(target), target
 
     # 同样这条斜杠缺失的路径，带上真令牌就该正常工作：证明 401 来自鉴权门，
     # 而不是这条路径被归一化改坏了（否则「一律 401」也能骗过上面两行）。
     assert b" 200 " in raw_get("api/settings", token="t" * 43)
+    assert b" 200 " in raw_get("http://x//api/settings", token="t" * 43)
 
 
 # ---------- 旧版 _dispatch 分支 ----------
