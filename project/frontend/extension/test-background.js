@@ -859,7 +859,7 @@ function probeWith(fetchImpl) {
     for (const rel of ['popup.html', 'options.html', '../index.html']) {
       check(`${rel} 的内联脚本能被解析`, () => {
         const html = fs.readFileSync(path.join(__dirname, rel), 'utf8');
-        const scriptRe = new RegExp('<script[^>]*>([\\s\\S]*?)</script>', 'gi');
+        const scriptRe = new RegExp('<script[^>]*>([\\s\\S]*?)</script[^>]*>', 'gi');
         const scripts = [...html.matchAll(scriptRe)].map(m => m[1]);
         if (!scripts.length) throw new Error(`${rel} 里没有内联脚本`);
         scripts.forEach((src, i) => {
