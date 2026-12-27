@@ -87,6 +87,8 @@ def test_parser_exposes_all_commands() -> None:
         "diagnose",
         "capport",
         "idle-probe",
+        "curl",
+        "update",
         "plugin",
         "dot1x",
         "pppoe",

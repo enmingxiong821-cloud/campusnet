@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import platform
+import re
 import stat as stat_mod
 import sys
 from dataclasses import asdict, dataclass
@@ -230,6 +231,41 @@ def _update_check(enabled: bool = True) -> Check:
     return Check("版本", OK, f"当前 {__version__}（比最新发布还新）")
 
 
+def _tun_check(platform_name: str | None = None) -> Check:
+    """检测默认路由里有没有 Clash/Mihomo 等 TUN 虚拟网卡的 fake-ip 网关。
+
+    198.18.0.0/15 是 RFC 2544 测试段，常见 TUN 代理拿它当 fake-ip 网关。它一旦
+    成为默认路由，门户、探活与登录流量都可能被接管，表现为「明明连着校园网却
+    登不上 / 报连接超时」。这里只提示，不自动改路由。"""
+    from . import netmatch as netmatch_mod
+
+    name = platform_name or ("nt" if os.name == "nt" else "posix")
+    gateways: list[str] = []
+    if name == "nt":
+        routes = netmatch_mod._parse_windows_default_routes(
+            netmatch_mod._run(["route", "print", "-4"])
+        )
+        gateways = [gateway for gateway, _iface, _metric in routes]
+    else:
+        text = netmatch_mod._run(["ip", "route", "show", "default"])
+        gateways = re.findall(r"\bvia\s+(\d+\.\d+\.\d+\.\d+)", text or "")
+        if not gateways:
+            text = netmatch_mod._run(["route", "-n", "get", "default"])
+            gateways = re.findall(r"gateway:\s*(\d+\.\d+\.\d+\.\d+)", text or "")
+    fake = [gateway for gateway in gateways if netmatch_mod._is_fake_gateway(gateway)]
+    if fake:
+        return Check(
+            "代理/TUN 干扰",
+            WARN,
+            f"默认路由里有 TUN 虚拟网关 {', '.join(fake[:2])}（198.18.0.0/15）："
+            "Clash/Mihomo 等 TUN 可能接管门户与探活流量；"
+            "请把校园网网段和门户 IP 设为 DIRECT 或关闭 TUN",
+        )
+    if gateways:
+        return Check("代理/TUN 干扰", OK, f"默认路由正常（网关 {', '.join(gateways[:2])}）")
+    return Check("代理/TUN 干扰", OK, "未检测到 TUN 虚拟默认路由")
+
+
 def _notify_check(store: Any | None) -> Check:
     if store is None:
         return Check("失败通知", WARN, "数据库打不开，无法读取通知配置")
@@ -267,6 +303,7 @@ def run(
             _bootstart_check(),
             _port_check(host, port),
             _log_check(),
+            _tun_check(),
             _notify_check(store),
             _update_check(enabled=probe),
         ]

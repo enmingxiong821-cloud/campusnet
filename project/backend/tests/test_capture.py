@@ -1,0 +1,503 @@
+"""cURL 抓包导入 + 抓包回放登录测试。"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import threading
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+
+from campusnet import capture, cli, portal
+from campusnet.portal import LoginResult
+from campusnet.probe import ProbeResult
+from campusnet.storage import Account
+
+
+def _b64(text: str) -> str:
+    return base64.b64encode(text.encode()).decode()
+
+
+def _md5(text: str) -> str:
+    return hashlib.md5(text.encode()).hexdigest()
+
+
+BASH_CURL = (
+    "curl 'http://10.0.0.1/eportal/InterFace.do?method=login' \\\n"
+    "  -H 'Accept: */*' \\\n"
+    "  -H 'Content-Type: application/x-www-form-urlencoded; charset=UTF-8' \\\n"
+    "  -H 'Origin: http://10.0.0.1' \\\n"
+    "  -H 'Referer: http://10.0.0.1/eportal/index.jsp?wlanuserip=10.0.0.9' \\\n"
+    "  -H 'X-Token: abc123' \\\n"
+    "  --data-raw 'userId=20240001&upass=pw-plain&service=&queryString=wlanuserip%3D10.0.0.9' \\\n"
+    "  --compressed"
+)
+
+
+# ---------- 解析 cURL ----------
+
+
+def test_parse_curl_bash_extracts_url_headers_and_fields() -> None:
+    parsed = capture.parse_curl(BASH_CURL)
+    assert parsed.url == "http://10.0.0.1/eportal/InterFace.do?method=login"
+    assert parsed.method == "POST"
+    assert parsed.headers["X-Token"] == "abc123"
+    assert parsed.content_type.startswith("application/x-www-form-urlencoded")
+    assert parsed.fields["userId"] == "20240001"
+    assert parsed.fields["upass"] == "pw-plain"
+    assert parsed.fields["service"] == ""
+
+
+def test_parse_curl_multiple_data_and_urlencode() -> None:
+    text = (
+        "curl 'http://p/login' -d 'a=1' -d 'b=2' --data-urlencode 'c=hello world' "
+        "-H 'Content-Type: application/x-www-form-urlencoded'"
+    )
+    parsed = capture.parse_curl(text)
+    assert parsed.method == "POST"
+    assert parsed.fields == {"a": "1", "b": "2", "c": "hello world"}
+
+
+def test_parse_curl_json_body() -> None:
+    text = (
+        "curl 'http://p/api/login' -H 'Content-Type: application/json' "
+        "--data-raw '{\"user\":\"20240001\",\"pwd\":\"pw\",\"remember\":true}'"
+    )
+    parsed = capture.parse_curl(text)
+    assert parsed.json_body == {"user": "20240001", "pwd": "pw", "remember": True}
+    assert parsed.fields == {}
+
+
+def test_parse_curl_cmd_style() -> None:
+    text = (
+        'curl ^"http://10.0.0.1/login^" ^\n'
+        '  -H ^"Accept: */*^" ^\n'
+        '  -H ^"Content-Type: application/x-www-form-urlencoded^" ^\n'
+        '  --data-raw ^"userId=20240001^&upass=pw^"'
+    )
+    parsed = capture.parse_curl(text)
+    assert parsed.url == "http://10.0.0.1/login"
+    assert parsed.fields == {"userId": "20240001", "upass": "pw"}
+    assert parsed.headers["Accept"] == "*/*"
+
+
+def test_parse_curl_get_and_invalid() -> None:
+    parsed = capture.parse_curl("curl 'http://p/login?user=a&pass=b' -H 'X-A: 1'")
+    assert parsed.method == "GET" and parsed.url.startswith("http://p/login?")
+    assert capture.parse_curl("").url == ""
+    assert capture.split_curl_args("") == []
+
+
+def test_parse_curl_plain_cookies_and_user_agent() -> None:
+    parsed = capture.parse_curl("curl http://p/ -A 'UA/1.0' -e http://ref/ -b 'a=1'")
+    assert parsed.url == "http://p/"
+    assert parsed.headers["User-Agent"] == "UA/1.0"
+    assert parsed.headers["Referer"] == "http://ref/"
+    assert parsed.cookies == "a=1"
+
+
+# ---------- build_capture：字段识别与占位符 ----------
+
+
+def test_build_capture_replaces_credentials_with_placeholders() -> None:
+    draft = capture.build_capture(BASH_CURL, username="20240001", password="pw-plain")
+    assert draft.username_field == "userId"
+    assert draft.password_field == "upass"
+    assert draft.landing_url == "http://10.0.0.1/eportal/index.jsp?wlanuserip=10.0.0.9"
+    fields = draft.capture["fields"]
+    assert fields["userId"] == capture.PH_USER
+    assert fields["upass"] == capture.PH_PW
+    assert fields["queryString"] == "wlanuserip=10.0.0.9"
+    # 模板里绝不该留明文凭据
+    blob = json.dumps(draft.capture, ensure_ascii=False)
+    assert "20240001" not in blob and "pw-plain" not in blob
+    # content-length / cookie / accept-encoding 这类头被丢掉
+    assert "Content-Length" not in draft.capture["headers"]
+    assert "Cookie" not in draft.capture["headers"]
+    assert draft.method == "POST" and draft.url.startswith("http://10.0.0.1/")
+
+
+def test_build_capture_detects_base64_and_md5_password() -> None:
+    text = (
+        "curl 'http://p/login' -H 'Content-Type: application/x-www-form-urlencoded' "
+        f"--data-raw 'username=u1&pass={_b64("s3cret")}'"
+    )
+    draft = capture.build_capture(text, username="u1", password="s3cret")
+    assert draft.password_field == "pass"
+    assert draft.capture["fields"]["pass"] == capture.PH_PW_B64
+
+    text2 = (
+        "curl 'http://p/login' -H 'Content-Type: application/x-www-form-urlencoded' "
+        f"--data-raw 'username=u1&pwd={_md5("s3cret")}'"
+    )
+    draft2 = capture.build_capture(text2, username="u1", password="s3cret")
+    assert draft2.capture["fields"]["pwd"] == capture.PH_PW_MD5
+
+
+def test_build_capture_explicit_fields_and_notes() -> None:
+    text = "curl 'http://p/login' -d 'a=1&b=2'"
+    draft = capture.build_capture(
+        text, username_field="a", password_field="b"
+    )
+    assert draft.username_field == "a" and draft.password_field == "b"
+    assert draft.capture["fields"] == {"a": capture.PH_USER, "b": capture.PH_PW}
+    # 密码值对不上明文/base64/md5 → 给出提示
+    draft2 = capture.build_capture(
+        "curl 'http://p/login' -d 'userId=u&upass=ENCRYPTED'",
+        username="u",
+        password="different",
+    )
+    assert any("前端加密" in note for note in draft2.notes)
+
+
+def test_build_capture_json_template_and_heuristic_name() -> None:
+    text = (
+        "curl 'http://p/api' -H 'Content-Type: application/json' "
+        "--data-raw '{\"username\":\"u1\",\"passwd\":\"p1\",\"keep\":1}'"
+    )
+    draft = capture.build_capture(text)
+    assert draft.username_field == "username" and draft.password_field == "passwd"
+    assert draft.capture["json"] == {
+        "username": capture.PH_USER,
+        "passwd": capture.PH_PW,
+        "keep": 1,
+    }
+
+
+def test_build_capture_raw_body_and_landing_fallback() -> None:
+    text = (
+        "curl 'http://p/sub/login.do' -H 'Content-Type: text/plain' --data-binary 'hello {}'"
+    )
+    draft = capture.build_capture(text)
+    assert draft.capture["body"] == "hello {}"
+    assert "fields" not in draft.capture and "json" not in draft.capture
+    assert draft.landing_url == "http://p/sub/"
+    root = capture.build_capture("curl 'http://p/login'")
+    assert root.landing_url == "http://p/"
+
+
+def test_build_capture_rejects_bad_input() -> None:
+    with pytest.raises(ValueError):
+        capture.build_capture("curl -H 'X: 1'")
+    with pytest.raises(ValueError):
+        capture.build_capture("curl 'ftp://p/x'")
+
+
+def test_build_capture_url_query_placeholder() -> None:
+    text = "curl 'http://p/login?user=u1&x=1'"
+    draft = capture.build_capture(text, username="u1")
+    assert capture.PH_USER in draft.capture["url"]
+    assert "u1" not in draft.capture["url"]
+
+
+# ---------- load / render ----------
+
+
+def test_load_accepts_dict_and_json_string() -> None:
+    template = {"url": "http://p/login", "fields": {"u": capture.PH_USER}}
+    assert capture.load({"capture": template}) == template
+    assert capture.load({"capture": json.dumps(template)}) == template
+    assert capture.load({}) is None
+    assert capture.load({"capture": "not json"}) is None
+    assert capture.load({"capture": json.dumps({"url": "ftp://x"})}) is None
+    assert capture.load({"capture": json.dumps({"url": "http://p", "fields": []})}) is None
+    assert capture.load({"capture": json.dumps({"url": "http://p", "json": []})}) is None
+
+
+def test_render_value_placeholders() -> None:
+    account = Account(
+        name="x",
+        portal_url="http://p/",
+        username="u1",
+        password="p@ss",
+        password_mode="plain",
+    )
+    rendered = capture.render_value(
+        "[[USER]]|[[PW]]|[[PW_B64]]|[[PW_MD5]]|[[PW_MD5_B64]]",
+        username=account.username,
+        password_encoded=account.password_encoded,
+        password_raw=account.password,
+    )
+    assert rendered.split("|") == [
+        "u1",
+        "p@ss",
+        _b64("p@ss"),
+        _md5("p@ss"),
+        _b64(_md5("p@ss")),
+    ]
+
+
+# ---------- capture_login（本地假门户） ----------
+
+
+class _ReplayHandler(BaseHTTPRequestHandler):
+    landing_status = 200
+    landing_body = "<html>portal</html>"
+    login_body = '{"result":1}'
+    login_status = 200
+    seen: list[dict] = []
+
+    def do_GET(self):  # noqa: N802
+        cls = type(self)
+        cls.seen.append({"method": "GET", "path": self.path, "headers": dict(self.headers)})
+        # /login 开头是 GET 登录提交（返回 JSON），其余是门户落地页
+        is_login = self.path.startswith("/login")
+        body = (cls.login_body if is_login else cls.landing_body).encode("utf-8")
+        self.send_response(cls.login_status if is_login else cls.landing_status)
+        self.send_header("Set-Cookie", "sid=abc; Path=/")
+        self.send_header(
+            "Content-Type", "application/json" if is_login else "text/html; charset=utf-8"
+        )
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):  # noqa: N802
+        cls = type(self)
+        length = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(length)
+        cls.seen.append(
+            {
+                "method": "POST",
+                "path": self.path,
+                "headers": dict(self.headers),
+                "body": body.decode("utf-8"),
+            }
+        )
+        out = cls.login_body.encode("utf-8")
+        self.send_response(cls.login_status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(out)))
+        self.end_headers()
+        self.wfile.write(out)
+
+    def log_message(self, *args):  # noqa: ANN002
+        return
+
+
+@pytest.fixture()
+def replay_server():
+    handler = type(
+        "H",
+        (_ReplayHandler,),
+        {
+            "landing_status": 200,
+            "landing_body": "<html>portal</html>",
+            "login_body": '{"result":1}',
+            "login_status": 200,
+            "seen": [],
+        },
+    )
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    yield f"http://127.0.0.1:{httpd.server_address[1]}", handler
+    httpd.shutdown()
+    httpd.server_close()
+    thread.join(timeout=5)
+
+
+def _online_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        portal.probe_mod, "probe", lambda *a, **k: ProbeResult(True, "online", "ok", "")
+    )
+
+
+def test_capture_login_posts_fields_with_headers_and_cookies(
+    replay_server, store, monkeypatch
+) -> None:  # noqa: ANN001
+    base, handler = replay_server
+    _online_probe(monkeypatch)
+    account = Account(
+        name="cap",
+        portal_url=f"{base}/eportal/index.jsp",
+        probe_url="http://probe.invalid/x",
+        username="20240001",
+        password="pw-plain",
+    )
+    capture_def = {
+        "url": f"{base}/eportal/InterFace.do?method=login",
+        "method": "POST",
+        "content_type": "application/x-www-form-urlencoded; charset=UTF-8",
+        "headers": {
+            "Referer": f"{base}/eportal/index.jsp?wlanuserip=10.0.0.9",
+            "X-Token": "abc",
+            "Accept-Encoding": "br, zstd",
+        },
+        "fields": {
+            "userId": capture.PH_USER,
+            "upass": capture.PH_PW,
+            "queryString": "wlanuserip=10.0.0.9",
+        },
+    }
+    result = portal.capture_login(account, capture_def, timeout=5, store=store)
+    assert result.ok, result.message
+    assert [item["method"] for item in handler.seen] == ["GET", "POST"]
+    post = handler.seen[1]
+    posted = dict(urllib.parse.parse_qsl(post["body"]))
+    assert posted == {"userId": "20240001", "upass": "pw-plain", "queryString": "wlanuserip=10.0.0.9"}
+    assert post["headers"].get("X-Token") == "abc"
+    assert post["headers"].get("Referer", "").endswith("wlanuserip=10.0.0.9")
+    assert "sid=abc" in post["headers"].get("Cookie", "")
+    # 抓包里的 br/zstd 不能覆盖成我们解不开的编码
+    assert "br" not in post["headers"].get("Accept-Encoding", "")
+
+
+def test_capture_login_json_and_get_and_raw_body(replay_server, monkeypatch) -> None:  # noqa: ANN001
+    base, handler = replay_server
+    _online_probe(monkeypatch)
+    account = Account(name="cap", portal_url=f"{base}/", username="u1", password="p1")
+
+    json_capture = {
+        "url": f"{base}/api/login",
+        "method": "POST",
+        "content_type": "application/json",
+        "json": {"user": capture.PH_USER, "pass": capture.PH_PW_MD5},
+    }
+    assert portal.capture_login(account, json_capture, timeout=5).ok
+    body = json.loads(handler.seen[-1]["body"])
+    assert body == {"user": "u1", "pass": _md5("p1")}
+    assert handler.seen[-1]["headers"]["Content-Type"].startswith("application/json")
+
+    get_capture = {
+        "url": f"{base}/login?x=1",
+        "method": "GET",
+        "fields": {"user": capture.PH_USER, "pw": capture.PH_PW_B64},
+    }
+    assert portal.capture_login(account, get_capture, timeout=5).ok
+    assert "user=u1" in handler.seen[-1]["path"] and "pw=cDE%3D" in handler.seen[-1]["path"]
+
+    raw_capture = {
+        "url": f"{base}/raw",
+        "method": "POST",
+        "content_type": "text/plain",
+        "body": "u=[[USER]]&p=[[PW]]",
+    }
+    assert portal.capture_login(account, raw_capture, timeout=5).ok
+    assert handler.seen[-1]["body"] == "u=u1&p=p1"
+
+
+def test_capture_login_failure_and_unreachable(replay_server, monkeypatch) -> None:  # noqa: ANN001
+    base, handler = replay_server
+    account = Account(name="cap", portal_url=f"{base}/", username="u1", password="p1")
+    handler.login_body = '{"result":0,"msg":"密码错误"}'
+    result = portal.capture_login(
+        account, {"url": f"{base}/login", "method": "POST", "fields": {"u": capture.PH_USER}},
+        timeout=5,
+    )
+    assert result.state == "failed"
+    bad = portal.capture_login(account, {"url": "ftp://x", "method": "POST"}, timeout=1)
+    assert bad.state == "error"
+    down = portal.capture_login(
+        Account(name="x", portal_url="http://127.0.0.1:1/", username="u", password="p"),
+        {"url": "http://127.0.0.1:1/login", "method": "POST", "fields": {"u": capture.PH_USER}},
+        timeout=1,
+    )
+    assert down.state == "error"
+
+
+def test_http_login_dispatches_to_capture_login(
+    store, account, monkeypatch: pytest.MonkeyPatch
+) -> None:  # noqa: ANN001
+    account.extra_fields = {"capture": json.dumps({"url": "http://10.0.0.1/login", "method": "POST"})}
+    seen: list[dict] = []
+
+    def fake_capture_login(acc, cap, timeout=10.0, on_progress=None, store=None):  # noqa: ANN001, ARG001
+        seen.append(cap)
+        return LoginResult("success", "capture")
+
+    monkeypatch.setattr(portal, "capture_login", fake_capture_login)
+    result = portal.http_login(account, store=store)
+    assert result.ok and seen and seen[0]["url"] == "http://10.0.0.1/login"
+
+
+def test_auto_candidates_return_http_for_capture_account() -> None:
+    acc = Account(
+        name="cap",
+        portal_url="http://10.0.0.1/",
+        username="u",
+        password="p",
+        login_mode="auto",
+        extra_fields={"capture": json.dumps({"url": "http://10.0.0.1/login"})},
+    )
+    assert portal._auto_mode_candidates(acc, "<html></html>", acc.portal_url) == ["http"]
+
+
+# ---------- CLI curl ----------
+
+
+def test_cli_curl_prints_summary_and_json(capsys: pytest.CaptureFixture) -> None:
+    assert cli.main(["curl", "--text", BASH_CURL, "--username", "20240001",
+                     "--password", "pw-plain"]) == 0
+    out = capsys.readouterr().out
+    assert "POST http://10.0.0.1/eportal/InterFace.do?method=login" in out
+    assert "userId" in out and "upass" in out
+    assert "pw-plain" not in out
+
+    assert cli.main(["curl", "--text", BASH_CURL, "--username", "20240001",
+                     "--password", "pw-plain", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["capture"]["fields"]["upass"] == capture.PH_PW
+    assert payload["applied"] is False
+
+
+def test_cli_curl_file_stdin_and_errors(tmp_path, capsys, monkeypatch) -> None:  # noqa: ANN001
+    path = tmp_path / "req.txt"
+    path.write_text(BASH_CURL, encoding="utf-8")
+    assert cli.main(["curl", "--file", str(path)]) == 0
+    assert "提交地址" in capsys.readouterr().out
+    assert cli.main(["curl"]) == 2
+    assert "需要 --text" in capsys.readouterr().err
+    assert cli.main(["curl", "--file", str(tmp_path / "missing.txt")]) == 2
+    assert "读不了文件" in capsys.readouterr().err
+    assert cli.main(["curl", "--text", "curl -H 'X: 1'"]) == 2
+    assert "解析失败" in capsys.readouterr().err
+    import io
+
+    monkeypatch.setattr("sys.stdin", io.StringIO(BASH_CURL))
+    assert cli.main(["curl", "--file", "-"]) == 0
+
+
+def test_cli_curl_apply_updates_account(store, account, capsys) -> None:  # noqa: ANN001
+    account.username = "20240001"
+    account.password = "pw-plain"
+    acc_id = store.add_account(account)
+    code = cli.main(["curl", "--text", BASH_CURL, "--account", str(acc_id), "--apply"])
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "已写入账号" in out
+    saved = store.get_account(acc_id)
+    assert saved.login_mode == "http"
+    assert saved.portal_url == "http://10.0.0.1/eportal/index.jsp?wlanuserip=10.0.0.9"
+    assert saved.username_field == "userId"
+    assert saved.password_field == "upass"
+    template = capture.load(saved.extra_fields)
+    assert template is not None and template["fields"]["upass"] == capture.PH_PW
+    # 写入的模板里不能出现明文密码
+    assert "pw-plain" not in saved.extra_fields["capture"]
+    events = [item["message"] for item in store.list_events(limit=10)]
+    assert any("抓包回放模板" in message for message in events)
+
+
+def test_cli_curl_apply_requires_account_and_accepts_explicit_creds(
+    store, account, capsys
+) -> None:  # noqa: ANN001
+    assert cli.main(["curl", "--text", BASH_CURL, "--apply"]) == 2
+    assert "--apply 需要配合" in capsys.readouterr().err
+    assert cli.main(["curl", "--text", BASH_CURL, "--account", "999", "--apply"]) == 2
+    assert "不存在" in capsys.readouterr().err
+
+    acc_id = store.add_account(account)
+    code = cli.main(
+        [
+            "curl", "--text", BASH_CURL, "--account", str(acc_id), "--apply",
+            "--username", "newuser", "--password", "pw-plain",
+        ]
+    )
+    assert code == 0
+    saved = store.get_account(acc_id)
+    assert saved.username == "newuser"
+    assert saved.extra_fields["capture"].count("[[USER]]") >= 1

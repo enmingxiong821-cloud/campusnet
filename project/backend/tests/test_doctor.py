@@ -227,3 +227,53 @@ def test_cli_doctor_prints_report(store, capsys) -> None:  # noqa: ANN001
     out = capsys.readouterr().out
     assert "运行环境" in out
     assert "开机自启动" in out
+
+
+TUN_ROUTE_TABLE = """
+IPv4 Route Table
+Network Destination        Netmask          Gateway       Interface  Metric
+          0.0.0.0          0.0.0.0       10.128.0.1   10.128.243.183     25
+          0.0.0.0          0.0.0.0       198.18.0.2       198.18.0.1      0
+"""
+
+CLEAN_ROUTE_TABLE = """
+Network Destination        Netmask          Gateway       Interface  Metric
+          0.0.0.0          0.0.0.0       10.128.0.1   10.128.243.183     25
+"""
+
+
+def test_tun_check_warns_on_fake_ip_gateway(monkeypatch) -> None:  # noqa: ANN001
+    from campusnet import netmatch as netmatch_mod
+
+    monkeypatch.setattr(netmatch_mod, "_run", lambda args, timeout=5.0: TUN_ROUTE_TABLE)
+    check = doctor_mod._tun_check("nt")
+    assert check.status == doctor_mod.WARN
+    assert "198.18.0.2" in check.detail and "DIRECT" in check.detail
+
+
+def test_tun_check_clean_and_empty(monkeypatch) -> None:  # noqa: ANN001
+    from campusnet import netmatch as netmatch_mod
+
+    monkeypatch.setattr(netmatch_mod, "_run", lambda args, timeout=5.0: CLEAN_ROUTE_TABLE)
+    check = doctor_mod._tun_check("nt")
+    assert check.status == doctor_mod.OK and "10.128.0.1" in check.detail
+    monkeypatch.setattr(netmatch_mod, "_run", lambda args, timeout=5.0: "")
+    assert doctor_mod._tun_check("nt").status == doctor_mod.OK
+    assert doctor_mod._tun_check("posix").status == doctor_mod.OK
+
+
+def test_tun_check_posix_detects_fake(monkeypatch) -> None:  # noqa: ANN001
+    from campusnet import netmatch as netmatch_mod
+
+    monkeypatch.setattr(
+        netmatch_mod,
+        "_run",
+        lambda args, timeout=5.0: "default via 198.18.0.2 dev utun5 proto static\n",
+    )
+    check = doctor_mod._tun_check("posix")
+    assert check.status == doctor_mod.WARN and "198.18.0.2" in check.detail
+
+
+def test_doctor_run_includes_tun_check(store) -> None:  # noqa: ANN001
+    names = {item.name for item in doctor_mod.run(probe=False)}
+    assert "代理/TUN 干扰" in names

@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import html
+import json
 import re
 import time
 import urllib.error
@@ -20,6 +21,7 @@ from http.cookiejar import CookieJar
 from typing import TYPE_CHECKING, Any, Callable
 
 from . import bind as bind_mod
+from . import capture as capture_mod
 from . import charset as charset_mod
 from . import probe as probe_mod
 from . import session as session_mod
@@ -394,18 +396,43 @@ def _opener(cookies: CookieJar, insecure: bool = False) -> urllib.request.Opener
     return opener
 
 
+_HOP_HEADERS = ("content-length", "host", "connection", "cookie", "accept-encoding")
+
+
+def _merge_headers(base: dict[str, str], extra: dict[str, str] | None) -> dict[str, str]:
+    """把调用方给的额外请求头并进默认头；大小写不敏感覆盖，跳过滤镜/长度头。
+
+    Accept-Encoding 也不让覆盖：解码器只认 gzip/deflate，浏览器抓包里的
+    `br, zstd` 会让服务器回一个我们解不开的响应。"""
+    if not extra:
+        return base
+    out = dict(base)
+    index = {key.lower(): key for key in out}
+    for key, value in extra.items():
+        low = str(key).lower()
+        if low in _HOP_HEADERS:
+            continue
+        if low in index:
+            out[index[low]] = value
+        else:
+            out[str(key)] = value
+    return out
+
+
 def _fetch(
     opener: urllib.request.OpenerDirector,
     url: str,
     data: bytes | None = None,
     referer: str = "",
     timeout: float = 10.0,
+    extra_headers: dict[str, str] | None = None,
 ) -> tuple[int, str, str, dict[str, str]]:
     headers = stealth.headers(
         referer=referer, accept="text/html,application/xhtml+xml,*/*;q=0.8",
         method="POST" if data is not None else "GET",
         origin=(urllib.parse.urlsplit(referer).scheme + "://" + urllib.parse.urlsplit(referer).netloc) if referer else "",
     )
+    headers = _merge_headers(headers, extra_headers)
     request = urllib.request.Request(url, data=data, headers=headers)
     try:
         with opener.open(request, timeout=timeout) as resp:
@@ -443,6 +470,7 @@ def _fetch_follow(
     referer: str = "",
     timeout: float = 10.0,
     max_redirects: int = 5,
+    extra_headers: dict[str, str] | None = None,
 ) -> tuple[int, str, str, dict[str, str]]:
     """GET 并跟随 3xx 重定向链（Cookie 随 opener 复用）。
 
@@ -454,7 +482,7 @@ def _fetch_follow(
     current = url
     from_ref = referer
     status, body, final_url, hdrs = _fetch(
-        opener, current, referer=from_ref, timeout=timeout
+        opener, current, referer=from_ref, timeout=timeout, extra_headers=extra_headers
     )
     for _ in range(max_redirects):
         location = hdrs.get("location", "")
@@ -467,7 +495,7 @@ def _fetch_follow(
         from_ref = final_url
         current = nxt
         status, body, final_url, hdrs = _fetch(
-            opener, current, referer=from_ref, timeout=timeout
+            opener, current, referer=from_ref, timeout=timeout, extra_headers=extra_headers
         )
         if status == 0:
             break
@@ -560,6 +588,116 @@ def _field_from_profile(
     return ""
 
 
+def _capture_headers(
+    capture: dict[str, Any], account: Account, referer: str
+) -> dict[str, str]:
+    """抓包模板里的请求头：替换占位符、跳过 hop/长度头，缺少 Referer 时补上。"""
+    out: dict[str, str] = {}
+    raw = capture.get("headers") if isinstance(capture.get("headers"), dict) else {}
+    for key, value in raw.items():
+        if not isinstance(key, str) or not isinstance(value, str):
+            continue
+        out[key] = capture_mod.render_value(
+            value,
+            username=account.username,
+            password_encoded=account.password_encoded,
+            password_raw=account.password,
+        )
+    if referer and not any(key.lower() == "referer" for key in out):
+        out["Referer"] = referer
+    return out
+
+
+def capture_login(
+    account: Account,
+    capture: dict[str, Any],
+    timeout: float = 10.0,
+    on_progress: ProgressCallback | None = None,
+    store: Any = None,
+) -> LoginResult:
+    """按抓包模板（cURL 导入）回放登录，不依赖页面表单。
+
+    先 GET 一次账号门户页（account.portal_url）建立会话 Cookie，再按模板
+    URL / 方法 / 头 / 字段提交；[[USER]]、[[PW]] 等占位符换成当前账号的值。
+    """
+    emit = on_progress or _noop
+
+    def render(value: Any) -> str:
+        return capture_mod.render_value(
+            str(value),
+            username=account.username,
+            password_encoded=account.password_encoded,
+            password_raw=account.password,
+        )
+
+    url = render(capture.get("url") or "").strip()
+    if not url.lower().startswith(("http://", "https://")):
+        return LoginResult("error", "抓包模板缺少有效的提交地址", "")
+    method = str(capture.get("method") or "POST").upper()
+    insecure_scheme = url.lower().startswith("https")
+    landing = (account.portal_url or "").strip()
+    cookies = session_mod.load(store, landing or url, account.username)
+    opener = _opener(cookies, insecure=insecure_scheme)
+    emit("parse", "使用抓包回放模板登录")
+    if landing:
+        st0, _page, _final, hdrs0 = _fetch_follow(opener, landing, timeout=timeout)
+        if st0 == 0:
+            return LoginResult(
+                "error", f"连不上门户（{hdrs0.get('error', '未知原因')}）", f"url={landing}"
+            )
+
+    headers = _capture_headers(capture, account, landing or url)
+    content_type = str(capture.get("content_type") or "")
+    has_content_type = any(key.lower() == "content-type" for key in headers)
+    request_url = url
+    body_data: bytes | None = None
+    if isinstance(capture.get("json"), dict):
+        payload = {str(key): render(value) for key, value in capture["json"].items()}
+        body_data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        if content_type and not has_content_type:
+            headers["Content-Type"] = content_type
+    elif isinstance(capture.get("fields"), dict):
+        payload = {str(key): render(value) for key, value in capture["fields"].items()}
+        if method == "GET":
+            parts = urllib.parse.urlsplit(request_url)
+            query = urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+            query.extend(payload.items())
+            request_url = urllib.parse.urlunsplit(
+                parts._replace(query=urllib.parse.urlencode(query))
+            )
+        else:
+            body_data = urllib.parse.urlencode(payload).encode("utf-8")
+            if content_type and not has_content_type:
+                headers["Content-Type"] = content_type
+    elif isinstance(capture.get("body"), str) and capture["body"]:
+        body_data = render(capture["body"]).encode("utf-8")
+        if content_type and not has_content_type:
+            headers["Content-Type"] = content_type
+    emit("submit", f"回放抓包请求 {method} {request_url.split('?')[0]}")
+    st, body, res_url, _hdrs = _fetch(
+        opener,
+        request_url,
+        data=body_data if method != "GET" else None,
+        referer=headers.get("Referer", landing),
+        timeout=timeout,
+        extra_headers=headers,
+    )
+    if st == 0:
+        return LoginResult("error", "抓包回放请求没发出去", res_url)
+    result = classify_response(body, st, res_url)
+    if not result.ok:
+        emit("done", f"门户拒绝抓包回放：{result.message}")
+        return result
+    emit("verify", "门户已受理，正在复检网络是否放行")
+    check = probe_mod.probe(account.probe_url, timeout=timeout, insecure=insecure_scheme)
+    if check.online:
+        emit("done", "登录成功，网络已放行")
+        session_mod.save(store, landing or url, account.username, cookies)
+        return LoginResult("success", "抓包回放登录成功，网络已放行", check.detail)
+    emit("warn", "门户已受理，但复检仍未放行")
+    return LoginResult("success", "抓包回放已被受理，但复检未放行", check.detail)
+
+
 def http_login(
     account: Account,
     timeout: float = 10.0,
@@ -573,6 +711,9 @@ def http_login(
     让调用方能实时把进度吐给界面，而不是干等十几秒。
     """
     emit = on_progress or _noop
+    capture = capture_mod.load(account.extra_fields)
+    if capture is not None:
+        return capture_login(account, capture, timeout=timeout, on_progress=emit, store=store)
     portal = account.portal_url.strip()
     if not portal:
         return LoginResult("error", "未配置门户地址", "")
@@ -1024,6 +1165,10 @@ def _auto_mode_candidates(account: Account, page: str, final_url: str) -> list[s
     每个候选都会真实提交一次登录，候选太多等于对着门户灌请求。
     """
     from . import profiles as profiles_mod
+
+    if capture_mod.load(account.extra_fields) is not None:
+        # 账号带抓包模板：直接走 http_login 的 capture_login 回放，不再猜协议。
+        return ["http"]
 
     candidates: list[str] = []
 

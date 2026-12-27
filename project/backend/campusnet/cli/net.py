@@ -1361,3 +1361,178 @@ def cmd_idle_probe(args: argparse.Namespace) -> int:
         print("提示：把 session_keepalive_interval 设为超时的约 1/3；掉线后可运行 check --account <ID> 重连")
         print("提示：若后台监控正在运行，它会定时探活并刷新会话；测空闲超时前请先停掉监控")
     return 0
+
+
+def cmd_curl(args: argparse.Namespace) -> int:
+    """从浏览器 Copy as cURL 抓取登录请求 → 回放模板；--account + --apply 写入账号。"""
+    stdout_ready()
+    from pathlib import Path
+
+    from .. import capture as capture_mod
+
+    text = ""
+    if args.text:
+        text = args.text
+    elif args.file:
+        if args.file == "-":
+            text = sys.stdin.read()
+        else:
+            try:
+                text = Path(args.file).expanduser().read_text(encoding="utf-8", errors="replace")
+            except OSError as exc:
+                print(f"读不了文件 {args.file}：{exc}", file=sys.stderr)
+                return 2
+    if not text.strip():
+        print("需要 --text 'curl ...' 或 --file <文件|->", file=sys.stderr)
+        return 2
+
+    store = Store()
+    account = None
+    if args.account:
+        account = store.get_account(args.account)
+        if account is None:
+            print(f"账号 #{args.account} 不存在", file=sys.stderr)
+            return 2
+    elif args.apply:
+        print("--apply 需要配合 --account <ID>", file=sys.stderr)
+        return 2
+
+    username = args.username or (account.username if account is not None else "")
+    pw = args.password or (account.password if account is not None else "")
+    try:
+        draft = capture_mod.build_capture(
+            text,
+            username=username,
+            password=pw,
+            username_field=args.username_field,
+            password_field=args.password_field,
+        )
+    except ValueError as exc:
+        print(f"解析失败：{exc}", file=sys.stderr)
+        return 2
+
+    if args.apply and account is not None:
+        changed: list[str] = []
+        if args.username and account.username != args.username:
+            account.username = args.username
+            changed.append("username")
+        if args.password and account.password != args.password:
+            account.password = args.password
+            changed.append("密码")
+        if draft.landing_url and account.portal_url != draft.landing_url:
+            account.portal_url = draft.landing_url
+            changed.append("portal_url")
+        if draft.username_field and account.username_field != draft.username_field:
+            account.username_field = draft.username_field
+            changed.append("username_field")
+        if draft.password_field and account.password_field != draft.password_field:
+            account.password_field = draft.password_field
+            changed.append("password_field")
+        extra = dict(account.extra_fields)
+        extra["capture"] = json.dumps(draft.capture, ensure_ascii=False)
+        account.extra_fields = extra
+        account.login_mode = "http"
+        store.update_account(account.id, account)
+        store.add_event(
+            f"{account.name}: 已写入抓包回放模板（{draft.method} {draft.url.split('?')[0]}）",
+            level="info",
+            stage="capture",
+            account_id=account.id,
+        )
+        changed.append("capture")
+        print(f"已写入账号 #{account.id} {account.name}：{', '.join(changed)}")
+
+    if args.json:
+        payload = draft.as_dict()
+        payload["applied"] = bool(args.apply)
+        print(json.dumps(payload, ensure_ascii=False))
+    elif not args.apply:
+        print(f"提交地址: {draft.method} {draft.url}")
+        print(
+            f"账号字段: {draft.username_field or '未识别'}   "
+            f"密码字段: {draft.password_field or '未识别'}"
+        )
+        print(f"表单字段: {', '.join(draft.field_names) or '（原始正文）'}")
+        print(f"落地页  : {draft.landing_url or '（无）'}")
+        for note in draft.notes:
+            print(f"  ! {note}")
+        print("写入账号：加 --account <ID> --apply（会写 portal_url / 字段名 / capture 模板，login_mode=http）")
+    else:
+        for note in draft.notes:
+            print(f"  ! {note}")
+    return 0
+
+
+def cmd_update(args: argparse.Namespace) -> int:
+    """检查最新 Release；--download [DIR] 下载匹配平台资产并校验 sha256。"""
+    stdout_ready()
+    from .. import __version__
+    from .. import doctor as doctor_mod
+    from .. import updater as updater_mod
+
+    try:
+        release = updater_mod.fetch_latest(timeout=args.timeout)
+    except updater_mod.UpdateError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+    summary = updater_mod.summarize(release)
+    latest = summary["tag"].lstrip("v")
+    relation = doctor_mod.compare_versions(__version__, latest)
+    assets = [item["raw"] for item in summary["assets"]]
+    key = updater_mod.platform_key()
+    picked = updater_mod.pick_asset(assets, key)
+    payload = {
+        "current": __version__,
+        "latest": latest,
+        "relation": relation,
+        "newer": relation == "older",
+        "html_url": summary["html_url"],
+        "published_at": summary["published_at"],
+        "platform": key,
+        "asset": picked.get("name") if picked else "",
+        "assets": [
+            {"name": item["name"], "size": item["size"], "platform": item["platform"]}
+            for item in summary["assets"]
+        ],
+    }
+
+    if args.download:
+        target = picked
+        if args.asset:
+            target = updater_mod.pick_by_name(assets, args.asset)
+        if target is None:
+            print("找不到要下载的资产（--asset 过滤后为空，或当前平台没有对应资产）", file=sys.stderr)
+            return 1
+        try:
+            result = updater_mod.download_asset(
+                target, args.download, timeout=max(30.0, args.timeout * 4)
+            )
+        except updater_mod.UpdateError as exc:
+            print(str(exc), file=sys.stderr)
+            return 1
+        if args.json:
+            print(json.dumps({**payload, "downloaded": result}, ensure_ascii=False))
+        else:
+            print(f"当前版本: {__version__}   最新发布: {latest}")
+            print(f"已下载: {result['path']}（{result['size']} 字节）")
+            note = "（已校验）" if result["verified"] else "（GitHub 未提供 digest，未校验）"
+            print(f"sha256: {result['sha256']}{note}")
+        return 0
+
+    if args.json:
+        print(json.dumps(payload, ensure_ascii=False))
+        return 0
+    print(f"当前版本: {__version__}")
+    print(f"最新发布: {latest}（{summary['html_url']}）")
+    if relation == "older":
+        print(f"有更新：{__version__} → {latest}")
+    elif relation == "same":
+        print("已是最新版本")
+    else:
+        print("当前版本比最新发布还新")
+    if picked:
+        print(f"匹配平台 {key} 的资产: {picked.get('name')}（{picked.get('size', 0)} 字节）")
+    else:
+        print(f"没有找到 {key} 的预编译资产；可用 --asset 指定")
+    print("下载：campusnet update --download .   或   campusnet update --asset <名字> --download <目录>")
+    return 0

@@ -9,6 +9,19 @@
 ## [未发布]
 
 ### 新增
+- **cURL 抓包回放（`curl` 子命令）**：浏览器 F12 手动登录一次，复制登录请求为 cURL
+  （bash 与 cmd 风格都认）→ `campusnet curl --file req.txt --account 1 --apply`：解析出
+  提交地址 / 方法 / 请求头 / 表单字段（urlencoded、扁平 JSON、原始正文），按值（明文 / base64 /
+  md5 / md5_base64）或字段名认出账号与密码字段，替换为 `[[USER]]` / `[[PW]]` / `[[PW_B64]]` /
+  `[[PW_MD5]]` 占位符，模板里不留明文；写入账号的 `extra_fields.capture` 后 `http_login` 走
+  `capture_login` 回放（先 GET 门户落地页建 Cookie，再按抓包的头与字段提交）。JS 渲染、没有
+  `<form>` 的门户也能登录；`login_mode=auto` 遇到 capture 账号直接只跑 `http` 回放。
+- **版本更新下载（`update` 子命令）**：`campusnet update [--check] [--download [DIR]]
+  [--asset 名字]` 对比 GitHub 最新 Release；`--download` 按平台挑资产（windows-x64.exe /
+  linux-x64 / linux-arm64 / macos-arm64），`.part` 临时文件下载完按 Release API `digest`
+  校验 sha256（失败删除，未给 digest 如实标注）。
+- **TUN/代理干扰自检**：`doctor` 新增「代理/TUN 干扰」项——默认路由里出现 Clash/Mihomo 等
+  TUN 的 `198.18.0.0/15` 虚拟网关时 WARN 并提示把校园网网段与门户 IP 设为 DIRECT 或关掉 TUN。
 - **Captive Portal API（RFC 8908 / RFC 8910）**：账号附加字段 `captive_api=<API 地址>` 后，
   监控先 GET 该 API（`Accept: application/captive+json`）：`captive=false` 直接判在线、
   不探活；`captive=true` 直接按掉线登录，`user-portal-url` 在账号没填门户或开了

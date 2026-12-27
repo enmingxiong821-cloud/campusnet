@@ -337,6 +337,12 @@ python utils/run.py pppoe --delete --name 宽带连接
 # 一键自检：端口、数据库、令牌权限、开机自启动、探活结果
 python utils/run.py doctor
 
+# cURL 抓包回放：浏览器 F12 登录一次 → 右键 Copy as cURL → 写入账号（JS 渲染、无表单门户也能登）
+python utils/run.py curl --file login.curl --account 1 --apply
+# 检查并下载最新版本（按平台挑资产，校验 sha256）
+python utils/run.py update --check
+python utils/run.py update --download .
+
 # 桌面一键快捷方式（每种用法一个，双击即用）
 python utils/run.py shortcut
 
@@ -425,6 +431,8 @@ python utils/run.py serve
 | Captive Portal API（RFC 8908） | 附加字段 `captive_api=URL`；CLI `capport --url URL` | 监控先 GET 该 API（`Accept: application/captive+json`）：`captive=false` 直接判在线不探活（仍按 `session_keepalive` 周期保活）；`captive=true` 直接按掉线登录，`user-portal-url` 在账号没填门户或开了 `capport_prefer_user_url` 时替代门户地址，其查询串里的 `wlanuserip/wlanacip/wlanacname/mac` 也会记给 ePortal；API 不可用回退普通探活；`--force-login` 不走捷径；`--option capport_insecure=1` 接受自签 HTTPS；DHCP option 114 原始报文仍需抓包/管理员权限，地址用附加字段显式给出 |
 | 多网络方案匹配 | 附加字段 `match_ssid` / `match_gateway` | 按当前 Wi-Fi SSID（关键字，只按逗号分隔——SSID 可带空格；不区分大小写）与默认网关（CIDR 或前缀，逗号分隔）匹配账号；网关取通向门户的默认路由（按绑定网卡 IPv4 / 门户路由出口定位，跳过 Clash/Mihomo TUN 的 198.18.0.0/15 虚拟网关）；两类都配按 AND；不匹配当前网络的账号在网卡解析前就跳过（不探活不登录），状态记 unknown（`skipped=true`，不参与「连通未确认」升级），同一网络状态只写一条事件；配了 `wifi_auto_connect` 时先连回校园网再匹配；`--force-login` 不受限 |
 | 空闲超时阶梯探测 | CLI `idle-probe --account ID` | 「等 N 秒 → 探活」阶梯（默认 1800 起、每轮 +900、上限 10800，`--factor` 可改乘数；`--start` 不能大于 `--max-wait`），测出会话空闲多久掉线并打印区间（如 `1800~2700 秒`），用于设置 `session_keepalive_interval`；只读探活、不发登录请求，绑定网卡的账号也从该网卡探活；测之前先停掉后台监控（它每轮探活会刷新会话） |
+| cURL 抓包回放 | CLI `curl --text/--file ... [--account ID --apply]` | 浏览器 F12 手动登录一次，复制登录请求为 cURL（bash `\` 续行与 cmd `^"` 风格都认）：解析提交地址 / 方法 / 请求头 / 字段（urlencoded、扁平 JSON、原始正文），按值或字段名认出账号 / 密码字段并替换成 `[[USER]]` / `[[PW]]` / `[[PW_B64]]` / `[[PW_MD5]]` 占位符，模板里不留明文；`--account ID --apply` 写入账号（`portal_url` 取 Referer 或提交地址上一级目录，写 `username_field` / `password_field` / `extra_fields.capture`，`login_mode=http`）。`http_login` 见到 capture 就走 `capture_login` 回放：先 GET 门户落地页建 Cookie，再按抓包头与字段提交，JS 渲染、没有 `<form>` 的门户也能登；`auto` 模式直接只跑 `http` 回放 |
+| 版本更新 | CLI `update [--check] [--download [DIR]] [--asset 名字]` | 读 GitHub 最新 Release 与 `__version__` 对比提示有无更新；`--download [DIR]` 按平台挑资产（windows-x64.exe / linux-x64 / linux-arm64 / macos-arm64），先写 `.part` 再按 Release API 的 `digest`（sha256）校验、失败删除；`--asset 子串` 可指定 `.zip` / `.apk` 等；不自动替换正在运行的程序 |
 | 主动注销 | `logout`；`POST /api/accounts/{id}/logout` | 按 `login_mode` 调门户注销：SRUN `action=logout` + `rad_user_info` 复核、Dr.COM `/portal/logout`、锐捷 `InterFace.do?method=logout`、通用 HTTP 门户自动找「注销 / 下线 / logout」链接或表单、PPPoE `rasdial /disconnect`、无线 802.1X `netsh wlan disconnect`；注销后用探活确认是否真离线。默认暂停自动重连 600 秒（API 传 `pause_seconds`），`--resume` / `POST /api/accounts/{id}/resume` 立即恢复；`GET /api/accounts` 返回 `paused_until` / `pause_remaining` |
 | 会话用量 | `usage`；`GET /api/usage`；`POST /api/usage/sample`；`GET /api/usage/history`；`GET /api/usage/summary` | SRUN 门户 `rad_user_info` 免凭据读取本机会话：已用流量（`sum_bytes`）、在线时长（`sum_seconds`）、在线设备数、余额原始值（`user_balance` / `wallet_balance`，各校单位不同不换算）；`--account` 指定账号、`--json` 结构化输出；`--save` 采样入库，`usage_alert_balance`（余额原始值）/ `usage_alert_used_gb`（已用 GB）只在跨阈值时写 warning 事件并走通知；监控按 `usage_sample_interval`（默认 1800 秒，0=关闭）自动只采启用账号；`--history` 看最近采样（`max_usage_samples` 控制保留条数），`--summary` / `GET /api/usage/summary` 看今日增量（当天相邻采样正差值累加，重连归零不计负）；其他登录方式明确返回「没有通用用量接口」 |
 | 动态域名 DDNS | `ddns`；`GET /api/ddns`；`POST /api/ddns/update` | 取本机默认路由 IPv4（`--source local`）或 HTTP 出口公网 IP（`--source public`），新建/更新 A 记录；`--record-type AAAA` 改走 IPv6 默认出口源地址、写 AAAA 记录；**`--domain a.example.com,b.example.com` 支持多域名**，共用服务商 / Zone / TTL / 记录类型，逐域更新，单域失败不阻塞其余（CLI 退出码 1、`results` 逐域结果）；**`--source local|public|interface|api|command`**：`interface --source-arg 以太网` 取指定网卡（名字子串或本机地址），`api --source-arg https://...` 从自定义接口响应（纯文本 / JSON / `ip=x`）里挑地址，`command --source-arg "命令"` 执行命令并从 stdout 挑地址（超时 1–10 秒，失败报退出码、不回显命令）；更新成功可按 `notify_events` 的 `ddns` 分类走通知；支持 Cloudflare（`--zone` 填 Zone ID + `--token`）、阿里云 DNS（`--zone` 主域名 + `--key-id` AccessKeyId + `--token` AccessKeySecret，RPC HMAC-SHA1 签名）、DNSPod（`--zone` 主域名 + `--key-id` SecretId + `--token` SecretKey，TC3-HMAC-SHA256 签名）；密钥经 `crypto.obfuscate` 加密存 settings（也可用 `CAMPUSNET_DDNS_TOKEN` / `CAMPUSNET_DDNS_KEY_ID`），状态接口只回是否已保存；IP 未变跳过，`--force` 强制，`--dry-run` 只预览；监控按 `--interval`（默认 300 秒，最小 30）自动更新，失败写 warning 事件 |
@@ -804,6 +812,10 @@ macOS/Linux 生成的是 `.command` / `.desktop`。
 
 `python utils/run.py doctor` 在联网时会顺带对比 GitHub 上的最新 Release：有新版本会
 提示去 Releases 下载；连不上就静默跳过，不会因此把自检搞成失败。
+`python utils/run.py update --download .` 直接下载匹配当前平台的资产并校验 sha256
+（GitHub 未给 digest 时如实标注未校验）。`doctor` 还会检查默认路由里有没有
+Clash/Mihomo 等 TUN 的 `198.18.0.0/15` 虚拟网关：有就提示把校园网网段和门户 IP
+设为 DIRECT 或关掉 TUN。
 
 **手机 / 平板怎么连上这台电脑**
 
@@ -945,7 +957,9 @@ project/backend/campusnet/
   lockfile.py       单实例互斥
   bootstart.py      开机自启动（Windows/Linux/macOS 三平台载体）
   logging_setup.py  运行日志（按天落盘 + 保留策略 + print 双写）
-  doctor.py         一键自检
+  doctor.py         一键自检（含 TUN 干扰检查）
+  capture.py        cURL 抓包解析与回放模板
+  updater.py        Release 检查、按平台下载资产与 sha256 校验
   quality.py        网络质量采样与打分（延迟 / 抖动 / 丢包 / DNS / 门户）
   speedup.py        网速体检、系统调优（可逆）与多线程测速
   cli/              命令行入口（account / net / power / service / system 分主题存放）

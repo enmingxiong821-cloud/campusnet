@@ -16,6 +16,7 @@ from .account import cmd_add, cmd_bind, cmd_cred, cmd_list, cmd_setup, cmd_token
 from .net import (
     cmd_capport,
     cmd_check,
+    cmd_curl,
     cmd_ddns,
     cmd_diagnose,
     cmd_discover,
@@ -33,6 +34,7 @@ from .net import (
     cmd_repair,
     cmd_speedtest,
     cmd_tune,
+    cmd_update,
     cmd_usage,
     cmd_wifi,
 )
@@ -587,6 +589,33 @@ def build_parser() -> argparse.ArgumentParser:
     p_idle.add_argument("--max-wait", type=int, default=10800, help="最大等待秒数（默认 10800）")
     p_idle.add_argument("--json", action="store_true", help="输出 JSON")
     p_idle.set_defaults(func=cmd_idle_probe)
+
+    p_curl = sub.add_parser(
+        "curl", help="从浏览器 Copy as cURL 抓取登录请求，生成抓包回放模板"
+    )
+    p_curl.add_argument("--file", default="", help="cURL 文本文件（- 表示从 stdin 读）")
+    p_curl.add_argument("--text", default="", help="直接传入 cURL 文本")
+    p_curl.add_argument("--account", type=int, default=0, help="配合 --apply：写入哪个账号")
+    p_curl.add_argument("--apply", action="store_true", help="把解析结果写入账号（需要 --account）")
+    p_curl.add_argument("--username", default="", help="抓包里的账号明文（省略用账号里的 username）")
+    p_curl.add_argument("--password", default="", help="抓包里的密码明文（省略用账号里的密码）")
+    p_curl.add_argument("--username-field", default="", help="手动指定账号字段名")
+    p_curl.add_argument("--password-field", default="", help="手动指定密码字段名")
+    p_curl.add_argument("--json", action="store_true", help="输出 JSON")
+    p_curl.set_defaults(func=cmd_curl)
+
+    p_update = sub.add_parser(
+        "update", help="检查并下载最新 Release（按平台挑资产，校验 sha256）"
+    )
+    p_update.add_argument("--check", action="store_true", help="只检查版本（默认行为）")
+    p_update.add_argument(
+        "--download", nargs="?", const=".", default="", metavar="DIR",
+        help="下载匹配当前平台的资产到 DIR（默认当前目录）",
+    )
+    p_update.add_argument("--asset", default="", help="按名字子串指定资产（如 .zip / windows）")
+    p_update.add_argument("--timeout", type=float, default=15.0, help="请求超时秒数（默认 15）")
+    p_update.add_argument("--json", action="store_true", help="输出 JSON")
+    p_update.set_defaults(func=cmd_update)
 
     p_plugin = sub.add_parser("plugin", help="插件扩展点：列出与手动执行")
     plugin_sub = p_plugin.add_subparsers(dest="plugin_action", required=True)
