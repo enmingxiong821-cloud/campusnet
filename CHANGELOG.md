@@ -6,6 +6,16 @@
 变更条目取自提交记录。**未发布**一节是 `main` 上已有、尚未打 tag 的内容；
 这里只记「用户能感知到什么变了」，实现细节看对应提交。
 
+## [2.12.1] - 2026-12-27
+
+### 修复
+- **Python 3.10 测试收集**：`test_capture.py` 用了 Python 3.12 才允许的同型嵌套引号
+  f-string（PEP 701），3.10/3.11 下 `pytest` 收集直接报语法错；改为单引号内层。
+  运行时模块本身 3.10 兼容，无需改动。
+- **dot1x 用例偶发失败**：`test_connect_lan_runs_three_steps_and_cleans_temp` 的
+  「凭据没进命令参数」断言会扫到 `mkdtemp` 的随机临时路径，随机后缀偶尔含 `pw`
+  导致 Linux CI 偶发红；改为先过滤 `filename=` 路径再断言。
+
 ## [2.12.0] - 2026-12-27
 
 ### 新增
@@ -1135,6 +1145,7 @@ GHCR 多架构镜像、四平台单文件分发）、**远程开关机**（前�
 - 开源发布准备（README / LICENSE / CI / Release）、自测指南、
   端口冲突应对说明，以及「提交目标为 `origin/main`」的入库约定。
 
+[2.12.1]: https://github.com/enmingxiong821-cloud/campusnet/compare/v2.12.0...v2.12.1
 [2.12.0]: https://github.com/enmingxiong821-cloud/campusnet/compare/v2.11.0...v2.12.0
 [2.11.0]: https://github.com/enmingxiong821-cloud/campusnet/compare/v2.10.0...v2.11.0
 [2.10.0]: https://github.com/enmingxiong821-cloud/campusnet/compare/v2.9.0...v2.10.0
