@@ -465,7 +465,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_access.set_defaults(func=cmd_access)
 
-    p_shortcut = sub.add_parser("shortcut", help="在桌面生成每种用法的快捷方式")
+    p_shortcut = sub.add_parser("shortcut", help="在桌面生成一个「校园网自连」菜单快捷方式")
     p_shortcut.add_argument("--dir", default="", help="输出目录（默认桌面）")
     p_shortcut.add_argument(
         "--platform", default="", help="强制平台（测试用）：windows/darwin/linux"

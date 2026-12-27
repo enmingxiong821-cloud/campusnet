@@ -14,11 +14,11 @@ python utils/run.py console      # 打开控制台（含局域网访问地址与
 ## 测试
 
 ```bash
-# 后端全量（CI 同款命令，只跑 backend/tests）
-python -m pytest project/backend/tests -q
+# 后端全量（CI 同款命令，含 detection / audit 测试目录）
+python -m pytest project/backend/tests detection audit -q
 
 # 带覆盖率，门禁 90%（CI 用的就是这条；本地 pre-commit 不跑）
-python -m pytest project/backend/tests -q \
+python -m pytest project/backend/tests detection audit -q \
   --cov=campusnet --cov-report=term-missing --cov-fail-under=90
 
 # 浏览器扩展
@@ -27,7 +27,7 @@ node project/frontend/extension/test-background.js
 ```
 
 > 别用裸 `python -m pytest -q`：本机 `_tmp/` 下放有参考项目源码，裸命令会把它们的
-> 测试也收集进来直接报错。CI 与上面的命令都用 `project/backend/tests` 显式限定范围。
+> 测试也收集进来直接报错。CI 与上面的命令都用 `project/backend/tests detection audit` 显式限定范围。
 
 ## 提交前检查
 

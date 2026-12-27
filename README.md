@@ -26,7 +26,7 @@
 | **通电就自动联网**（含校园网认证） | ✅ 本程序 | 注册自启后随系统拉起，探活发现断网就自动登录门户 |
 | **断线自动重连 + 网络质量监控** | ✅ 本程序 | 默认 15 秒探活、掉线后 5 秒即重试；后台每 60 秒采样延迟 / 抖动 / 丢包 / DNS / 门户往返并打分告警 |
 | **本机链路提速** | ✅ 本程序 | 网速体检 → 一键调优（TCP 自动调谐 / RSS / ECN / RSC / 拥塞控制 / 系统节流 / 无线节能 / 可选 DNS）→ 多线程测速；可一键恢复默认 |
-| **隐身与防追踪** | ✅ 本程序 | 出站指纹统一（UA / Client Hints / Sec-Fetch / Accept-Language）、自动化特征抹除、节奏抖动、日志脱敏与临时文件擦除 |
+| **隐身与防追踪** | ✅ 本程序 | 出站指纹统一（UA / Client Hints / Sec-Fetch / Accept-Language）、自动化特征抹除、节奏抖动、日志脱敏（临时文件擦除函数 `stealth.wipe_file()` 已实现，当前无生产调用点） |
 | **远程关机 / 重启** | ✅ 本程序 | 控制台一键操作（关机、重启），需控制台令牌 |
 | **远程开机**（机器已经彻底断电） | ⚠️ 硬件 | 软件做不到——断电后机器上没有任何程序在运行 |
 | **802.1X / PPPoE 认证** | ✅ 本程序 | 有线 802.1X 走 `netsh lan`（PEAP-MSCHAPv2 配置 + EAP 凭据 + 重连），无线 WPA2-Enterprise 走 `netsh wlan` + `WlanSetProfileEapXmlUserData` 注入凭据（不再弹账号密码框）；PPPoE 走 `rasdial` 拨号，宽带条目可用 `pppoe --create` 自动建（拨号时条目不存在也会先建再拨）。账号 `login_mode` 填 `dot1x` / `pppoe` 即纳入断线自动重连；专有客户端协议仍需厂商软件 |
@@ -346,7 +346,7 @@ python utils/run.py update --download .
 # 生成故障排查包（doctor + 最近事件 + 脱敏设置 + 日志尾部）
 python utils/run.py bundle --out campusnet-bundle.zip
 
-# 桌面一键快捷方式（每种用法一个，双击即用）
+# 桌面一键快捷方式（在桌面生成一个「校园网自连」菜单快捷方式，双击即用）
 python utils/run.py shortcut
 
 # 手机 / 平板怎么连上这台电脑（地址 + 令牌一次列清）
@@ -419,7 +419,7 @@ python utils/run.py serve
 | 能力 | 入口 | 做什么 |
 |---|---|---|
 | 质量采样 | 后台默认每 60 秒；`quality`；`POST /api/quality/sample` | 对默认网关 ICMP（无网关退回门户 TCP，再退回外网探针耗时）测延迟 / 抖动 / 丢包，另测 DNS 解析、门户 TCP 建连、外网探针 |
-| 质量评分 | `score_of()` | 满分 100：丢包每 1% 扣 0.6（上限 60，100% 判「断」）、延迟超 10 ms 每 ms 扣 1.5（上限 30）、抖动超 3 ms 每 ms 扣 3（上限 15）、DNS 超 20 ms 扣 0.2/ms（上限 10）、门户超 30 ms 扣 0.25/ms（上限 10）；≥85 优 / ≥70 良 / ≥50 一般 / 其余 差 |
+| 质量评分 | `score_of()` | 满分 100：丢包每 1% 扣 0.6（上限 60，100% 判「断」）、延迟超 10 ms 每 ms 扣 1.5（上限 30）、抖动超 3 ms 每 ms 扣 3（上限 15）、DNS 超 20 ms 扣 0.2/ms（上限 10）、门户超 30 ms 扣 0.25/ms（上限 10）、外网探针 HTTP 往返（含建连）超 100 ms 每 ms 扣 0.15（上限 15）；≥85 优 / ≥70 良 / ≥50 一般 / 其余 差 |
 | 低分告警 | 设置项 `quality_alert_score`（默认 50）、`quality_alert_after`（默认 3 次） | 连续 N 次低于分数线写 warning 事件并可按通知渠道推送（`notify_events` 含 `quality`）；恢复后写 info 事件 |
 | 网速体检 | `tune`；`GET /api/speed` | 物理链路协商速率、无线信号 / 协商速率、TCP 全局参数（自动调谐 / RSS / ECN / 时间戳 / 启发式 / RSC / 节奏整形 pacing / SYN 重试次数）、TCP 拥塞控制算法（cubic）、`NetworkThrottlingIndex`、`SystemResponsiveness`、`NonBestEffortLimit`、无线网卡节能模式、当前 DNS 与候选 DNS 实测延迟 |
 | 一键提速 | `tune --fix`；`POST /api/speed/fix {confirm:true}` | 应用 netsh / 注册表 / powercfg 可逆设置；`--dns` 额外把承载默认路由的接口首选 / 备用 DNS 换成实测最快的两个公网 DNS；`--max` 激进档再关网卡电源管理、调网卡高级属性（关中断合并 / 节能以太网 / 环保节能 / Power Saving Mode，RSS 队列与收发缓冲区调到驱动允许的上限，驱动没暴露的项自动跳过）、给本机 python 流量加 QoS DSCP 46（EF），并在活动的物理网卡接口上写 `TcpAckFrequency=1` / `TCPNoDelay=1` / `TcpDelAckTicks=0`，同时开 `pacingprofile=always`、`maxsynretransmissions=2` |
@@ -483,9 +483,9 @@ POST /api/plugins/run       {"name": "notify_echo", "payload": {}}
 | 浏览器指纹 | `stealth_profile` 取 `chrome` / `edge` / `firefox` / `random`；同一组 UA、`Accept-Language`、`Accept-Encoding`（`gzip, deflate`）、`sec-ch-ua`、`Sec-Fetch-*` 保持一致；`random` 在进程内固定一个档位，不会每个请求换脸 | `stealth_profile`（默认 `chrome`） |
 | 浏览器自动化 | Playwright 上下文注入 `locale=zh-CN`、`timezoneId=Asia/Shanghai`、随机视口、`navigator.webdriver` 抹除脚本 | 自动 |
 | 请求节奏 | 监控循环等待时间加 ±15% 抖动，避免固定节拍 | `stealth_jitter_pct`（0–50，默认 15） |
-| 日志脱敏 | 事件、日志、异常里的密码、`{MD5}`/`{SRBX1}` 密文、`passwd=`/`token=` 等键值、`Authorization`/`Cookie` 头、门户 URL 查询串、可选 IPv4/MAC、盘符路径 `C:\Users\xxx` 统一替换为 `[已隐藏]` | `stealth_redact`（默认开） |
-| 网络地址 | 可选把日志里的 IPv4 与 MAC 一并打码 | `stealth_mask_network`（默认关） |
-| 临时文件 | `stealth.wipe_file()` 先覆写再删除（用于一次性凭据/导出文件） | — |
+| 日志脱敏 | 事件、日志、异常里的密码、`{MD5}`/`{SRBX1}` 密文、`passwd=`/`token=` 等键值、`Authorization`/`Cookie` 头、门户 URL（`/eportal/`、`/cgi-bin/`）的查询串与敏感查询参数（`passwd`/`token`/`rcn` 等）统一替换为 `[REDACTED]`；本机家目录路径（`Path.home()`）替换为 `~` | `stealth_redact`（默认开） |
+| 网络地址 | 可选把日志里的 IPv4 与 MAC 一并打码（分别替换为 `[IP]` / `[MAC]`） | `stealth_mask_network`（默认关） |
+| 临时文件 | `stealth.wipe_file()` 先覆写再删除（函数已实现，当前无生产调用点，未接入凭据导出/截图等路径） | — |
 
 环境变量可覆盖默认值：`CAMPUSNET_STEALTH_PROFILE`、`CAMPUSNET_STEALTH_JITTER`、`CAMPUSNET_STEALTH_REDACT`、`CAMPUSNET_STEALTH_MASK_NETWORK`。
 设置项没写过时用环境变量；写过之后以库里的值为准，保存设置后立即生效，无需重启。
@@ -698,7 +698,7 @@ python utils/run.py portal-report --url http://<门户地址>/eportal/portal/log
 | 厂商 | 登录方式 | 密码编码 | 备注 |
 |---|---|---|---|
 | 深澜 SRUN | srun | plain | 页面里没有表单，走 challenge + HMAC-MD5 + xxtea。**不需要装 Playwright**，纯 HTTP 即可；`info_prefix` / `enc` / `os` / `name` / `double_stack` / `n` / `type` 可在附加字段里按学校覆盖 |
-| Dr.COM 新版 ePortal | drcom | plain | 先 `loadConfig` 取一次性 `rcn`，再 `POST /eportal/portal/login`（JSONP）；`ret_code=2`/「已经在线」算在线；取不到 `rcn` 自动退回旧式表单 `http` |
+| Dr.COM 新版 ePortal | drcom | plain | 先 `loadConfig` 取一次性 `rcn`，再 `POST /eportal/portal/login`（JSONP）；`ret_code=2`/「已经在线」算在线；取不到 `rcn` 按旧版 ePortal JSONP 登录 |
 | Dr.COM 旧式表单 | http | base64 | 隐藏域 `0MKKey` `user_ip` `user_mac` 必须带 |
 | 深菱 spl | http | plain | 路径含 `/sportal/` |
 | H3C / 新网 | http | plain | |
@@ -911,8 +911,10 @@ Windows 上密码原本走 DPAPI（绑当前用户 + 这台机器），所以**�
 
 请认真阅读，这一点直接影响你是否适合用这个工具。
 
-- **密码在本地混淆存储**，算法是 HMAC 派生的流密码，密钥存在
-  `~/.campusnet_obf.key`。这能挡住明文肉眼检索，**挡不住本机 root 或其他本机用户**。
+- **密码在本地混淆存储**：Windows 上优先走当前用户的 DPAPI（`v3.dpapi`，绑当前用户 +
+  这台机器，见上文「换了电脑 / 重装了系统」）；其他平台或 DPAPI 不可用时，退回 HMAC 派生的
+  流密码，密钥存在 `~/.campusnet_obf.key`。这能挡住明文肉眼检索，**挡不住本机 root
+  或其他本机用户**。
 - **浏览器插件的密码是明文存在 `chrome.storage.local` 里**。浏览器扩展的存储
   本身无法加密，共用电脑或共享浏览器配置请勿使用插件形态。
 - **命令行添加账号时密码会进 shell 历史**。建议改用 Web 控制台添加，
@@ -923,7 +925,9 @@ Windows 上密码原本走 DPAPI（绑当前用户 + 这台机器），所以**�
   无线 WPA2-Enterprise，`login_mode=dot1x`）与 **PPPoE**（`rasdial`，`login_mode=pppoe`）；
   专有客户端协议仍需厂商软件，不做 MAC 绑定绕过。请在你有权使用的网络环境下使用。
 
-发现安全问题请开 issue 或直接联系作者。
+发现安全问题请按 [SECURITY.md](SECURITY.md) 的私密流程报告（Security 页面的
+Report a vulnerability，或已有的私密联系方式），不要在公开 issue 里贴真实账号、密码、
+令牌、密钥、数据库、Cookie 或含敏感内容的抓包。
 
 ---
 
@@ -985,7 +989,7 @@ project/frontend/
 | `CAMPUSNET_DB` | `database/campusnet.db` | 数据库路径 |
 | `CAMPUSNET_OBF_KEY` | 自动生成 | 密码混淆密钥 |
 | `CAMPUSNET_TRUST_PROXY` | 关 | 服务前面放了反向代理时才设 `1`（见 [SECURITY.md](SECURITY.md)） |
-| `CAMPUSNET_STEALTH_PROFILE` | `random` | 浏览器指纹档位：`chrome` / `edge` / `firefox` / `random` |
+| `CAMPUSNET_STEALTH_PROFILE` | `chrome` | 浏览器指纹档位：`chrome` / `edge` / `firefox` / `random` |
 | `CAMPUSNET_STEALTH_JITTER` | `0.15` | 监控节奏抖动比例（0–0.5） |
 | `CAMPUSNET_STEALTH_REDACT` | `1` | 日志/事件脱敏开关 |
 | `CAMPUSNET_STEALTH_MASK_NETWORK` | `0` | 日志里是否连同 IPv4 / MAC 一起打码 |
