@@ -1271,3 +1271,93 @@ def cmd_pppoe(args: argparse.Namespace) -> int:
         ok, out = pppoe_mod.dial_or_create(name, args.user, args.password)
     print(("成功: " if ok else "失败: ") + out)
     return 0 if ok else 1
+
+
+def cmd_capport(args: argparse.Namespace) -> int:
+    """查询 RFC 8908 Captive Portal API（RFC 8910 option 114 指向的 API 端）。"""
+    stdout_ready()
+    from .. import capport as capport_mod
+
+    result = capport_mod.fetch(args.url, timeout=args.timeout, insecure=args.insecure)
+    if args.json:
+        print(json.dumps(result.as_dict(), ensure_ascii=False))
+    elif not result.ok:
+        print(f"Captive Portal API 不可用：{result.detail}")
+    else:
+        state = "已放行（captive=false）" if result.captive is False else "需要认证（captive=true）"
+        print(f"captive={str(result.captive).lower()}  {state}")
+        if result.user_portal_url:
+            print(f"user-portal-url: {result.user_portal_url}")
+        if result.venue_info_url:
+            print(f"venue-info-url: {result.venue_info_url}")
+        print(f"detail: {result.detail}")
+    return 0 if result.ok else 1
+
+
+def cmd_idle_probe(args: argparse.Namespace) -> int:
+    """空闲超时阶梯探测：等 N 秒 → 探活，直到掉线；只读探活，不发登录请求。"""
+    stdout_ready()
+    from .. import idleprobe as idle_mod
+    from .. import probe as probe_mod
+
+    store = Store()
+    account = None
+    if args.account:
+        account = store.get_account(args.account)
+        if account is None:
+            print(f"账号 #{args.account} 不存在", file=sys.stderr)
+            return 2
+    else:
+        accounts = store.list_accounts()
+        if len(accounts) == 1:
+            account = accounts[0]
+        elif not accounts:
+            print("还没有账号，先运行 add 添加账号", file=sys.stderr)
+            return 2
+        else:
+            print("有多个账号，请用 --account <ID> 指定要探测的账号", file=sys.stderr)
+            return 2
+
+    if args.start < 1 or args.max_wait < args.start:
+        print(f"--start（{args.start}）必须 ≥1 且不大于 --max-wait（{args.max_wait}）", file=sys.stderr)
+        return 2
+    # 与 Monitor._check_account 一致：绑定了网卡的账号，探活也从该网卡发出。
+    from .. import bind as bind_mod
+
+    try:
+        bind_ip, _bind_detail = bind_mod.resolve(getattr(account, "interface", "") or "")
+    except bind_mod.BindError as exc:
+        print(f"网卡绑定失败：{exc}", file=sys.stderr)
+        return 2
+
+    def probe_once() -> bool:
+        if bind_ip:
+            with bind_mod.using(bind_ip):
+                return probe_mod.probe_configured(account.probe_url).online
+        return probe_mod.probe_configured(account.probe_url).online
+
+    def on_step(index: int, wait: int, online: bool) -> None:
+        print(f"[{index}] 空闲 {wait} 秒后探活：{'在线' if online else '已掉线'}")
+
+    if not args.json:
+        print(
+            f"账号 {account.name}：阶梯探测开始"
+            f"（start={args.start}s step={args.step}s factor={args.factor} max={args.max_wait}s）"
+        )
+    result = idle_mod.ladder(
+        probe_once,
+        start=args.start,
+        step=args.step,
+        factor=args.factor,
+        max_wait=args.max_wait,
+        on_step=None if args.json else on_step,
+    )
+    summary = idle_mod.format_range(result)
+    if args.json:
+        payload = {"account": account.name, "summary": summary, **result}
+        print(json.dumps(payload, ensure_ascii=False))
+    else:
+        print(f"结果：{summary}")
+        print("提示：把 session_keepalive_interval 设为超时的约 1/3；掉线后可运行 check --account <ID> 重连")
+        print("提示：若后台监控正在运行，它会定时探活并刷新会话；测空闲超时前请先停掉监控")
+    return 0

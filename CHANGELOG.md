@@ -9,6 +9,27 @@
 ## [未发布]
 
 ### 新增
+- **Captive Portal API（RFC 8908 / RFC 8910）**：账号附加字段 `captive_api=<API 地址>` 后，
+  监控先 GET 该 API（`Accept: application/captive+json`）：`captive=false` 直接判在线、
+  不探活；`captive=true` 直接按掉线登录，`user-portal-url` 在账号没填门户或开了
+  `capport_prefer_user_url` 时替代门户地址；API 不可用回退普通探活，`--force-login` 不走捷径。
+  `captive=false` 时仍按 `session_keepalive` 周期保活；`user-portal-url` 查询串里的
+  `wlanuserip/wlanacip/wlanacname/mac` 也会记给 ePortal。新增 `capport` 子命令
+  （`--url/--timeout/--insecure/--json`）；DHCP option 114 原始报文仍需抓包或管理员权限，
+  地址用附加字段显式给出。
+- **302 跳转参数自动抓取（ePortal）**：探活被 302 到门户时从跳转地址查询串抓
+  `wlanuserip/wlanacip/wlanacname/mac`（`userip` 也映射），按「精确地址 → 去查询串 → origin」
+  三级索引缓存 15 秒并按绑定源地址隔离；`login_mode=eportal` 自动带入，附加字段 /
+  `--option` 覆盖（显式 `ip` / `user_ip` 会盖掉抓到的 `wlanuserip`）。
+- **多网络方案自动匹配**：账号附加字段 `match_ssid`（SSID 关键字，只按逗号分隔）与
+  `match_gateway`（默认网关 CIDR / 前缀）都配时按 AND 判定；网关取路由表里通向门户的默认路由
+  （绑定网卡优先，跳过 Clash/Mihomo TUN 的 `198.18.0.0/15` 虚拟网关）；不匹配当前网络的账号
+  在网卡解析前就跳过（不探活不登录），状态记 unknown（`skipped=true`，不参与「连通未确认」升级），
+  同一网络状态只写一条事件；配了 `wifi_auto_connect` 时先连回校园网再匹配；`--force-login` 不受限。
+- **空闲超时阶梯探测**：`idle-probe` 子命令按「等 N 秒 → 探活」阶梯（默认 1800 起、每轮 +900、
+  上限 10800，`--factor` 可改乘数）测出会话空闲多久掉线并打印区间，用于设置
+  `session_keepalive_interval`；只读探活、不发登录请求，绑定网卡的账号也从该网卡探活；
+  `--start` 大于 `--max-wait` 退 2。测空闲超时前需停掉后台监控（它会定时探活刷新会话）。
 - **经典 ACSetting ePortal（`login_mode=eportal`）**：旧一代 Dr.COM / 华为 AC 的
   `POST {origin}/eportal/?c=ACSetting&a=Login&wlanuserip=…&mac=…`，表单
   `DDDDD/upass/R1/R2/R3/R6/para/0MKKey`；`Msg=00/0` 判成功、`msga` 当失败原因，

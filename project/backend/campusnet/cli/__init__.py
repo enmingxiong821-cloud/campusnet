@@ -14,6 +14,7 @@ from .. import discovery as discovery_mod  # noqa: F401 - 调用方与测试按 
 from ..paths import API_HOST, API_PORT
 from .account import cmd_add, cmd_bind, cmd_cred, cmd_list, cmd_setup, cmd_token
 from .net import (
+    cmd_capport,
     cmd_check,
     cmd_ddns,
     cmd_diagnose,
@@ -22,6 +23,7 @@ from .net import (
     cmd_dot1x,
     cmd_egress,
     cmd_failover,
+    cmd_idle_probe,
     cmd_ipv6,
     cmd_logout,
     cmd_portal_report,
@@ -565,6 +567,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_diag.add_argument("--target", default="", help="MTU 探测目标（默认默认网关）")
     p_diag.add_argument("--json", action="store_true", help="输出 JSON")
     p_diag.set_defaults(func=cmd_diagnose)
+
+    p_capport = sub.add_parser(
+        "capport", help="查询 RFC 8908 Captive Portal API（RFC 8910 option 114 的 API 端）"
+    )
+    p_capport.add_argument("--url", required=True, help="captive portal API 地址（返回 capport+json）")
+    p_capport.add_argument("--timeout", type=float, default=6.0, help="超时秒数（默认 6）")
+    p_capport.add_argument("--insecure", action="store_true", help="HTTPS 不校验证书（自签证书）")
+    p_capport.add_argument("--json", action="store_true", help="输出 JSON")
+    p_capport.set_defaults(func=cmd_capport)
+
+    p_idle = sub.add_parser(
+        "idle-probe", help="空闲超时阶梯探测：等 N 秒探活一次，测出会话空闲多久掉线"
+    )
+    p_idle.add_argument("--account", type=int, default=0, help="账号 ID；只有一个账号时可省略")
+    p_idle.add_argument("--start", type=int, default=1800, help="首轮等待秒数（默认 1800）")
+    p_idle.add_argument("--step", type=int, default=900, help="每轮增加秒数（默认 900）")
+    p_idle.add_argument("--factor", type=float, default=1.0, help="每轮乘数（默认 1.0）")
+    p_idle.add_argument("--max-wait", type=int, default=10800, help="最大等待秒数（默认 10800）")
+    p_idle.add_argument("--json", action="store_true", help="输出 JSON")
+    p_idle.set_defaults(func=cmd_idle_probe)
 
     p_plugin = sub.add_parser("plugin", help="插件扩展点：列出与手动执行")
     plugin_sub = p_plugin.add_subparsers(dest="plugin_action", required=True)

@@ -1124,6 +1124,8 @@ def auto_login(
         return LoginResult(
             "error", f"连不上门户（{hdrs.get('error', '未知原因')}）", f"url={final_url}"
         )
+    # 跳转后的地址带 wlanuserip/wlanacip 等参数时记下来，eportal 候选直接用。
+    remember_redirect_hints(final_url)
     if status >= 400:
         return LoginResult("error", f"打开门户失败 HTTP {status}", f"url={final_url}")
     if looks_already_authenticated(final_url):
@@ -1402,14 +1404,23 @@ def eportal_login(
     if not base:
         return LoginResult("error", "未配置门户地址", "")
     cookies = session_mod.load(store, base, account.username)
+    # 302 跳转里抓到的 wlanuserip/wlanacip/wlanacname/mac 打底，账号附加字段覆盖它。
+    # 注意显式写了 ip / user_ip 而没写 wlanuserip 时，也要盖掉抓到的 wlanuserip，
+    # 否则「附加字段 / --option 覆盖」的承诺就落空了。
+    extra = dict(account.extra_fields)
+    hints = _page_hints(base)
+    if "wlanuserip" not in extra and (extra.get("ip") or extra.get("user_ip")):
+        hints.pop("wlanuserip", None)
+        hints.pop("ip", None)
+    options = {**hints, **extra}
     try:
         state, message, detail = eportal_mod.login(
             base,
             account.username,
             account.password,
-            ip=str(account.extra_fields.get("ip") or ""),
-            mac=str(account.extra_fields.get("mac") or ""),
-            options=account.extra_fields,
+            ip=str(options.get("wlanuserip") or options.get("ip") or ""),
+            mac=str(options.get("mac") or ""),
+            options=options,
             timeout=10.0,
             on_progress=emit,
             cookies=cookies,
@@ -1481,8 +1492,23 @@ def ruijie_login(
 
 
 _PAGE_HINT_TTL = 15.0
-# portal_url → (抓取时刻, 页面提示)。只存在本进程内存，过期即失效。
+# portal_url → (抓取时刻, 提示)。只存在本进程内存，过期即失效。
+# 提示有两个来源：门户页正文（ip/ac_id/enc）与 302 跳转地址查询串
+# （wlanuserip/wlanacip/wlanacname/mac）。同一地址的提示合并存放。
 _PAGE_HINTS: dict[str, tuple[float, dict[str, str]]] = {}
+
+# 302 门户跳转地址里对登录有用的查询参数。ePortal / ACSetting 要求
+# wlanuserip / wlanacip / wlanacname 与网关重定向时给的一致，否则报
+# 「您当前使用的源IP与设备重定向地址中用户IP不一致」。
+_REDIRECT_HINT_KEYS = {
+    "wlanuserip": "wlanuserip",
+    "userip": "wlanuserip",
+    "user_ip": "wlanuserip",
+    "ip": "ip",
+    "wlanacip": "wlanacip",
+    "wlanacname": "wlanacname",
+    "mac": "mac",
+}
 
 _AC_ID_PATTERNS = (
     re.compile(r"""\bac_id\b\s*[:=]\s*["']?(\d{1,6})["']?""", re.I),
@@ -1514,23 +1540,122 @@ def _parse_portal_page_hints(body: str) -> dict[str, str]:
     return hints
 
 
-def _remember_page_hints(portal_url: str, hints: dict[str, str]) -> None:
-    if hints:
-        _PAGE_HINTS[portal_url] = (time.monotonic(), dict(hints))
-    else:
-        _PAGE_HINTS.pop(portal_url, None)
+def _hints_base(url: str) -> str:
+    """去掉查询串的 scheme://host[:port]/path，用作提示的次级索引键。"""
+    try:
+        parts = urllib.parse.urlsplit((url or "").strip())
+    except ValueError:
+        return ""
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        return ""
+    return f"{parts.scheme}://{parts.netloc}{parts.path}"
 
 
-def _page_hints(portal_url: str) -> dict[str, str]:
-    """取最近一次抓门户页时顺带记下的提示，供 srun_config_for 免二次请求。"""
-    entry = _PAGE_HINTS.get(portal_url)
+def _hints_origin(url: str) -> str:
+    try:
+        parts = urllib.parse.urlsplit((url or "").strip())
+    except ValueError:
+        return ""
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        return ""
+    return f"{parts.scheme}://{parts.netloc}"
+
+
+def _hint_scope() -> str:
+    """提示缓存的隔离键：绑定网卡的源地址（未绑定为空串）。
+
+    多个账号绑在不同网卡上共用同一个门户 origin 时，wlanuserip / mac 是
+    按源地址抓到的——不隔离会把 A 账号的 IP/MAC 带进 B 账号的 ePortal 登录。
+    """
+    return bind_mod.current() or ""
+
+
+def _scoped(key: str, scope: str) -> str:
+    if not key:
+        return ""
+    return f"{scope}|{key}" if scope else key
+
+
+def _live_hints(key: str) -> dict[str, str]:
+    if not key:
+        return {}
+    entry = _PAGE_HINTS.get(key)
     if not entry:
         return {}
     stamp, hints = entry
     if time.monotonic() - stamp > _PAGE_HINT_TTL:
-        _PAGE_HINTS.pop(portal_url, None)
+        _PAGE_HINTS.pop(key, None)
         return {}
     return dict(hints)
+
+
+def _store_hints(url: str, hints: dict[str, str]) -> None:
+    """把提示写到精确地址、去查询串地址与 origin 三个键上（TTL 内有效）。
+
+    origin 级索引解决路径不一致：账号门户写死 ``/eportal/``，而 302 跳转落到
+    ``/eportal/index.jsp?wlanuserip=...``，只按精确地址查会取不到。
+    键带绑定源地址作用域，不同网卡上的账号互不串提示。
+    """
+    if not url or not hints:
+        return
+    stamp = time.monotonic()
+    scope = _hint_scope()
+    for key in (url, _hints_base(url), _hints_origin(url)):
+        scoped = _scoped(key, scope)
+        if not scoped:
+            continue
+        merged = _live_hints(scoped)
+        merged.update(hints)
+        _PAGE_HINTS[scoped] = (stamp, merged)
+
+
+def _remember_page_hints(portal_url: str, hints: dict[str, str]) -> None:
+    if hints:
+        _store_hints(portal_url, hints)
+    else:
+        scope = _hint_scope()
+        for key in (portal_url, _hints_base(portal_url), _hints_origin(portal_url)):
+            scoped = _scoped(key, scope)
+            if scoped:
+                _PAGE_HINTS.pop(scoped, None)
+
+
+def _page_hints(portal_url: str) -> dict[str, str]:
+    """取最近一次抓门户页 / 302 跳转记下的提示（origin → 去查询串 → 精确合并）。"""
+    scope = _hint_scope()
+    merged: dict[str, str] = {}
+    for key in (_hints_origin(portal_url), _hints_base(portal_url), portal_url):
+        scoped = _scoped(key, scope)
+        if scoped:
+            merged.update(_live_hints(scoped))
+    return merged
+
+
+def parse_redirect_hints(url: str) -> dict[str, str]:
+    """从 302 门户跳转地址的查询串里抠出 ePortal 需要的连接参数。"""
+    try:
+        parts = urllib.parse.urlsplit((url or "").strip())
+    except ValueError:
+        return {}
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        return {}
+    hints: dict[str, str] = {}
+    for key, values in urllib.parse.parse_qs(parts.query, keep_blank_values=False).items():
+        target = _REDIRECT_HINT_KEYS.get(key.lower())
+        if not target or not values:
+            continue
+        value = values[0].strip()
+        if value and len(value) <= 128 and not any(ord(ch) < 32 for ch in value):
+            hints[target] = value
+    return hints
+
+
+def remember_redirect_hints(url: str) -> dict[str, str]:
+    """记下 302 门户跳转里的 wlanuserip/wlanacip/wlanacname/mac（TTL 15 秒）。"""
+    hints = parse_redirect_hints(url)
+    if hints:
+        _store_hints(url, hints)
+    return hints
 
 
 def _ip_from_portal_page(portal_url: str, timeout: float = 6.0) -> str:

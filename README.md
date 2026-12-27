@@ -245,6 +245,15 @@ python utils/run.py add --name 旧门户 --portal http://10.0.0.1/eportal/portal
 python utils/run.py add --name ACSetting --portal "http://10.0.0.1/eportal/?c=ACSetting&a=Login" \
   --username 20240005 --password 你的密码 --login-mode eportal
 
+# 多网络方案：按 SSID / 网关匹配账号，不匹配时监控跳过（不探活不登录）
+python utils/run.py add --name 教学区 --portal http://10.0.0.1/srun_portal_pc?ac_id=1 \
+  --username 20240006 --password 你的密码 --login-mode auto \
+  --option match_ssid=CAMPUS --option match_gateway=10.128.0.0/16
+# Captive Portal API（RFC 8908）：直接查 API 判定是否需要认证（也可 --option captive_api=URL 接到账号上）
+python utils/run.py capport --url https://portal.example/api/captive-portal
+# 空闲超时阶梯探测：等 N 秒探活一次，测出会话空闲多久掉线（只读探活）
+python utils/run.py idle-probe --account 1 --start 1800 --step 900 --max-wait 10800
+
 # 先看当前连的是不是校园网（不建账号）
 python utils/run.py add --show-ssid
 
@@ -412,6 +421,10 @@ python utils/run.py serve
 | 暂停时段 | 设置项 `quiet_hours`；控制台「暂停时段」输入框 | 形如 `23:30-07:00`（可跨午夜）；窗口内掉线只探活不自动登录，状态记 unknown 不计失败，一天一条事件；窗口结束自动恢复；`--force-login` 与手动登录不受限制；`PUT /api/settings` 校验格式 |
 | Dr.COM 旧版兼容 | `login-mode drcom` | 取不到 `loadConfig` 的 `rcn` 令牌时不再直接判死：按旧版 ePortal JSONP 直接请求 `portal/login`（不带 rcn 参数），响应判定沿用 `result/ret_code/msg`；`detail` 标注 `rcn=yes/no` |
 | SRUN 页面提示嗅探 | `login-mode srun` | 抓门户页解析 `CONFIG.ip` 时顺带记录 `ac_id` 与 `enc`（`srun_*`，15 秒 TTL 进程内缓存）；`ac_id` 优先级：附加字段 > URL 查询串 > 页面 > 默认 1；`enc` 优先级：附加字段 > 页面 > `srun_bx1` |
+| 302 跳转参数抓取（ePortal） | `login-mode eportal`；自动模式 | 探活被 302 到门户时从跳转地址查询串抓 `wlanuserip/wlanacip/wlanacname/mac`（`userip` 也映射到 `wlanuserip`），按「精确地址 → 去查询串 → origin」三级索引缓存 15 秒并按绑定源地址隔离（不同网卡账号互不串）；`eportal` 登录自动带入，`--option` / 附加字段覆盖（显式 `ip` / `user_ip` 会盖掉抓到的 `wlanuserip`）；解决网关报「源IP与重定向地址中用户IP不一致」 |
+| Captive Portal API（RFC 8908） | 附加字段 `captive_api=URL`；CLI `capport --url URL` | 监控先 GET 该 API（`Accept: application/captive+json`）：`captive=false` 直接判在线不探活（仍按 `session_keepalive` 周期保活）；`captive=true` 直接按掉线登录，`user-portal-url` 在账号没填门户或开了 `capport_prefer_user_url` 时替代门户地址，其查询串里的 `wlanuserip/wlanacip/wlanacname/mac` 也会记给 ePortal；API 不可用回退普通探活；`--force-login` 不走捷径；`--option capport_insecure=1` 接受自签 HTTPS；DHCP option 114 原始报文仍需抓包/管理员权限，地址用附加字段显式给出 |
+| 多网络方案匹配 | 附加字段 `match_ssid` / `match_gateway` | 按当前 Wi-Fi SSID（关键字，只按逗号分隔——SSID 可带空格；不区分大小写）与默认网关（CIDR 或前缀，逗号分隔）匹配账号；网关取通向门户的默认路由（按绑定网卡 IPv4 / 门户路由出口定位，跳过 Clash/Mihomo TUN 的 198.18.0.0/15 虚拟网关）；两类都配按 AND；不匹配当前网络的账号在网卡解析前就跳过（不探活不登录），状态记 unknown（`skipped=true`，不参与「连通未确认」升级），同一网络状态只写一条事件；配了 `wifi_auto_connect` 时先连回校园网再匹配；`--force-login` 不受限 |
+| 空闲超时阶梯探测 | CLI `idle-probe --account ID` | 「等 N 秒 → 探活」阶梯（默认 1800 起、每轮 +900、上限 10800，`--factor` 可改乘数；`--start` 不能大于 `--max-wait`），测出会话空闲多久掉线并打印区间（如 `1800~2700 秒`），用于设置 `session_keepalive_interval`；只读探活、不发登录请求，绑定网卡的账号也从该网卡探活；测之前先停掉后台监控（它每轮探活会刷新会话） |
 | 主动注销 | `logout`；`POST /api/accounts/{id}/logout` | 按 `login_mode` 调门户注销：SRUN `action=logout` + `rad_user_info` 复核、Dr.COM `/portal/logout`、锐捷 `InterFace.do?method=logout`、通用 HTTP 门户自动找「注销 / 下线 / logout」链接或表单、PPPoE `rasdial /disconnect`、无线 802.1X `netsh wlan disconnect`；注销后用探活确认是否真离线。默认暂停自动重连 600 秒（API 传 `pause_seconds`），`--resume` / `POST /api/accounts/{id}/resume` 立即恢复；`GET /api/accounts` 返回 `paused_until` / `pause_remaining` |
 | 会话用量 | `usage`；`GET /api/usage`；`POST /api/usage/sample`；`GET /api/usage/history`；`GET /api/usage/summary` | SRUN 门户 `rad_user_info` 免凭据读取本机会话：已用流量（`sum_bytes`）、在线时长（`sum_seconds`）、在线设备数、余额原始值（`user_balance` / `wallet_balance`，各校单位不同不换算）；`--account` 指定账号、`--json` 结构化输出；`--save` 采样入库，`usage_alert_balance`（余额原始值）/ `usage_alert_used_gb`（已用 GB）只在跨阈值时写 warning 事件并走通知；监控按 `usage_sample_interval`（默认 1800 秒，0=关闭）自动只采启用账号；`--history` 看最近采样（`max_usage_samples` 控制保留条数），`--summary` / `GET /api/usage/summary` 看今日增量（当天相邻采样正差值累加，重连归零不计负）；其他登录方式明确返回「没有通用用量接口」 |
 | 动态域名 DDNS | `ddns`；`GET /api/ddns`；`POST /api/ddns/update` | 取本机默认路由 IPv4（`--source local`）或 HTTP 出口公网 IP（`--source public`），新建/更新 A 记录；`--record-type AAAA` 改走 IPv6 默认出口源地址、写 AAAA 记录；**`--domain a.example.com,b.example.com` 支持多域名**，共用服务商 / Zone / TTL / 记录类型，逐域更新，单域失败不阻塞其余（CLI 退出码 1、`results` 逐域结果）；**`--source local|public|interface|api|command`**：`interface --source-arg 以太网` 取指定网卡（名字子串或本机地址），`api --source-arg https://...` 从自定义接口响应（纯文本 / JSON / `ip=x`）里挑地址，`command --source-arg "命令"` 执行命令并从 stdout 挑地址（超时 1–10 秒，失败报退出码、不回显命令）；更新成功可按 `notify_events` 的 `ddns` 分类走通知；支持 Cloudflare（`--zone` 填 Zone ID + `--token`）、阿里云 DNS（`--zone` 主域名 + `--key-id` AccessKeyId + `--token` AccessKeySecret，RPC HMAC-SHA1 签名）、DNSPod（`--zone` 主域名 + `--key-id` SecretId + `--token` SecretKey，TC3-HMAC-SHA256 签名）；密钥经 `crypto.obfuscate` 加密存 settings（也可用 `CAMPUSNET_DDNS_TOKEN` / `CAMPUSNET_DDNS_KEY_ID`），状态接口只回是否已保存；IP 未变跳过，`--force` 强制，`--dry-run` 只预览；监控按 `--interval`（默认 300 秒，最小 30）自动更新，失败写 warning 事件 |
@@ -634,6 +647,7 @@ python utils/run.py add --name 宿舍 --portal http://10.0.0.1/eportal/portal/lo
 - **不匹配只告警、不阻断**。热点下认证必然失败，但失败原因该由门户来报；程序提前抛一个含糊的异常只会把真因盖掉。它解决的是「看得见病」——事后能解释为什么程序一直没登录
 - **无线断线自动连回（可选）**：在「附加字段 JSON」里再加 `"wifi_auto_connect": "1"`，不在校园网 SSID 上（连了热点，或无线没连）时，会从系统已保存的 WLAN 配置里找匹配的连回去；失败也只告警。默认关闭，不开时一个 `netsh connect` 都不会发
 - 手动连回：`python utils/run.py wifi` 看当前 SSID 与每块物理网卡的网关候选，`python utils/run.py wifi --connect CAMPUS` 立即按关键字连回已保存的校园网配置
+- **多网络方案自动匹配**：账号附加字段 `match_ssid`（SSID 关键字，只按逗号分隔，SSID 本身可带空格）与 `match_gateway`（默认网关 CIDR 或前缀，逗号分隔）都配时按 AND 判定；网关取路由表里通向门户的那条默认路由（按绑定网卡 IPv4 / 门户路由出口定位，跳过 Clash TUN 的 `198.18.0.0/15` 虚拟网关）；`wifi_ssid` 只告警不阻断，而 `match_*` 不匹配时本轮直接跳过该账号（不探活、不登录、状态 unknown、同一网络状态一条事件），适合「教学区一个号、宿舍一个号」——热点下不会拿着宿舍号的凭据去撞别的门户
 
 ### 802.1X / PPPoE（没有门户页的校园网）
 

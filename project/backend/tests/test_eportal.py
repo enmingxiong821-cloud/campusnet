@@ -186,3 +186,101 @@ def test_auto_candidates_prefer_eportal_for_acsetting() -> None:
     page = "<script>Msg=00;msga=''</script><input name='DDDDD'><input name='upass'>"
     modes = portal._auto_mode_candidates(acc, page, acc.portal_url)
     assert modes == ["eportal", "http"]
+
+
+# ---------- 302 跳转提示（wlanuserip / wlanacip / wlanacname / mac） ----------
+
+
+def test_login_uses_redirect_hints_from_options(eportal_server) -> None:  # noqa: ANN001
+    base, handler = eportal_server
+    state, message, _ = eportal.login(
+        f"{base}/eportal/",
+        "u",
+        "p",
+        options={
+            "wlanuserip": "10.5.6.7",
+            "wlanacip": "10.5.0.1",
+            "wlanacname": "AC-1",
+            "mac": "11:22:33:44:55:66",
+        },
+        ip="10.0.0.9",
+        mac="aabbccddeeff",
+        timeout=5,
+    )
+    assert state == "success", message
+    q = handler.seen_query
+    assert q["wlanuserip"] == "10.5.6.7" and q["ip"] == "10.5.6.7"
+    assert q["wlanacip"] == "10.5.0.1" and q["wlanacname"] == "AC-1"
+    assert q["mac"] == "112233445566"
+
+
+def test_eportal_login_merges_redirect_hints(monkeypatch: pytest.MonkeyPatch, store) -> None:  # noqa: ANN001
+    portal._PAGE_HINTS.clear()
+    try:
+        portal.remember_redirect_hints(
+            "http://10.0.0.1/eportal/index.jsp?wlanuserip=10.7.7.7&wlanacip=10.7.0.1"
+            "&wlanacname=AC-Hint&mac=aa-bb-cc-dd-ee-ff"
+        )
+        acc = Account(
+            name="e",
+            portal_url="http://10.0.0.1/eportal/",
+            username="u",
+            password="p",
+            login_mode="eportal",
+        )
+        seen: dict = {}
+
+        def fake_login(base, user, pw, **kwargs):  # noqa: ANN001, ARG001
+            seen.update(kwargs)
+            seen["base"] = base
+            return ("success", "认证成功", "")
+
+        monkeypatch.setattr(eportal, "login", fake_login)
+        monkeypatch.setattr(
+            portal.probe_mod, "probe", lambda *a, **k: ProbeResult(True, "online", "ok", "")
+        )
+        assert portal.eportal_login(acc, store=store).state == "success"
+        opts = seen["options"]
+        assert opts["wlanuserip"] == "10.7.7.7" and opts["wlanacname"] == "AC-Hint"
+        assert seen["ip"] == "10.7.7.7" and seen["mac"] == "aa-bb-cc-dd-ee-ff"
+
+        # 附加字段覆盖跳转提示
+        acc.extra_fields = {"wlanuserip": "10.9.9.9"}
+        portal.eportal_login(acc, store=store)
+        assert seen["options"]["wlanuserip"] == "10.9.9.9"
+    finally:
+        portal._PAGE_HINTS.clear()
+
+
+def test_eportal_login_explicit_ip_overrides_redirect_hint(
+    monkeypatch: pytest.MonkeyPatch, store
+) -> None:  # noqa: ANN001
+    portal._PAGE_HINTS.clear()
+    try:
+        portal.remember_redirect_hints(
+            "http://10.0.0.1/eportal/index.jsp?wlanuserip=10.7.7.7&wlanacname=AC"
+        )
+        acc = Account(
+            name="e",
+            portal_url="http://10.0.0.1/eportal/",
+            username="u",
+            password="p",
+            login_mode="eportal",
+            extra_fields={"ip": "10.9.9.9"},
+        )
+        seen: dict = {}
+
+        def fake_login(base, user, pw, **kwargs):  # noqa: ANN001, ARG001
+            seen.update(kwargs)
+            return ("success", "ok", "")
+
+        monkeypatch.setattr(eportal, "login", fake_login)
+        monkeypatch.setattr(
+            portal.probe_mod, "probe", lambda *a, **k: ProbeResult(True, "online", "ok", "")
+        )
+        portal.eportal_login(acc, store=store)
+        assert seen["ip"] == "10.9.9.9"
+        assert "wlanuserip" not in seen["options"]
+        assert seen["options"]["wlanacname"] == "AC"
+    finally:
+        portal._PAGE_HINTS.clear()

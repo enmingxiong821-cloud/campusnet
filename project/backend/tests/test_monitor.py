@@ -481,6 +481,7 @@ def test_check_outcome_as_dict_shape() -> None:
         "probe_detail",
         "attempts",
         "elapsed",
+        "skipped",
     }
 
 
@@ -1346,3 +1347,31 @@ def test_quiet_hours_not_configured_allows_login(store, account, offline_probe, 
     monkeypatch.setattr(monitor_mod.portal, "login", fake_login)
     result = Monitor(store, interval=10).check_account(store.get_account(acc_id))
     assert calls == [1] and result.online is True
+
+
+def test_probe_redirect_url_hints_reach_eportal(store, account, monkeypatch) -> None:  # noqa: ANN001
+    """探活拿到 302 门户地址后，wlanuserip 等参数记进提示缓存供 ePortal 用。"""
+    from campusnet import portal as portal_mod
+
+    portal_mod._PAGE_HINTS.clear()
+    try:
+        acc_id = store.add_account(account)
+        monkeypatch.setattr(
+            monitor_mod.probe_mod,
+            "probe_configured",
+            lambda url, **k: monitor_mod.probe_mod.ProbeResult(
+                False,
+                "redirected",
+                "HTTP 302",
+                "http://10.0.0.1/eportal/index.jsp?wlanuserip=10.3.3.3&wlanacname=AC",
+            ),
+        )
+        monkeypatch.setattr(monitor_mod.portal, "session_state", lambda *a, **k: (None, "test"))
+        store.set_setting("quiet_hours", "23:30-07:00")
+        monkeypatch.setattr(monitor_mod.quiet_mod, "in_window", lambda spec, now=None: True)
+        monkeypatch.setattr(monitor_mod.quiet_mod, "remaining_seconds", lambda spec, now=None: 60)
+        Monitor(store, interval=10).check_account(store.get_account(acc_id))
+        hints = portal_mod._page_hints("http://10.0.0.1/eportal/")
+        assert hints["wlanuserip"] == "10.3.3.3" and hints["wlanacname"] == "AC"
+    finally:
+        portal_mod._PAGE_HINTS.clear()

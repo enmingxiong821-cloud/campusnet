@@ -6,10 +6,13 @@ import re
 import threading
 import time
 from dataclasses import dataclass, field
+from dataclasses import replace as dataclasses_replace
 from datetime import datetime
 from typing import Any, Callable
 
 from . import bind as bind_mod
+from . import capport as capport_mod
+from . import netmatch as netmatch_mod
 from . import portal, stealth
 from . import probe as probe_mod
 from . import quiethours as quiet_mod
@@ -112,6 +115,8 @@ class CheckOutcome:
     probe_detail: str = ""
     attempts: int = 0
     elapsed: float = 0.0
+    # 按 match_ssid / match_gateway 跳过（不算失败，也不参与「连通未确认」升级）。
+    skipped: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -123,7 +128,16 @@ class CheckOutcome:
             "probe_detail": self.probe_detail,
             "attempts": self.attempts,
             "elapsed": round(self.elapsed, 3),
+            "skipped": self.skipped,
         }
+
+
+def _all_unknown(results: list[dict[str, Any]]) -> bool:
+    """这一轮是否全是「连通未确认」——按网络规则跳过的账号不算。"""
+    return bool(results) and all(
+        r.get("state") == STATE_UNKNOWN and not r.get("online") and not r.get("skipped")
+        for r in results
+    )
 
 
 def _int_setting(store: Any, key: str, default: int) -> int:
@@ -187,6 +201,8 @@ class Monitor:
         # 暂停时段通知去重：(账号, 规则, 日期)。同一天同一规则只写一条事件，避免
         # 15 秒一轮把「暂停时段内不登录」刷满事件表。
         self._quiet_announced: set[tuple[int, str, str]] = set()
+        # 网络匹配跳过事件去重：(账号, 当前网络指纹)。同一网络状态下只写一条。
+        self._match_announced: set[tuple[int, str]] = set()
         self.last_results: list[dict[str, Any]] = []
         self.running = False
         # 只有后台循环里的检测才该被 stop() 打断。
@@ -359,10 +375,7 @@ class Monitor:
                         if results
                         else False
                     )
-                    all_unknown = bool(results) and all(
-                        r.get("state") == STATE_UNKNOWN and not r.get("online")
-                        for r in results
-                    )
+                    all_unknown = _all_unknown(results)
                     self._unknown_rounds = self._unknown_rounds + 1 if all_unknown else 0
                     if self._unknown_rounds >= UNKNOWN_ESCALATE_AFTER:
                         # 连续几轮都只是「门户说有会话、连通未确认」：不再按常规
@@ -770,6 +783,25 @@ class Monitor:
         绑定失败，让用户看到明确原因。
         """
         interface = getattr(account, "interface", "") or ""
+        identity_checked = False
+        if not force_login:
+            # 配了无线自动连回就先切回校园网 Wi-Fi，再评估 match_* 规则：否则
+            # 热点/无线断线时 match_ssid 永远不匹配，自动连回也轮不到。
+            # 匹配必须在网卡解析之前：在不属于这个账号的网络上，绑定网卡可能
+            # 本来就没有 IPv4，那时该「跳过」而不是报绑定失败、发失败通知。
+            auto_connect = str(
+                account.extra_fields.get("wifi_auto_connect") or ""
+            ).strip().lower() in ("1", "true", "yes", "on")
+            if auto_connect:
+                self._check_network_identity(account)
+                identity_checked = True
+            verdict = netmatch_mod.evaluate(
+                account.extra_fields,
+                portal_url=account.portal_url,
+                interface=interface,
+            )
+            if not verdict.matched:
+                return self._match_skip(account, verdict)
         try:
             bind_ip, _detail = bind_mod.resolve(interface)
         except bind_mod.BindError as exc:
@@ -792,12 +824,42 @@ class Monitor:
                 str(exc),
             )
         if not bind_ip:
-            return self._check_account_inner(account, force_login)
+            return self._check_account_inner(account, force_login, identity_checked)
         with bind_mod.using(bind_ip):
-            return self._check_account_inner(account, force_login)
+            return self._check_account_inner(account, force_login, identity_checked)
+
+    def _match_skip(self, account: Account, verdict: Any) -> CheckOutcome:
+        """按 match_ssid / match_gateway 跳过本轮；同一网络状态只写一条事件。"""
+        message = f"当前网络不匹配账号规则（{verdict.reason}），跳过检测"
+        outcome = CheckOutcome(
+            account.id,
+            account.name,
+            False,
+            STATE_UNKNOWN,
+            message,
+            verdict.fingerprint,
+            0,
+            0.0,
+            skipped=True,
+        )
+        self.store.set_state(account.id, STATE_UNKNOWN)
+        self.emit_progress(account, "wait", message)
+        key = (account.id, verdict.fingerprint)
+        if key not in self._match_announced:
+            if len(self._match_announced) > 256:
+                self._match_announced.clear()
+            self._match_announced.add(key)
+            self.store.add_event(
+                f"{account.name}: {message}",
+                level="info",
+                stage="match",
+                state=STATE_UNKNOWN,
+                account_id=account.id,
+            )
+        return outcome
 
     def _check_account_inner(
-        self, account: Account, force_login: bool = False
+        self, account: Account, force_login: bool = False, identity_checked: bool = False
     ) -> CheckOutcome:
         """探活一次；离线则按 max_retries 重试登录。
 
@@ -805,15 +867,90 @@ class Monitor:
         """
         started = time.perf_counter()
         self.emit_progress(account, "start", f"开始检测 {account.name}")
+        forced = bool(force_login)
 
         # 先问「连的是不是校园网」，再问「有没有网」。
         # 顺序反了会在热点上误判：手机热点同样放行 canary，
         # probe 会一路绿灯，程序从此认定已联网、再也不碰认证接口。
         # 配了 wifi_ssid 才查；没配就是零成本的有线/多网卡零影响。
-        self._check_network_identity(account)
+        # _check_account 为 match_* 提前跑过自动连回时不再重复。
+        if not identity_checked:
+            self._check_network_identity(account)
 
-        self.emit_progress(account, "probe", f"正在探测 {account.probe_url}")
-        check = probe_mod.probe_configured(account.probe_url)
+        # Captive Portal API（RFC 8908；RFC 8910 option 114 指向的就是它）：
+        # 配了 captive_api 就先问它。captive=false 是权威的「已放行」；captive=true
+        # 直接按掉线处理，user-portal-url 可替代账号里的门户地址（账号没填门户，
+        # 或显式开了 capport_prefer_user_url）。API 不可用退回普通探活。
+        capport_captive = False
+        login_account = account
+        capport_url = capport_mod.from_extra(account.extra_fields)
+        if capport_url and not forced:
+            self.emit_progress(account, "capport", f"查询 Captive Portal API：{capport_url}")
+            cp = capport_mod.fetch(
+                capport_url,
+                timeout=6.0,
+                insecure=capport_mod.truthy(account.extra_fields.get("capport_insecure")),
+            )
+            if cp.ok and cp.captive is False:
+                if self.running_loop:
+                    self._session_keepalive(account)
+                self.emit_progress(account, "done", "Captive Portal API 报告网络已放行")
+                self.store.set_state(account.id, STATE_ONLINE)
+                self.store.add_event(
+                    f"{account.name}: Captive Portal API 报告已放行（captive=false）",
+                    level="info",
+                    stage="capport",
+                    state=STATE_ONLINE,
+                    account_id=account.id,
+                )
+                return CheckOutcome(
+                    account.id,
+                    account.name,
+                    True,
+                    STATE_ONLINE,
+                    "Captive Portal API 报告已放行",
+                    cp.detail,
+                    0,
+                    time.perf_counter() - started,
+                )
+            if cp.ok and cp.captive is True:
+                capport_captive = True
+                portal_note = f"，门户 {cp.user_portal_url}" if cp.user_portal_url else ""
+                self.emit_progress(
+                    account, "capport", f"Captive Portal API：captive=true{portal_note}"
+                )
+                if cp.user_portal_url:
+                    # user-portal-url 常带 wlanuserip/wlanacip 等参数，先记下来给 ePortal 用。
+                    try:
+                        portal.remember_redirect_hints(cp.user_portal_url)
+                    except Exception:  # noqa: BLE001 - 记提示失败不影响检测
+                        pass
+                if cp.user_portal_url and (
+                    not account.portal_url.strip()
+                    or capport_mod.truthy(account.extra_fields.get("capport_prefer_user_url"))
+                ):
+                    login_account = dataclasses_replace(account, portal_url=cp.user_portal_url)
+            else:
+                self.emit_progress(
+                    account, "warn", f"Captive Portal API 不可用（{cp.detail}），按普通探活"
+                )
+
+        if capport_captive:
+            check = probe_mod.ProbeResult(
+                False,
+                "capport_captive",
+                "Captive Portal API 报告 captive=true",
+                login_account.portal_url,
+            )
+        else:
+            self.emit_progress(account, "probe", f"正在探测 {account.probe_url}")
+            check = probe_mod.probe_configured(account.probe_url)
+            if not check.online and check.final_url:
+                # 302 跳转地址里的 wlanuserip/wlanacip/wlanacname/mac 记下来给 ePortal 用。
+                try:
+                    portal.remember_redirect_hints(check.final_url)
+                except Exception:  # noqa: BLE001 - 记提示失败不影响检测
+                    pass
 
         # --force-login：探活已放行也照样走一遍真实登录。
         #
@@ -821,7 +958,6 @@ class Monitor:
         # 登录代码一次都执行不到——于是「门户登录到底通不通」这条链
         # 从来没被验证过，只有拔网线才能测。强制分支就是为了让这条链
         # 在不拔线的条件下可达：它是一次显式的人工验证，不是自动重登。
-        forced = bool(force_login)
 
         if check.online and not forced:
             if self.running_loop:
@@ -869,8 +1005,12 @@ class Monitor:
             # 只在探活失败时查：在线时门户查询纯属多余的一次网络往返。
             # 强制验证更要把这步跳开：门户说「有会话」会把流程截成 UNKNOWN，
             # 登录照样不可达，强制分支就白加了。
-            self.emit_progress(account, "verify", "探活未放行，正在向门户复核会话状态")
-            auth_ok, auth_detail = self._portal_recheck(account)
+            if capport_captive:
+                # Captive Portal API 已经明确说需要认证，不用再问门户「有没有会话」。
+                auth_ok, auth_detail = None, "Captive Portal API 报告 captive=true"
+            else:
+                self.emit_progress(account, "verify", "探活未放行，正在向门户复核会话状态")
+                auth_ok, auth_detail = self._portal_recheck(account)
             if auth_ok is True:
                 self.emit_progress(
                     account, "warn", f"门户会话存在，但网络探活失败（{auth_detail}）"
@@ -1050,7 +1190,7 @@ class Monitor:
                 self.emit_progress(_acc, stage, message)
 
             self.store.record_login_attempt(account.id)
-            last = portal.login(account, headless=self.headless, on_progress=_progress, store=self.store)
+            last = portal.login(login_account, headless=self.headless, on_progress=_progress, store=self.store)
             self.store.add_event(
                 f"{account.name}: 第 {attempt} 次登录 -> {last.state} ({last.message})",
                 level="info" if last.ok else "warning",

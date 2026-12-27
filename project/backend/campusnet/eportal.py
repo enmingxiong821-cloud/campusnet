@@ -149,8 +149,10 @@ def login(
     if not origins:
         return "error", "未配置门户地址", ""
     opts = options or {}
-    client_ip = (ip or local_ip(base)).strip()
-    client_mac = re.sub(r"[^0-9A-Fa-f]", "", mac or local_mac()).upper()
+    client_ip = _option(opts, "wlanuserip", "ip", default="") or (ip or local_ip(base)).strip()
+    client_mac = re.sub(
+        r"[^0-9A-Fa-f]", "", _option(opts, "mac", default="") or mac or local_mac()
+    ).upper()
     payload = {
         "DDDDD": username,
         "upass": password,
@@ -178,8 +180,8 @@ def login(
                 "hostname": host,
                 "iTermType": "1",
                 "wlanuserip": client_ip,
-                "wlanacip": host if _is_ip(host) else "",
-                "wlanacname": "",
+                "wlanacip": _option(opts, "wlanacip", default=host if _is_ip(host) else ""),
+                "wlanacname": _option(opts, "wlanacname", default=""),
                 "mac": client_mac,
                 "ip": client_ip,
                 "enAdvert": "0",

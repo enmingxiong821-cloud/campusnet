@@ -95,6 +95,17 @@ def _build_opener(insecure: bool) -> urllib.request.OpenerDirector:
     return opener
 
 
+def _build_follow_opener(insecure: bool = False) -> urllib.request.OpenerDirector:
+    """跟随跳转的直连 opener：给 Captive Portal API（RFC 8908）这类会 302 的地址用。
+
+    与 _build_opener 的唯一区别是不挂 _NoRedirect；同样直连、不读系统代理、
+    带网卡绑定。"""
+    ctx = tls_mod.portal_context(insecure)
+    opener = urllib.request.build_opener(_NoProxy(), *bind_mod.handlers(ctx))
+    opener.addheaders = stealth.opener_headers()
+    return opener
+
+
 def _decode_body(raw: bytes, headers: Any = None) -> str:
     """解压后按页面声明的字符集解码，中文门户大量使用 GBK。"""
     if not raw:

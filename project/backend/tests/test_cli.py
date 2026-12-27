@@ -85,6 +85,8 @@ def test_parser_exposes_all_commands() -> None:
         "speedtest",
         "tune",
         "diagnose",
+        "capport",
+        "idle-probe",
         "plugin",
         "dot1x",
         "pppoe",

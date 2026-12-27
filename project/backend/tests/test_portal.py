@@ -293,3 +293,102 @@ def test_browser_failure_shot_swallows_errors() -> None:
             raise RuntimeError("boom")
 
     assert portal_mod._browser_failure_shot(BadPage()) == ""
+
+# ---------- 302 跳转地址里的 ePortal 连接参数 ----------
+
+
+def test_parse_redirect_hints_extracts_known_keys() -> None:
+    from campusnet import portal as portal_mod
+
+    hints = portal_mod.parse_redirect_hints(
+        "http://10.0.0.1/eportal/index.jsp?wlanuserip=10.1.1.1&wlanacip=10.1.0.1"
+        "&wlanacname=AC%201&mac=aa:bb:cc:dd:ee:ff&foo=bar"
+    )
+    assert hints == {
+        "wlanuserip": "10.1.1.1",
+        "wlanacip": "10.1.0.1",
+        "wlanacname": "AC 1",
+        "mac": "aa:bb:cc:dd:ee:ff",
+    }
+
+
+def test_parse_redirect_hints_alias_and_invalid_url() -> None:
+    from campusnet import portal as portal_mod
+
+    assert portal_mod.parse_redirect_hints("http://h/p?userip=1.2.3.4") == {
+        "wlanuserip": "1.2.3.4"
+    }
+    assert portal_mod.parse_redirect_hints("ftp://h/p?ip=1.2.3.4") == {}
+    assert portal_mod.parse_redirect_hints("") == {}
+
+
+def test_remember_redirect_hints_lookup_by_origin_and_merge() -> None:
+    from campusnet import portal as portal_mod
+
+    portal_mod._PAGE_HINTS.clear()
+    try:
+        portal_mod._remember_page_hints("http://10.0.0.1/eportal/", {"ac_id": "8"})
+        portal_mod.remember_redirect_hints(
+            "http://10.0.0.1/eportal/index.jsp?wlanuserip=1.2.3.4&wlanacip=10.0.0.1"
+        )
+        hints = portal_mod._page_hints("http://10.0.0.1/eportal/")
+        assert hints["wlanuserip"] == "1.2.3.4" and hints["ac_id"] == "8"
+        # 同 origin 不同路径也能取到（账号门户写死 /eportal/，跳转落到 index.jsp）
+        assert "wlanuserip" in portal_mod._page_hints("http://10.0.0.1/other/path")
+    finally:
+        portal_mod._PAGE_HINTS.clear()
+
+
+def test_page_hints_expired_origin_not_returned() -> None:
+    import time
+
+    from campusnet import portal as portal_mod
+
+    portal_mod._PAGE_HINTS.clear()
+    try:
+        portal_mod._PAGE_HINTS["http://10.0.0.2"] = (
+            time.monotonic() - portal_mod._PAGE_HINT_TTL - 1,
+            {"ac_id": "1"},
+        )
+        assert portal_mod._page_hints("http://10.0.0.2/x") == {}
+    finally:
+        portal_mod._PAGE_HINTS.clear()
+
+
+def test_redirect_hints_are_scoped_by_bound_ip() -> None:
+    from campusnet import bind as bind_mod
+    from campusnet import portal as portal_mod
+
+    portal_mod._PAGE_HINTS.clear()
+    try:
+        with bind_mod.using("10.1.1.1"):
+            portal_mod.remember_redirect_hints(
+                "http://10.0.0.1/eportal/index.jsp?wlanuserip=10.1.1.1"
+            )
+            assert portal_mod._page_hints("http://10.0.0.1/eportal/")["wlanuserip"] == "10.1.1.1"
+        # 解绑后（默认路由账号）看不到绑定网卡抓到的提示
+        assert portal_mod._page_hints("http://10.0.0.1/eportal/") == {}
+        with bind_mod.using("10.2.2.2"):
+            assert portal_mod._page_hints("http://10.0.0.1/eportal/") == {}
+            portal_mod.remember_redirect_hints(
+                "http://10.0.0.1/eportal/index.jsp?wlanuserip=10.2.2.2"
+            )
+            assert portal_mod._page_hints("http://10.0.0.1/eportal/")["wlanuserip"] == "10.2.2.2"
+        assert portal_mod._page_hints("http://10.0.0.1/eportal/") == {}
+    finally:
+        portal_mod._PAGE_HINTS.clear()
+
+
+def test_remember_page_hints_empty_clears_derived_keys() -> None:
+    from campusnet import portal as portal_mod
+
+    portal_mod._PAGE_HINTS.clear()
+    try:
+        portal_mod.remember_redirect_hints(
+            "http://10.0.0.1/eportal/index.jsp?wlanuserip=1.2.3.4"
+        )
+        assert portal_mod._page_hints("http://10.0.0.1/eportal/")
+        portal_mod._remember_page_hints("http://10.0.0.1/eportal/index.jsp", {})
+        assert portal_mod._page_hints("http://10.0.0.1/eportal/") == {}
+    finally:
+        portal_mod._PAGE_HINTS.clear()
