@@ -14,6 +14,7 @@ from .. import discovery as discovery_mod  # noqa: F401 - 调用方与测试按 
 from ..paths import API_HOST, API_PORT
 from .account import cmd_add, cmd_bind, cmd_cred, cmd_list, cmd_setup, cmd_token
 from .net import (
+    cmd_bundle,
     cmd_capport,
     cmd_check,
     cmd_curl,
@@ -616,6 +617,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_update.add_argument("--timeout", type=float, default=15.0, help="请求超时秒数（默认 15）")
     p_update.add_argument("--json", action="store_true", help="输出 JSON")
     p_update.set_defaults(func=cmd_update)
+
+    p_bundle = sub.add_parser(
+        "bundle", help="生成故障排查包 zip（doctor + 事件 + 脱敏设置 + 日志尾部）"
+    )
+    p_bundle.add_argument("--out", default="campusnet-bundle.zip", help="输出 zip 路径")
+    p_bundle.add_argument("--events", type=int, default=100, help="带最近 N 条事件（默认 100）")
+    p_bundle.add_argument("--lines", type=int, default=400, help="每份日志带最后 N 行（默认 400）")
+    p_bundle.add_argument("--json", action="store_true", help="输出 JSON")
+    p_bundle.set_defaults(func=cmd_bundle)
 
     p_plugin = sub.add_parser("plugin", help="插件扩展点：列出与手动执行")
     plugin_sub = p_plugin.add_subparsers(dest="plugin_action", required=True)

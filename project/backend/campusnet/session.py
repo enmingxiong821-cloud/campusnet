@@ -20,8 +20,12 @@ from . import crypto
 
 
 def session_key(portal_url: str, username: str) -> str:
+    """会话缓存键：PBKDF2-HMAC-SHA256 派生（不把账号直接当普通哈希输入）。"""
     raw = f"{(portal_url or '').strip()}\n{(username or '').strip()}"
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+    digest = hashlib.pbkdf2_hmac(
+        "sha256", raw.encode("utf-8"), b"campusnet-session-key-v2", 120_000
+    )
+    return digest.hex()[:24]
 
 
 def _cookie_to_dict(cookie: Cookie) -> dict[str, Any]:

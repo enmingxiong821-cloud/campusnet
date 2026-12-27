@@ -1,0 +1,150 @@
+"""故障排查包：把自检结果、最近事件、脱敏设置与日志打成 zip。
+
+人在外面排查不了时，运行 ``campusnet bundle`` 得到一个小 zip：doctor JSON、
+最近事件、最近日志尾部、账号与设置的脱敏副本，直接发给帮忙看的人即可。
+凭据一律不进包：账号名打码；notify / ddns 的 key、url、token 打码；
+附加字段里名字带 token/key/secret/capture/header 的整项打码。
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+import zipfile
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from . import __version__
+from .logging_setup import log_dir
+
+_SETTINGS_SECRET_HINTS = ("key", "url", "token", "secret", "password")
+_EXTRA_SECRET_HINTS = (
+    "token",
+    "key",
+    "secret",
+    "capture",
+    "cookie",
+    "header",
+    "password",
+    "upass",
+    "pwd",
+)
+
+
+def _mask_username(name: str) -> str:
+    text = str(name or "")
+    if len(text) <= 2:
+        return "*" * len(text)
+    if len(text) <= 6:
+        return text[0] + "*" * (len(text) - 2) + text[-1]
+    return text[:2] + "*" * (len(text) - 4) + text[-2:]
+
+
+def _redact_settings(settings: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for key, value in settings.items():
+        low = str(key).lower()
+        if any(hint in low for hint in _SETTINGS_SECRET_HINTS):
+            out[key] = "***" if value not in ("", None) else value
+        else:
+            out[key] = value
+    return out
+
+
+def _redact_account(public: dict[str, Any]) -> dict[str, Any]:
+    out = dict(public)
+    out["username"] = _mask_username(str(out.get("username") or ""))
+    extra = out.get("extra_fields") if isinstance(out.get("extra_fields"), dict) else {}
+    redacted: dict[str, Any] = {}
+    for key, value in extra.items():
+        low = str(key).lower()
+        if any(hint in low for hint in _EXTRA_SECRET_HINTS):
+            redacted[key] = "***"
+        else:
+            redacted[key] = value
+    out["extra_fields"] = redacted
+    return out
+
+
+def _tail(path: Path, max_lines: int) -> str:
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return ""
+    return "\n".join(lines[-max(1, int(max_lines)) :])
+
+
+def _latest_logs(limit: int) -> list[Path]:
+    if limit <= 0:
+        return []
+    try:
+        files = sorted(log_dir().glob("campusnet-*.log"))
+    except OSError:
+        return []
+    return files[-limit:]
+
+
+def build_bundle(
+    out_path: Path | str = "campusnet-bundle.zip",
+    *,
+    store: Any = None,
+    events_limit: int = 100,
+    lines: int = 400,
+    log_files: int = 3,
+) -> dict[str, Any]:
+    """写故障排查 zip，返回 {path, size, files}。"""
+    target = Path(out_path).expanduser()
+    if target.suffix.lower() != ".zip":
+        target = target.with_name(target.name + ".zip")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    entries: dict[str, str] = {
+        "info.json": json.dumps(
+            {
+                "version": __version__,
+                "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "platform": sys.platform,
+            },
+            ensure_ascii=False,
+            indent=2,
+        )
+    }
+    from . import doctor as doctor_mod
+
+    try:
+        entries["doctor.json"] = doctor_mod.render(doctor_mod.run(probe=False), as_json=True)
+    except Exception as exc:  # noqa: BLE001 - 自检坏了也要出包
+        entries["doctor.json"] = json.dumps([{"error": f"{type(exc).__name__}: {exc}"}])
+    if store is not None:
+        try:
+            entries["accounts.json"] = json.dumps(
+                [_redact_account(item.public()) for item in store.list_accounts()],
+                ensure_ascii=False,
+                indent=2,
+            )
+        except Exception as exc:  # noqa: BLE001
+            entries["accounts.json"] = json.dumps([{"error": str(exc)}])
+        try:
+            entries["events.json"] = json.dumps(
+                store.list_events(limit=max(1, int(events_limit))),
+                ensure_ascii=False,
+                indent=2,
+            )
+        except Exception as exc:  # noqa: BLE001
+            entries["events.json"] = json.dumps([{"error": str(exc)}])
+        try:
+            entries["settings.json"] = json.dumps(
+                _redact_settings(store.all_settings()), ensure_ascii=False, indent=2
+            )
+        except Exception as exc:  # noqa: BLE001
+            entries["settings.json"] = json.dumps({"error": str(exc)})
+    for path in _latest_logs(max(0, int(log_files))):
+        entries[f"logs/{path.name}"] = _tail(path, lines)
+    with zipfile.ZipFile(target, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for name, text in entries.items():
+            archive.writestr(name, text.encode("utf-8"))
+    return {
+        "path": str(target),
+        "size": target.stat().st_size,
+        "files": sorted(entries.keys()),
+    }

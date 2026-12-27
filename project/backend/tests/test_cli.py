@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 
 import pytest
 
@@ -89,6 +90,7 @@ def test_parser_exposes_all_commands() -> None:
         "idle-probe",
         "curl",
         "update",
+        "bundle",
         "plugin",
         "dot1x",
         "pppoe",
@@ -588,7 +590,7 @@ def test_discover_prints_candidate_and_command(
     code = cli.main(["discover"])
     assert code == 0
     out = capsys.readouterr().out
-    assert "Dr.COM" in out
+    assert re.search(r"Dr\.COM", out)
     assert "DDDDD" in out
     assert "upass" in out
     assert "0MKKey" in out

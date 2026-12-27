@@ -188,6 +188,9 @@ class Monitor:
         self.progress_cap = max(10, int(progress_cap))
         self.prune_log_interval = max(0.0, float(prune_log_interval))
         self._stop = threading.Event()
+        # 叫醒事件：Windows 接口变化监听（netwatch）set 它，等待阶段立刻返回；
+        # stop() 也 set 它，保证任何等待都能被停止指令打断。
+        self._wake = threading.Event()
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
         self._progress: list[ProgressItem] = []
@@ -291,6 +294,7 @@ class Monitor:
             if self._thread and self._thread.is_alive():
                 return False
             self._stop.clear()
+            self._wake.clear()
             self._thread = threading.Thread(
                 target=self._loop, name="campusnet-monitor", daemon=True
             )
@@ -300,6 +304,7 @@ class Monitor:
     def stop(self, timeout: float = 5.0) -> bool:
         with self._lifecycle_lock:
             self._stop.set()
+            self._wake.set()  # 叫醒还在 sleep 的循环，尽快退出
             if self._thread:
                 self._thread.join(timeout=timeout)
                 alive = self._thread.is_alive()
@@ -351,8 +356,18 @@ class Monitor:
         """
         self.running_loop = True
         started_at = time.monotonic()
+        watcher = None
+        try:
+            from . import netwatch as netwatch_mod
+
+            watcher = netwatch_mod.start(self._wake.set)
+        except Exception:  # noqa: BLE001 - 监听装不上就退回纯定时轮询
+            watcher = None
         try:
             while not self._stop.is_set():
+                # 先清叫醒标志再检测：检测期间到来的接口变化会留在标志上，
+                # 本轮结束时 wait 立即返回，下一轮马上再查，不会被清掉。
+                self._wake.clear()
                 ok = True
                 try:
                     results = self.check_all()
@@ -417,12 +432,16 @@ class Monitor:
                     delay = float(MIN_INTERVAL)
                 # 固定节奏是脚本最容易留下的特征：叠加 ±jitter 的随机扰动
                 delay = stealth.jitter_delay(delay)
-                self._stop.wait(delay)
+                # 等叫醒事件而不是裸等：接口 up/down（netwatch）或 stop() 都会
+                # 立刻 set 它，断网重连不用干等一轮 interval。
+                self._wake.wait(delay)
         except Exception as exc:  # noqa: BLE001 - 兜底：异常绝不允许穿出线程体
             self._safe_add_event(
                 f"监控循环意外终止: {exc}", level="error", stage="monitor"
             )
         finally:
+            if watcher is not None:
+                watcher.close()
             self.running_loop = False
 
     def _maybe_sample_quality(self) -> None:

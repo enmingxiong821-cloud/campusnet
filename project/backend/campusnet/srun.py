@@ -338,7 +338,12 @@ def hmd5(password: str, token: str) -> str:
 
     注意方向：不是普通 MD5(key=密码, msg=challenge)。
     """
-    return hmac.new(token.encode("utf-8"), password.encode("utf-8"), hashlib.md5).hexdigest()
+    # SRUN 协议规定 H(password, challenge) 必须是 HMAC-MD5，纯协议兼容。
+    return hmac.new(
+        token.encode("utf-8"),
+        password.encode("utf-8"),
+        lambda: hashlib.md5(usedforsecurity=False),
+    ).hexdigest()
 
 
 def encode_info(
@@ -422,7 +427,8 @@ def chkstr(
 
 
 def compute_chksum(chk: str) -> str:
-    return hashlib.sha1(chk.encode("utf-8")).hexdigest()
+    # SRUN 协议规定的校验和就是 SHA-1 十六进制，纯协议兼容。
+    return hashlib.sha1(chk.encode("utf-8"), usedforsecurity=False).hexdigest()
 
 
 # ---------------------------------------------------------------- JSONP

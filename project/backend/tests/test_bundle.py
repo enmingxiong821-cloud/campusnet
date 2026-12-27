@@ -1,0 +1,115 @@
+"""故障排查包 bundle：zip 内容、脱敏与 CLI。"""
+
+from __future__ import annotations
+
+import json
+import zipfile
+
+import pytest
+
+from campusnet import bundle, cli
+from campusnet.storage import Account
+
+
+def _read_zip(path) -> dict[str, str]:  # noqa: ANN001
+    with zipfile.ZipFile(path) as archive:
+        return {name: archive.read(name).decode("utf-8") for name in archive.namelist()}
+
+
+def test_mask_username_and_redaction_helpers() -> None:
+    assert bundle._mask_username("") == ""
+    assert bundle._mask_username("ab") == "**"
+    assert bundle._mask_username("abcd") == "a**d"
+    assert bundle._mask_username("20240001") == "20****01"
+    settings = bundle._redact_settings(
+        {"interval": 15, "notify_key": "secret", "notify_url": "http://x", "quiet_hours": ""}
+    )
+    assert settings["interval"] == 15 and settings["quiet_hours"] == ""
+    assert settings["notify_key"] == "***" and settings["notify_url"] == "***"
+    account = bundle._redact_account(
+        {
+            "username": "20240001",
+            "extra_fields": {"capture": "json", "X-Token": "t", "match_ssid": "CAMPUS"},
+        }
+    )
+    assert account["username"] == "20****01"
+    assert account["extra_fields"]["capture"] == "***"
+    assert account["extra_fields"]["X-Token"] == "***"
+    assert account["extra_fields"]["match_ssid"] == "CAMPUS"
+
+
+def test_build_bundle_zips_redacted_files(store, tmp_path, monkeypatch) -> None:  # noqa: ANN001
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    monkeypatch.setenv("CAMPUSNET_LOG_DIR", str(logs))
+    (logs / "campusnet-2026-12-26.log").write_text("\n".join(f"old {i}" for i in range(20)), encoding="utf-8")
+    (logs / "campusnet-2026-12-27.log").write_text("\n".join(f"new {i}" for i in range(20)), encoding="utf-8")
+
+    account = Account(
+        name="宿舍",
+        portal_url="http://10.0.0.1/eportal/",
+        username="20240001",
+        password="pw-secret",
+        extra_fields={"capture": "{\"url\": \"http://10.0.0.1\"}", "match_ssid": "CAMPUS"},
+    )
+    store.add_account(account)
+    store.set_setting("notify_key", "notify-secret")
+    store.set_setting("interval", 15)
+    store.add_event("测试事件", level="info", stage="test")
+
+    result = bundle.build_bundle(tmp_path / "diag", store=store, events_limit=5, lines=3)
+    path = tmp_path / "diag.zip"
+    assert result["path"] == str(path) and path.exists()
+    files = _read_zip(path)
+    assert {"info.json", "doctor.json", "accounts.json", "events.json", "settings.json"} <= set(files)
+    assert "logs/campusnet-2026-12-27.log" in files and "logs/campusnet-2026-12-26.log" in files
+    assert files["logs/campusnet-2026-12-27.log"].splitlines() == ["new 17", "new 18", "new 19"]
+
+    info = json.loads(files["info.json"])
+    assert info["version"]
+    accounts = json.loads(files["accounts.json"])
+    assert accounts[0]["username"] == "20****01"
+    assert accounts[0]["extra_fields"]["capture"] == "***"
+    assert accounts[0]["extra_fields"]["match_ssid"] == "CAMPUS"
+    assert "pw-secret" not in files["accounts.json"] and "20240001" not in files["accounts.json"]
+    settings = json.loads(files["settings.json"])
+    assert settings["notify_key"] == "***" and settings["interval"] == 15
+    events = json.loads(files["events.json"])
+    assert events and events[0]["message"] == "测试事件"
+
+
+def test_build_bundle_without_store(tmp_path, monkeypatch) -> None:  # noqa: ANN001
+    monkeypatch.setenv("CAMPUSNET_LOG_DIR", str(tmp_path / "empty-logs"))
+    result = bundle.build_bundle(tmp_path / "x.zip")
+    files = _read_zip(result["path"])
+    assert "info.json" in files and "doctor.json" in files
+    assert "accounts.json" not in files and "settings.json" not in files
+    assert result["size"] > 0
+
+
+def test_build_bundle_survives_broken_store(tmp_path, monkeypatch) -> None:  # noqa: ANN001
+    class Broken:
+        def list_accounts(self):
+            raise RuntimeError("db gone")
+
+        def list_events(self, limit=100):  # noqa: ANN001, ARG002
+            raise RuntimeError("db gone")
+
+        def all_settings(self):
+            raise RuntimeError("db gone")
+
+    monkeypatch.setenv("CAMPUSNET_LOG_DIR", str(tmp_path / "none"))
+    result = bundle.build_bundle(tmp_path / "b", store=Broken())
+    files = _read_zip(result["path"])
+    assert "error" in files["accounts.json"] and "error" in files["settings.json"]
+
+
+def test_cli_bundle_writes_zip(store, tmp_path, capsys: pytest.CaptureFixture) -> None:  # noqa: ANN001
+    out = tmp_path / "cli-bundle.zip"
+    assert cli.main(["bundle", "--out", str(out), "--events", "10", "--lines", "5"]) == 0
+    text = capsys.readouterr().out
+    assert "已生成排查包" in text and "events.json" in text
+    assert out.exists()
+    assert cli.main(["bundle", "--out", str(tmp_path / "j.zip"), "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["path"].endswith("j.zip") and "info.json" in payload["files"]

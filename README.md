@@ -343,6 +343,9 @@ python utils/run.py curl --file login.curl --account 1 --apply
 python utils/run.py update --check
 python utils/run.py update --download .
 
+# 生成故障排查包（doctor + 最近事件 + 脱敏设置 + 日志尾部）
+python utils/run.py bundle --out campusnet-bundle.zip
+
 # 桌面一键快捷方式（每种用法一个，双击即用）
 python utils/run.py shortcut
 
@@ -431,6 +434,9 @@ python utils/run.py serve
 | Captive Portal API（RFC 8908） | 附加字段 `captive_api=URL`；CLI `capport --url URL` | 监控先 GET 该 API（`Accept: application/captive+json`）：`captive=false` 直接判在线不探活（仍按 `session_keepalive` 周期保活）；`captive=true` 直接按掉线登录，`user-portal-url` 在账号没填门户或开了 `capport_prefer_user_url` 时替代门户地址，其查询串里的 `wlanuserip/wlanacip/wlanacname/mac` 也会记给 ePortal；API 不可用回退普通探活；`--force-login` 不走捷径；`--option capport_insecure=1` 接受自签 HTTPS；DHCP option 114 原始报文仍需抓包/管理员权限，地址用附加字段显式给出 |
 | 多网络方案匹配 | 附加字段 `match_ssid` / `match_gateway` | 按当前 Wi-Fi SSID（关键字，只按逗号分隔——SSID 可带空格；不区分大小写）与默认网关（CIDR 或前缀，逗号分隔）匹配账号；网关取通向门户的默认路由（按绑定网卡 IPv4 / 门户路由出口定位，跳过 Clash/Mihomo TUN 的 198.18.0.0/15 虚拟网关）；两类都配按 AND；不匹配当前网络的账号在网卡解析前就跳过（不探活不登录），状态记 unknown（`skipped=true`，不参与「连通未确认」升级），同一网络状态只写一条事件；配了 `wifi_auto_connect` 时先连回校园网再匹配；`--force-login` 不受限 |
 | 空闲超时阶梯探测 | CLI `idle-probe --account ID` | 「等 N 秒 → 探活」阶梯（默认 1800 起、每轮 +900、上限 10800，`--factor` 可改乘数；`--start` 不能大于 `--max-wait`），测出会话空闲多久掉线并打印区间（如 `1800~2700 秒`），用于设置 `session_keepalive_interval`；只读探活、不发登录请求，绑定网卡的账号也从该网卡探活；测之前先停掉后台监控（它每轮探活会刷新会话） |
+| Windows Toast 通知 | 设置项 `notify_channel=toast`；控制台通知渠道选「Windows 通知（Toast）」 | 本机弹出 Windows 原生通知，不需要 key / URL；用系统自带 PowerShell 5.1 调 WinRT `ToastNotificationManager`（`ToastText02` 模板），文本经环境变量传入不走命令行；非 Windows / 被系统拦截 / 超时返回失败但不影响监控 |
+| 接口变化即时叫醒 | 监控循环内建（Windows） | `netwatch.py` 用 `iphlpapi.NotifyIpInterfaceChange(AF_INET)` 注册回调，接口 up/down 时 set 叫醒事件，等待阶段立刻返回、下一轮检测提前（不用干等 15 秒轮询）；非 Windows 或注册失败退回纯定时轮询；`stop()` 同样 set 叫醒事件立即退出；回调只 set Event，不阻塞 |
+| 故障排查包 | CLI `bundle --out campusnet-bundle.zip [--events N] [--lines N] [--json]` | 打一个 zip：`info.json`、`doctor.json`、最近事件、脱敏 `settings.json`（key/url/token/密码类打码）、脱敏 `accounts.json`（用户名打码、附加字段里的 capture/header/token 类整项打码）、最近 3 个日志文件尾部（`--lines` 行）；不带数据库与真实凭据 |
 | cURL 抓包回放 | CLI `curl --text/--file ... [--account ID --apply]` | 浏览器 F12 手动登录一次，复制登录请求为 cURL（bash `\` 续行与 cmd `^"` 风格都认）：解析提交地址 / 方法 / 请求头 / 字段（urlencoded、扁平 JSON、原始正文），按值或字段名认出账号 / 密码字段并替换成 `[[USER]]` / `[[PW]]` / `[[PW_B64]]` / `[[PW_MD5]]` 占位符，模板里不留明文；`--account ID --apply` 写入账号（`portal_url` 取 Referer 或提交地址上一级目录，写 `username_field` / `password_field` / `extra_fields.capture`，`login_mode=http`）。`http_login` 见到 capture 就走 `capture_login` 回放：先 GET 门户落地页建 Cookie，再按抓包头与字段提交，JS 渲染、没有 `<form>` 的门户也能登；`auto` 模式直接只跑 `http` 回放 |
 | 版本更新 | CLI `update [--check] [--download [DIR]] [--asset 名字]` | 读 GitHub 最新 Release 与 `__version__` 对比提示有无更新；`--download [DIR]` 按平台挑资产（windows-x64.exe / linux-x64 / linux-arm64 / macos-arm64），先写 `.part` 再按 Release API 的 `digest`（sha256）校验、失败删除；`--asset 子串` 可指定 `.zip` / `.apk` 等；不自动替换正在运行的程序 |
 | 主动注销 | `logout`；`POST /api/accounts/{id}/logout` | 按 `login_mode` 调门户注销：SRUN `action=logout` + `rad_user_info` 复核、Dr.COM `/portal/logout`、锐捷 `InterFace.do?method=logout`、通用 HTTP 门户自动找「注销 / 下线 / logout」链接或表单、PPPoE `rasdial /disconnect`、无线 802.1X `netsh wlan disconnect`；注销后用探活确认是否真离线。默认暂停自动重连 600 秒（API 传 `pause_seconds`），`--resume` / `POST /api/accounts/{id}/resume` 立即恢复；`GET /api/accounts` 返回 `paused_until` / `pause_remaining` |
@@ -826,7 +832,8 @@ Clash/Mihomo 等 TUN 的 `198.18.0.0/15` 虚拟网关：有就提示把校园网
 想让它主动找你，就在控制台设置页配一个**通知渠道**：连续失败达到阈值
 （默认 3 次）会推一条，恢复在线再推一条，中间不会反复轰炸。渠道可选通用 Webhook、
 Bark、Server酱、PushPlus、企业微信、钉钉、飞书、Telegram、ntfy、Gotify（填
-`host/app_token`，支持 `http://` 自建地址）；通用 Webhook 收到的是一份 JSON（同时带
+`host/app_token`，支持 `http://` 自建地址）、Windows 通知（Toast：本机弹窗，不需要 key，
+仅 Windows）；通用 Webhook 收到的是一份 JSON（同时带
 `msgtype`/`text.content` 和顶层 `content` 字段）。通知内容含账号名与状态，不含密码。
 
 **换了电脑 / 重装了系统，账号密码要重录吗**
@@ -960,6 +967,8 @@ project/backend/campusnet/
   doctor.py         一键自检（含 TUN 干扰检查）
   capture.py        cURL 抓包解析与回放模板
   updater.py        Release 检查、按平台下载资产与 sha256 校验
+  netwatch.py       Windows 接口变化监听（NotifyIpInterfaceChange）
+  bundle.py         故障排查包（脱敏 zip）
   quality.py        网络质量采样与打分（延迟 / 抖动 / 丢包 / DNS / 门户）
   speedup.py        网速体检、系统调优（可逆）与多线程测速
   cli/              命令行入口（account / net / power / service / system 分主题存放）

@@ -20,6 +20,7 @@ def test_generated_cert_handshakes_with_hostname_check(tmp_path: Path) -> None:
     key.write_text(key_pem, encoding="ascii")
 
     server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     server_ctx.load_cert_chain(str(cert), str(key))
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
@@ -35,6 +36,7 @@ def test_generated_cert_handshakes_with_hostname_check(tmp_path: Path) -> None:
     thread = threading.Thread(target=serve_one, daemon=True)
     thread.start()
     client_ctx = ssl.create_default_context(cafile=str(cert))
+    client_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     try:
         with socket.create_connection(("127.0.0.1", port), timeout=5) as raw:
             with client_ctx.wrap_socket(raw, server_hostname="127.0.0.1") as tls:
@@ -57,6 +59,7 @@ def test_generated_cert_rejects_wrong_host(tmp_path: Path) -> None:
     cert.write_text(cert_pem, encoding="ascii")
     key.write_text(key_pem, encoding="ascii")
     server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     server_ctx.load_cert_chain(str(cert), str(key))
     listener = socket.socket()
     listener.bind(("127.0.0.1", 0))
@@ -74,6 +77,7 @@ def test_generated_cert_rejects_wrong_host(tmp_path: Path) -> None:
     thread = threading.Thread(target=serve_one, daemon=True)
     thread.start()
     client_ctx = ssl.create_default_context(cafile=str(cert))
+    client_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     try:
         with socket.create_connection(("127.0.0.1", port), timeout=5) as raw:
             with pytest.raises(ssl.SSLCertVerificationError):

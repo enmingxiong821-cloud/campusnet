@@ -463,6 +463,7 @@
           <label><span class="lbl">失败通知渠道</span>
             <select id="setNotifyChannel">
               <option value="generic">通用 Webhook</option>
+              <option value="toast">Windows 通知（Toast）</option>
               <option value="bark">Bark（iOS）</option>
               <option value="serverchan">Server酱</option>
               <option value="pushplus">PushPlus（推送加）</option>
@@ -1519,9 +1520,11 @@ async function loadSettings() {
 }
 
 function toggleNotifyFields() {
-  const generic = $('setNotifyChannel').value === 'generic';
+  const channel = $('setNotifyChannel').value;
+  const generic = channel === 'generic';
+  const toast = channel === 'toast';
   $('notifyUrlLabel').hidden = !generic;
-  $('notifyKeyLabel').hidden = generic;
+  $('notifyKeyLabel').hidden = generic || toast;
 }
 
 async function saveSettings() {

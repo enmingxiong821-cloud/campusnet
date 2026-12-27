@@ -26,11 +26,12 @@ def encode_password(password: str, mode: str) -> str:
     if mode == "base64":
         return base64.b64encode(password.encode("utf-8")).decode("ascii")
     if mode in ("md5", "md5_base64"):
-        digest = hashlib.md5(password.encode("utf-8")).hexdigest()
+        # 协议兼容：门户password模式要求 md5，不是本地存储哈希。
+        digest = hashlib.md5(password.encode("utf-8"), usedforsecurity=False).hexdigest()
         if mode == "md5":
             return digest
         return base64.b64encode(digest.encode("ascii")).decode("ascii")
-    return hashlib.sha256(password.encode("utf-8")).hexdigest()
+    return hashlib.sha256(password.encode("utf-8"), usedforsecurity=False).hexdigest()
 
 
 def decode_password(value: str, mode: str) -> str:

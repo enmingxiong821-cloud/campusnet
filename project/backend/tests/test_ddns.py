@@ -621,7 +621,7 @@ def test_update_multi_skip_and_partial_failure(
         "部分域名更新失败" in event["message"]
         for event in store.list_events(limit=20)
     )
-    assert "a.example.com" in store.get_setting(ddns.LAST_KEY)["records"]
+    assert list(store.get_setting(ddns.LAST_KEY)["records"]) == ["a.example.com"]
 
 
 def test_update_multi_domain_dry_run_and_all_fail(

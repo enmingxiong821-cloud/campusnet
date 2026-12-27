@@ -288,7 +288,7 @@ def test_chksum_is_sha1_hex() -> None:
     import hashlib
 
     c = chkstr("t", "u", "h", "1", "i", "200", "1", "f")
-    assert compute_chksum(c) == hashlib.sha1(c.encode()).hexdigest()
+    assert compute_chksum(c) == hashlib.sha1(c.encode(), usedforsecurity=False).hexdigest()
     assert len(compute_chksum(c)) == 40
 
 

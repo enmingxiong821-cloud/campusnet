@@ -13,8 +13,10 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
+import subprocess
 import threading
 import time
 import urllib.request
@@ -66,9 +68,57 @@ def _send(url: str, method: str = "POST", body: bytes | None = None) -> bool:
         return False
 
 
+# Windows 原生 Toast：用系统自带的 Windows PowerShell 5.1 调 WinRT，
+# 不装任何模块；文本经环境变量传入（不进命令行，避免引号/注入问题）。
+TOAST_SCRIPT = """$ErrorActionPreference = 'Stop'
+[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
+[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null
+$template = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02)
+$texts = $template.GetElementsByTagName('text')
+$texts.Item(0).AppendChild($template.CreateTextNode($env:CAMPUSNET_TOAST_TITLE)) | Out-Null
+$texts.Item(1).AppendChild($template.CreateTextNode($env:CAMPUSNET_TOAST_BODY)) | Out-Null
+$toast = [Windows.UI.Notifications.ToastNotification]::new($template)
+[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('campusnet').Show($toast)
+"""
+TOAST_TIMEOUT = 12.0
+
+
+def toast_command(script: str = TOAST_SCRIPT) -> list[str]:
+    """powershell 的 -EncodedCommand 参数（UTF-16LE + base64），避免引号转义。"""
+    encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+    return [
+        "powershell.exe",
+        "-NoProfile",
+        "-NonInteractive",
+        "-EncodedCommand",
+        encoded,
+    ]
+
+
+def send_toast(title: str, text: str, timeout: float = TOAST_TIMEOUT) -> bool:
+    """发一条 Windows 原生 Toast；非 Windows、被系统拦截或超时都返回 False。"""
+    if os.name != "nt":
+        return False
+    env = os.environ.copy()
+    env["CAMPUSNET_TOAST_TITLE"] = str(title or "校园网自连")
+    env["CAMPUSNET_TOAST_BODY"] = str(text or "")
+    try:
+        proc = subprocess.run(
+            toast_command(),
+            capture_output=True,
+            timeout=timeout,
+            env=env,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+    return proc.returncode == 0
+
+
 # 渠道预设：选渠道 + 填 key，就不必手拼每个平台的 webhook URL。
 CHANNELS: dict[str, str] = {
     "generic": "通用 Webhook",
+    "toast": "Windows 通知（Toast）",
     "bark": "Bark",
     "serverchan": "Server酱",
     "pushplus": "PushPlus（推送加）",
@@ -204,6 +254,8 @@ class Notifier:
     def enabled(self) -> bool:
         if self.channel == "generic":
             return bool(self.url)
+        if self.channel == "toast":
+            return True  # 本机通知不需要 key / URL
         return bool(self.key)
 
     @classmethod
@@ -300,6 +352,8 @@ class Notifier:
             return False
         if self.channel == "generic":
             return _post(self.url, build_payload(text, kind, account, state))
+        if self.channel == "toast":
+            return send_toast(self._title(kind), text)
         url, method, body = build_channel_request(
             self.channel, self.key, text, title=self._title(kind)
         )

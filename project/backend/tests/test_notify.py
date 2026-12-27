@@ -349,3 +349,68 @@ def test_send_exception_is_swallowed_and_keeps_bookkeeping(
     assert any(
         "通知发送异常" in e["message"] for e in store.list_events(limit=10)
     )
+
+
+# ---------- Windows Toast 渠道 ----------
+
+
+def test_toast_channel_enabled_without_key() -> None:
+    assert "toast" in notify.CHANNELS
+    assert notify.Notifier("", channel="toast").enabled is True
+
+
+def test_send_toast_builds_powershell_command(monkeypatch: pytest.MonkeyPatch) -> None:
+    import base64
+
+    captured: dict = {}
+
+    class _Done:
+        returncode = 0
+
+    def fake_run(cmd, **kwargs):  # noqa: ANN001, ANN003
+        captured["cmd"] = cmd
+        captured.update(kwargs)
+        return _Done()
+
+    monkeypatch.setattr(notify.os, "name", "nt")
+    monkeypatch.setattr(notify.subprocess, "run", fake_run)
+    assert notify.send_toast("标题", "正文") is True
+    cmd = captured["cmd"]
+    assert cmd[:3] == ["powershell.exe", "-NoProfile", "-NonInteractive"]
+    assert cmd[3] == "-EncodedCommand"
+    script = base64.b64decode(cmd[4]).decode("utf-16-le")
+    assert "ToastNotificationManager" in script and "CAMPUSNET_TOAST_TITLE" in script
+    assert captured["env"]["CAMPUSNET_TOAST_TITLE"] == "标题"
+    assert captured["env"]["CAMPUSNET_TOAST_BODY"] == "正文"
+
+
+def test_send_toast_non_windows_and_failures(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(notify.os, "name", "posix")
+    assert notify.send_toast("t", "b") is False
+
+    monkeypatch.setattr(notify.os, "name", "nt")
+
+    def boom(*args, **kwargs):  # noqa: ANN002, ANN003
+        raise OSError("no powershell")
+
+    monkeypatch.setattr(notify.subprocess, "run", boom)
+    assert notify.send_toast("t", "b") is False
+
+    class _Fail:
+        returncode = 1
+
+    monkeypatch.setattr(notify.subprocess, "run", lambda *a, **k: _Fail())
+    assert notify.send_toast("t", "b") is False
+
+
+def test_notifier_toast_send_calls_send_toast(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict = {}
+
+    def fake_toast(title: str, text: str) -> bool:
+        seen.update(title=title, text=text)
+        return True
+
+    monkeypatch.setattr(notify, "send_toast", fake_toast)
+    notifier = notify.Notifier("", channel="toast")
+    assert notifier.send("failing", "宿舍 连续 3 次未连上") is True
+    assert seen["title"] == "掉线" and "连续 3 次" in seen["text"]

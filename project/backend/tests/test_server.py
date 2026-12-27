@@ -2782,6 +2782,7 @@ def test_tls_server_marks_cookie_secure(store: Store, tmp_path: Path) -> None:  
     httpd = server_mod._QuietServer(("127.0.0.1", 0), handler)
     httpd.daemon_threads = True
     ctx = _ssl.SSLContext(_ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = _ssl.TLSVersion.TLSv1_2
     ctx.load_cert_chain(str(cert), str(key))
     httpd.socket = ctx.wrap_socket(
         httpd.socket, server_side=True, do_handshake_on_connect=False
@@ -2797,6 +2798,7 @@ def test_tls_server_marks_cookie_secure(store: Store, tmp_path: Path) -> None:  
     )
     try:
         client = _ssl._create_unverified_context()
+        client.minimum_version = _ssl.TLSVersion.TLSv1_2
         with socket.create_connection(("127.0.0.1", httpd.server_address[1]), timeout=5) as raw:
             with client.wrap_socket(raw, server_hostname="127.0.0.1") as tls:
                 tls.sendall(request)

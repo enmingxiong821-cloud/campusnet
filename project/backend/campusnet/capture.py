@@ -240,7 +240,8 @@ def _b64(text: str) -> str:
 
 
 def _md5(text: str) -> str:
-    return hashlib.md5(text.encode("utf-8")).hexdigest()
+    # 只用于匹配门户前端 md5(password) 的抓包值，不是安全哈希。
+    return hashlib.md5(text.encode("utf-8"), usedforsecurity=False).hexdigest()
 
 
 def _match_by_value(fields: dict[str, str], password: str) -> tuple[str, str]:

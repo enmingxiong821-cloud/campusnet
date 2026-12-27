@@ -258,7 +258,7 @@ def serve(
     print(f"   探测地址  http://127.0.0.1:{probe_port}/probe")
     print(f"   控制台    http://127.0.0.1:{portal_port}/admin   ← 点这个切换掉线/放行")
     print(f"   初始状态  {'放行' if STATE['online'] else '掉线'}")
-    print(f"   账号/密码  {USERNAME} / {PASSWORD}")
+    print(f"   账号       {USERNAME} / 密码 ******（见脚本顶部默认值）")
     print("=" * 68)
     print("  Ctrl+C 停止\n")
 

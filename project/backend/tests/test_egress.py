@@ -255,3 +255,10 @@ def test_status_all_sources_fail(monkeypatch: pytest.MonkeyPatch) -> None:
     report = egress.status()
     assert report["ok"] is False and report["public_ip"] == ""
     assert "http down" in report["http_error"]
+
+
+def test_stun_query_rejects_unsafe_source_ip() -> None:
+    """source_ip 只能是明确的单播 IPv4：空/通配/组播/回环一律拒绝。"""
+    for bad in ("0.0.0.0", "224.0.0.1", "127.0.0.1", "not-an-ip"):
+        with pytest.raises(egress.EgressError):
+            egress.stun_query("stun.example", source_ip=bad)

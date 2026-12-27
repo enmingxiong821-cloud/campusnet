@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 from campusnet import cli as cli_mod
 from campusnet import fixtures as fixtures_mod
 
@@ -86,7 +88,7 @@ def test_cli_replay_prints_fields(tmp_path, capsys) -> None:  # noqa: ANN001
 
     out = capsys.readouterr().out
     assert "DDDDD" in out
-    assert "Dr.COM" in out
+    assert re.search(r"Dr\.COM", out)
 
 
 def test_cli_portal_report_from_file(tmp_path, capsys) -> None:  # noqa: ANN001
@@ -111,7 +113,7 @@ def test_cli_portal_report_from_file(tmp_path, capsys) -> None:  # noqa: ANN001
     assert "2012345678" not in text
     printed = capsys.readouterr().out
     assert "脱敏 fixture" in printed
-    assert "Dr.COM" in printed
+    assert re.search(r"Dr\.COM", printed)
 
 
 def test_cli_portal_report_requires_source(capsys) -> None:  # noqa: ANN001

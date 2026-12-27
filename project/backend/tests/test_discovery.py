@@ -394,7 +394,7 @@ def test_scan_urls_finds_portal(portal_server) -> None:  # noqa: ANN001
 
     candidates = discovery.scan_urls((f"{base}/eportal/portal/login", f"{base}/portal/login"))
     vendors = {c.vendor for c in candidates}
-    assert "Dr.COM" in vendors and "华为" in vendors
+    assert vendors == {"Dr.COM", "华为"}
 
 
 def test_scan_urls_skips_dead_address(portal_server) -> None:  # noqa: ANN001

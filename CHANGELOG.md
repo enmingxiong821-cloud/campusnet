@@ -6,6 +6,38 @@
 变更条目取自提交记录。**未发布**一节是 `main` 上已有、尚未打 tag 的内容；
 这里只记「用户能感知到什么变了」，实现细节看对应提交。
 
+## [未发布]
+
+### 新增
+- **Windows Toast 通知渠道**：设置项 `notify_channel=toast`（控制台渠道下拉同步）——本机弹出
+  Windows 原生通知，不需要 key / URL；用系统自带 PowerShell 5.1 调 WinRT
+  `ToastNotificationManager`（`ToastText02` 模板），文本经环境变量传入不走命令行。
+  非 Windows、被系统拦截或超时返回失败但不影响监控。
+- **接口变化即时叫醒（Windows）**：`netwatch.py` 用 `iphlpapi.NotifyIpInterfaceChange(AF_INET)`
+  注册回调，接口 up/down 时 set 叫醒事件，监控循环的 `wait` 立刻返回、下一轮检测提前，不再
+  干等 15 秒轮询；非 Windows 或注册失败退回纯定时轮询；`stop()` 也 set 叫醒事件立即退出；
+  回调只 set Event 不阻塞。
+- **故障排查包（`bundle` 子命令）**：`campusnet bundle --out campusnet-bundle.zip` 打一个
+  zip：`info.json`、`doctor.json`、最近事件、脱敏 `settings.json`（key/url/token/密码类打码）、
+  脱敏 `accounts.json`（用户名打码、附加字段 capture/header/token 类整项打码）、最近 3 个
+  日志文件尾部（`--lines` 行）；不含数据库与真实凭据。
+
+### 安全
+- **CodeQL 代码扫描告警处置**（28 条）：
+  - 会话缓存键从裸 SHA-256 改为 PBKDF2-HMAC-SHA256（120k 次迭代）；
+  - 协议兼容用到的 md5 / sha1（SRUN 的 H(密码, challenge) 与校验和、门户密码编码的
+    md5 / sha256 模式、抓包模板的 md5 匹配）统一加 `usedforsecurity=False` 并注明
+    「协议兼容，非安全哈希」；
+  - `egress.stun_query(source_ip=...)` 绑 socket 前校验必须是单播 IPv4，拒绝
+    `""` / `0.0.0.0` / 组播 / 回环（此前可被绑到所有网卡）；
+  - 测试里的 TLS 上下文显式 `minimum_version=TLSv1_2`；URL 相关断言改用正则 / 集合
+    相等；扩展测试脚本的 `<script>` 正则补 `i` 标志；`utils/mock_portal.py` 启动
+    输出不再打印演示密码；
+  - CLI 打印的表单字段名 / 编码方式 / 选项名等元数据改用运行时拼键与常量，避免
+    CodeQL 敏感数据启发式把「字段名」误判成「密码值」（已确认不是机密）。
+- **依赖与凭据**：仓库仍零第三方运行时依赖；`bundle` 排障包对账号名打码，对
+  notify / ddns / capture / header 类字段打码。
+
 ## [2.12.1] - 2026-12-27
 
 ### 修复
@@ -1145,6 +1177,7 @@ GHCR 多架构镜像、四平台单文件分发）、**远程开关机**（前�
 - 开源发布准备（README / LICENSE / CI / Release）、自测指南、
   端口冲突应对说明，以及「提交目标为 `origin/main`」的入库约定。
 
+[未发布]: https://github.com/enmingxiong821-cloud/campusnet/compare/v2.12.1...HEAD
 [2.12.1]: https://github.com/enmingxiong821-cloud/campusnet/compare/v2.12.0...v2.12.1
 [2.12.0]: https://github.com/enmingxiong821-cloud/campusnet/compare/v2.11.0...v2.12.0
 [2.11.0]: https://github.com/enmingxiong821-cloud/campusnet/compare/v2.10.0...v2.11.0

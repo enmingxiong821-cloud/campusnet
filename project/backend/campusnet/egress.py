@@ -14,6 +14,7 @@ mapping）下打洞基本失败，而全锥形（endpoint-independent）成功�
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
 import secrets
@@ -167,7 +168,15 @@ def stun_query(
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         if source_ip:
-            sock.bind((source_ip, 0))
+            # 只接受明确的单播 IPv4："" / 0.0.0.0 会把 socket 绑到所有网卡
+            # （CodeQL py/bind-socket-all-network-interfaces 也会拦）。
+            try:
+                addr = ipaddress.IPv4Address(source_ip.strip())
+            except ValueError as exc:
+                raise EgressError(f"source_ip 不是合法 IPv4：{source_ip!r}") from exc
+            if addr.is_unspecified or addr.is_multicast or addr.is_loopback:
+                raise EgressError(f"source_ip 不能是 {addr}")
+            sock.bind((str(addr), 0))
         return stun_exchange(sock, host, port, timeout=timeout)
     finally:
         sock.close()
