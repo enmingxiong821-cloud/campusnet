@@ -101,8 +101,10 @@ def test_connect_lan_runs_three_steps_and_cleans_temp(monkeypatch: pytest.Monkey
     assert any("interface=以太网" in c for c in calls[0])
     assert paths[0].endswith("campusnet.xml") and paths[1].endswith("eapuserdata.xml")
     assert all(not os.path.exists(p) for p in paths)  # 临时目录已删
-    # 凭据 XML 没进命令参数（只走文件）
-    assert all("pw" not in " ".join(c) for c in calls)
+    # 凭据 XML 没进命令参数（只走文件）；跳过 filename= 的临时路径——
+    # mkdtemp 的随机后缀偶尔会拼出 "pw"，曾让 Linux CI 偶发失败。
+    joined = " ".join(" ".join(item for item in c if not item.startswith("filename=")) for c in calls)
+    assert "pw" not in joined
 
 
 def test_connect_lan_without_credentials_skips_eapuserdata(monkeypatch: pytest.MonkeyPatch) -> None:

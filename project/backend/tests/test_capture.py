@@ -123,7 +123,7 @@ def test_build_capture_replaces_credentials_with_placeholders() -> None:
 def test_build_capture_detects_base64_and_md5_password() -> None:
     text = (
         "curl 'http://p/login' -H 'Content-Type: application/x-www-form-urlencoded' "
-        f"--data-raw 'username=u1&pass={_b64("s3cret")}'"
+        f"--data-raw 'username=u1&pass={_b64('s3cret')}'"
     )
     draft = capture.build_capture(text, username="u1", password="s3cret")
     assert draft.password_field == "pass"
@@ -131,7 +131,7 @@ def test_build_capture_detects_base64_and_md5_password() -> None:
 
     text2 = (
         "curl 'http://p/login' -H 'Content-Type: application/x-www-form-urlencoded' "
-        f"--data-raw 'username=u1&pwd={_md5("s3cret")}'"
+        f"--data-raw 'username=u1&pwd={_md5('s3cret')}'"
     )
     draft2 = capture.build_capture(text2, username="u1", password="s3cret")
     assert draft2.capture["fields"]["pwd"] == capture.PH_PW_MD5
