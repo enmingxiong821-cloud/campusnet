@@ -295,7 +295,7 @@ def test_loop_keeps_exception_from_escaping_when_logging_fails(store, monkeypatc
     mon = Monitor(store, interval=1)
 
     def boom(*_a, **_k):
-        mon._stop.set()  # 置位后 _stop.wait 立刻返回，跑完一轮即退出
+        mon._stop.set()  # 置位后本轮不再进入等待，跑完一轮即退出
         raise RuntimeError("check 失败")
 
     def dead_event(*_a, **_k):
@@ -621,7 +621,8 @@ def test_unknown_session_uses_regular_interval(store, monkeypatch):
         delays.append(delay)
         mon._stop.set()
 
-    monkeypatch.setattr(mon._stop, "wait", wait)
+    # 循环等待走 _wake 事件（netwatch/stop 叫醒），不是 _stop.wait
+    monkeypatch.setattr(mon._wake, "wait", wait)
     mon._loop()
     # 固定节奏会叠加 ±15% 抖动（stealth.jitter_delay），落在 300 ± 45 之内
     assert len(delays) == 1
@@ -1153,7 +1154,7 @@ def test_unknown_escalates_after_consecutive_rounds(store, monkeypatch):
         if len(delays) >= 4:
             mon._stop.set()
 
-    monkeypatch.setattr(mon._stop, "wait", wait)
+    monkeypatch.setattr(mon._wake, "wait", wait)
     mon._loop()
     assert 255.0 <= delays[0] <= 345.0
     assert 255.0 <= delays[1] <= 345.0

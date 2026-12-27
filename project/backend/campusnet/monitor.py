@@ -434,7 +434,10 @@ class Monitor:
                 delay = stealth.jitter_delay(delay)
                 # 等叫醒事件而不是裸等：接口 up/down（netwatch）或 stop() 都会
                 # 立刻 set 它，断网重连不用干等一轮 interval。
-                self._wake.wait(delay)
+                # 本轮检测期间已叫停就不再等：stop() 可能刚在 check_all 里被调用，
+                # 此时再等只会拖住线程退出。
+                if not self._stop.is_set():
+                    self._wake.wait(delay)
         except Exception as exc:  # noqa: BLE001 - 兜底：异常绝不允许穿出线程体
             self._safe_add_event(
                 f"监控循环意外终止: {exc}", level="error", stage="monitor"
