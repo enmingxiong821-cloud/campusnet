@@ -6,6 +6,36 @@
 变更条目取自提交记录。**未发布**一节是 `main` 上已有、尚未打 tag 的内容；
 这里只记「用户能感知到什么变了」，实现细节看对应提交。
 
+## [2.15.0] - 2026-12-28
+
+### 安全（全量审查 P2 剩余 56 条 + P3 99 条）
+- **登录协议**：SRUN 提示抓取跟 302、绑卡不再短路；browser_login 多余填表有预算、打开失败折成错误；
+  dot1x 触发后复检再报成功；eportal 补 `user_ip` 别名；profile 失败标记优先于成功标记；
+  `classify_response` 接受 301/307/308；`parse_forms` 认 `<select>` 与无 type 的 `<button>`；
+  嵌套登录页 302 跟随；复检改用 `probe_configured`；有线 802.1X 默认接口枚举；
+  ePortal 规则去掉 `wlanuserip` 指纹、锐捷补 `interface.do`；PPPoE 凭据先入系统凭据库再拨号；
+  auto_login 保留最具体失败原因。
+- **服务端 / 监控**：配对 URL 按 TLS 出 scheme 并校验 Host；手动 login/logout 与 check_all 互斥；
+  quiet_hours 不再被 UNKNOWN 升级误伤；`stop()` 等待覆盖阻塞步；`confirm` 严格布尔；
+  `/api/bootstart/install` 带密码要求 TLS 或回环；`/api/check` 抢锁返回 409；failover 互斥；
+  wake plan 标记隔离；无启用账号不空转；设置项数值范围校验；模板路由 405；monitor 周期裁剪
+  接上 `portal_sessions`；凭据导入/导出校验与原子落盘；令牌文件读失败不再静默覆盖；
+  `portal_url` 要求 netloc；客户端断连不记 API 异常事件。
+- **采集 / 探测**：capture 模板不再落 Authorization/令牌头与编码凭据，回显与 `--json` 用模板化 URL；
+  `parse_curl` 支持 `-u/--user` 与粘连短选项；discovery 302 只跟 http(s)；probe 200 空正文
+  不再判在线；updater 缺摘要拒绝落盘 + 主机/重定向白名单；bundle 备注名 / URL 脱敏。
+- **界面 / 扩展 / 移动端**：进度基线与在途锁；暂停倒计时用服务端 `pause_remaining`；移动端表格横滚；
+  通知密钥与 Webhook 改密码框；扩展「立即检测」带 force、`host_permissions` 收窄 + optional；
+  SW 缓存回写；tablist ARIA 与焦点陷阱；移动端 ping 捕 TLS 异常、baseUrl 取 origin。
+- **运维 / CLI**：bootstart 识别系统级 unit/LaunchDaemon、PowerShell 输出按控制台代码页解码；
+  shortcut 桌面不可写不崩；`tune --dns` 回滚原始 DNS；子进程 `CREATE_NO_WINDOW`；`enabled=false`
+  插件不执行；`ddns --configure` 缺项退出 2；egress gaierror；Docker 基础镜像回退 3.13 并钉摘要；
+  pip 依赖钉版本；Tailscale sidecar 钉版本与摘要；`config.example.yml` 改成真实设置速查。
+- **检测工装 / audit**：JA3 空字段编码为空串；`portal.rules` 补 MIUI / Firefox / Edg；
+  sigma_lite 聚合与 `|re` 大小写不敏感；verify_* 输入错误退出 2；audit evidence 移出版本库；
+  evidence 合并校验 spec/target 指纹。
+- 文档一致性 14 处修正（README / CONTRIBUTING / 自测指南 / 深度研究）。
+
 ## [2.14.0] - 2026-12-27
 
 ### 安全（全量审查 P0/P1 + P2 加固）
@@ -1213,6 +1243,7 @@ GHCR 多架构镜像、四平台单文件分发）、**远程开关机**（前�
 - 开源发布准备（README / LICENSE / CI / Release）、自测指南、
   端口冲突应对说明，以及「提交目标为 `origin/main`」的入库约定。
 
+[2.15.0]: https://github.com/enmingxiong821-cloud/campusnet/compare/v2.14.0...v2.15.0
 [2.14.0]: https://github.com/enmingxiong821-cloud/campusnet/compare/v2.13.0...v2.14.0
 [2.13.0]: https://github.com/enmingxiong821-cloud/campusnet/compare/v2.12.1...v2.13.0
 [2.12.1]: https://github.com/enmingxiong821-cloud/campusnet/compare/v2.12.0...v2.12.1
