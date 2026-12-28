@@ -1,0 +1,151 @@
+const $ = id => document.getElementById(id);
+
+function send(msg) {
+  return new Promise(resolve => chrome.runtime.sendMessage(msg, resolve));
+}
+
+function fmtTime(iso) {
+  const d = new Date(iso);
+  return `${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}`;
+}
+
+function renderEvents(events) {
+  const box = $('events');
+  if (!events || !events.length) {
+    box.innerHTML = '<li class="empty">暂无事件</li>';
+    return;
+  }
+  box.innerHTML = events.slice(0, 20).map(e =>
+    `<li class="${escapeHtml(e.level)}"><span class="t">${fmtTime(e.ts)}</span><span>${escapeHtml(e.message)}</span></li>`
+  ).join('');
+}
+
+function escapeHtml(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c =>
+    ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+}
+
+let msgUntil = 0;
+
+// 底部这块提示每 4 秒被轮询结果覆盖一次。用户主动点按钮得到的结果（或错误）
+// 不该被下一次轮询悄悄抹掉，holdMs 让它多留几秒。
+function say(text, cls = '', holdMs = 0) {
+  const now = Date.now();
+  if (holdMs) {
+    msgUntil = now + holdMs;
+  } else if (now < msgUntil) {
+    return;
+  }
+  $('msg').textContent = text;
+  $('msg').className = cls;
+}
+
+// 后台是 service worker，随时可能被回收。那时 sendMessage 会 resolve undefined
+// 而不是抛错，直接取字段就是 TypeError，界面上一点反应都没有。
+function why(resp, fallback) {
+  return (resp && resp.error) || fallback;
+}
+
+async function refresh() {
+  const resp = await send({ type: 'getState' });
+  if (!resp || !resp.ok) {
+    say('后台未响应', 'err');
+    return;
+  }
+  const { state, settings } = resp;
+  const { events = [] } = await chrome.storage.local.get(['events']);
+
+  const dot = $('dot');
+  if (state.checking) {
+    dot.className = 'dot busy';
+    say('检测中…');
+  } else if (state.online === true) {
+    dot.className = 'dot on';
+    say(state.lastMessage || '网络已放行', 'ok');
+  } else if (state.online === false) {
+    dot.className = 'dot off';
+    say(state.lastMessage || '网络已断', 'err');
+  } else {
+    dot.className = 'dot';
+    say('监控未开启');
+  }
+
+  const on = !!settings.enabled;
+  const btn = $('btnToggle');
+  btn.textContent = on ? '停止监控' : '开启监控';
+  btn.className = on ? 'danger grow' : 'on grow';
+  $('btnPortal').disabled = !settings.portalUrl;
+
+  renderEvents(events);
+}
+
+$('btnToggle').onclick = async () => {
+  const btn = $('btnToggle');
+  btn.disabled = true;
+  try {
+    // 取反要以后台当前状态为准：按钮上显示的是几秒前轮询到的值，中间可能被
+    // 设置页或另一个窗口改过，拿旧值取反会切错方向。
+    const cur = await send({ type: 'getState' });
+    if (!cur || !cur.ok) {
+      say(why(cur, '后台未响应，无法切换'), 'err', 5000);
+      return;
+    }
+    const r = await send({ type: 'setEnabled', enabled: !cur.settings.enabled });
+    if (!r || !r.ok) {
+      say(why(r, '切换失败，请重试'), 'err', 5000);
+      return;
+    }
+    await refresh();
+    say(r.enabled ? '监控已开启' : '监控已关闭', r.enabled ? 'ok' : '', 5000);
+  } finally {
+    btn.disabled = false;
+  }
+};
+
+$('btnCheck').onclick = async () => {
+  const btn = $('btnCheck');
+  btn.disabled = true;
+  say('检测中…');
+  try {
+    // 审查 P2-40：手动检测带 force，监控未开启时也探活（后台只保留 checking 互斥）
+    const r = await send({ type: 'checkNow', force: true });
+    if (!r || !r.ok) {
+      say(why(r, '检测失败'), 'err', 5000);
+      return;
+    }
+    if (r.result && r.result.skipped) {
+      // 被跳过（已有检测进行中）时给明确提示，别让按钮看起来没反应
+      say('已有检测正在进行，请稍候', '', 5000);
+    }
+    await refresh();
+  } finally {
+    btn.disabled = false;
+  }
+};
+
+$('btnPortal').onclick = async () => {
+  const r = await send({ type: 'openPortal' });
+  if (!r || !r.ok) {
+    say(why(r, '打不开门户页'), 'err', 5000);
+    return;
+  }
+  await refresh();
+};
+
+$('btnClear').onclick = async () => {
+  const r = await send({ type: 'clearEvents' });
+  if (!r || !r.ok) {
+    say(why(r, '清空失败'), 'err', 5000);
+    return;
+  }
+  await refresh();
+  say('日志已清空', '', 3000);
+};
+
+$('linkOptions').onclick = e => {
+  e.preventDefault();
+  chrome.runtime.openOptionsPage();
+};
+
+refresh();
+setInterval(refresh, 4000);

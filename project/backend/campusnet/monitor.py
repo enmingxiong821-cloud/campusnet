@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import threading
 import time
+import urllib.parse
 from dataclasses import dataclass, field
 from dataclasses import replace as dataclasses_replace
 from datetime import datetime
@@ -33,6 +34,25 @@ from .storage import (
 DEFAULT_INTERVAL = 15
 MIN_INTERVAL = 10
 MAX_INTERVAL = 3600
+
+
+def _endpoint_key(url: str) -> str:
+    """URL 的比较键：host:port（默认端口按 scheme 补齐）；解析失败返回空串。
+
+    与 server._endpoint_of 同一口径（审查 P1，security-surface-2）：capport 的
+    user-portal-url 只有和账号已配门户同 host:port 才采用。
+    """
+    try:
+        parts = urllib.parse.urlsplit(str(url or "").strip())
+        host = (parts.hostname or "").lower()
+        if not host:
+            return ""
+        port = parts.port
+    except ValueError:
+        return ""
+    if port is None:
+        port = 443 if parts.scheme.lower() == "https" else 80
+    return f"{host}:{port}"
 DEFAULT_MAX_EVENTS = 2000
 DEFAULT_PROGRESS_CAP = 300
 PRUNE_LOG_INTERVAL = 300.0
@@ -1150,7 +1170,20 @@ class Monitor:
                     not account.portal_url.strip()
                     or capport_mod.truthy(account.extra_fields.get("capport_prefer_user_url"))
                 ):
-                    login_account = dataclasses_replace(account, portal_url=cp.user_portal_url)
+                    # 审查 P1（security-surface-2）：user-portal-url 来自网络应答。账号已配
+                    # 门户时只接受同 host:port 的地址——否则 captive API 被篡改或被中间人
+                    # 掉包时，会把已存密码提交到任意主机。账号没填门户时按设计照用。
+                    same_host = bool(account.portal_url.strip()) and (
+                        _endpoint_key(cp.user_portal_url) == _endpoint_key(account.portal_url)
+                    )
+                    if not account.portal_url.strip() or same_host:
+                        login_account = dataclasses_replace(account, portal_url=cp.user_portal_url)
+                    else:
+                        self.emit_progress(
+                            account,
+                            "warn",
+                            f"user-portal-url（{cp.user_portal_url}）与账号门户不同主机，已忽略",
+                        )
             else:
                 self.emit_progress(
                     account, "warn", f"Captive Portal API 不可用（{cp.detail}），按普通探活"

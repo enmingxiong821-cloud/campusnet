@@ -91,11 +91,30 @@ def _notify_event(store: Store, category: str, text: str) -> None:
         pass
 
 
-def _host_of(url: str) -> str:
+def _endpoint_of(url: str) -> str:
+    """URL 的比较键：host:port（默认端口按 scheme 补齐）；解析失败返回空串。
+
+    审查 P1（security-core-1）：只比 hostname 会放过「同主机换端口」——密码会被
+    提交到同主机的另一个服务（例如攻击者监听的 9999）；把端口算进去，换成
+    https 默认端口也算换目标。
+    """
     try:
-        return (urllib.parse.urlsplit(str(url or "")).hostname or "").lower()
+        parts = urllib.parse.urlsplit(str(url or "").strip())
+        host = (parts.hostname or "").lower()
+        if not host:
+            return ""
+        port = parts.port
     except ValueError:
         return ""
+    if port is None:
+        port = 443 if parts.scheme.lower() == "https" else 80
+    return f"{host}:{port}"
+
+
+# extra_fields 里能改变「登录请求发到哪台主机」的键（审查 P1，security-surface-2）：
+# captive_api 返回的 user-portal-url 会被 monitor 当成门户地址；prefer 打开时
+# 一定替换、insecure 打开时能被中间人喂假应答。改这些键与改 portal_url 等价。
+_ENDPOINT_CHANGING_EXTRA_KEYS = ("captive_api", "capport_prefer_user_url", "capport_insecure")
 
 
 def _require_pw_for_host_change(existing: Account, account: Account) -> None:
@@ -104,11 +123,15 @@ def _require_pw_for_host_change(existing: Account, account: Account) -> None:
     账号写权限不应等于「能把已存的明文密码提交到任意主机」（P1-2）：改
     portal_url 主机、或写一个指向其它主机的 capture 模板，下一次登录就会把
     密码送过去。请求里带了新密码（说明调用方本来就知道密码）则放行。
+
+    审查 P1（security-core-1）：原来的 `if host_old and ...` 在旧 portal_url 为空
+    （pppoe/dot1x 账号允许为空）时把整段门禁跳过——免密码就能改到任意 http 主机；
+    且只比 hostname 放过同主机换端口。这里用 host:port 比较键，空也算不同。
     """
-    host_old = _host_of(existing.portal_url)
-    host_new = _host_of(account.portal_url)
-    if host_old and host_new != host_old:
-        raise ApiError(HTTPStatus.BAD_REQUEST, "修改门户地址的主机名需要重新填写密码确认")
+    old_ep = _endpoint_of(existing.portal_url)
+    new_ep = _endpoint_of(account.portal_url)
+    if new_ep != old_ep:
+        raise ApiError(HTTPStatus.BAD_REQUEST, "修改门户地址（主机/端口）需要重新填写密码确认")
     capture: Any = None
     try:
         from . import capture as capture_mod
@@ -117,11 +140,21 @@ def _require_pw_for_host_change(existing: Account, account: Account) -> None:
     except Exception:  # noqa: BLE001 - 模板坏了按没有处理（回放时自然失败）
         capture = None
     if isinstance(capture, dict):
-        cap_host = _host_of(str(capture.get("url") or ""))
-        if cap_host and cap_host != host_new:
+        cap_ep = _endpoint_of(str(capture.get("url") or ""))
+        if cap_ep and cap_ep != new_ep:
             raise ApiError(
                 HTTPStatus.BAD_REQUEST,
-                "抓包回放的提交地址必须与门户地址同一主机；修改请同时填写密码确认",
+                "抓包回放的提交地址必须与门户地址同一主机端口；修改请同时填写密码确认",
+            )
+    # 审查 P1（security-surface-2）：extra_fields 也能改登录目标（capport 的
+    # user-portal-url / 不校验证书），改这些键同样要重新填密码确认。
+    for key in _ENDPOINT_CHANGING_EXTRA_KEYS:
+        old_value = str(existing.extra_fields.get(key) or "").strip()
+        new_value = str(account.extra_fields.get(key) or "").strip()
+        if new_value != old_value:
+            raise ApiError(
+                HTTPStatus.BAD_REQUEST,
+                f"修改附加字段 {key} 会改变登录请求的目标地址，需要重新填写密码确认",
             )
 
 

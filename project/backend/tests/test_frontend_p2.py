@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[3]
 INDEX = ROOT / "project/frontend/index.html"
 BACKGROUND = ROOT / "project/frontend/extension/background.js"
 POPUP = ROOT / "project/frontend/extension/popup.html"
+POPUP_JS = ROOT / "project/frontend/extension/popup.js"  # 审查 P1：MV3 CSP 内联脚本已抽成外链
 API_DART = ROOT / "project/mobile/lib/api.dart"
 
 
@@ -112,7 +113,7 @@ def test_p2_40_extension_manual_check_forces_when_monitor_off() -> None:
     assert "(!settings.enabled && !force)" in bg, "force 时才绕过 enabled 判断"
     assert "checkOnce({ force: !!(msg && msg.force) })" in bg
 
-    popup = _read(POPUP)
+    popup = _read(POPUP_JS)
     assert "type: 'checkNow', force: true" in popup, "popup 手动检测应带 force"
     assert "r.result.skipped" in popup, "skipped 时要在 UI 上明确提示"
 

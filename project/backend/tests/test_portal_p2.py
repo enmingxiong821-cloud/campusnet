@@ -8,7 +8,6 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
-
 from campusnet import portal
 from campusnet.probe import ProbeResult
 from campusnet.storage import Account
@@ -384,3 +383,100 @@ def test_default_dot1x_interface_parses_localized_name(
         lambda: (True, "系统上有 1 个接口:\n\n    名称                   : 以太网\n    描述 : Intel"),
     )
     assert portal._default_dot1x_interface() == "以太网"
+
+
+# ---------- P1（v2.15.0 审查）：http_login / capture_login 探活优先 ----------
+
+
+def test_http_login_probe_overrides_nonterminal_failed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """审查 P1（login-protocols-1）：classify 判 failed 但非终态时先探活，放行即 success。
+
+    通用「登录成功」200 页没有成功标记，classify_response 会落到「仍停留在登录页」；
+    上轮只改了 browser_login 探活优先，http_login / capture_login 仍直接判失败。
+    """
+    form = (
+        '<form action="/do" method="post">'
+        '<input name="username" type="text">'
+        '<input name="password" name="password"></form>'
+    )
+    acc = Account(
+        name="ok-page",
+        portal_url="http://10.0.0.1/login",
+        probe_url="http://probe.example/ok",
+        username="u",
+        password="p",
+        login_mode="http",
+    )
+    monkeypatch.setattr(portal, "_fetch_follow", lambda *a, **k: (200, form, acc.portal_url, {}))
+    monkeypatch.setattr(
+        portal,
+        "_fetch",
+        lambda *a, **k: (200, "<html><body>登录成功</body></html>", "http://10.0.0.1/login.do", {}),
+    )
+    monkeypatch.setattr(
+        portal.probe_mod,
+        "probe_configured",
+        lambda *a, **k: ProbeResult(True, "online", "ok", "x"),
+    )
+    result = portal.http_login(acc, timeout=2.0)
+    assert result.state == "success" and "探活通过" in result.message
+
+
+def test_http_login_credential_failure_does_not_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+    """明确的凭据错误（terminal）仍以门户答复为准，不因探活通过而判成功。"""
+    form = (
+        '<form action="/do" method="post">'
+        '<input name="username" type="text">'
+        '<input name="password" name="password"></form>'
+    )
+    acc = Account(
+        name="bad-pw",
+        portal_url="http://10.0.0.1/login",
+        probe_url="http://probe.example/ok",
+        username="u",
+        password="p",
+        login_mode="http",
+    )
+    monkeypatch.setattr(portal, "_fetch_follow", lambda *a, **k: (200, form, acc.portal_url, {}))
+    monkeypatch.setattr(
+        portal,
+        "_fetch",
+        lambda *a, **k: (200, "<html>密码错误</html>", "http://10.0.0.1/login.do", {}),
+    )
+
+    def boom(*a, **k):  # noqa: ANN002, ANN003, ANN202
+        raise AssertionError("凭据错误不应再探活")
+
+    monkeypatch.setattr(portal.probe_mod, "probe_configured", boom)
+    result = portal.http_login(acc, timeout=2.0)
+    assert result.state == "failed" and result.terminal
+
+
+def test_capture_login_probe_overrides_nonterminal_failed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """审查 P1（login-protocols-1）：capture_login 同口径，failed 非终态先探活。"""
+    acc = Account(
+        name="cap-ok",
+        portal_url="http://10.0.0.1/login",
+        probe_url="http://probe.example/ok",
+        username="u",
+        password="p",
+        login_mode="http",
+    )
+    capture = {
+        "url": "http://10.0.0.1/login.do",
+        "method": "POST",
+        "fields": {"user": "[[USER]]", "pass": "[[PW]]"},
+    }
+    monkeypatch.setattr(portal, "_fetch_follow", lambda *a, **k: (200, "html", acc.portal_url, {}))
+    monkeypatch.setattr(
+        portal,
+        "_fetch",
+        lambda *a, **k: (200, "<html><body>登录成功</body></html>", "http://10.0.0.1/login.do", {}),
+    )
+    monkeypatch.setattr(
+        portal.probe_mod,
+        "probe_configured",
+        lambda *a, **k: ProbeResult(True, "online", "ok", "x"),
+    )
+    result = portal.capture_login(acc, capture, timeout=2.0)
+    assert result.state == "success" and "探活通过" in result.message

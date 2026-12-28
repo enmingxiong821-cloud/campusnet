@@ -805,7 +805,25 @@ def capture_login(
     if st == 0:
         return LoginResult("error", "抓包回放请求没发出去", res_url)
     result = classify_response(body, st, res_url)
+    credential_rejected = (
+        result.terminal
+        or _is_credential_failure(result.message)
+        or _is_credential_failure(result.detail)
+    )
+    if not result.ok and credential_rejected:
+        emit("done", f"门户拒绝抓包回放：{result.message}")
+        return result
     if not result.ok:
+        # 审查 P1（login-protocols-1）：与 browser_login / http_login 同口径——门户页面
+        # 判 failed 时先探活确认；网络放行即成功。
+        emit("verify", "门户判定未成功，正在探活确认是否已放行")
+        check = probe_mod.probe_configured(
+            account.probe_url, timeout=timeout, insecure=insecure_scheme
+        )
+        if check.online:
+            emit("done", "探活通过，登录成功")
+            session_mod.save(store, landing or url, account.username, cookies)
+            return LoginResult("success", f"探活通过（页面判定：{result.message}）", check.detail)
         emit("done", f"门户拒绝抓包回放：{result.message}")
         return result
     emit("verify", "门户已受理，正在复检网络是否放行")
@@ -931,7 +949,26 @@ def http_login(
         _opener(cookies, insecure=insecure_scheme), url, data=data, referer=final_url, timeout=timeout
     )
     result = classify_response(body, st, res_url)
+    credential_rejected = (
+        result.terminal
+        or _is_credential_failure(result.message)
+        or _is_credential_failure(result.detail)
+    )
+    if not result.ok and credential_rejected:
+        emit("done", f"门户拒绝登录：{result.message}")
+        return result
     if not result.ok:
+        # 审查 P1（login-protocols-1）：与 browser_login 对齐。门户页面判 failed（没认出
+        # 成功标记 / 仍停在登录页）不等于没登上——通用「登录成功」200 页会落到这里。
+        # 先探活，网络确实放行就算成功；明确的凭据错误仍以门户答复为准（上面已返回）。
+        emit("verify", "门户判定未成功，正在探活确认是否已放行")
+        check = probe_mod.probe_configured(
+            account.probe_url, timeout=timeout, insecure=insecure_scheme
+        )
+        if check.online:
+            emit("done", "探活通过，登录成功")
+            session_mod.save(store, portal, account.username, cookies)
+            return LoginResult("success", f"探活通过（页面判定：{result.message}）", check.detail)
         emit("done", f"门户拒绝登录：{result.message}")
         return result
 

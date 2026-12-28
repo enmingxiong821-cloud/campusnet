@@ -7,13 +7,11 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
-
-from campusnet import capport
-from campusnet import cli
+from campusnet import capport, cli
 from campusnet import monitor as monitor_mod
 from campusnet.capport import CapportResult
 from campusnet.portal import LoginResult
-from campusnet.storage import STATE_ONLINE, STATE_UNKNOWN, Account
+from campusnet.storage import STATE_ONLINE, Account
 
 
 class _ApiHandler(BaseHTTPRequestHandler):
@@ -411,3 +409,63 @@ def test_fetch_unexpected_exception_returns_error(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(capport.probe_mod, "_build_follow_opener", boom)
     result = capport.fetch("http://127.0.0.1:9/api", timeout=1)
     assert result.ok is False and "RuntimeError" in result.detail
+
+def test_monitor_capport_foreign_user_portal_url_is_ignored(
+    store, account, monkeypatch: pytest.MonkeyPatch
+) -> None:  # noqa: ANN001
+    """审查 P1（security-surface-2）：账号已配门户时，captive API 返回的 user-portal-url
+    只有同 host:port 才采用；换了主机就忽略并提示（否则改 extra_fields 就能把密码送走）。"""
+    account.extra_fields = {
+        "captive_api": "https://api.example/capport",
+        "capport_prefer_user_url": "1",
+    }
+    acc_id = store.add_account(account)
+    _monkey_api(
+        monkeypatch,
+        CapportResult(True, True, "http://10.9.9.9/eportal/", detail="HTTP 200"),
+    )
+    seen: dict = {}
+
+    def fake_login(acc, **kwargs):  # noqa: ANN001, ARG001
+        seen["portal_url"] = acc.portal_url
+        return LoginResult("success", "ok")
+
+    monkeypatch.setattr(monitor_mod.portal, "login", fake_login)
+    monkeypatch.setattr(
+        monitor_mod.probe_mod,
+        "probe_configured",
+        lambda url, **k: monitor_mod.probe_mod.ProbeResult(True, "online", "ok", url),
+    )
+    msgs: list[dict] = []
+    m = monitor_mod.Monitor(store, interval=10, on_progress=msgs.append)
+    m.check_account(store.get_account(acc_id))
+    assert seen["portal_url"] == account.portal_url
+    assert any("不同主机" in (x.get("message") or "") for x in msgs)
+
+
+def test_monitor_capport_same_host_user_portal_url_is_adopted(
+    store, account, monkeypatch: pytest.MonkeyPatch
+) -> None:  # noqa: ANN001
+    """同 host:port 的 user-portal-url 仍按 capport_prefer_user_url 采用。"""
+    account.extra_fields = {
+        "captive_api": "https://api.example/capport",
+        "capport_prefer_user_url": "1",
+    }
+    acc_id = store.add_account(account)
+    target = "http://10.0.0.1/eportal/index.jsp?wlanuserip=1.2.3.4"
+    _monkey_api(monkeypatch, CapportResult(True, True, target, detail="HTTP 200"))
+    seen: dict = {}
+
+    def fake_login(acc, **kwargs):  # noqa: ANN001, ARG001
+        seen["portal_url"] = acc.portal_url
+        return LoginResult("success", "ok")
+
+    monkeypatch.setattr(monitor_mod.portal, "login", fake_login)
+    monkeypatch.setattr(
+        monitor_mod.probe_mod,
+        "probe_configured",
+        lambda url, **k: monitor_mod.probe_mod.ProbeResult(True, "online", "ok", url),
+    )
+    monitor_mod.Monitor(store, interval=10).check_account(store.get_account(acc_id))
+    assert seen["portal_url"] == target
+

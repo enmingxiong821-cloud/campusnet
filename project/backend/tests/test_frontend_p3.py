@@ -16,7 +16,9 @@ SW = ROOT / "project/frontend/service-worker.js"
 EXT = ROOT / "project/frontend/extension"
 BACKGROUND = EXT / "background.js"
 OPTIONS = EXT / "options.html"
+OPTIONS_JS = EXT / "options.js"  # 审查 P1：MV3 CSP 内联脚本已抽成外链
 POPUP = EXT / "popup.html"
+POPUP_JS = EXT / "popup.js"
 MANIFEST = EXT / "manifest.json"
 API_DART = ROOT / "project/mobile/lib/api.dart"
 MONITOR_PY = ROOT / "project/backend/campusnet/monitor.py"
@@ -250,7 +252,7 @@ def test_p3_49_extension_host_permissions_narrowed() -> None:
     assert manifest["host_permissions"] == ["http://127.0.0.1:2268/*"]
     optional = manifest.get("optional_host_permissions", [])
     assert "http://*/*" in optional and "https://*/*" in optional
-    opts = _read(OPTIONS)
+    opts = _read(OPTIONS_JS)
     assert "function originPatterns(urls)" in opts
     assert "chrome.permissions.request({ origins })" in opts
     # 保存设置时按源申请
@@ -294,7 +296,7 @@ def test_p3_52_ping_drain_has_timeout() -> None:
 
 
 def test_p3_53_options_polling_catches_rejections() -> None:
-    opts = _read(OPTIONS)
+    opts = _read(OPTIONS_JS)
     refresh_body = opts[opts.index("async function refreshState()"):]
     assert "try {" in refresh_body[:400]
     assert "后台未响应" in refresh_body[:600]

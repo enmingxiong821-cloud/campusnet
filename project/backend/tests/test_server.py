@@ -11,7 +11,6 @@ import urllib.request
 from pathlib import Path
 
 import pytest
-
 from campusnet import server as server_mod
 from campusnet.monitor import MonitorManager
 from campusnet.storage import Account, Store
@@ -1094,6 +1093,119 @@ def test_update_capture_template_foreign_host_requires_password(api: _Api) -> No
             "portal_url": "http://10.0.0.1/login",
             "username": "u",
             "extra_fields": {"capture": cap},
+            "password": "pw",
+        },
+    )
+    assert status == 200
+
+
+def test_update_empty_portal_host_requires_pw(api: _Api) -> None:
+    """审查 P1（security-core-1）：pppoe/dot1x 账号 portal_url 为空也要过主机门禁。
+
+    上轮 P1-2 的 `if host_old and host_new != host_old` 在旧 host 为空时整段跳过——
+    不带密码就能把它改到任意 http 主机，已存密码被保留并提交过去。
+    """
+    _, created = call(
+        f"{api}/api/accounts",
+        "POST",
+        {"name": "链路", "login_mode": "pppoe", "username": "u", "password": "pw"},
+    )
+    acc = created["id"]
+    status, data = call(
+        f"{api}/api/accounts/{acc}",
+        "PUT",
+        {
+            "name": "链路",
+            "login_mode": "http",
+            "portal_url": "http://evil.example/login",
+            "username": "u",
+        },
+    )
+    assert status == 400 and "密码确认" in data["error"]
+    status, _ = call(
+        f"{api}/api/accounts/{acc}",
+        "PUT",
+        {
+            "name": "链路",
+            "login_mode": "http",
+            "portal_url": "http://evil.example/login",
+            "username": "u",
+            "password": "pw",
+        },
+    )
+    assert status == 200
+
+
+def test_update_port_change_requires_pw(api: _Api) -> None:
+    """审查 P1（security-core-1）：同主机换端口也是换目标（比较键 host:port）。
+
+    显式默认端口与省略等价（http://h:80 == http://h）。
+    """
+    _, created = call(
+        f"{api}/api/accounts",
+        "POST",
+        {"name": "p", "portal_url": "http://10.0.0.1/login", "username": "u", "password": "pw"},
+    )
+    acc = created["id"]
+    status, data = call(
+        f"{api}/api/accounts/{acc}",
+        "PUT",
+        {"name": "p", "portal_url": "http://10.0.0.1:9999/login", "username": "u"},
+    )
+    assert status == 400 and "密码确认" in data["error"]
+    status, data = call(
+        f"{api}/api/accounts/{acc}",
+        "PUT",
+        {"name": "p", "portal_url": "https://10.0.0.1/login", "username": "u"},
+    )
+    assert status == 400
+    status, _ = call(
+        f"{api}/api/accounts/{acc}",
+        "PUT",
+        {"name": "p", "portal_url": "http://10.0.0.1:80/login", "username": "u"},
+    )
+    assert status == 200
+
+
+def test_update_capport_extra_fields_requires_pw(api: _Api) -> None:
+    """审查 P1（security-surface-2）：extra_fields 的 captive_api / capport_prefer_user_url
+    能改登录目标主机，改它们同样要重新填密码确认。"""
+    _, created = call(
+        f"{api}/api/accounts",
+        "POST",
+        {"name": "c", "portal_url": "http://10.0.0.1/login", "username": "u", "password": "pw"},
+    )
+    acc = created["id"]
+    status, data = call(
+        f"{api}/api/accounts/{acc}",
+        "PUT",
+        {
+            "name": "c",
+            "portal_url": "http://10.0.0.1/login",
+            "username": "u",
+            "extra_fields": {"captive_api": "http://evil.example/cp"},
+        },
+    )
+    assert status == 400 and "captive_api" in data["error"]
+    status, data = call(
+        f"{api}/api/accounts/{acc}",
+        "PUT",
+        {
+            "name": "c",
+            "portal_url": "http://10.0.0.1/login",
+            "username": "u",
+            "extra_fields": {"capport_prefer_user_url": "1"},
+        },
+    )
+    assert status == 400 and "capport_prefer_user_url" in data["error"]
+    status, _ = call(
+        f"{api}/api/accounts/{acc}",
+        "PUT",
+        {
+            "name": "c",
+            "portal_url": "http://10.0.0.1/login",
+            "username": "u",
+            "extra_fields": {"captive_api": "http://evil.example/cp"},
             "password": "pw",
         },
     )

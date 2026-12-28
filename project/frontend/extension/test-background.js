@@ -829,12 +829,14 @@ function probeWith(fetchImpl) {
       });
     }
 
-    // —— DEFAULTS 有两份副本：background.js 与 options.html（设置页内联脚本）。
+    // —— DEFAULTS 有两份副本：background.js 与 options.js（设置页脚本，审查 P1
+    // extension-mobile-1 从 options.html 的内联脚本抽成了外链文件——MV3 默认 CSP
+    // 不放行内联脚本）。
     // 两边各自被 chrome.storage 读写，少列一个键，「恢复默认设置」
     // （remove(Object.keys(DEFAULTS))）就会漏掉它，load() 那侧还会读到 undefined。
     // 典型的「改一处忘另一处」，用文本对照锁住，不靠人记得。
     describe('默认配置 DEFAULTS（两份副本）');
-    check('options.html 的 DEFAULTS 键与 background.js 完全一致', () => {
+    check('options.js 的 DEFAULTS 键与 background.js 完全一致', () => {
       const keysOf = (file) => {
         const src = fs.readFileSync(path.join(__dirname, file), 'utf8');
         const m = /const DEFAULTS = \{[\s\S]*?\n\};/.exec(src);
@@ -843,34 +845,48 @@ function probeWith(fetchImpl) {
         return Object.keys(vm.runInNewContext('(' + literal + ')')).sort();
       };
       eq(
-        JSON.stringify(keysOf('options.html')),
+        JSON.stringify(keysOf('options.js')),
         JSON.stringify(keysOf('background.js')),
         '两处 DEFAULTS 的键集合必须相同'
       );
     });
 
-    // —— popup.html / options.html 的交互都写在内联 <script> 里，而 CI 只对
-    // background.js 跑 node --check，这两个页面改坏了要等用户点开才发现。
-    // 这里至少把语法解析一遍：模板字符串少个反引号、括号没配对，整页脚本会
-    // 一声不响地不执行，页面看上去却一切正常。
-    // 控制台（../index.html）一并纳入：它是一千多行的手写单文件，同样没有构建
-    // 步骤会替你发现语法错误——只有打开页面白屏了才知道。
-    describe('内联脚本可解析（popup.html / options.html / 控制台 index.html）');
-    for (const rel of ['popup.html', 'options.html', '../index.html']) {
-      check(`${rel} 的内联脚本能被解析`, () => {
+    // —— 审查 P1（extension-mobile-1）：MV3 默认 CSP 的 script-src 只有 'self'，
+    // 内联 <script> 会被浏览器拦掉、整页脚本不执行（扩展 UI 直接变死）。
+    // popup/options 的脚本已抽成外链 popup.js / options.js——这里锁住「页面
+    // 不含内联脚本 + 引用的外链 js 存在且可解析」。控制台（../index.html）是
+    // 自托管单文件（不是扩展页，不受 MV3 CSP 约束），仍按内联脚本解析。
+    describe('扩展页脚本外链且可解析（popup.js / options.js / 控制台 index.html）');
+    for (const rel of ['popup.html', 'options.html']) {
+      check(`${rel} 不含内联脚本且外链脚本可解析`, () => {
         const html = fs.readFileSync(path.join(__dirname, rel), 'utf8');
-        const scriptRe = new RegExp('<script[^>]*>([\\s\\S]*?)</script[^>]*>', 'gi');
-        const scripts = [...html.matchAll(scriptRe)].map(m => m[1]);
-        if (!scripts.length) throw new Error(`${rel} 里没有内联脚本`);
-        scripts.forEach((src, i) => {
-          try {
-            new vm.Script(src, { filename: `${rel}#${i + 1}` });
-          } catch (e) {
-            throw new Error(`${rel} 第 ${i + 1} 段脚本解析失败：${e.message}`);
-          }
-        });
+        const inline = [...html.matchAll(/<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/gi)]
+          .map(m => m[1])
+          .filter(src => src.trim());
+        if (inline.length) throw new Error(`${rel} 仍有内联脚本（MV3 默认 CSP 会拦截）`);
+        const srcs = [...html.matchAll(/<script[^>]*\bsrc=["']([^"']+)["']/gi)].map(m => m[1]);
+        if (!srcs.length) throw new Error(`${rel} 没有引用外链脚本`);
+        for (const src of srcs) {
+          const file = path.join(__dirname, src);
+          if (!fs.existsSync(file)) throw new Error(`${rel} 引用的 ${src} 不存在`);
+          new vm.Script(fs.readFileSync(file, 'utf8'), { filename: src });
+        }
       });
     }
+    check('../index.html 的内联脚本能被解析', () => {
+      const rel = '../index.html';
+      const html = fs.readFileSync(path.join(__dirname, rel), 'utf8');
+      const scriptRe = new RegExp('<script[^>]*>([\\s\\S]*?)</script[^>]*>', 'gi');
+      const scripts = [...html.matchAll(scriptRe)].map(m => m[1]);
+      if (!scripts.length) throw new Error(`${rel} 里没有内联脚本`);
+      scripts.forEach((src, i) => {
+        try {
+          new vm.Script(src, { filename: `${rel}#${i + 1}` });
+        } catch (e) {
+          throw new Error(`${rel} 第 ${i + 1} 段脚本解析失败：${e.message}`);
+        }
+      });
+    });
 
     /* ==================================================================
        本轮修复的回归用例（追加在末尾，不改动上面任何已有用例）
