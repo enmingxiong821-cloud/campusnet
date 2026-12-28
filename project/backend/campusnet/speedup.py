@@ -28,7 +28,7 @@ import threading
 import time
 import urllib.request
 from dataclasses import asdict, dataclass
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 from . import stealth
@@ -578,7 +578,11 @@ def _qos_app_names() -> list[str]:
         frozen = frozen_prefix()
     except Exception:  # noqa: BLE001 - 取不到冻结前缀就退回当前解释器
         frozen = None
-    candidate = Path(frozen[0]).name if frozen else Path(sys.executable).name
+    # 冻结前缀是 Windows 路径（反斜杠）；在 Linux/macOS 上 Path(...).name 不会拆反斜杠
+    # （tests-quality 的跨平台用例就翻过车），这里用 PureWindowsPath 取文件名。
+    candidate = (
+        PureWindowsPath(frozen[0]).name if frozen else Path(sys.executable).name
+    )
     if candidate and candidate.lower().endswith(".exe"):
         names.append(candidate)
     result: list[str] = []
