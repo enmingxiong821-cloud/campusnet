@@ -9,7 +9,6 @@ import stat
 from pathlib import Path
 
 import pytest
-
 from campusnet import crypto
 
 
@@ -79,6 +78,20 @@ def posix(monkeypatch: pytest.MonkeyPatch) -> None:
     """
     monkeypatch.setattr(crypto.os, "name", "posix")
     monkeypatch.setenv("CAMPUSNET_OBF_KEY", "unit-test-obf-key")
+
+
+class _PosixOsProxy:
+    """os 的代理：只把 name 伪装成 posix，其余属性委托给真 os。
+
+    不能直接在 Windows 上 monkeypatch 全局 os.name：pathlib 的 Path() 会按
+    os.name 挑 PosixPath 并在 Windows 上抛 NotImplementedError（3.10 CI 实测），
+    换成 crypto 模块里的 os 引用后只有 crypto 看到 posix，Path 仍走 WindowsPath。
+    """
+
+    name = "posix"
+
+    def __getattr__(self, item: str):
+        return getattr(os, item)
 
 
 @pytest.fixture()
@@ -356,7 +369,7 @@ def test_local_key_restricts_existing_key_file_permissions(
         return original_chmod(self, mode, *args, **kwargs)
 
     with monkeypatch.context() as patch:
-        patch.setattr(crypto.os, "name", "posix")
+        patch.setattr(crypto, "os", _PosixOsProxy())
         patch.setattr(crypto.Path, "chmod", recording_chmod)
         assert crypto._local_key() == key
     assert 0o600 in modes
@@ -372,7 +385,7 @@ def test_local_key_permission_failure_is_not_treated_as_corrupt(
     monkeypatch.delenv("CAMPUSNET_OBF_KEY", raising=False)
     monkeypatch.setenv("CAMPUSNET_KEY_FILE", str(key_file))
     with monkeypatch.context() as patch:
-        patch.setattr(crypto.os, "name", "posix")
+        patch.setattr(crypto, "os", _PosixOsProxy())
         patch.setattr(
             crypto.Path,
             "chmod",
