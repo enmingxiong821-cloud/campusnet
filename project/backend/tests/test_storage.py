@@ -11,7 +11,6 @@ from pathlib import Path
 
 import pytest
 from campusnet import storage as storage_mod
-
 from campusnet.storage import (
     STATE_FAILED,
     STATE_ONLINE,
@@ -728,15 +727,26 @@ def test_note_journal_mode_ignores_wal_and_warns_once(monkeypatch, caplog) -> No
     assert "delete" in caplog.records[0].getMessage()
 
 
+class _PosixOsProxy:
+    """只把 name 伪装成 posix 的 os 代理：不改全局 os.name，免得 pathlib 在
+    Windows 3.10 上按 os.name 选 PosixPath 抛 NotImplementedError（同 test_crypto）。"""
+
+    name = "posix"
+
+    def __getattr__(self, item: str):
+        return getattr(os, item)
+
+
 def test_restrict_permissions_covers_journal_sidecar(tmp_db, monkeypatch) -> None:  # noqa: ANN001
     """审查 storage-config-8：回滚日志 -journal 旁挂文件也要收紧到 0600。"""
     store = Store(tmp_db)
     journal = Path(f"{tmp_db}-journal")
     journal.write_text("x", encoding="utf-8")
     seen: list[tuple[str, int]] = []
-    monkeypatch.setattr(storage_mod.os, "name", "posix")
+    proxy = _PosixOsProxy()
+    monkeypatch.setattr(storage_mod, "os", proxy)
     monkeypatch.setattr(
-        storage_mod.os, "chmod", lambda path, mode: seen.append((str(path), mode))
+        proxy, "chmod", lambda path, mode: seen.append((str(path), mode))
     )
     store._restrict_permissions()
     assert (str(journal), 0o600) in seen
