@@ -13,7 +13,7 @@
 |---|---|
 | `audit_verify.py` | 引擎：模板校验 → 占位符替换 → 平台过滤 → 执行 → 证据 → 底稿 |
 | `checks.spec.json` | 技术类别模板（当前为 campusnet 专用）：机理 / 影响面 / 验证命令 / 通过判据 / 失败判据 |
-| `target.json` | 当前被测目标的取值：engagement、vars、workdir（可选 out_dir、redact） |
+| `target.json` | 当前被测目标的取值：engagement、vars、workdir（模板用 `{{REPO_ROOT}}`，复制到 `audit/targets/` 后仍指向仓库根；可选 out_dir、redact） |
 | `probes/` | 检查项用到的只读探针脚本（`srun_params.py` AST 静态读字面量与 `SrunConfig` 默认值；`cooldown_probe.py` 临时库离线驱动冷却状态机，会话复核换替身并禁 socket） |
 | `examples/` | 与产品无关的最小示例（模板 + 目标档案），可直接跑通 |
 | `evidence.json` | 实测证据（运行产物，**不入库**：默认写系统临时目录 `audit-verify`，`audit/.gitignore` 已忽略） |
@@ -51,6 +51,11 @@ cp audit/target.json audit/targets/<产品>.json    # 改 engagement 和 vars
 python audit/audit_verify.py --target audit/targets/<产品>.json --dry-run
 ```
 
+`target.json` 的 `workdir` 与 `vars` 里的路径都写成 `{{REPO_ROOT}}/...`（内置占位符，引擎展开成
+仓库根绝对路径），所以档案复制到 `audit/targets/` 这层子目录后不用改路径也不会失效。若手写相对路径，
+它相对的是**目标档案所在目录**（在 `audit/targets/` 下要写 `../..`）；`workdir` 解析后目录不存在
+按配置错误退出 2，不会静默回退到调用者的当前目录。
+
 同一产品的不同机器/账号只改 target 档案的 engagement 与 vars，引擎不用动；换不同产品时，
 `checks.spec.json` 的命令与 `probes/` 都是 campusnet 专用，需要另写模板与探针
 （可参考 `examples/minimal.spec.json`），引擎本身可复用。
@@ -61,8 +66,8 @@ python audit/audit_verify.py --target audit/targets/<产品>.json --dry-run
 |---|---|
 | `name` | 目标档案名，写进底稿页眉和 `evidence.json` 的 `_meta` |
 | `engagement` | 合同号 / NDA / 被测产品 / 版本 / 基线日期，原样写进底稿 |
-| `vars` | 占位符取值表：`TASK_NAME`、`RUN_PY`、`DB_PATH`、`ACCOUNT_ID` … |
-| `workdir` | 检查命令的工作目录，相对目标档案所在目录（默认 `.`） |
+| `vars` | 占位符取值表：`TASK_NAME`、`RUN_PY`、`DB_PATH`、`ACCOUNT_ID` …；值里可用 `{{REPO_ROOT}}` 等内置占位符 |
+| `workdir` | 检查命令的工作目录，支持 `{{REPO_ROOT}}` 等内置占位符；相对路径相对目标档案所在目录（默认 `.`）；目录不存在按配置错误退出 2 |
 | `out_dir` | 底稿与证据输出目录，相对目标档案所在目录（可省略：默认系统临时目录 `audit-verify`，**不写仓库**） |
 | `redact` | 可选：`false` 关闭脱敏；或 `{"extra": [["regex", "repl"]]}` 追加脱敏规则（默认开启 SID/主机名/用户路径脱敏） |
 

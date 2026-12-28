@@ -7,7 +7,6 @@ import os
 import stat
 
 import pytest
-
 from campusnet import cli as cli_mod
 from campusnet import credentials as cred_mod
 from campusnet import crypto
@@ -256,3 +255,38 @@ def test_cli_cred_export_without_accounts(tmp_path, monkeypatch, capsys) -> None
 
     assert code == 2
     assert "没什么可导出的" in capsys.readouterr().out
+
+
+def test_export_import_keeps_pppoe_without_portal_and_empty_username(tmp_path) -> None:  # noqa: ANN001
+    """审查 security-core-4：空 portal_url 的 pppoe 账号与空 username 账号不再被静默跳过。"""
+    source = Store(tmp_path / "source.db")
+    source.add_account(
+        Account(
+            name="宽带",
+            portal_url="",
+            username="u",
+            password="pw",
+            login_mode="pppoe",
+        )
+    )
+    source.add_account(
+        Account(
+            name="空用户名",
+            portal_url="http://10.0.0.1/login",
+            username="",
+            password="pw",
+        )
+    )
+    envelope = cred_mod.export_accounts(source, "pw", iterations=FAST)
+
+    target = Store(tmp_path / "target.db")
+    report = cred_mod.import_accounts(target, envelope, "pw")
+
+    assert (report.created, report.updated, report.skipped) == (2, 0, 0)
+    by_name = {item.name: item for item in target.list_accounts()}
+    assert by_name["宽带"].login_mode == "pppoe" and by_name["宽带"].portal_url == ""
+    assert by_name["空用户名"].username == ""
+    assert by_name["空用户名"].portal_url == "http://10.0.0.1/login"
+
+    account, reason = cred_mod._account_from_record({"portal_url": "http://10.0.0.1/x"})
+    assert account is None and "名称" in reason

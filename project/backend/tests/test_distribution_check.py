@@ -76,6 +76,24 @@ def test_distribution_scan_ignores_placeholder_user_paths(tmp_path, content):
     assert scanner.scan_file(tmp_path, relative) == []
 
 
+def test_distribution_scan_reports_host_identifiers(tmp_path):
+    """dev-process-3/4：SID 与门户 XML 的 <UserId> 域账号形态不得随分发文件回流。
+
+    样例在运行时拼接，避免测试源码本身写出可被同一正则命中的字面量。
+    """
+    relative = Path("doc/自测指南.md")
+    (tmp_path / "doc").mkdir()
+    sid = "S-1-5-" + "21-1-2-3-4-1001"
+    host_xml = "<UserId>" + "DESKTOP-FAKE" + chr(92) + "user</UserId>"
+    (tmp_path / relative).write_text(sid, encoding="utf-8")
+    assert "疑似本机 SID/主机名标识" in scanner.scan_file(tmp_path, relative)
+    (tmp_path / relative).write_text(host_xml, encoding="utf-8")
+    assert "疑似本机 SID/主机名标识" in scanner.scan_file(tmp_path, relative)
+    # 占位写法不算命中
+    (tmp_path / relative).write_text("<SID> 与 <主机名> 只是占位", encoding="utf-8")
+    assert scanner.scan_file(tmp_path, relative) == []
+
+
 def test_distribution_scan_ignores_nonliteral_code(tmp_path):
     relative = Path("module.py")
     (tmp_path / relative).write_text(

@@ -10,7 +10,6 @@ import subprocess
 from pathlib import Path
 
 import pytest
-
 from campusnet import cli as cli_mod
 from campusnet import wifi as wifi_mod
 
@@ -57,6 +56,16 @@ User profiles
     All User Profile     : CAMPUS
     All User Profile     : Guest
 """
+
+
+@pytest.fixture(autouse=True)
+def _default_windows_platform(monkeypatch: pytest.MonkeyPatch) -> None:
+    """本文件原有用例都按 Windows 的 netsh 路径写；跨平台用例自行改 _platform。
+
+    这样同一套用例在 Linux / macOS 的 CI 上也能复现 Windows 的 netsh 分支，
+    不会被真实平台分支带走。scan() 仍按 os.name 判断，不受本夹具影响。
+    """
+    monkeypatch.setattr(wifi_mod, "_platform", lambda: "windows")
 
 
 @pytest.fixture()
@@ -647,3 +656,177 @@ def test_cli_wifi_scan_empty(monkeypatch: pytest.MonkeyPatch, capsys) -> None:  
     rc = cli_mod2.main(["wifi", "--scan"])
     assert rc == 1
     assert "未扫描到 AP" in capsys.readouterr().out
+
+
+# ---------- 审查 ops-platform-4：macOS / Linux 的 SSID 读取 ----------
+
+
+def test_current_ssid_linux_reads_iwgetid(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(wifi_mod, "_platform", lambda: "linux")
+    seen: list[list[str]] = []
+
+    def fake(args: list[str], timeout: float = 8.0) -> tuple[bool, str]:
+        seen.append(list(args))
+        if args[0] == "iwgetid":
+            return True, "CAMPUS-5G\n"
+        return False, "FileNotFoundError: nmcli"
+
+    monkeypatch.setattr(wifi_mod, "_run_netsh", fake)
+
+    assert wifi_mod.current_ssid() == "CAMPUS-5G"
+    assert seen[0] == ["iwgetid", "-r"]
+
+
+def test_current_ssid_linux_falls_back_to_nmcli(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(wifi_mod, "_platform", lambda: "linux")
+    calls: list[list[str]] = []
+
+    def fake(args: list[str], timeout: float = 8.0) -> tuple[bool, str]:
+        calls.append(list(args))
+        if args[0] == "iwgetid":
+            return False, "FileNotFoundError: iwgetid"
+        if args[0] == "nmcli":
+            return True, "no:Other\nyes:CAMPUS-5G\n"
+        return False, ""
+
+    monkeypatch.setattr(wifi_mod, "_run_netsh", fake)
+
+    assert wifi_mod.current_ssid() == "CAMPUS-5G"
+    assert any(call[0] == "nmcli" for call in calls)
+
+
+def test_current_ssid_linux_unescapes_nmcli_colon(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(wifi_mod, "_platform", lambda: "linux")
+
+    def fake(args: list[str], timeout: float = 8.0) -> tuple[bool, str]:
+        if args[0] == "iwgetid":
+            return False, "FileNotFoundError: iwgetid"
+        return True, "yes:Lab\\:2G\n"
+
+    monkeypatch.setattr(wifi_mod, "_run_netsh", fake)
+
+    assert wifi_mod.current_ssid() == "Lab:2G"
+
+
+def test_linux_hotspot_is_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Linux 上读到 SSID 后热点保护要真正生效，不再被当成有线放行。"""
+    monkeypatch.setattr(wifi_mod, "_platform", lambda: "linux")
+
+    def fake(args: list[str], timeout: float = 8.0) -> tuple[bool, str]:
+        if args[0] == "iwgetid":
+            return False, "FileNotFoundError: iwgetid"
+        return True, "yes:MyPhone\n"
+
+    monkeypatch.setattr(wifi_mod, "_run_netsh", fake)
+
+    check = wifi_mod.ensure_campus_wifi(["CAMPUS"])
+
+    assert check.ok is False and check.ssid == "MyPhone"
+    assert "CAMPUS" in check.detail
+
+
+def test_linux_without_tools_reports_unsupported(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(wifi_mod, "_platform", lambda: "linux")
+    monkeypatch.setattr(
+        wifi_mod,
+        "_run_netsh",
+        lambda args, timeout=8.0: (False, "FileNotFoundError: " + args[0]),
+    )
+
+    probe = wifi_mod.probe_ssid()
+    check = wifi_mod.ensure_campus_wifi(["CAMPUS"])
+
+    assert probe.ssid == "" and probe.status == wifi_mod.SSID_UNSUPPORTED
+    assert check.ok is True and "无法读取" in check.detail and "跳过" in check.detail
+
+
+def test_linux_no_wireless_is_distinguished_from_unsupported(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(wifi_mod, "_platform", lambda: "linux")
+
+    def fake(args: list[str], timeout: float = 8.0) -> tuple[bool, str]:
+        if args[0] == "iwgetid":
+            return False, "FileNotFoundError: iwgetid"
+        return True, "no:Other\n"
+
+    monkeypatch.setattr(wifi_mod, "_run_netsh", fake)
+
+    probe = wifi_mod.probe_ssid()
+    check = wifi_mod.ensure_campus_wifi(["CAMPUS"])
+
+    assert probe.status == wifi_mod.SSID_NO_WIRELESS
+    assert check.ok is True and "未连接无线网" in check.detail
+
+
+def test_current_ssid_darwin_reads_networksetup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(wifi_mod, "_platform", lambda: "darwin")
+    monkeypatch.setattr(wifi_mod, "_airport_binary", lambda: None)
+    listing = (
+        "Hardware Port: Wi-Fi\n"
+        "Device: en0\n"
+        "Ethernet Address: a4:b1:c2:d3:e4:f5\n\n"
+        "Hardware Port: Ethernet\n"
+        "Device: en1\n"
+    )
+
+    def fake(args: list[str], timeout: float = 8.0) -> tuple[bool, str]:
+        if args[:2] == ["networksetup", "-listallhardwareports"]:
+            return True, listing
+        if args[:2] == ["networksetup", "-getairportnetwork"]:
+            if args[2] == "en0":
+                return True, "Current Wi-Fi Network: CAMPUS\n"
+            return True, "You are not associated with an AirPort network.\n"
+        return False, ""
+
+    monkeypatch.setattr(wifi_mod, "_run_netsh", fake)
+
+    assert wifi_mod.current_ssid() == "CAMPUS"
+
+
+def test_current_ssid_darwin_airport_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(wifi_mod, "_platform", lambda: "darwin")
+    monkeypatch.setattr(wifi_mod, "_airport_binary", lambda: "/usr/sbin/airport")
+
+    def fake(args: list[str], timeout: float = 8.0) -> tuple[bool, str]:
+        if args[:2] == ["networksetup", "-listallhardwareports"]:
+            return False, "FileNotFoundError: networksetup"
+        if args[0] == "/usr/sbin/airport":
+            return True, "     SSID: eduroam\n     BSSID: 8c:85:90:11:22:33\n"
+        return False, ""
+
+    monkeypatch.setattr(wifi_mod, "_run_netsh", fake)
+
+    assert wifi_mod.current_ssid() == "eduroam"
+
+
+def test_darwin_not_associated_and_unsupported(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(wifi_mod, "_platform", lambda: "darwin")
+    monkeypatch.setattr(wifi_mod, "_airport_binary", lambda: None)
+
+    def not_associated(args: list[str], timeout: float = 8.0) -> tuple[bool, str]:
+        if args[:2] == ["networksetup", "-listallhardwareports"]:
+            return True, "Hardware Port: Wi-Fi\nDevice: en0\n"
+        return True, "You are not associated with an AirPort network.\n"
+
+    monkeypatch.setattr(wifi_mod, "_run_netsh", not_associated)
+    assert wifi_mod.probe_ssid().status == wifi_mod.SSID_NO_WIRELESS
+
+    monkeypatch.setattr(
+        wifi_mod,
+        "_run_netsh",
+        lambda args, timeout=8.0: (False, "FileNotFoundError: " + args[0]),
+    )
+    assert wifi_mod.probe_ssid().status == wifi_mod.SSID_UNSUPPORTED

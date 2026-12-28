@@ -402,6 +402,14 @@ def test_safe_url_rejects_overlong() -> None:
     assert capport._safe_url("http://" + "a" * 3000) == ""
 
 
+def test_safe_url_rejects_control_characters() -> None:
+    """含控制字符的 URL 在解析入口就丢掉，不留给 http.client 以 InvalidURL 拒绝（login-protocols-4）。"""
+    assert capport._safe_url("http://10.0.0.1/login\r\nX: y") == ""
+    assert capport._safe_url("http://10.0.0.1/\tlogin") == ""
+    assert capport._safe_url("http://10.0.0.1/\x00login") == ""
+    assert capport._safe_url("http://10.0.0.1/login") == "http://10.0.0.1/login"
+
+
 def test_fetch_unexpected_exception_returns_error(monkeypatch: pytest.MonkeyPatch) -> None:
     def boom(insecure=False):  # noqa: ANN001, ARG001
         raise RuntimeError("opener boom")

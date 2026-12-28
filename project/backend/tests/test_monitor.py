@@ -6,7 +6,6 @@ import threading
 import time
 
 import pytest
-
 from campusnet import monitor as monitor_mod
 from campusnet import srun as srun_mod
 from campusnet.monitor import CheckOutcome, Monitor, MonitorManager
@@ -720,24 +719,30 @@ def test_stop_during_retry_reports_interrupted_not_failed(
       1. 事件日志多一条 error 级「重连未成功 - 未执行登录」的假错误，
       2. 状态置成 failed，前端把 offline/failed 一起算进「需要关注」，
          用户主动停一次监控，账号就凭空多一个红标。
+    探活已失败后的中断沿用 offline 状态，但不计入连续失败通知计数
+    （monitor-concurrency-1）。
     """
     acc_id = store.add_account(srun_account)
     _patch_probe_offline(monkeypatch)
     _patch_auth_state(monkeypatch, (False, "门户在线表中无本机会话"))
-    monkeypatch.setattr(
-        monitor_mod.portal, "login", lambda *a, **k: LoginResult("failed", "不该被调用")
-    )
 
     mon = Monitor(store, interval=10)
     mon.running_loop = True
-    mon._stop.set()  # 在进重试循环前就叫停
+
+    def fake_login(*_a, **_k):  # noqa: ANN002, ANN003
+        mon._stop.set()  # 登录重试途中叫停
+        return LoginResult("failed", "密码错误")
+
+    monkeypatch.setattr(monitor_mod.portal, "login", fake_login)
 
     result = mon.check_account(store.get_account(acc_id))
 
     assert result.state == STATE_OFFLINE
     assert result.online is False
-    assert result.attempts == 0
+    assert result.skipped is True
+    assert result.attempts == 1
     assert "中断" in result.message
+    assert mon.notifier._failures.get(acc_id, 0) == 0, "中断不计入连续失败计数"
 
     events = store.list_events(limit=50)
     assert not [e for e in events if e["level"] == "error"], "中断不应产生 error 级事件"
@@ -952,7 +957,7 @@ def test_dispatch_wake_plans_fires_due(store: Store, monkeypatch: pytest.MonkeyP
     from campusnet import wakeplan
     from campusnet.storage import WakePlan
 
-    plan_id = store.add_wake_plan(
+    store.add_wake_plan(
         WakePlan(name="每天开机", mac="AA:BB:CC:DD:EE:FF", schedule="00:00")
     )
     sent: list[str] = []
@@ -1519,8 +1524,13 @@ def test_stop_racing_wake_clear_does_not_start_another_round(
 
 
 def test_stop_before_round_skips_probe_and_login(store, account, monkeypatch) -> None:  # noqa: ANN001
-    """已叫停的后台轮次不再发起探活/登录，直接报中断（审查 P2-26）。"""
+    """已叫停的后台轮次不再发起探活/登录，直接报中断（审查 P2-26）。
+
+    提前中断是「跳过」而不是「掉线」：不改库里的状态、不写 warning 事件、
+    不推进失败通知计数（monitor-concurrency-1）。
+    """
     acc_id = store.add_account(account)
+    store.set_state(acc_id, STATE_ONLINE)
     monkeypatch.setattr(
         monitor_mod.probe_mod, "probe", lambda *a, **k: pytest.fail("不应探活")
     )
@@ -1533,8 +1543,161 @@ def test_stop_before_round_skips_probe_and_login(store, account, monkeypatch) ->
 
     result = mon.check_account(store.get_account(acc_id))
 
-    assert result.state == STATE_OFFLINE and result.online is False
+    assert result.skipped is True
+    assert result.state == STATE_UNKNOWN and result.online is False
     assert "中断" in result.message and result.attempts == 0
+    assert store.get_account(acc_id).last_state == STATE_ONLINE
+    assert store.list_events(limit=50) == []
+    assert mon.notifier._failures.get(acc_id, 0) == 0
+
+
+def test_stop_mid_round_keeps_pending_online_account(store, monkeypatch) -> None:  # noqa: ANN001
+    """停止落在一轮中间时，还没轮到的在线账号不被改判 offline、不计失败。"""
+    from campusnet import ddns as ddns_mod
+
+    first = Account(
+        name="A",
+        portal_url="http://10.0.0.1/eportal/",
+        probe_url="http://127.0.0.1:1/a",
+        username="ua",
+        password="pa",
+    )
+    second = Account(
+        name="B",
+        portal_url="http://10.0.0.1/eportal/",
+        probe_url="http://127.0.0.1:1/b",
+        username="ub",
+        password="pb",
+    )
+    acc_a = store.add_account(first)
+    acc_b = store.add_account(second)
+    store.set_state(acc_a, STATE_ONLINE)
+    store.set_state(acc_b, STATE_ONLINE)
+
+    mon = Monitor(store, interval=10)
+    mon.running_loop = True  # 模拟由 _loop 线程驱动
+    probes: list[str] = []
+
+    def fake_probe(url: str, timeout: float = 5.0, insecure: bool = False):
+        probes.append(url)
+        mon._stop.set()  # 第一个账号探活后用户点停止
+        return monitor_mod.probe_mod.ProbeResult(True, "online", "ok", url)
+
+    monkeypatch.setattr(monitor_mod.probe_mod, "probe", fake_probe)
+    ddns_calls: list[int] = []
+    monkeypatch.setattr(
+        ddns_mod, "maybe_update", lambda *a, **k: ddns_calls.append(1) or None
+    )
+
+    results = mon.check_all()
+
+    assert len(results) == 2
+    assert results[0]["online"] is True and results[0]["state"] == STATE_ONLINE
+    assert results[1]["skipped"] is True and results[1]["state"] != STATE_OFFLINE
+    assert probes == ["http://127.0.0.1:1/a"], "叫停后不应再探活后面的账号"
+    assert store.get_account(acc_b).last_state == STATE_ONLINE
+    assert mon.notifier._failures.get(acc_b, 0) == 0
+    assert not [
+        e
+        for e in store.list_events(limit=50)
+        if e.get("account_id") == acc_b or "B:" in e.get("message", "")
+    ]
+    assert ddns_calls == [], "停止后不应继续跑 DDNS/用量收尾"
+
+
+def test_manual_check_not_interrupted_by_background_stop(
+    store, account, monkeypatch
+) -> None:  # noqa: ANN001
+    """后台线程活着时，HTTP 线程的手动检测不能被 _stop 打断（monitor-concurrency-1）。"""
+    acc_id = store.add_account(account)
+    mon = Monitor(store, interval=10)
+    dummy = threading.Thread(target=lambda: None, name="campusnet-dummy")
+    dummy.start()
+    dummy.join(timeout=2)
+    mon._thread = dummy
+    mon.running_loop = True
+    mon._stop.set()
+
+    monkeypatch.setattr(
+        monitor_mod.probe_mod,
+        "probe",
+        lambda url, timeout=5.0, insecure=False: monitor_mod.probe_mod.ProbeResult(
+            True, "online", "ok", url
+        ),
+    )
+
+    result = mon.check_account(store.get_account(acc_id))
+
+    assert result.online is True and result.state == STATE_ONLINE
+    assert result.skipped is False
+
+
+def test_check_account_lock_wait_interrupted_by_stop(
+    store, account, monkeypatch
+) -> None:  # noqa: ANN001
+    """手动登录长持账号锁时，后台检测等待可被 stop() 打断（monitor-concurrency-3）。"""
+    acc_id = store.add_account(account)
+    mon = Monitor(store, interval=10)
+    mon.running_loop = True
+    lock = mon.account_lock(acc_id)
+    lock.acquire()
+    monkeypatch.setattr(
+        mon, "_check_account", lambda *a, **k: pytest.fail("叫停后不应进入检测")
+    )
+    holder: dict[str, object] = {}
+
+    def run_check() -> None:
+        started = time.monotonic()
+        holder["outcome"] = mon.check_account(store.get_account(acc_id))
+        holder["elapsed"] = time.monotonic() - started
+
+    checker = threading.Thread(target=run_check)
+    checker.start()
+    try:
+        time.sleep(0.15)
+        assert checker.is_alive(), "持有账号锁时检测应还在等待"
+        mon._stop.set()
+        checker.join(timeout=3)
+    finally:
+        lock.release()
+        checker.join(timeout=2)
+
+    assert not checker.is_alive()
+    assert holder["elapsed"] < 2.0, "等待账号锁应响应停止指令，不能等到超时"
+    result = holder["outcome"]
+    assert isinstance(result, CheckOutcome)
+    assert result.skipped is True and result.state == STATE_UNKNOWN
+    assert "中断" in result.message
+    assert store.get_account(acc_id).last_state == STATE_UNKNOWN
+
+
+def test_run_stoppable_returns_promptly_when_stop_set(store) -> None:  # noqa: ANN001
+    """收尾任务在守护线程里跑，stop 置位后监控线程不再等它（monitor-concurrency-2）。"""
+    mon = Monitor(store, interval=10)
+    mon.running_loop = True
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_task() -> str:
+        started.set()
+        release.wait(5)
+        return "late"
+
+    holder: dict[str, object] = {}
+
+    def caller() -> None:
+        holder["value"] = mon._run_stoppable(slow_task)
+
+    thread = threading.Thread(target=caller)
+    thread.start()
+    try:
+        assert started.wait(2)
+        mon._stop.set()
+        thread.join(timeout=2)
+        assert not thread.is_alive()
+        assert holder.get("value") is None
+    finally:
+        release.set()
 
 
 def test_stop_timeout_covers_blocking_steps() -> None:

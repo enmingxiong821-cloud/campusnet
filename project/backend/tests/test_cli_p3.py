@@ -197,7 +197,7 @@ def test_relaunch_elevated_json_notice_goes_to_stderr(
     class _Proc:
         returncode = 0
 
-    def fake_run(cmd, timeout=None):  # noqa: ANN001, ANN202
+    def fake_run(cmd, timeout=None, **kwargs):  # noqa: ANN001, ANN003, ANN202
         log.write_text('[{"ok": true}]\n', encoding="utf-8")
         return _Proc()
 

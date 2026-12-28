@@ -4,15 +4,15 @@ from __future__ import annotations
 
 import json
 import os
+import re
+import subprocess
 import webbrowser
 from pathlib import Path
 
 import pytest
-
 from campusnet import access as access_mod
 from campusnet import cli as cli_mod
 from campusnet import shortcuts as shortcuts_mod
-
 
 # ---------- 快捷方式 ----------
 
@@ -201,6 +201,116 @@ def test_run_powershell_reports_nonzero_exit(monkeypatch: pytest.MonkeyPatch) ->
 
     assert ok is False
     assert "拒绝访问" in message
+
+
+def test_create_windows_wraps_cmd_k_command_in_quotes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """审查 ops-platform-1：python 与仓库路径同时含空格时 cmd /k 要再包一层引号。
+
+    否则 cmd.exe 按规则 2 剥掉首尾引号，第一条路径被截成 C:\\Program，
+    双击快捷方式直接报「不是内部或外部命令」。
+    """
+    command = subprocess.list2cmdline(
+        [
+            r"C:\Program Files\Python312\python.exe",
+            r"C:\Users\A B\Desktop\校园网自连\utils\run.py",
+            "menu",
+        ]
+    )
+    assert command.count('"') == 4
+    scripts: list[str] = []
+    monkeypatch.setattr(
+        shortcuts_mod,
+        "_run_powershell",
+        lambda script: (scripts.append(script) or (True, "")),
+    )
+    monkeypatch.setattr(
+        shortcuts_mod,
+        "python_executable",
+        lambda: Path(r"C:\Program Files\Python312\python.exe"),
+    )
+    monkeypatch.setattr(
+        shortcuts_mod, "launch_command_line", lambda args, console=False: command
+    )
+
+    ok, _ = shortcuts_mod.create_windows(shortcuts_mod.DEFAULT_SHORTCUTS, tmp_path)
+
+    assert ok is True
+    arguments = _extract_lnk_arguments(scripts[0])
+    assert arguments == '/k "' + command + '"'
+    assert arguments.startswith('/k ""C:\\Program Files')
+
+
+def test_create_windows_elevated_wraps_cmd_k_command(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    command = subprocess.list2cmdline(
+        [
+            r"C:\Program Files\Python312\python.exe",
+            r"C:\Users\A B\Desktop\校园网自连\utils\run.py",
+            "menu",
+        ]
+    )
+    scripts: list[str] = []
+    monkeypatch.setattr(
+        shortcuts_mod,
+        "_run_powershell",
+        lambda script: (scripts.append(script) or (True, "")),
+    )
+    monkeypatch.setattr(
+        shortcuts_mod, "launch_command_line", lambda args, console=False: command
+    )
+
+    ok, _ = shortcuts_mod.create_windows_elevated(
+        shortcuts_mod.DEFAULT_SHORTCUTS, tmp_path
+    )
+
+    assert ok is True
+    assert shortcuts_mod.elevate_command_line("/k " + command) in _extract_lnk_arguments(
+        scripts[0]
+    )
+
+
+def test_elevate_command_line_wraps_c_cmd_with_spaces() -> None:
+    """审查 ops-platform-2：/c 后带重定向的含空格命令行必须再包一层引号。"""
+    inner = (
+        r'"C:\Program Files\Python312\python.exe" '
+        r'"C:\Users\A B\Desktop\校园网自连\utils\run.py" tune --fix '
+        r'> "C:\Temp\campusnet_tune_elevated.log" 2>&1'
+    )
+
+    line = shortcuts_mod.elevate_command_line("/c " + inner)
+
+    wrapped = '/c "' + inner + '"'
+    assert line == (
+        "Start-Process -Verb RunAs -FilePath 'cmd.exe' -ArgumentList "
+        + shortcuts_mod._ps_quote(wrapped)
+    )
+    assert wrapped.startswith('/c ""C:\\Program Files')
+    assert wrapped.endswith('2>&1"')
+
+
+def test_elevate_command_line_wraps_k_and_leaves_other_arguments() -> None:
+    command = subprocess.list2cmdline(
+        [
+            r"C:\Program Files\Python312\python.exe",
+            r"C:\Users\A B\run.py",
+            "menu",
+        ]
+    )
+
+    line = shortcuts_mod.elevate_command_line("/k " + command)
+
+    assert shortcuts_mod._ps_quote('/k "' + command + '"') in line
+    plain = "Start-Process foo"
+    assert shortcuts_mod._ps_quote(plain) in shortcuts_mod.elevate_command_line(plain)
+
+
+def _extract_lnk_arguments(script: str) -> str:
+    match = re.search(r"\$s\.Arguments = '((?:[^']|'')*)'", script)
+    assert match is not None
+    return match.group(1).replace("''", "'")
 
 
 def test_run_powershell_reports_empty_output_on_failure(

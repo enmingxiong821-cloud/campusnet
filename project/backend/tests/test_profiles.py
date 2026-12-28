@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 
 import pytest
-
 from campusnet import cli as cli_mod
 from campusnet import discovery
 from campusnet import profiles as profiles_mod
@@ -166,3 +165,33 @@ def test_field_from_profile_maps_candidates() -> None:
     assert portal._field_from_profile(profile, fields, profile.password_fields) == "upass"
     assert portal._field_from_profile(None, fields, ("x",)) == ""
     assert portal._field_from_profile(profile, fields, ("missing",)) == ""
+
+
+def test_acsetting_with_0mkkey_is_not_stolen_by_drcom() -> None:
+    """经典 ACSetting 表单带 0MKKey=123456 不能被 02-drcom 抢匹配（审查 login-protocols-5）。"""
+    page = (
+        "<html><body><form action='/eportal/?c=ACSetting&a=Login' method='post'>"
+        "<input type='text' name='DDDDD'>"
+        "<input type='password' name='upass'>"
+        "<input type='hidden' name='0MKKey' value='123456'>"
+        "</form></body></html>"
+    )
+    url = "http://10.0.0.1/eportal/?c=ACSetting&a=Login"
+    profile, _token = profiles_mod.identify(page, url)
+    assert profile is not None
+    assert profile.id == "eportal-acsetting"
+    assert profile.login_mode == "eportal"
+    assert profile.password_mode == "plain"
+
+
+def test_drcom_still_identified_without_0mkkey_body_token() -> None:
+    """移除 0mkkey 正文指纹后，Dr.COM 仍靠 URL/action 特征命中。"""
+    page = (
+        '<form action="/eportal/portal/login" method="post">'
+        '<input type="text" name="DDDDD">'
+        '<input type="password" name="upass">'
+        '<input type="hidden" name="0MKKey" value="">'
+        "</form>"
+    )
+    profile, _token = profiles_mod.identify(page, "")
+    assert profile is not None and profile.id == "drcom"

@@ -10,7 +10,6 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
-
 from campusnet import capture, cli, portal
 from campusnet.portal import LoginResult
 from campusnet.probe import ProbeResult
@@ -765,3 +764,104 @@ def test_parse_curl_top_level_json_array_and_bad_json_stay_raw() -> None:
         "curl 'http://p/api' -H 'Content-Type: application/json' --data-raw 'not json a=b'"
     )
     assert bad.json_body is None and bad.fields == {}
+
+
+# ---------- security-surface-3：敏感键名统一脱敏 ----------
+
+
+def test_build_capture_scrubs_all_sensitive_query_key_variants() -> None:
+    """security-surface-3：查询串里 pass/pw/upwd/userpwd/0mkkey/secretKey 等键名都要打码。"""
+    keys = (
+        "pass", "pw", "upwd", "userpwd", "mypwd", "pass1",
+        "password1", "user_pass", "0mkkey", "secretKey", "auth", "key",
+    )
+    for key in keys:
+        draft = capture.build_capture(
+            f"curl 'http://p/login?user=u1&{key}=CIPHER-123'", username="u1"
+        )
+        blob = json.dumps(draft.capture, ensure_ascii=False)
+        assert "CIPHER-123" not in blob, key
+        assert "***" in draft.capture["url"], key
+
+
+def test_build_capture_nested_json_masks_pass_pw_upwd_and_variants() -> None:
+    """security-surface-3：嵌套 JSON 的 pass/pw/upwd/0MKKey/secretKey 同样要打码。"""
+    body = json.dumps(
+        {
+            "auth": {
+                "username": "u1",
+                "pass": "CIPHER-PASS",
+                "pw": "CIPHER-PW",
+                "upwd": "CIPHER-UPWD",
+                "0MKKey": "CIPHER-ZERO",
+                "secretKey": "CIPHER-KEY",
+                "token": "tok-raw",
+            }
+        }
+    )
+    text = f"curl 'http://p/api/login' -H 'Content-Type: application/json' --data-raw '{body}'"
+    draft = capture.build_capture(text, username="u1", password="p@ss")
+    blob = json.dumps(draft.capture, ensure_ascii=False)
+    for secret in (
+        "CIPHER-PASS", "CIPHER-PW", "CIPHER-UPWD", "CIPHER-ZERO", "CIPHER-KEY", "tok-raw",
+    ):
+        assert secret not in blob
+    assert "u1" not in blob
+
+
+# ---------- login-protocols-2：GET 模板与 raw body 回放编码 ----------
+
+
+def test_capture_login_get_template_encodes_special_char_credentials(
+    replay_server, monkeypatch
+) -> None:  # noqa: ANN001
+    """login-protocols-2：GET 模板回放时占位符按 query 编码，特殊字符不截断/拆参。"""
+    base, handler = replay_server
+    _online_probe(monkeypatch)
+    pw = "p@ss&1+#2 3%5"
+    user = "学 生&1"
+    curl_url = (
+        f"{base}/login?user={urllib.parse.quote(user, safe='')}"
+        f"&upass={urllib.parse.quote(pw, safe='')}"
+    )
+    draft = capture.build_capture(f"curl '{curl_url}'", username=user, password=pw)
+    assert capture.PH_USER in draft.capture["url"]
+    assert capture.PH_PW in draft.capture["url"]
+
+    account = Account(name="cap", portal_url=f"{base}/", username=user, password=pw)
+    result = portal.capture_login(account, draft.capture, timeout=5)
+    assert result.ok, result.message
+    login = handler.seen[-1]
+    assert login["method"] == "GET" and login["path"].startswith("/login?")
+    query = urllib.parse.parse_qs(urllib.parse.urlsplit(login["path"]).query)
+    assert query["user"] == [user]
+    assert query["upass"] == [pw]
+
+
+def test_capture_login_raw_form_body_encodes_special_char_credentials(
+    replay_server, monkeypatch
+) -> None:  # noqa: ANN001
+    """login-protocols-2：raw body 里的占位符按表单编码替换，& 不再拆出新参数。"""
+    base, handler = replay_server
+    _online_probe(monkeypatch)
+    pw = "p&ss+1#2 3%"
+    user = "u&1"
+    account = Account(name="cap", portal_url=f"{base}/", username=user, password=pw)
+    cap = {
+        "url": f"{base}/raw",
+        "method": "POST",
+        "content_type": "application/x-www-form-urlencoded",
+        "body": "u=[[USER]]&p=[[PW]]",
+    }
+    assert portal.capture_login(account, cap, timeout=5).ok
+    posted = dict(urllib.parse.parse_qsl(handler.seen[-1]["body"]))
+    assert posted == {"u": user, "p": pw}
+
+    # URL 里的 base64 占位符含 + / =，也必须先编码
+    rendered = capture.render_value(
+        "http://p/login?upass=[[PW_B64]]",
+        username=user,
+        password_encoded=pw,
+        password_raw=pw,
+    )
+    assert rendered.endswith("upass=" + urllib.parse.quote_plus(_b64(pw)))

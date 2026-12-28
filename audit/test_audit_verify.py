@@ -528,15 +528,79 @@ def test_cli_list(tmp_path, capsys):
 
 def test_real_template_resolves_all_product_vars():
     """仓库里的模板 + target.json 必须能渲染，且产品相关占位符都被填掉。"""
-    spec = av.substitute(av.load_spec(HERE / "checks.spec.json"), {
-        **av.builtin_vars(),
-        **av.load_target(HERE / "target.json")["vars"],
-    })
-    out = av.render(spec, {}, av.load_target(HERE / "target.json")["engagement"])
+    target = av.load_target(HERE / "target.json")
+    spec = av.substitute(av.load_spec(HERE / "checks.spec.json"), av.build_mapping(target))
+    out = av.render(spec, {}, target["engagement"])
     assert "C1-01" in out and "campusnet" in out
-    left = av.unresolved_names(spec)
-    for name in ("TASK_NAME", "RUN_PY", "DB_PATH", "SRUN_PY", "PYTHON"):
-        assert name not in left, f"{name} 未解析"
+    assert av.unresolved_names(spec) == []
+
+
+def test_copied_target_under_targets_dir_keeps_repo_root(tmp_path):
+    """审查 detection-audit-4：复制到 audit/targets/ 的 target 仍以仓库根为 workdir，vars 路径不失效。"""
+    targets = tmp_path / "audit" / "targets"
+    targets.mkdir(parents=True)
+    copied = targets / "campusnet-windows.json"
+    copied.write_text((HERE / "target.json").read_text(encoding="utf-8"), encoding="utf-8")
+    code = (
+        "import os, sys;"
+        "rel_ok = os.path.isfile('audit/audit_verify.py')"
+        " and os.path.isfile('detection/network/portal.rules');"
+        "arg_ok = os.path.isfile(sys.argv[1]) and os.path.isfile(sys.argv[2]);"
+        "print('ok' if rel_ok and arg_ok else 'bad')"
+    )
+    ck = _check(
+        id="A-01",
+        command=[sys.executable, "-c", code, "{{RUN_PY}}", "{{SRUN_PY}}"],
+        pass_on="ok",
+        fail_on="bad",
+    )
+    spec_path = _write(tmp_path, "s.json", _spec(ck))
+    rc = av.main([
+        "--spec", str(spec_path), "--target", str(copied),
+        "--out-dir", str(tmp_path), "--run",
+    ])
+    assert rc == 0
+    ev = json.loads((tmp_path / "evidence.json").read_text(encoding="utf-8"))
+    assert ev["A-01"]["status"] == "PASS", ev["A-01"]
+
+
+def test_copied_target_runs_real_c2_02_check(tmp_path):
+    """审查 detection-audit-4：复制到 targets/ 的真实档案跑 C2-02 应 PASS（不再因相对路径 ERROR）。"""
+    targets = tmp_path / "audit" / "targets"
+    targets.mkdir(parents=True)
+    copied = targets / "campusnet-windows.json"
+    copied.write_text((HERE / "target.json").read_text(encoding="utf-8"), encoding="utf-8")
+    rc = av.main([
+        "--target", str(copied), "--out-dir", str(tmp_path),
+        "--run", "--only", "C2-02",
+    ])
+    ev = json.loads((tmp_path / "evidence.json").read_text(encoding="utf-8"))
+    assert ev["C2-02"]["status"] == "PASS", ev["C2-02"]
+    assert rc == 0
+
+
+def test_missing_workdir_is_config_error(tmp_path, capsys):
+    """审查 detection-audit-4：workdir 缺失按配置错误退出 2，不再静默回退 cwd。"""
+    spec_path = _write(tmp_path, "s.json", _spec(_check()))
+    target = _write(tmp_path, "t.json", {"name": "bad-workdir", "workdir": "no-such-dir-xyz"})
+    with pytest.raises(SystemExit) as exc:
+        av.main(["--spec", str(spec_path), "--target", str(target), "--out-dir", str(tmp_path)])
+    assert exc.value.code == 2
+    assert "workdir" in capsys.readouterr().err
+
+
+def test_relative_workdir_and_placeholder_vars(tmp_path):
+    """相对 workdir 以目标档案所在目录为基准；vars 支持内置占位符。"""
+    target = {
+        "name": "placeholder-vars",
+        "vars": {"MARKER": "{{REPO_ROOT}}/audit/audit_verify.py"},
+    }
+    mapping = av.build_mapping(target)
+    assert mapping["MARKER"] == Path(av.builtin_vars()["REPO_ROOT"], "audit", "audit_verify.py").as_posix()
+    sub = tmp_path / "nested"
+    sub.mkdir()
+    assert av.resolve_workdir({"workdir": ".."}, sub / "t.json", {}) == tmp_path.resolve()
+    assert av.resolve_workdir({"workdir": "{{REPO_ROOT}}"}, sub / "t.json", mapping) == HERE.parent
 
 
 def test_example_template_runs_cross_platform(tmp_path):

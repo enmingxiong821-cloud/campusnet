@@ -112,6 +112,8 @@ UNKNOWN_REASON_PORTAL_SESSION = "portal_session"
 UNKNOWN_REASON_QUIET_HOURS = "quiet_hours"
 UNKNOWN_REASON_CHECK_ERROR = "check_error"
 UNKNOWN_REASON_MATCH_SKIP = "match_skip"
+# 后台循环收到停止指令、还没开始探活就跳过的轮次（不算失败、不改状态）。
+UNKNOWN_REASON_INTERRUPTED = "interrupted"
 
 
 @dataclass
@@ -495,7 +497,8 @@ class Monitor:
                     )
                     ok = False
                 try:
-                    self._dispatch_wake_plans()
+                    if not self._stop.is_set():
+                        self._dispatch_wake_plans()
                 except Exception as exc:  # noqa: BLE001 - 唤醒调度异常不污染重连节奏
                     self._safe_add_event(
                         f"唤醒计划调度异常: {exc}", level="error", stage="wake"
@@ -503,7 +506,8 @@ class Monitor:
                 try:
                     # 网络质量采样：按 quality_interval 节流，失败只记事件，
                     # 绝不打断探活/重连节奏。
-                    self._maybe_sample_quality()
+                    if not self._stop.is_set():
+                        self._maybe_sample_quality()
                 except Exception as exc:  # noqa: BLE001
                     self._safe_add_event(
                         f"网络质量采样异常: {exc}", level="error", stage="quality"
@@ -618,6 +622,8 @@ class Monitor:
             self._send_quality_notify(text, "online")
 
     def _send_quality_notify(self, text: str, state: str) -> None:
+        if self._loop_stop_requested():
+            return
         try:
             from .notify import refresh
 
@@ -783,7 +789,7 @@ class Monitor:
             return None, "未配置门户地址"
         # 后台循环已被要求停止时不再发起任何门户复核请求（SRUN 5 秒 /
         # 通用会话复核 1.5 秒都可能把 stop() 拖过等待上限，审查 P2-26）。
-        if self._stop.is_set() and self.running_loop:
+        if self._loop_stop_requested():
             return None, "收到停止指令，跳过门户复核"
         try:
             from . import srun as srun_mod
@@ -840,6 +846,45 @@ class Monitor:
                 self._account_locks[account_id] = lock
             return lock
 
+    def _is_loop_thread(self) -> bool:
+        """当前线程是不是后台监控循环线程。
+
+        旧实现用实例级 running_loop 代表「本次检测属于后台循环」，但 HTTP
+        线程手动检测时后台线程可能还活着（例如正在质量采样、不持 _lock），
+        同一个 _stop 会把手动检测也打断成假失败（审查 monitor-concurrency-1）。
+        有 _thread 时按线程身份判断；未真正启动线程的测试/嵌入场景退回
+        running_loop，兼容直接驱动 _loop 或模拟后台的既有用法。
+        """
+        thread = self._thread
+        if thread is not None:
+            return threading.current_thread() is thread
+        return self.running_loop
+
+    def _loop_stop_event(self) -> threading.Event | None:
+        """后台循环线程可用的停止事件；手动操作线程拿到 None。"""
+        return self._stop if self._is_loop_thread() else None
+
+    def _loop_stop_requested(self) -> bool:
+        return self._loop_stop_event() is not None and self._stop.is_set()
+
+    def _acquire_account_lock(self, lock: threading.RLock) -> bool:
+        """取得账号锁；后台循环里等待时能被 stop() 打断（审查 monitor-concurrency-3）。
+
+        手动登录/注销（browser 模式 30s+）持锁期间，后台监控线程原先在
+        RLock.acquire() 上无超时阻塞，stop() 的 join 只能等到超时。这里改成分片
+        等待并复查停止标志，叫停后立即放弃等待、按「跳过」处理。
+        """
+        stop = self._loop_stop_event()
+        if stop is None:
+            lock.acquire()
+            return True
+        if stop.is_set():
+            return False
+        while not lock.acquire(timeout=0.2):
+            if stop.is_set():
+                return False
+        return True
+
     def check_account(self, account: Account, force_login: bool = False) -> CheckOutcome:
         """探活一次并把结果喂给通知出口；真正的检测在 _check_account。
 
@@ -849,10 +894,17 @@ class Monitor:
         与手动登录/注销共用按账号互斥锁（审查 P2-28）：同一账号不会同时被
         后台检测与人工操作打门户。
         """
-        with self.account_lock(account.id):
+        started = time.perf_counter()
+        lock = self.account_lock(account.id)
+        if not self._acquire_account_lock(lock):
+            self.emit_progress(account, "abort", "收到停止指令，放弃等待账号锁")
+            return self._skip_interrupted(account, started)
+        try:
             outcome = self._check_account_serialized(
                 account, force_login=force_login
             )
+        finally:
+            lock.release()
         # 通知（可能是网络请求）放在账号锁外，别让慢 webhook 拖住手动登录/注销。
         self._notify(account, outcome)
         return outcome
@@ -900,6 +952,14 @@ class Monitor:
 
     def _notify(self, account: Account, outcome: CheckOutcome) -> None:
         """按结果发通知；通知出任何问题都不能影响检测本身。"""
+        if outcome.skipped:
+            # 因停止指令/网络匹配而跳过的轮次不是失败：不推进连续失败计数，
+            # 也不给用户发「连续 N 次未连上」的假通知（审查 monitor-concurrency-1）。
+            return
+        if self._loop_stop_requested():
+            # 后台循环已收到停止指令：发送前再判一次，别让 webhook / Toast
+            # 的同步等待拖住 stop()（审查 monitor-concurrency-2）。
+            return
         from .notify import refresh
 
         self.notifier = refresh(self.notifier, self.store)
@@ -1070,10 +1130,36 @@ class Monitor:
             )
         return outcome
 
+    def _skip_interrupted(
+        self, account: Account, started: float, detail: str = ""
+    ) -> CheckOutcome:
+        """后台循环提前中断（停止落在探活之前/等锁期间）的跳过结果。
+
+        不调用 set_state(OFFLINE)、不写 warning 事件、不让 _notify 计失败：
+        还没检测过的在线账号不能被用户点一次「停止」改判成掉线
+        （审查 monitor-concurrency-1）。
+        """
+        return CheckOutcome(
+            account.id,
+            account.name,
+            False,
+            STATE_UNKNOWN,
+            "检测已中断：收到停止指令",
+            detail,
+            0,
+            time.perf_counter() - started,
+            skipped=True,
+            reason=UNKNOWN_REASON_INTERRUPTED,
+        )
+
     def _abort_interrupted(
         self, account: Account, started: float, detail: str = "", attempts: int = 0
     ) -> CheckOutcome:
-        """后台循环收到停止指令时的统一结果，不报成重连失败（审查 P2-26）。"""
+        """探活确实失败后、登录重试途中收到停止指令的统一结果（审查 P2-26）。
+
+        此时探活已明确未放行，沿用 offline 状态与中断事件；skipped=True 让
+        _notify 不把这轮算进「连续失败」计数（审查 monitor-concurrency-1）。
+        """
         self.store.set_state(account.id, STATE_OFFLINE)
         self.store.add_event(
             f"{account.name}: 检测已中断（收到停止指令），未执行登录",
@@ -1091,7 +1177,50 @@ class Monitor:
             detail,
             attempts,
             time.perf_counter() - started,
+            skipped=True,
+            reason=UNKNOWN_REASON_INTERRUPTED,
         )
+
+    def _probe_account(self, probe_url: str, timeout: float = 5.0) -> Any:
+        """按账号配置探活；后台循环里把停止事件传进多目标探活循环。"""
+        stop = self._loop_stop_event()
+        if stop is None:
+            return probe_mod.probe_configured(probe_url, timeout=timeout)
+        return probe_mod.probe_configured(probe_url, timeout=timeout, stop=stop)
+
+    def _run_stoppable(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        """在后台循环里执行可能多轮网络 IO 的收尾任务，stop 置位即返回。
+
+        ddns.maybe_update / usage.maybe_sample 这类任务内部按域名/账号串行
+        发请求且不感知停止事件，最坏耗时能超过 stop() 的等待上限
+        （审查 monitor-concurrency-2）。放到守护线程里跑、监控线程只等它
+        结束或停止标志置位，stop() 就能按时返回；非循环线程（手动检测）
+        仍同步执行，行为不变。
+        """
+        stop = self._loop_stop_event()
+        if stop is None:
+            return fn(*args, **kwargs)
+        if stop.is_set():
+            return None
+        holder: dict[str, Any] = {}
+
+        def _runner() -> None:
+            try:
+                holder["value"] = fn(*args, **kwargs)
+            except BaseException as exc:  # noqa: BLE001 - 转交给调用线程原样抛出
+                holder["error"] = exc
+
+        worker = threading.Thread(
+            target=_runner, name="campusnet-bg-task", daemon=True
+        )
+        worker.start()
+        while worker.is_alive():
+            if stop.is_set():
+                return None
+            worker.join(0.1)
+        if "error" in holder:
+            raise holder["error"]
+        return holder.get("value")
 
     def _check_account_inner(
         self, account: Account, force_login: bool = False, identity_checked: bool = False
@@ -1106,9 +1235,10 @@ class Monitor:
 
         # 后台循环已被要求停止：别再发起探活/门户请求。stop() 的等待上限有限，
         # 卡在 5~6 秒的探活或门户复核里会让它误报「没停下来」（审查 P2-26）。
-        if self.running_loop and self._stop.is_set():
+        # 提前跳过不能改判在线账号为 offline（审查 monitor-concurrency-1）。
+        if self._loop_stop_requested():
             self.emit_progress(account, "abort", "收到停止指令，跳过本轮检测")
-            return self._abort_interrupted(account, started)
+            return self._skip_interrupted(account, started)
 
         # 先问「连的是不是校园网」，再问「有没有网」。
         # 顺序反了会在热点上误判：手机热点同样放行 canary，
@@ -1133,7 +1263,7 @@ class Monitor:
                 insecure=capport_mod.truthy(account.extra_fields.get("capport_insecure")),
             )
             if cp.ok and cp.captive is False:
-                if self.running_loop:
+                if self._is_loop_thread():
                     self._session_keepalive(account)
                 self.emit_progress(account, "done", "Captive Portal API 报告网络已放行")
                 self.store.set_state(account.id, STATE_ONLINE)
@@ -1189,6 +1319,10 @@ class Monitor:
                     account, "warn", f"Captive Portal API 不可用（{cp.detail}），按普通探活"
                 )
 
+        if self._loop_stop_requested():
+            self.emit_progress(account, "abort", "收到停止指令，跳过本轮检测")
+            return self._skip_interrupted(account, started)
+
         if capport_captive:
             check = probe_mod.ProbeResult(
                 False,
@@ -1198,7 +1332,12 @@ class Monitor:
             )
         else:
             self.emit_progress(account, "probe", f"正在探测 {account.probe_url}")
-            check = probe_mod.probe_configured(account.probe_url)
+            check = self._probe_account(account.probe_url)
+            if not check.online and self._loop_stop_requested():
+                # 探活循环被停止指令打断（多目标逐个探测途中）：按提前跳过处理，
+                # 不能把还没得出结论的账号写 offline（审查 monitor-concurrency-1/2）。
+                self.emit_progress(account, "abort", "收到停止指令，中止本轮检测")
+                return self._skip_interrupted(account, started, detail=check.detail)
             if not check.online and check.final_url:
                 # 302 跳转地址里的 wlanuserip/wlanacip/wlanacname/mac 记下来给 ePortal 用。
                 try:
@@ -1214,7 +1353,7 @@ class Monitor:
         # 在不拔线的条件下可达：它是一次显式的人工验证，不是自动重登。
 
         if check.online and not forced:
-            if self.running_loop:
+            if self._is_loop_thread():
                 self._session_keepalive(account)
             self.emit_progress(account, "done", "网络已放行，无需登录")
             outcome = CheckOutcome(
@@ -1388,14 +1527,13 @@ class Monitor:
         except Exception:  # noqa: BLE001 - 暂停表模块坏了按未暂停处理
             logout_mod = None  # type: ignore[assignment]
         for attempt in range(1, max_retries + 1):
-            if self._stop.is_set():
+            if self._loop_stop_requested():
                 # 只在后台循环里才响应停止指令。
                 # 手动点「立即检测」时监控本来就没开，
                 # 若也在这里中断，用户会看到 attempts=0 的假失败。
-                if self.running_loop:
-                    self.emit_progress(account, "abort", "收到停止指令，中断重连")
-                    aborted = True
-                    break
+                self.emit_progress(account, "abort", "收到停止指令，中断重连")
+                aborted = True
+                break
             if not forced and logout_mod is not None:
                 # 手动下线暂停可能在探活/复核途中才写入（审查 P2-28）：发登录前
                 # 再查一次，避免在途轮次把刚注销的账号又登回去。
@@ -1447,7 +1585,7 @@ class Monitor:
             )
             if last.ok:
                 self.emit_progress(account, "verify", "门户已受理，复检网络状态")
-                confirm = probe_mod.probe_configured(account.probe_url)
+                confirm = self._probe_account(account.probe_url)
                 if confirm.online:
                     network_confirmed = True
                     self.emit_progress(account, "done", f"重连成功（{last.message}）")
@@ -1471,7 +1609,7 @@ class Monitor:
                 # stop() 报「没停下来」，退出还得陪着它睡完。
                 # 手动「立即检测」时监控本来就没开（判断同上），那时 _stop 可能
                 # 早已置位，不能拿它打断退避，否则用户会看到重试次数凭空变少。
-                if self.running_loop:
+                if self._is_loop_thread():
                     if self._stop.wait(wait):
                         # 被打断就回到循环顶部——那里有「收到停止指令」的完整处理
                         # （上报 abort、置 aborted）。就地 break 会跳过它，一路落到
@@ -1562,6 +1700,14 @@ class Monitor:
             accounts = self.store.list_accounts(enabled_only=True)
             results: list[dict[str, Any]] = []
             for account in accounts:
+                if self._loop_stop_requested():
+                    # 停止落在轮次中间：还没轮到的账号按「跳过」结果返回，
+                    # 不改状态、不写事件、不计失败（审查 monitor-concurrency-1）。
+                    outcome = self._skip_interrupted(account, time.perf_counter())
+                    results.append(outcome.as_dict())
+                    if self.on_event:
+                        self.on_event(outcome.as_dict())
+                    continue
                 try:
                     outcome = self.check_account(account)
                 except Exception as exc:  # noqa: BLE001 - 单个账号崩了不能带走这一轮
@@ -1593,16 +1739,24 @@ class Monitor:
                     self.on_event(outcome.as_dict())
             self.last_results = results
             self.last_results_at = time.time()
+            if self._loop_stop_requested():
+                # 收尾任务（裁剪/DDNS/用量）都不该在停止后继续占住监控线程，
+                # 让 stop() 能尽早返回（审查 monitor-concurrency-2）。
+                return results, True
             self._prune_events()
             self._prune_aux_tables()
             # DDNS 自己会按 interval 节流；这里只负责给自动更新一个驱动力，
             # 失败已经在 maybe_update 内落 warning 事件，不影响本轮检测。
+            # 用 _run_stoppable 包住：循环里按域名串行发网络请求，stop() 置位
+            # 后监控线程立刻收尾，不再被它拖过等待上限（审查 monitor-concurrency-2）。
             try:
                 from . import ddns as ddns_mod
 
-                ddns_mod.maybe_update(self.store)
+                self._run_stoppable(ddns_mod.maybe_update, self.store)
             except Exception:  # noqa: BLE001
                 pass
+            if self._loop_stop_requested():
+                return results, True
             # 用量采样同理：按 usage_sample_interval 自节流（默认 30 分钟），
             # 只采启用账号；失败已在 maybe_sample 内落 warning 事件。
             # 整轮全掉线时不采：门户多半也连不上，采样只会把 6 秒超时
@@ -1611,7 +1765,7 @@ class Monitor:
                 try:
                     from . import usage as usage_mod
 
-                    usage_mod.maybe_sample(self.store)
+                    self._run_stoppable(usage_mod.maybe_sample, self.store)
                 except Exception:  # noqa: BLE001
                     pass
             return results, True

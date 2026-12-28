@@ -22,18 +22,28 @@ concurrency:
 
 jobs:
   verify:
-    name: 发布前校验
-    runs-on: ubuntu-latest
+    # dev-process-1：原来这里只有 ubuntu-latest + 3.12 一格（1/6 矩阵），tag 提交
+    # ad8ab4b 的 Windows Python 3.10 在 CI 是红的，verify 却绿着放行了 v2.15.0。
+    # 现在与 ci.yml 的 python 作业完全同矩阵（2 OS × 3 版本），任何一格红都不放行。
+    # 命名口径也与 ci.yml 一致：检查名带 OS 与版本，矩阵各格不重名。
+    name: 发布前校验 (${{ matrix.os == 'windows-latest' && 'Windows' || 'Linux' }} Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
     # 这里跑的是与 ci.yml 同款的全量套件 + 覆盖率门禁，六格矩阵里一格挂住
     # 就会把整轮拖到 GitHub 的 6 小时上限；全套本地约 5 分钟，30 分钟够宽。
     # 原来这个工作流一个超时都没写（ci.yml 有四处）。
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.10", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
 
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
+      - name: 安装 Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
         with:
-          python-version: "3.12"
+          python-version: ${{ matrix.python-version }}
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce  # v7
         with:
@@ -47,14 +57,17 @@ jobs:
         run: |
           # 依赖版本钉在 utils/requirements-dev.txt（审查 P2-44），不在 workflow 里内联。
           python -m pip install --upgrade pip -r utils/requirements-dev.txt
-          python -m pytest project/backend/tests detection audit -q --cov=campusnet --cov-fail-under=90
+          python -m pytest project/backend/tests detection audit -q --cov=campusnet --cov-report=term-missing --cov-fail-under=90
 
       - name: 扩展测试
         run: |
           node --check project/frontend/extension/background.js
           node project/frontend/extension/test-background.js
 
+      # 收集/校验/打包/上传只跑一格：矩阵其余格子只做测试门禁，
+      # 六格一起上传会互相覆盖同名 artifact，也白跑发布目录整理。
       - name: 收集分发文件
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
         run: |
           set -e
           VERSION="${GITHUB_REF_NAME#v}"
@@ -133,6 +146,7 @@ jobs:
           rm -f "dist/${NAME}/project/mobile/android/local.properties"
 
       - name: 校验包内无凭据
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
         run: |
           set -e
           fail=0
@@ -156,6 +170,7 @@ jobs:
 
 
       - name: 打包
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
         run: |
           set -e
           cd dist
@@ -166,6 +181,7 @@ jobs:
           unzip -l "${NAME}.zip" | head -20
 
       - name: 上传构建产物
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
         with:
           name: campusnet-release
@@ -473,6 +489,20 @@ jobs:
             exit 1
           fi
           TAG="$GITHUB_REF_NAME"
+          # dev-process-2 防呆：远端同名 tag 必须仍指向本次触发的提交。tag 被 force
+          # 移动过（同名 tag 重推 / 人工挪 tag）就不再对应本轮验证过的代码，拒绝发布。
+          # 真要搬 tag 需显式删除旧 tag / 旧 Release 后再重新记录一次，而不是原地改写。
+          # 远端 tag ruleset / immutable releases 属仓库设置，不在 workflow 文件里，
+          # 需操作者在 GitHub 设置里另行开启。
+          check_tag_sha() {
+            remote_sha="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${TAG}" -q .sha)"
+            echo "远端 tag ${TAG} 指向 ${remote_sha}（本次触发提交 ${GITHUB_SHA}）"
+            if [ "$remote_sha" != "$GITHUB_SHA" ]; then
+              echo "::error::远端 tag ${TAG} 指向 ${remote_sha}，与触发提交 ${GITHUB_SHA} 不一致（tag 被移动过），拒绝发布"
+              exit 1
+            fi
+          }
+          check_tag_sha
           # 审查 P2（复核员补充）：原来 gh release create 一步就把公开 Release 建了
           # 出来、资产再逐个上传——中途失败（网络抖动、资产过大等）会在仓库首页留下
           # 一个对外可见的半成品 Release，用户已经能点进去下载残缺资产。改成 draft
@@ -519,8 +549,12 @@ jobs:
             *-*) latest="" ;;
             *) latest="--latest" ;;
           esac
+          # 公开前最后再核对一次远端 tag 指向：上面传资产这几分钟里 tag 被挪过也拦下。
+          check_tag_sha
           gh release edit "$TAG" --draft=false $latest
           # gh release view --json 的字段表里没有 isLatest（只有 isDraft/isPrerelease 等）：
           # v2.15.0 首发时这行报 Unknown JSON field 退出 1，其实 Release 已在上一步公开。
           # 只用它认的字段；是否 latest 由 gh release edit --latest 负责。
-          gh release view "$TAG" --json url,isDraft,isPrerelease -q '"已公开：\(.url) draft=\(.isDraft) prerelease=\(.isPrerelease)"'
+          # dev-process-2：这一行只是收尾记录，不判本轮成败——公开已在上一行完成，
+          # 回读报错（字段/网络/限流）不该把已成功发布的一轮标成 failure 再整套重发。
+          gh release view "$TAG" --json url,isDraft,isPrerelease -q '"已公开：\(.url) draft=\(.isDraft) prerelease=\(.isPrerelease)"' || echo "::warning::发布后回读失败，Release 已在上一步公开，本轮结果不受影响"

@@ -187,7 +187,9 @@ jobs:
         run: |
           set -e
           fail=0
-          for pattern in '*.db' '*.db-wal' '*.db-shm' '.env' '*.key' 'config.json'; do
+          # dev-process-3：审计运行产物（evidence.json/workpaper.md）含主机路径/输出尾部，
+          # 与凭据同级：当前树与历史里都不许出现。
+          for pattern in '*.db' '*.db-wal' '*.db-shm' '.env' '*.key' 'config.json' 'audit/evidence.json' 'audit/workpaper.md'; do
             if git ls-files --error-unmatch "$pattern" >/dev/null 2>&1; then
               echo "::error::敏感文件被提交: $pattern"
               fail=1
@@ -207,6 +209,17 @@ jobs:
           # 审查 P3-61：模式与上面「检查敏感文件是否被提交」那组对齐（.env、*.key、
           # *.db-shm、任意路径下的 *.db、config.json、database/backup/），只认路径分量，
           # 不再只匹配 database/ 目录下的 .db。
+          # dev-process-3：audit/evidence.json、audit/workpaper.md 早先被 git rm 移出
+          # 版本库，但 71da205/2cdd0f5/40721ce 旧提交里仍有原样 blob（存量泄漏）。
+          # 彻底清要 git filter-repo 重写公开历史并强推，待操作者决定；在那之前
+          # 这两条只查「基线之后的新提交」——老提交不追溯，新提交再出现就失败。
+          # 基线 fe67d9b 是 P1 收尾提交；历史重写后它不存在，退回 --all（届时已清）。
+          legacy_base='fe67d9b'
+          if git rev-parse -q --verify "${legacy_base}^{commit}" >/dev/null 2>&1; then
+            recent_names=$(git log --name-only --pretty=format: "${legacy_base}..HEAD")
+          else
+            recent_names=$(git log --all --name-only --pretty=format:)
+          fi
           history=$(git log --all --name-only --pretty=format:)
           leaked=""
           for pattern in '(^|/)\.env$' '(^|/)config\.json$' '\.key$' '\.api-token$' '\.db$' '\.db-wal$' '\.db-shm$' '(^|/)database/backup/'; do
@@ -215,10 +228,54 @@ jobs:
               leaked="$leaked $pattern"
             fi
           done
+          for pattern in '(^|/)audit/evidence\.json$' '(^|/)audit/workpaper\.md$'; do
+            if printf '%s\n' "$recent_names" | grep -Eq "$pattern"; then
+              echo "::error::基线之后的提交里出现敏感文件 $pattern"
+              leaked="$leaked $pattern"
+            fi
+          done
           if [ -n "$leaked" ]; then
             exit 1
           fi
           echo "历史中未发现敏感文件"
+
+      - name: 扫描当前树与历史中的主机标识
+        run: |
+          set -e
+          # dev-process-3 / dev-process-4：审计产物曾把宿主机标识带进公开历史，审查报告
+          # 明细也原样引用过。这里只写通用形态正则，不嵌入任何真实主机名/SID 字面量：
+          #   S-1-5-21-<rid>-...          Windows 本机账号 SID
+          #   <UserId> 标签里的 主机名\user 域账号形态（门户回传 XML 带闭合标签）
+          # audit/test_audit_verify.py 是脱敏器单测的合成夹具（构造值、非真实标识），
+          # 与 utils/mock_portal.py 同属夹具豁免，扫描时排除该路径，其余路径一律照扫。
+          # 只报文件名/命中数，不把命中的原文打进公开的 CI 日志。
+          pattern='S-1-5-21-[0-9-]{6,}|<UserId>[^<]*\\user</UserId>'
+          fail=0
+          # 当前 tracked 文件（git grep 只看已入库文件，防止已登记形态重新入库）。
+          if git grep -lE -e "$pattern" -- . ':!audit/test_audit_verify.py' > /tmp/host_hits.txt; then
+            echo "::error::当前仓库文件中存在疑似本机 SID/主机名标识："
+            cat /tmp/host_hits.txt
+            fail=1
+          fi
+          # 存量泄漏只在基线 fe67d9b 及更早的提交里（audit/evidence.json 等，
+          # dev-process-3 待操作者决定是否 filter-repo 重写历史）。这里只查基线
+          # 之后新增的提交、且只看新增行（脱敏提交删除旧行不算）；基线在历史
+          # 重写后不存在时退回全历史新增行。
+          legacy_base='fe67d9b'
+          if git rev-parse -q --verify "${legacy_base}^{commit}" >/dev/null 2>&1; then
+            recent_patch=$(git log -p --format= "${legacy_base}..HEAD" -- . ':!audit/test_audit_verify.py')
+          else
+            recent_patch=$(git log -p --format= --all -- . ':!audit/test_audit_verify.py')
+          fi
+          hits="$(printf '%s\n' "$recent_patch" | grep -E '^\+' | grep -cE -e "$pattern" || true)"
+          if [ "$hits" -gt 0 ]; then
+            echo "::error::基线之后的提交新增了 ${hits} 处疑似本机 SID/主机名标识（内容不打印）"
+            fail=1
+          fi
+          if [ "$fail" -ne 0 ]; then
+            exit 1
+          fi
+          echo "当前树与基线之后的历史未发现疑似本机 SID/主机名标识"
 
       - name: 扫描拟分发源码中的敏感内容
         run: python utils/check_distribution.py --repo .

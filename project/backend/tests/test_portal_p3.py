@@ -5,7 +5,6 @@ from __future__ import annotations
 import urllib.parse
 
 import pytest
-
 from campusnet import portal
 from campusnet import profiles as profiles_mod
 from campusnet.probe import ProbeResult
@@ -364,3 +363,48 @@ def test_p3_16_discovery_hidden_fields_map_to_login(monkeypatch: pytest.MonkeyPa
     portal.drcom_login(acc)
     assert seen["ip"] == "10.7.7.7"
     assert seen["mac"] == "AA-BB-CC-DD-EE-FF"
+
+
+# ---------- 审查 login-protocols-5：含 0MKKey 的 ACSetting 不再被 02-drcom 抢匹配 ----------
+
+ACSETTING_0MKKEY_PAGE = (
+    "<html><body><form action='/eportal/?c=ACSetting&a=Login' method='post'>"
+    "<input type='text' name='DDDDD'>"
+    "<input type='password' name='upass'>"
+    "<input type='hidden' name='0MKKey' value='123456'>"
+    "</form></body></html>"
+)
+ACSETTING_URL = "http://10.0.0.1/eportal/?c=ACSetting&a=Login"
+
+
+def test_p3_11_acsetting_with_0mkkey_prefers_eportal() -> None:
+    profile, _token = profiles_mod.identify(ACSETTING_0MKKEY_PAGE, ACSETTING_URL)
+    assert profile is not None and profile.id == "eportal-acsetting"
+    acc = _acc(portal_url=ACSETTING_URL)
+    assert portal._auto_mode_candidates(acc, ACSETTING_0MKKEY_PAGE, ACSETTING_URL) == [
+        "eportal",
+        "http",
+    ]
+
+
+def test_p3_11_auto_login_acsetting_with_0mkkey_does_not_use_base64(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    acc = _acc(portal_url=ACSETTING_URL, password_mode="plain")
+    monkeypatch.setattr(
+        portal,
+        "_fetch_follow",
+        lambda *a, **k: (200, ACSETTING_0MKKEY_PAGE, ACSETTING_URL, {}),
+    )
+    calls: list[tuple[str, str]] = []
+
+    def fake(mode, account, **_kw):  # noqa: ANN001
+        calls.append((mode, account.password_mode))
+        if mode == "eportal":
+            return portal.LoginResult("success", "ok")
+        return portal.LoginResult("failed", "密码错误", "", terminal=True)
+
+    monkeypatch.setattr(portal, "_login_by_mode", fake)
+    result = portal.auto_login(acc)
+    assert calls == [("eportal", "plain")]
+    assert result.ok

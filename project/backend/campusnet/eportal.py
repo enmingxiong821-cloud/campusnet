@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import http.client
 import ipaddress
 import re
 import urllib.error
@@ -86,7 +87,7 @@ def _request(
             raw = b""
         content_type = (exc.headers or {}).get("Content-Type", "")
         return exc.code, charset_mod.decode(raw, content_type=content_type)
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException, ValueError):
         return 0, ""
 
 

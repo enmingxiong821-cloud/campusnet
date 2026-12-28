@@ -6,7 +6,6 @@ import subprocess
 from datetime import datetime, timedelta
 
 import pytest
-
 from campusnet import quality as quality_mod
 from campusnet.monitor import Monitor
 from campusnet.probe import ProbeResult
@@ -173,6 +172,40 @@ def test_default_gateway_error_returns_empty(monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setattr(quality_mod.platform, "system", lambda: "Windows")
     monkeypatch.setattr(quality_mod.subprocess, "run", boom)
     assert quality_mod.default_gateway() == ""
+
+
+def test_ping_stats_passes_creationflags(monkeypatch: pytest.MonkeyPatch) -> None:
+    """审查 ops-platform-3：ping 子进程要带 CREATE_NO_WINDOW（仅 Windows）。"""
+    import os
+
+    seen: dict = {}
+
+    def fake(args, **kwargs):  # noqa: ANN001, ANN003, ANN202
+        seen.update(kwargs)
+        return _Proc(b"")
+
+    monkeypatch.setattr(quality_mod.subprocess, "run", fake)
+
+    quality_mod.ping_stats("192.168.1.1", count=1)
+    expected = 0x08000000 if os.name == "nt" else 0
+    assert seen.get("creationflags") == expected
+
+
+def test_default_gateway_passes_creationflags(monkeypatch: pytest.MonkeyPatch) -> None:
+    import os
+
+    expected = 0x08000000 if os.name == "nt" else 0
+    for system in ("Windows", "Darwin", "Linux"):
+        seen: dict = {}
+
+        def fake(args, **kwargs):  # noqa: ANN001, ANN003, ANN202
+            seen.update(kwargs)
+            return _Proc(b"")
+
+        monkeypatch.setattr(quality_mod.platform, "system", lambda s=system: s)
+        monkeypatch.setattr(quality_mod.subprocess, "run", fake)
+        quality_mod.default_gateway()
+        assert seen.get("creationflags") == expected, system
 
 
 @pytest.mark.parametrize(
@@ -519,6 +552,42 @@ def test_sample_quality_stores_and_alerts(store, account, monkeypatch) -> None: 
     assert len([e for e in store.list_events(limit=50) if e.get("stage") == "quality"]) == 2
     mon.sample_quality()
     assert len([e for e in store.list_events(limit=50) if e.get("stage") == "quality"]) == 3
+
+
+def test_sample_quality_multi_target_probe_reaches_second_target(
+    store, monkeypatch: pytest.MonkeyPatch
+) -> None:  # noqa: ANN001
+    """多目标 probe_url 的质量采样不能再落到单 URL 的 probe()（monitor-concurrency-4）。"""
+    from campusnet import quality as quality_mod
+
+    account = Account(
+        name="多目标",
+        portal_url="http://10.0.0.1/eportal/",
+        probe_url="http://127.0.0.1:1/blocked http://127.0.0.1:2/ok",
+        username="u",
+        password="p",
+    )
+    store.add_account(account)
+    mon = Monitor(store, interval=15)
+    seen: list[str] = []
+
+    def fake_probe(url: str, timeout: float = 5.0, insecure: bool = False):
+        seen.append(url)
+        online = url.endswith("/ok")
+        return ProbeResult(online, "online" if online else "unreachable", "", url)
+
+    monkeypatch.setattr(quality_mod.probe_mod, "probe", fake_probe)
+    monkeypatch.setattr(quality_mod, "default_gateway", lambda: "")
+    monkeypatch.setattr(quality_mod, "tcp_connect_ms", lambda *a, **k: None)
+    monkeypatch.setattr(quality_mod, "ping_stats", lambda *a, **k: None)
+    monkeypatch.setattr(quality_mod, "dns_lookup_ms", lambda *a, **k: None)
+
+    out = mon.sample_quality()
+
+    assert out is not None
+    assert out["online"] is True
+    assert "probe=online" in out["detail"]
+    assert seen == ["http://127.0.0.1:1/blocked", "http://127.0.0.1:2/ok"]
 
 
 def test_sample_quality_without_accounts_uses_default_canary(store, monkeypatch) -> None:  # noqa: ANN001

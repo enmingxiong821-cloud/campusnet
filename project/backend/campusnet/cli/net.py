@@ -8,6 +8,7 @@ import os
 import re
 import shlex
 import sys
+from urllib.parse import urlsplit
 
 from .. import access as access_mod
 from .. import discovery as discovery_mod
@@ -937,6 +938,14 @@ def cmd_speedtest(args: argparse.Namespace) -> int:
             _print_speed_history(rows)
         return 0
     url = args.url or str(store.get_setting("speedtest_url", "") or "")
+    if url.strip():
+        # 审查 cli-api-6：畸形 --url（如 http://[bad）会让 speedup 里的 urlsplit
+        # 抛 ValueError 直出 traceback；这里转成 stderr 提示 + 退出码 2。
+        try:
+            _ = urlsplit(url.strip()).port
+        except ValueError:
+            print(f"url 不合法：{url}", file=sys.stderr)
+            return 2
     multi = bool(getattr(args, "multi", False))
     if getattr(args, "per_interface", False):
         result = speedup_mod.speedtest_interfaces(
@@ -1110,7 +1119,11 @@ def _relaunch_elevated(log_name: str, label: str, as_json: bool = False) -> int:
         file=sys.stderr if as_json else sys.stdout,
     )
     try:
-        proc = subprocess.run([exe, "-NoProfile", "-Command", script], timeout=600)
+        proc = subprocess.run(
+            [exe, "-NoProfile", "-Command", script],
+            timeout=600,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
     except (OSError, subprocess.SubprocessError) as exc:
         print(f"提权重跑失败: {exc}", file=sys.stderr)
         return 1

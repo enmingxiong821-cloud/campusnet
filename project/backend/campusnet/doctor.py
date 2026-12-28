@@ -60,6 +60,10 @@ def _root_check() -> Check:
     label = "数据目录" if getattr(sys, "frozen", False) else "仓库目录"
     marker = ROOT / ".campusnet-doctor.tmp"
     try:
+        # 审查 ops-platform-5：冻结版全新安装时数据目录还不存在（要等后面的
+        # _storage_check 才创建），先建目录再写探针，否则首次 setup 会把
+        # 「目录不存在」误报成「不可写」并退出 1。
+        ROOT.mkdir(parents=True, exist_ok=True)
         marker.write_text("ok", encoding="utf-8")
     except OSError as exc:
         return Check(label, FAIL, f"{ROOT} 不可写：{exc}")

@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[3]
 WORKFLOWS = ROOT / ".github" / "workflows"
 _USES = re.compile(r"uses:\s*([^\s#]+)")
@@ -151,6 +153,92 @@ def test_secrets_history_scan_covers_same_patterns_as_current_check() -> None:
         r"(^|/)database/backup/",
     ]:
         assert pattern in text, f"历史扫描缺少模式 {pattern}"
+
+
+def test_secrets_workflow_blocks_audit_artifacts_and_host_identifiers() -> None:
+    """dev-process-3/4：历史扫描补上审计产物文件名与主机标识内容模式。
+
+    原来只认凭据类文件名，audit/evidence.json、audit/workpaper.md（已在历史里）
+    与主机名/SID 内容全部永远放行。模式必须是通用形态，不能把真实主机名/SID
+    字面量写进 workflow。
+    """
+    text = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
+    for pattern in [r"(^|/)audit/evidence\.json$", r"(^|/)audit/workpaper\.md$"]:
+        assert pattern in text, f"历史扫描缺少审计产物模式 {pattern}"
+    assert "S-1-5-21-[0-9-]" in text, "缺少 SID 形态的通用正则"
+    assert "<UserId>" in text, "缺少 <UserId> 域账号形态的通用正则"
+    # 合成夹具（脱敏器单测）走豁免路径，其余文件一律扫描
+    assert "audit/test_audit_verify.py" in text
+    assert not re.search(r"S-1-5-21-\d", text), "workflow 不得嵌入具体 SID 字面量"
+
+
+def test_release_verify_matrix_matches_ci_matrix() -> None:
+    """dev-process-1：发布前校验必须覆盖与 ci.yml 相同的 OS × Python 六格矩阵。
+
+    原先 verify 只有 ubuntu-latest + 3.12 一格（1/6 矩阵）：tag 提交 ad8ab4b 的
+    Windows Python 3.10 在 CI 是红的，verify 却绿着放行了 v2.15.0 Release。
+    """
+    yaml = pytest.importorskip("yaml")
+    ci = yaml.safe_load((WORKFLOWS / "ci.yml").read_text(encoding="utf-8"))
+    release = yaml.safe_load((WORKFLOWS / "release.yml").read_text(encoding="utf-8"))
+    ci_matrix = ci["jobs"]["python"]["strategy"]["matrix"]
+    verify = release["jobs"]["verify"]
+    assert verify["strategy"]["matrix"] == ci_matrix
+    assert verify["runs-on"] == "${{ matrix.os }}"
+    steps = verify["steps"]
+    setup_python = [
+        step
+        for step in steps
+        if str(step.get("uses", "")).startswith("actions/setup-python@")
+    ]
+    assert setup_python
+    assert setup_python[0]["with"]["python-version"] == "${{ matrix.python-version }}"
+    # 收集/校验/打包/上传只能跑一格，否则六格互相覆盖同名 artifact
+    guarded = [
+        step
+        for step in steps
+        if str(step.get("uses", "")).startswith("actions/upload-artifact@")
+        or step.get("name") in {"收集分发文件", "校验包内无凭据", "打包"}
+    ]
+    assert guarded
+    for step in guarded:
+        assert "matrix.os == 'ubuntu-latest'" in str(step.get("if", "")), step.get("name")
+        assert "matrix.python-version == '3.12'" in str(step.get("if", "")), step.get("name")
+    # needs 关系不能断：矩阵任意一格红都不放行下游
+    assert release["jobs"]["build-binary"]["needs"] == "verify"
+    assert {"verify", "build-binary", "build-image", "build-apk"} <= set(
+        release["jobs"]["release"]["needs"]
+    )
+
+
+def test_release_tag_sha_is_verified_and_post_publish_check_is_non_fatal() -> None:
+    """dev-process-2：公开前核对远端 tag 仍指向触发提交；公开后的回读只告警不判败。
+
+    v2.15.0 的 tag 被挪过两次，已公开的 Release 又因末行回读报错把成功的一轮
+    标成 failure，只能删 Release 再挪 tag 重来。
+    """
+    text = (WORKFLOWS / "release.yml").read_text(encoding="utf-8")
+    lines = text.splitlines()
+    publish = next(
+        index
+        for index, line in enumerate(lines)
+        if line.strip().startswith("gh release edit") and "--draft=false" in line
+    )
+    guards = [
+        index
+        for index, line in enumerate(lines)
+        if "repos/${GITHUB_REPOSITORY}/commits/${TAG}" in line and "gh api" in line
+    ]
+    assert guards, "release.yml 应比对远端 tag 指向的提交与 GITHUB_SHA"
+    assert max(guards) < publish, "tag sha 核对必须在 --draft=false 之前"
+    assert "GITHUB_SHA" in text
+    post_lines = [
+        line for line in lines[publish + 1 :] if "gh release view" in line
+    ]
+    assert post_lines, "公开后应保留一次回读记录"
+    assert any("||" in line and "::warning::" in line for line in post_lines), (
+        "公开后的回读必须是非致命告警，不能把已成功发布的一轮标成 failure"
+    )
 
 
 def test_tailscale_sidecar_image_is_pinned() -> None:

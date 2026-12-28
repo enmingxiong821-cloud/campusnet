@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import html
+import http.client
 import ipaddress
 import json
 import re
@@ -36,6 +37,13 @@ if TYPE_CHECKING:  # srun 只在函数内延迟导入，避免模块级循环依
 LOGIN_STATES = ("success", "already_online", "failed", "error", "unknown")
 
 CREDENTIAL_HINTS = ("user", "name", "account", "login", "dddd", "domain", "operator")
+# 账号框猜测时跳过的控件类型：user_ip / user_mac 等空值隐藏域常含 user 字样，
+# 按钮/勾选控件也不可能是账号输入框（审查 login-protocols-6）。
+_USERNAME_SKIPPED_TYPES = (
+    "hidden", "submit", "button", "checkbox", "radio", "file", "image", "reset",
+)
+# 优先匹配的文本类控件；其余未被跳过的类型只作兜底。
+_USERNAME_PREFERRED_TYPES = ("text", "email", "tel", "search", "url", "number")
 PASSWORD_HINTS = ("pass", "pwd", "password", "upass", "0mkkey", "upwd")
 
 # 已认证会话的标志：命中即说明这台机器本来就在线，不需要再登录。
@@ -90,14 +98,24 @@ class LoginForm:
     def classify(self) -> "LoginForm":
         """没显式配置账号/密码字段名时，按字段名启发式猜测。"""
         if not self.username_field:
-            for key, value in self.fields.items():
-                low = key.lower()
-                if any(h in low for h in CREDENTIAL_HINTS) and "pass" not in low:
+            def pick(preferred_only: bool) -> str:
+                for key, value in self.fields.items():
+                    low = key.lower()
+                    if not any(h in low for h in CREDENTIAL_HINTS) or "pass" in low:
+                        continue
                     # 账号输入框通常是空的；user_ip 这类带默认值的隐藏字段先跳过
                     if value:
                         continue
-                    self.username_field = key
-                    break
+                    kind = (self.types.get(key) or "text").lower()
+                    if kind in _USERNAME_SKIPPED_TYPES:
+                        continue
+                    if preferred_only and kind not in _USERNAME_PREFERRED_TYPES:
+                        continue
+                    return key
+                return ""
+
+            # 先找文本类输入框，找不到再放宽到其余可见控件
+            self.username_field = pick(True) or pick(False)
         if not self.password_field:
             for key, kind in self.types.items():
                 if kind == "password":
@@ -423,6 +441,13 @@ _CREDENTIAL_FAILURE_HINTS = (
     "wrongpassword",
     "invalidpassword",
     "userdeny",
+    # 账号维度被拒同样重试无益（审查 login-protocols-7）：
+    # Dr.COM / profile failure_markers 里的「用户名不存在」「账号不存在」
+    # 及 drcom._ERR_HINTS 译出的「账号不存在或运营商后缀不对」「账号或密码错误」。
+    "用户名不存在",
+    "账号不存在",
+    "账号或密码错误",
+    "ac认证失败",
 )
 
 
@@ -515,14 +540,14 @@ def _fetch(
     timeout: float = 10.0,
     extra_headers: dict[str, str] | None = None,
 ) -> tuple[int, str, str, dict[str, str]]:
-    headers = stealth.headers(
-        referer=referer, accept="text/html,application/xhtml+xml,*/*;q=0.8",
-        method="POST" if data is not None else "GET",
-        origin=(urllib.parse.urlsplit(referer).scheme + "://" + urllib.parse.urlsplit(referer).netloc) if referer else "",
-    )
-    headers = _merge_headers(headers, extra_headers)
-    request = urllib.request.Request(url, data=data, headers=headers)
     try:
+        headers = stealth.headers(
+            referer=referer, accept="text/html,application/xhtml+xml,*/*;q=0.8",
+            method="POST" if data is not None else "GET",
+            origin=(urllib.parse.urlsplit(referer).scheme + "://" + urllib.parse.urlsplit(referer).netloc) if referer else "",
+        )
+        headers = _merge_headers(headers, extra_headers)
+        request = urllib.request.Request(url, data=data, headers=headers)
         with opener.open(request, timeout=timeout) as resp:
             hdrs = {k.lower(): v for k, v in resp.headers.items()}
             raw = charset_mod.decompress(resp.read(200_000), hdrs.get("content-encoding"))
@@ -548,6 +573,10 @@ def _fetch(
         # 否则一轮 check_all 抛异常会打断整个监控线程。
         return 0, "", url, {"error": str(getattr(exc, "reason", exc))}
     except (TimeoutError, OSError) as exc:
+        return 0, "", url, {"error": f"{type(exc).__name__}: {exc}"}
+    except (http.client.HTTPException, ValueError) as exc:
+        # 非 HTTP 响应（SSH banner / 截断状态行 → BadStatusLine）或畸形 URL
+        # （含控制字符 → InvalidURL）同样折成状态，不能往上抛（审查 login-protocols-4）。
         return 0, "", url, {"error": f"{type(exc).__name__}: {exc}"}
 
 
@@ -895,10 +924,10 @@ def http_login(
 
     user_field = (
         account.username_field
-        or form.username_field
         or _field_from_profile(
             profile, form.fields, profile.username_fields if profile else ()
         )
+        or form.username_field
     )
     pass_field = (
         account.password_field
@@ -1033,117 +1062,134 @@ def browser_login(
     pass_field = account.password_field
 
     emit("browser", f"正在启动浏览器（{'无头' if headless else '有头'}模式）")
-    with sync_playwright() as pw:
-        # 优先用系统已装的 Chrome/Edge：Playwright 自带的 Chromium 在校园网下常被
-        # CDN 重置下载失败，而 channel 参数直接复用本机浏览器，不需要额外下载。
-        try:
-            browser = pw.chromium.launch(channel="chrome", headless=headless)
-        except Exception:  # noqa: BLE001 - 没有 Chrome 就退回内置 Chromium
-            emit("browser", "未找到系统 Chrome，改用 Playwright 内置 Chromium")
-            browser = pw.chromium.launch(headless=headless)
-        try:
-            ctx = browser.new_context(**stealth.playwright_context_options())
-            try:
-                ctx.add_init_script(stealth.PLAYWRIGHT_INIT_SCRIPT)
-            except Exception:  # noqa: BLE001 - 旧版 Playwright 或测试替身没有该方法
-                pass
-            page = ctx.new_page()
-            emit("connect", f"正在打开门户 {portal}")
-            page.goto(
-                portal,
-                wait_until="domcontentloaded",
-                timeout=timeout * 1000,
-            )
-
-            # 登录区由 JS 渲染，domcontentloaded 时还没出现。
-            # 先确认是不是已经认证过了——按 IP 判定的门户会直接跳成功页。
-            if not _wait_for_login_form(page, timeout=timeout):
-                if looks_already_authenticated(page.url):
-                    final_url = page.url
-                    ctx.close()
-                    emit("done", "门户显示本机已认证，无需重复登录")
-                    return LoginResult(
-                        "already_online",
-                        "门户按 IP 判定会话，这台机器已认证，无需重复登录",
-                        f"url={final_url}",
-                    )
-                shot = _browser_failure_shot(page)
+    try:
+        with sync_playwright() as pw:
+            # 优先用系统已装的 Chrome / Edge：Playwright 自带的 Chromium 在校园网下常被
+            # CDN 重置下载失败，而 channel 参数直接复用本机浏览器，不需要额外下载。
+            browser = None
+            launch_error: Exception | None = None
+            for channel in ("chrome", "msedge", ""):
+                try:
+                    if channel:
+                        browser = pw.chromium.launch(channel=channel, headless=headless)
+                    else:
+                        browser = pw.chromium.launch(headless=headless)
+                    break
+                except Exception as exc:  # noqa: BLE001 - 逐个浏览器渠道兜底
+                    launch_error = exc
+                    if channel:
+                        emit("browser", f"未找到系统 {channel}，尝试下一个浏览器")
+            if browser is None:
+                emit("fail", f"启动浏览器失败：{launch_error}")
                 return LoginResult(
-                    "error",
-                    "登录表单没有渲染出来，门户可能改了页面结构",
-                    f"url={page.url}" + (f" screenshot={shot}" if shot else ""),
+                    "error", f"启动浏览器失败: {launch_error}", f"url={portal}"
+                )
+            try:
+                ctx = browser.new_context(**stealth.playwright_context_options())
+                try:
+                    ctx.add_init_script(stealth.PLAYWRIGHT_INIT_SCRIPT)
+                except Exception:  # noqa: BLE001 - 旧版 Playwright 或测试替身没有该方法
+                    pass
+                page = ctx.new_page()
+                emit("connect", f"正在打开门户 {portal}")
+                page.goto(
+                    portal,
+                    wait_until="domcontentloaded",
+                    timeout=timeout * 1000,
                 )
 
-            selectors = _browser_selectors(page, user_field, pass_field)
-            # 密码必须走 password_encoded：门户提交前要的是编码后的值。
-            # 填明文会让 base64/md5 模式的门户一律报密码错误，
-            # 而 Dr.COM 这类门户正是 base64，也是本项目的主目标场景。
-            for selector, value in (
-                (selectors.get("user"), account.username),
-                (selectors.get("pass"), account.password_encoded),
-            ):
-                if not selector:
-                    continue
-                try:
-                    page.fill(selector, value, timeout=8000)
-                except Exception:  # noqa: BLE001 - 换用键盘输入兜底
-                    try:
-                        page.click(selector, timeout=4000)
-                        page.keyboard.type(value)
-                    except Exception as inner:  # noqa: BLE001
-                        shot = _browser_failure_shot(page)
+                # 登录区由 JS 渲染，domcontentloaded 时还没出现。
+                # 先确认是不是已经认证过了——按 IP 判定的门户会直接跳成功页。
+                if not _wait_for_login_form(page, timeout=timeout):
+                    if looks_already_authenticated(page.url):
+                        final_url = page.url
+                        ctx.close()
+                        emit("done", "门户显示本机已认证，无需重复登录")
                         return LoginResult(
-                            "error",
-                            f"填写字段失败: {inner}",
-                            selector + (f" screenshot={shot}" if shot else ""),
+                            "already_online",
+                            "门户按 IP 判定会话，这台机器已认证，无需重复登录",
+                            f"url={final_url}",
                         )
+                    shot = _browser_failure_shot(page)
+                    return LoginResult(
+                        "error",
+                        "登录表单没有渲染出来，门户可能改了页面结构",
+                        f"url={page.url}" + (f" screenshot={shot}" if shot else ""),
+                    )
 
-            # 只填真实存在且可编辑的控件，并给附加字段总预算：对每个键盲试
-            # 5 个选择器 × 1.5s 超时，隐藏域（user_ip/user_mac）与不存在的键
-            # （capture 等配置项）会白等十几秒到一分钟（审查 P2-14）。
-            extra_deadline = time.monotonic() + 3.0
-            for key, value in account.extra_fields.items():
-                if key == "capture" or value is None:
-                    continue
-                if time.monotonic() >= extra_deadline:
-                    break
-                for selector in _candidate_selectors(key):
+                selectors = _browser_selectors(page, user_field, pass_field)
+                # 密码必须走 password_encoded：门户提交前要的是编码后的值。
+                # 填明文会让 base64/md5 模式的门户一律报密码错误，
+                # 而 Dr.COM 这类门户正是 base64，也是本项目的主目标场景。
+                for selector, value in (
+                    (selectors.get("user"), account.username),
+                    (selectors.get("pass"), account.password_encoded),
+                ):
+                    if not selector:
+                        continue
+                    try:
+                        page.fill(selector, value, timeout=8000)
+                    except Exception:  # noqa: BLE001 - 换用键盘输入兜底
+                        try:
+                            page.click(selector, timeout=4000)
+                            page.keyboard.type(value)
+                        except Exception as inner:  # noqa: BLE001
+                            shot = _browser_failure_shot(page)
+                            return LoginResult(
+                                "error",
+                                f"填写字段失败: {inner}",
+                                selector + (f" screenshot={shot}" if shot else ""),
+                            )
+
+                # 只填真实存在且可编辑的控件，并给附加字段总预算：对每个键盲试
+                # 5 个选择器 × 1.5s 超时，隐藏域（user_ip/user_mac）与不存在的键
+                # （capture 等配置项）会白等十几秒到一分钟（审查 P2-14）。
+                extra_deadline = time.monotonic() + 3.0
+                for key, value in account.extra_fields.items():
+                    if key == "capture" or value is None:
+                        continue
                     if time.monotonic() >= extra_deadline:
                         break
-                    if not _is_fillable(page, selector):
-                        continue
-                    try:
-                        page.fill(selector, str(value), timeout=1500)
-                        break
-                    except Exception:  # noqa: BLE001
-                        continue
+                    for selector in _candidate_selectors(key):
+                        if time.monotonic() >= extra_deadline:
+                            break
+                        if not _is_fillable(page, selector):
+                            continue
+                        try:
+                            page.fill(selector, str(value), timeout=1500)
+                            break
+                        except Exception:  # noqa: BLE001
+                            continue
 
-            click_target = selectors.get("submit") or (
-                'input[type="submit"], button[type="submit"], button'
-            )
-            try:
-                page.click(click_target, timeout=8000)
-            except Exception as exc:  # noqa: BLE001
-                shot = _browser_failure_shot(page)
-                return LoginResult(
-                    "error",
-                    f"点击登录按钮失败: {exc}",
-                    click_target + (f" screenshot={shot}" if shot else ""),
+                click_target = selectors.get("submit") or (
+                    'input[type="submit"], button[type="submit"], button'
                 )
+                try:
+                    page.click(click_target, timeout=8000)
+                except Exception as exc:  # noqa: BLE001
+                    shot = _browser_failure_shot(page)
+                    return LoginResult(
+                        "error",
+                        f"点击登录按钮失败: {exc}",
+                        click_target + (f" screenshot={shot}" if shot else ""),
+                    )
 
-            try:
-                page.wait_for_timeout(3000)
-            except Exception:  # noqa: BLE001
-                pass
+                try:
+                    page.wait_for_timeout(3000)
+                except Exception:  # noqa: BLE001
+                    pass
 
-            content = page.content()
-            final_url = page.url
-            ctx.close()
-        except Exception as exc:  # noqa: BLE001 - goto/content/建上下文的 Playwright 异常折成结果（审查 P2-15）
-            emit("fail", f"浏览器打开门户失败：{exc}")
-            return LoginResult("error", f"打开门户失败: {exc}", f"url={portal}")
-        finally:
-            browser.close()
+                content = page.content()
+                final_url = page.url
+                ctx.close()
+            except Exception as exc:  # noqa: BLE001 - goto/content/建上下文的 Playwright 异常折成结果（审查 P2-15）
+                emit("fail", f"浏览器打开门户失败：{exc}")
+                return LoginResult("error", f"打开门户失败: {exc}", f"url={portal}")
+            finally:
+                browser.close()
+    except Exception as exc:  # noqa: BLE001 - sync_playwright / launch 异常折成结果（审查 login-protocols-3）
+        emit("fail", f"启动浏览器失败：{exc}")
+        return LoginResult("error", f"启动浏览器失败: {exc}", f"url={portal}")
 
     result = classify_response(content, 200, final_url)
     # 与 monitor 同用 probe_configured：多地址 probe_url 不再被当成单条 URL 判 offline（审查 P2-22）
@@ -1769,6 +1815,10 @@ def drcom_login(
     except drcom_mod.DrcomError as exc:
         emit("fail", str(exc))
         return LoginResult("error", str(exc), "")
+    except (http.client.HTTPException, ValueError) as exc:
+        # 非 HTTP 响应 / 畸形地址不能让登录入口抛异常（审查 login-protocols-4）
+        emit("fail", f"{type(exc).__name__}: {exc}")
+        return LoginResult("error", f"{type(exc).__name__}: {exc}", "")
     if state == "error":
         return LoginResult("error", message, detail)
     if state == "failed":
@@ -1893,6 +1943,10 @@ def ruijie_login(
     except ruijie_mod.RuijieError as exc:
         emit("fail", str(exc))
         return LoginResult("error", str(exc), "")
+    except (http.client.HTTPException, ValueError) as exc:
+        # 非 HTTP 响应 / 畸形地址不能让登录入口抛异常（审查 login-protocols-4）
+        emit("fail", f"{type(exc).__name__}: {exc}")
+        return LoginResult("error", f"{type(exc).__name__}: {exc}", "")
     if state == "error":
         if "queryString" in message:
             emit("parse", "未取到锐捷 queryString，退回通用表单登录")

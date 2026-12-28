@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -18,6 +19,11 @@ from . import shortcuts as shortcuts_mod
 
 MIN_PYTHON = (3, 10)
 _MARKS = {"ok": "✓", "warn": "!", "fail": "✗"}
+
+
+def _no_window_flags() -> int:
+    """pythonw 宿主安装依赖时不弹控制台窗（审查 ops-platform-3）。"""
+    return 0x08000000 if os.name == "nt" else 0
 
 
 @dataclass
@@ -58,6 +64,7 @@ def install_browser_deps() -> tuple[bool, str]:
             [sys.executable, "-m", "pip", "install", "playwright"],
             capture_output=True,
             timeout=600,
+            creationflags=_no_window_flags(),
         )
         if pip.returncode != 0:
             tail = (pip.stderr or b"")[-200:].decode("utf-8", "replace")
@@ -66,6 +73,7 @@ def install_browser_deps() -> tuple[bool, str]:
             [sys.executable, "-m", "playwright", "install", "chromium"],
             capture_output=True,
             timeout=900,
+            creationflags=_no_window_flags(),
         )
         if chromium.returncode != 0:
             tail = (chromium.stderr or b"")[-200:].decode("utf-8", "replace")

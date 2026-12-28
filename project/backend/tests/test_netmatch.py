@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import pytest
-
 from campusnet import monitor as monitor_mod
 from campusnet import netmatch
 from campusnet.storage import STATE_ONLINE, STATE_UNKNOWN
@@ -177,9 +176,92 @@ def test_evaluate_swallows_failing_default_getters(monkeypatch: pytest.MonkeyPat
         raise RuntimeError("x")
 
     monkeypatch.setattr(wifi_mod, "current_ssid", boom)
+    monkeypatch.setattr(
+        wifi_mod,
+        "probe_ssid",
+        lambda: wifi_mod.SsidProbe(status=wifi_mod.SSID_ERROR, detail="boom"),
+    )
     monkeypatch.setattr(netmatch, "route_gateway", lambda **kw: (_ for _ in ()).throw(RuntimeError("x")))
     assert netmatch.evaluate({"match_ssid": "CAMPUS"}).matched is False
     assert netmatch.evaluate({"match_gateway": "10."}).matched is False
+
+
+def test_platform_unreadable_ssid_gives_explicit_skip_reason(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """审查 ops-platform-4：平台读不到 SSID 时跳过原因要写明，而不是含糊的「未知」。"""
+    from campusnet import wifi as wifi_mod
+
+    monkeypatch.setattr(netmatch, "default_ssid", lambda: "")
+    monkeypatch.setattr(
+        wifi_mod,
+        "probe_ssid",
+        lambda: wifi_mod.SsidProbe(
+            status=wifi_mod.SSID_UNSUPPORTED, detail="缺少 iwgetid / nmcli"
+        ),
+    )
+
+    verdict = netmatch.evaluate({"match_ssid": "CAMPUS"})
+
+    assert verdict.matched is False and verdict.configured is True
+    assert "无法读取" in verdict.reason and "跳过" in verdict.reason
+    assert "缺少 iwgetid / nmcli" in verdict.reason
+
+
+def test_wifi_probe_error_gives_explicit_reason(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from campusnet import wifi as wifi_mod
+
+    monkeypatch.setattr(netmatch, "default_ssid", lambda: "")
+    monkeypatch.setattr(
+        wifi_mod,
+        "probe_ssid",
+        lambda: wifi_mod.SsidProbe(status=wifi_mod.SSID_ERROR, detail="timeout"),
+    )
+
+    verdict = netmatch.evaluate({"match_ssid": "CAMPUS"})
+
+    assert verdict.matched is False and "读取 Wi-Fi SSID 失败" in verdict.reason
+
+
+def test_no_wireless_still_reports_unknown_mismatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from campusnet import wifi as wifi_mod
+
+    monkeypatch.setattr(netmatch, "default_ssid", lambda: "")
+    monkeypatch.setattr(
+        wifi_mod,
+        "probe_ssid",
+        lambda: wifi_mod.SsidProbe(status=wifi_mod.SSID_NO_WIRELESS),
+    )
+
+    verdict = netmatch.evaluate({"match_ssid": "CAMPUS"})
+
+    assert verdict.matched is False and "未知" in verdict.reason
+    assert "无法读取" not in verdict.reason
+
+
+def test_run_passes_creationflags(monkeypatch: pytest.MonkeyPatch) -> None:
+    """审查 ops-platform-3：route/ip 子进程要带 CREATE_NO_WINDOW（仅 Windows）。"""
+    import os
+
+    seen: dict = {}
+
+    class Ok:
+        returncode = 0
+        stdout = b"ok"
+
+    def fake(args, **kwargs):  # noqa: ANN001, ANN003, ANN202
+        seen.update(kwargs)
+        return Ok()
+
+    monkeypatch.setattr(netmatch.subprocess, "run", fake)
+
+    assert netmatch._run(["route", "print", "-4"]) == "ok"
+    expected = 0x08000000 if os.name == "nt" else 0
+    assert seen.get("creationflags") == expected
 
 
 ROUTE_TABLE = """

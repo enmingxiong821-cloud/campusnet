@@ -7,7 +7,6 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
-
 from campusnet import probe as probe_mod
 
 
@@ -319,6 +318,23 @@ def test_probe_rejects_non_http_scheme() -> None:
     assert result.online is False
     assert result.status == "unsupported_scheme"
     assert "file" in result.detail
+
+
+def test_probe_any_stops_between_targets(monkeypatch: pytest.MonkeyPatch) -> None:
+    """多目标探活每个目标前检查停止事件，叫停后不再发下一个请求。"""
+    stop = threading.Event()
+    seen: list[str] = []
+
+    def fake_probe(url: str, timeout: float = 5.0, insecure: bool = False):
+        seen.append(url)
+        stop.set()
+        return probe_mod.ProbeResult(False, "unreachable", "", url)
+
+    monkeypatch.setattr(probe_mod, "probe", fake_probe)
+    result = probe_mod.probe_any(("http://a/x", "http://b/y"), stop=stop)
+
+    assert seen == ["http://a/x"]
+    assert result.online is False and result.status == "stopped"
 
 
 @pytest.mark.parametrize(

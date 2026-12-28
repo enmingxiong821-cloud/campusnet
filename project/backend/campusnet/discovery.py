@@ -427,11 +427,15 @@ def analyze_portal(url: str, html_text: str, timeout: float = 6.0) -> PortalCand
     return candidate
 
 
+def _strip_fragment(url: str) -> str:
+    return (url or "").split("#", 1)[0]
+
+
 def _analyze_deep(
     url: str,
     html_text: str,
     timeout: float = 6.0,
-    depth: int = 1,
+    depth: int | None = None,
     status: int = 200,
     headers: dict[str, str] | None = None,
 ) -> PortalCandidate:
@@ -444,13 +448,22 @@ def _analyze_deep(
     同一组 stealth 头，且不跟随重定向——302 那一跳单独跟）。
     深度上限 portal.NESTED_DEPTH、抓取页数上限 portal.NESTED_PAGE_LIMIT；
     找不到就原样返回首层分析结果，绝不比浅分析更差。
+
+    审查 security-surface-5：多层展开统一走 BFS，seen 集合与抓取预算在整次
+    调用内共享、层数逐层递减；iframe 互指成环或页内自嵌套时不会再无限递归
+    抓取（原先递归固定传 depth=1 且 seen/fetched 不跨层，会一直发包到
+    RecursionError），整次嵌套抓取（含 302 跟随跳）不超过 NESTED_PAGE_LIMIT 次。
     """
     from . import portal as portal_mod
+
+    if depth is None:
+        depth = portal_mod.NESTED_DEPTH
 
     candidate = analyze_portal(url, html_text, timeout=timeout)
     if candidate.username_field and candidate.password_field:
         return candidate
 
+    seen: set[str] = {_strip_fragment(url)}
     # 首层响应本身是 302：发现流程拿到的重定向地址，登录页常在重定向链末端。
     hdrs = headers or {}
     hopped = 0
@@ -459,14 +472,16 @@ def _analyze_deep(
         and hdrs.get("location")
         and hopped < 3
     ):
-        jump = urljoin(url, hdrs["location"])
+        jump = _strip_fragment(urljoin(url, hdrs["location"]))
         # 审查 P2-9：Location 可以是任意 scheme（file:// 等），非 http(s) 不跟
-        if not is_url(jump) or jump == url:
+        if not is_url(jump) or jump in seen:
             break
+        seen.add(jump)
         got = _fetch(jump, timeout=timeout)
         if got is None:
             break
         status, html_text, url, hdrs = got
+        seen.add(_strip_fragment(url))
         hopped += 1
     candidate = analyze_portal(url, html_text, timeout=timeout)
     if candidate.username_field and candidate.password_field:
@@ -474,10 +489,10 @@ def _analyze_deep(
     if depth <= 0:
         return candidate
 
-    seen = {url.split("#", 1)[0]}
+    seen.add(_strip_fragment(url))
+    budget = [portal_mod.NESTED_PAGE_LIMIT]
     frontier: list[tuple[str, str, int]] = [(url, html_text, depth)]
-    fetched = 0
-    while frontier and fetched < portal_mod.NESTED_PAGE_LIMIT:
+    while frontier and budget[0] > 0:
         cur_url, body, level = frontier.pop(0)
         if level <= 0:
             continue
@@ -487,14 +502,19 @@ def _analyze_deep(
             # 审查 P2-10：页内畸形地址（如 //[::1）解析失败当作没有候选，不往上抛
             targets = []
         for target in targets:
-            if target in seen:
+            target = _strip_fragment(target)
+            if not target or target in seen:
                 continue
             seen.add(target)
-            fetched += 1
+            if budget[0] <= 0:
+                break
+            budget[0] -= 1
             got = _fetch(target, timeout=timeout)
             if got is None:
                 continue
             status, sub_body, sub_url, hdrs = got
+            sub_url = _strip_fragment(sub_url)
+            seen.add(sub_url)
             # 子页若是 302（本模块不跟随重定向），壳页 → 登录页这一跳很常见：
             # 跟着 Location 追到最终页再解析。sub_url 此时锚在 target 上。
             hops = 0
@@ -502,23 +522,27 @@ def _analyze_deep(
                 status in (301, 302, 303, 307, 308)
                 and hdrs.get("location")
                 and hops < 3
+                and budget[0] > 0
             ):
-                jump = urljoin(sub_url, hdrs["location"])
+                jump = _strip_fragment(urljoin(sub_url, hdrs["location"]))
                 # 审查 P2-9：内层 302 同样只跟 http(s)
                 if not is_url(jump) or jump in seen:
                     break
                 seen.add(jump)
+                budget[0] -= 1
                 hops += 1
                 got = _fetch(jump, timeout=timeout)
                 if got is None:
                     break
                 status, sub_body, sub_url, hdrs = got
+                sub_url = _strip_fragment(sub_url)
+                seen.add(sub_url)
             if not sub_body:
                 continue
-            deep = _analyze_deep(sub_url, sub_body, timeout=timeout, depth=1)
+            deep = analyze_portal(sub_url, sub_body, timeout=timeout)
             if deep.username_field and deep.password_field:
                 return deep
-            if level > 1:
+            if level > 1 and budget[0] > 0:
                 frontier.append((sub_url, sub_body, level - 1))
     return candidate
 

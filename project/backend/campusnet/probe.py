@@ -6,6 +6,7 @@ import gzip
 import io
 import socket
 import ssl
+import threading
 import urllib.error
 import urllib.request
 import zlib
@@ -264,10 +265,17 @@ def probe_any(
     urls: tuple[str, ...] = DEFAULT_PROBES,
     timeout: float = 5.0,
     insecure: bool = False,
+    stop: threading.Event | None = None,
 ) -> ProbeResult:
-    """依次尝试多个探测地址，任一放行即视为在线。"""
+    """依次尝试多个探测地址，任一放行即视为在线。
+
+    stop 是后台监控的停止事件：每个目标之前检查一次，已叫停就不再发起
+    下一个 5 秒请求（审查 monitor-concurrency-2）。
+    """
     last = ProbeResult(False, "no_probe", "没有可用探测地址")
     for candidate in urls:
+        if stop is not None and stop.is_set():
+            return ProbeResult(False, "stopped", "收到停止指令，跳过剩余探测", candidate)
         last = probe(candidate, timeout=timeout, insecure=insecure)
         if last.online:
             return last
@@ -291,7 +299,10 @@ def _plugin_probe(raw: str, timeout: float) -> ProbeResult | None:
 
 
 def probe_configured(
-    raw: str, timeout: float = 5.0, insecure: bool = False
+    raw: str,
+    timeout: float = 5.0,
+    insecure: bool = False,
+    stop: threading.Event | None = None,
 ) -> ProbeResult:
     """按账号配置的探测地址探活；配置里可以写多个，任一放行即算在线。
 
@@ -310,7 +321,7 @@ def probe_configured(
     if not targets:
         # 留空时沿用默认 canary，与 probe() 的行为保持一致。
         return probe(raw, timeout=timeout, insecure=insecure)
-    return probe_any(tuple(targets), timeout=timeout, insecure=insecure)
+    return probe_any(tuple(targets), timeout=timeout, insecure=insecure, stop=stop)
 
 
 def detect_portal_url(start_url: str, timeout: float = 5.0) -> str | None:

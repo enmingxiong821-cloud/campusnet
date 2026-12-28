@@ -46,6 +46,22 @@ def test_negative_control_task_name_breaks_match() -> None:
     assert sigma_lite.evaluate_rule(rule, events) == {0}
 
 
+def test_det_s5_02_covers_reg_exe_writes() -> None:
+    """审查 detection-audit-1：powerprep 走 reg add，Sysmon 13 的 Image 是 reg.exe。"""
+    rule = next(r for r in sigma_lite.load_rules(sig.DEFAULT_RULES) if r["id"] == "DET-S5-02")
+    base = {"logsource": {"product": "windows", "category": "registry_set"}}
+
+    def ev(image: str, target: str) -> dict:
+        return dict(base, fields={"EventID": 13, "Image": image, "TargetObject": target})
+
+    hiberboot = r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Power\HiberbootEnabled"
+    rdp = r"HKLM\SYSTEM\CurrentControlSet\Control\Terminal Server\fDenyTSConnections"
+    assert sigma_lite.evaluate_rule(rule, [ev(r"C:\Windows\System32\reg.exe", hiberboot)]) == {0}
+    assert sigma_lite.evaluate_rule(rule, [ev(r"C:\Windows\System32\reg.exe", rdp)]) == {0}
+    unrelated = r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment\Path"
+    assert sigma_lite.evaluate_rule(rule, [ev(r"C:\Windows\System32\reg.exe", unrelated)]) == set()
+
+
 def test_aggregation_threshold_is_strictly_greater() -> None:
     rule = next(r for r in sigma_lite.load_rules(sig.DEFAULT_RULES) if r["id"] == "DET-S2-03")
     base = {"logsource": {"category": "web", "product": "proxy"}}
@@ -299,6 +315,21 @@ def test_portal_rules_stay_in_sync_with_signatures() -> None:
     assert fixture_hosts <= set(s2["host"])
     for host in fixture_hosts:
         assert host.replace(".", r"\.") in rules_text, host
+
+
+def test_portal_rules_use_only_known_suricata_http_keywords() -> None:
+    """审查 detection-audit-3：Suricata 的 Accept-Encoding sticky buffer 是 http.accept_enc。"""
+    rules_text = (net.HERE / "portal.rules").read_text(encoding="utf-8")
+    assert "http.accept_encoding" not in rules_text
+    used = set(re.findall(r"\bhttp\.[a-z_]+", rules_text))
+    allowed = {
+        "http.method", "http.uri", "http.host", "http.user_agent",
+        "http.accept_enc", "http.request_body", "http.header",
+        "http.header_names",
+    }
+    assert used <= allowed, sorted(used - allowed)
+    assert used & {"http.accept_enc", "http.header"}, "应使用 http.accept_enc 匹配 Accept-Encoding"
+    assert rules_text.count("http.accept_enc;") == 2
 
 
 def test_aggregation_group_fields_are_case_insensitive() -> None:

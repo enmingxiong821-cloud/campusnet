@@ -6,7 +6,6 @@ import json
 import zipfile
 
 import pytest
-
 from campusnet import bundle, cli
 from campusnet.storage import Account
 
@@ -187,3 +186,46 @@ def test_cli_bundle_writes_zip(store, tmp_path, capsys: pytest.CaptureFixture) -
     assert cli.main(["bundle", "--out", str(tmp_path / "j.zip"), "--json"]) == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["path"].endswith("j.zip") and "info.json" in payload["files"]
+
+
+def test_build_bundle_redacts_events_account_name_and_url_secrets(store, tmp_path) -> None:  # noqa: ANN001
+    """security-surface-4：events.json 同样脱敏——账号名打码、URL 去查询串、敏感 KV 打码。"""
+    from campusnet import stealth
+
+    stealth.configure(redact=False)  # 模拟入库时没被隐身脱敏处理过的历史事件
+    account = Account(
+        name="张三",
+        portal_url="http://10.0.0.1/",
+        username="2023123456",
+        password="pw",
+    )
+    acc_id = store.add_account(account)
+    store.add_event(
+        "张三(2023123456): 登录失败 Location=http://10.0.0.1/eportal/login?token=tok-abc&x=1#frag",
+        level="warning",
+        stage="login",
+        account_id=acc_id,
+    )
+    store.add_event(
+        "2023123456 探活失败 detail=http://10.0.0.1/probe?key=probe-secret",
+        level="warning",
+        stage="probe",
+        account_id=acc_id,
+    )
+    store.add_event(
+        "2023123456 其它泄露 token=raw-tok-2&upwd=CIPHER-9",
+        level="warning",
+        stage="probe",
+        account_id=acc_id,
+    )
+    result = bundle.build_bundle(tmp_path / "ev.zip", store=store, events_limit=10)
+    files = _read_zip(result["path"])
+    events = json.loads(files["events.json"])
+    assert len(events) == 3
+    blob = json.dumps(events, ensure_ascii=False)
+    assert "张三" not in blob
+    assert "2023123456" not in blob
+    assert bundle._mask_username("2023123456") in blob
+    assert "tok-abc" not in blob and "frag" not in blob
+    assert "probe-secret" not in blob and "raw-tok-2" not in blob and "CIPHER-9" not in blob
+    assert "eportal/login" in blob and "probe" in blob

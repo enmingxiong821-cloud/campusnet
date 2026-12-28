@@ -3,13 +3,14 @@
 人在外面排查不了时，运行 ``campusnet bundle`` 得到一个小 zip：doctor JSON、
 最近事件、最近日志尾部、账号与设置的脱敏副本，直接发给帮忙看的人即可。
 凭据一律不进包：账号名与备注名打码；门户/探活 URL 去掉查询串与 userinfo；
-notify / ddns 的 key、url、token 打码；附加字段里名字带
-token/key/secret/capture/header 的整项打码。
+事件正文里的账号名打码、URL 去查询串、敏感键值打码；notify / ddns 的
+key、url、token 打码；附加字段里名字带 token/key/secret/capture/header 的整项打码。
 """
 
 from __future__ import annotations
 
 import json
+import re
 import sys
 import zipfile
 from datetime import datetime
@@ -103,6 +104,48 @@ def _strip_url_secrets(value: Any) -> Any:
     return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
 
 
+def _account_mask_map(accounts: Any) -> dict[str, str]:
+    """账号名/用户名 → 打码后的形态，供事件正文替换（审查 security-surface-4）。"""
+    mapping: dict[str, str] = {}
+    for item in accounts or []:
+        for raw in (getattr(item, "username", ""), getattr(item, "name", "")):
+            text = str(raw or "")
+            if len(text) >= 2:
+                mapping.setdefault(text, _mask_username(text))
+    return mapping
+
+
+_URL_RE = re.compile(r"https?://[^\s<>\"']+")
+
+
+def _redact_event_text(text: str, name_map: dict[str, str]) -> str:
+    """事件正文脱敏：账号名打码、URL 去查询串/userinfo、敏感 KV 打码。
+
+    审查 security-surface-4：事件 message 常以 ``f"{account.name}: ..."`` 开头，
+    探活失败还会带上带完整查询串的 Location，原样打进排查包等于把学号/姓名与
+    令牌发给了外部帮排查的人。
+    """
+    out = str(text or "")
+    for raw in sorted(name_map, key=len, reverse=True):
+        if raw and raw in out:
+            out = out.replace(raw, name_map[raw])
+    out = _URL_RE.sub(lambda match: str(_strip_url_secrets(match.group(0))), out)
+    from . import capture as capture_mod
+
+    out, _hit = capture_mod._scrub_kv(out)
+    return out
+
+
+def _redact_event(event: Any, name_map: dict[str, str]) -> Any:
+    if not isinstance(event, dict):
+        return event
+    out = dict(event)
+    for key in ("message", "detail"):
+        if isinstance(out.get(key), str):
+            out[key] = _redact_event_text(out[key], name_map)
+    return out
+
+
 def _redact_account(public: dict[str, Any]) -> dict[str, Any]:
     out = dict(public)
     out["username"] = _mask_username(str(out.get("username") or ""))
@@ -174,17 +217,23 @@ def build_bundle(
     except Exception as exc:  # noqa: BLE001 - 自检坏了也要出包
         entries["doctor.json"] = json.dumps([{"error": f"{type(exc).__name__}: {exc}"}])
     if store is not None:
+        accounts: list[Any] = []
         try:
+            accounts = list(store.list_accounts())
             entries["accounts.json"] = json.dumps(
-                [_redact_account(item.public()) for item in store.list_accounts()],
+                [_redact_account(item.public()) for item in accounts],
                 ensure_ascii=False,
                 indent=2,
             )
         except Exception as exc:  # noqa: BLE001
             entries["accounts.json"] = json.dumps([{"error": str(exc)}])
         try:
+            name_map = _account_mask_map(accounts)
             entries["events.json"] = json.dumps(
-                store.list_events(limit=max(1, int(events_limit))),
+                [
+                    _redact_event(item, name_map)
+                    for item in store.list_events(limit=max(1, int(events_limit)))
+                ],
                 ensure_ascii=False,
                 indent=2,
             )

@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-import pytest
+import urllib.parse
 
+import pytest
 from campusnet.portal import (
     LoginResult,
     classify_response,
@@ -445,3 +446,154 @@ def test_classify_profile_success_markers(body: str, url: str) -> None:
     """命中内置规则 success_markers 的路径（审查 P2-51）。"""
     r = classify_response(body, 200, url)
     assert r.state == "success" and r.ok
+
+
+# ---------- 审查 login-protocols-6：隐藏域不参与账号框猜测，profile 优先 ----------
+
+
+def test_classify_skips_empty_hidden_username_like_fields() -> None:
+    page = (
+        '<form action="/eportal/portal/login" method="post">'
+        '<input type="hidden" name="user_ip" value="">'
+        '<input type="hidden" name="user_mac" value="">'
+        '<input type="text" name="DDDDD" value="">'
+        '<input type="password" name="upass" value="">'
+        "</form>"
+    )
+    form = pick_login_form(parse_forms(page))
+    assert form is not None
+    assert form.username_field == "DDDDD"
+
+
+def test_http_login_prefers_profile_username_field(monkeypatch: pytest.MonkeyPatch) -> None:
+    from campusnet import portal as portal_mod
+    from campusnet.probe import ProbeResult
+    from campusnet.storage import Account
+
+    page = (
+        '<form action="/eportal/portal/login" method="post">'
+        '<input type="text" name="user_alias" value="">'
+        '<input type="text" name="DDDDD" value="">'
+        '<input type="password" name="upass" value="">'
+        "</form>"
+    )
+    acc = Account(
+        name="profile-priority",
+        portal_url="http://10.0.0.1/eportal/portal/login",
+        probe_url="http://probe.invalid/ok",
+        username="u",
+        password="pw",
+        login_mode="http",
+    )
+    monkeypatch.setattr(portal_mod, "_fetch_follow", lambda *a, **k: (200, page, acc.portal_url, {}))
+    posted: dict[str, str] = {}
+
+    def fake_fetch(opener, url, data=None, referer="", timeout=10.0, extra_headers=None):  # noqa: ANN001
+        body = (data or b"").decode("utf-8")
+        posted.update(
+            {k: v[0] for k, v in urllib.parse.parse_qs(body, keep_blank_values=True).items()}
+        )
+        return 200, '{"result":1}', "http://10.0.0.1/ok", {}
+
+    monkeypatch.setattr(portal_mod, "_fetch", fake_fetch)
+    monkeypatch.setattr(
+        portal_mod.probe_mod,
+        "probe_configured",
+        lambda *a, **k: ProbeResult(True, "online", "ok", ""),
+    )
+    result = portal_mod.http_login(acc, timeout=2.0)
+    assert result.ok, result
+    assert posted.get("DDDDD") == "u"
+    assert posted.get("user_alias") == ""
+
+
+# ---------- 审查 login-protocols-7：账号不存在类凭据失败是终态 ----------
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["用户名不存在", "账号不存在", "账号不存在或运营商后缀不对", "账号或密码错误", "AC认证失败"],
+)
+def test_credential_failure_hints_cover_missing_account(text: str) -> None:
+    from campusnet import portal as portal_mod
+
+    assert portal_mod._is_credential_failure(text) is True
+
+
+def test_classify_profile_missing_username_is_terminal() -> None:
+    r = classify_response("<div>用户名不存在</div>", 200, "http://10.0.0.1/eportal/portal/login")
+    assert r.state == "failed" and r.terminal is True
+
+
+# ---------- 审查 login-protocols-4：非 HTTP 响应 / 畸形 URL 折成错误状态 ----------
+
+
+def test_fetch_non_http_response_returns_error() -> None:
+    import threading
+    from http.cookiejar import CookieJar
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from campusnet import portal as portal_mod
+
+    class _BannerHandler(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            self.wfile.write(b"SSH-2.0-OpenSSH_9.0\r\n")
+            self.wfile.flush()
+
+        def log_message(self, *args):  # noqa: ANN002
+            return
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), _BannerHandler)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        url = f"http://127.0.0.1:{httpd.server_address[1]}/"
+        status, body, final_url, hdrs = portal_mod._fetch(
+            portal_mod._opener(CookieJar()), url, timeout=2.0
+        )
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=5)
+    assert status == 0 and body == "" and final_url == url
+    assert "error" in hdrs
+
+
+def test_fetch_malformed_url_returns_error() -> None:
+    from http.cookiejar import CookieJar
+
+    from campusnet import portal as portal_mod
+
+    url = "http://10.0.0.1/x\r\nX-Test: 1"
+    status, body, final_url, hdrs = portal_mod._fetch(
+        portal_mod._opener(CookieJar()), url, timeout=1.0
+    )
+    assert status == 0 and body == ""
+    assert final_url == url
+    assert "error" in hdrs
+
+
+def test_drcom_and_ruijie_login_convert_http_exception(monkeypatch: pytest.MonkeyPatch) -> None:
+    import http.client
+
+    from campusnet import drcom as drcom_mod
+    from campusnet import portal as portal_mod
+    from campusnet import ruijie as ruijie_mod
+    from campusnet.storage import Account
+
+    def boom(*a, **k):  # noqa: ANN002, ANN003
+        raise http.client.BadStatusLine("SSH-2.0-OpenSSH")
+
+    monkeypatch.setattr(drcom_mod, "login", boom)
+    monkeypatch.setattr(ruijie_mod, "login", boom)
+    base = dict(
+        name="bad-response",
+        portal_url="http://10.0.0.1/eportal/portal/login",
+        probe_url="http://probe.invalid/ok",
+        username="u",
+        password="pw",
+    )
+    drcom_result = portal_mod.drcom_login(Account(**base, login_mode="drcom"))
+    ruijie_result = portal_mod.ruijie_login(Account(**base, login_mode="ruijie"))
+    assert drcom_result.state == "error"
+    assert ruijie_result.state == "error"

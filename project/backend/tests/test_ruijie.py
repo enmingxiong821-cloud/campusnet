@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
+import http.client
 import threading
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
-
 from campusnet import portal, ruijie
 from campusnet.portal import LoginResult
 from campusnet.probe import ProbeResult
@@ -269,3 +269,46 @@ def test_portal_ruijie_login_falls_back_to_http_form(monkeypatch: pytest.MonkeyP
     monkeypatch.setattr(portal, "http_login", fake_http)
     result = portal.login(_account("http://10.0.0.1/eportal/index.jsp"))
     assert result.message == "form-fallback" and seen.get("used") is True
+
+
+# ---------- 审查 login-protocols-8：logout GET 回退 URL 不再出现两个问号 ----------
+
+
+def test_logout_get_fallback_keeps_method_and_query_string(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[str, str]] = []
+
+    def fake_request(opener, url, **kwargs):
+        calls.append((kwargs.get("method", "GET"), url))
+        if len(calls) == 1:
+            return 200, '{"result":"fail","message":"参数错误"}', {}
+        return 200, '{"result":"success","message":"注销成功"}', {}
+
+    monkeypatch.setattr(ruijie, "_request", fake_request)
+    state, _, _ = ruijie.logout("http://10.0.0.2/eportal", query_string="a=1")
+    assert state == "success"
+    assert calls[1][0] == "GET"
+    parsed = urllib.parse.urlsplit(calls[1][1])
+    query = urllib.parse.parse_qs(parsed.query)
+    assert query.get("method") == ["logout"]
+    assert query.get("queryString") == ["a=1"]
+
+
+# ---------- 审查 login-protocols-4：_request 把非 HTTP 响应/畸形 URL 折成 RuijieError ----------
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        http.client.BadStatusLine("SSH-2.0-OpenSSH"),
+        http.client.InvalidURL("URL can't contain control characters"),
+    ],
+)
+def test_request_wraps_http_exceptions_as_ruijie_error(error: Exception) -> None:
+    class _Opener:
+        def open(self, request, timeout=None):  # noqa: ANN001, ANN202
+            raise error
+
+    with pytest.raises(ruijie.RuijieError):
+        ruijie._request(
+            _Opener(), "http://10.0.0.1/eportal/InterFace.do?method=pageInfo", timeout=1.0
+        )

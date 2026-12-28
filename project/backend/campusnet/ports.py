@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import os
 import socket
 
 # 预检时要跳过的保留/保留端口
@@ -82,6 +83,7 @@ def _who_holds(port: int, host: str) -> str:
             capture_output=True,
             timeout=5,
             check=False,
+            creationflags=0x08000000 if os.name == "nt" else 0,
         ).stdout
     except Exception:  # noqa: BLE001 - 诊断失败不能影响主流程
         return ""

@@ -7,10 +7,8 @@ import sys
 from types import SimpleNamespace
 
 import pytest
-
 from campusnet import cli as cli_mod
-from campusnet import power
-from campusnet import powerprep
+from campusnet import power, powerprep
 
 
 def _proc(returncode: int = 0, stdout: str = "") -> SimpleNamespace:
@@ -51,6 +49,7 @@ def test_dry_run_does_not_execute(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_shutdown_executes_and_reports_command(monkeypatch: pytest.MonkeyPatch) -> None:
     called: list[list[str]] = []
+    monkeypatch.setattr(power.sys, "platform", "win32")
     monkeypatch.setattr(power, "_run", lambda args: called.append(list(args)))
 
     text = power.shutdown(5)
@@ -832,3 +831,81 @@ def test_darwin_headless_delay_uses_shutdown(monkeypatch: pytest.MonkeyPatch) ->
     assert power.shutdown_command(90) == ["shutdown", "-h", "+2"]
     assert power.reboot_command(90) == ["shutdown", "-r", "+2"]
     assert power.shutdown_command(0) == ["shutdown", "-h", "now"]
+
+
+# ------------------------------------- 审查 ops-platform-6：延迟关机不能等 15 秒超时
+
+
+def _fake_popen(spawned: list[tuple[list[str], dict]]):
+    def popen(args, **kwargs):  # noqa: ANN001, ANN003, ANN202
+        spawned.append((list(args), kwargs))
+        return SimpleNamespace(poll=lambda: 0)
+
+    return popen
+
+
+def test_darwin_gui_delay_detaches_instead_of_waiting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """osascript delay N 会阻塞 N 秒，不能走 _run 的 15 秒超时。"""
+    monkeypatch.setattr(power.sys, "platform", "darwin")
+    monkeypatch.setattr(power, "_macos_gui_session", lambda: True)
+    monkeypatch.setattr(
+        power, "_run", lambda args: pytest.fail("延迟关机不该走 _run 的 15 秒超时")
+    )
+    monkeypatch.setattr(power, "_DETACHED", [])
+    spawned: list[tuple[list[str], dict]] = []
+    monkeypatch.setattr(power.subprocess, "Popen", _fake_popen(spawned))
+
+    text = power.shutdown(60)
+
+    assert text == " ".join(power.shutdown_command(60))
+    assert spawned
+    args, kwargs = spawned[0]
+    assert args == power.shutdown_command(60)
+    assert "delay 60" in args
+    assert "timeout" not in kwargs
+    assert kwargs.get("stdin") is power.subprocess.DEVNULL
+
+
+def test_darwin_gui_reboot_delay_detaches(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(power.sys, "platform", "darwin")
+    monkeypatch.setattr(power, "_macos_gui_session", lambda: True)
+    monkeypatch.setattr(
+        power, "_run", lambda args: pytest.fail("延迟重启不该走 _run 的 15 秒超时")
+    )
+    monkeypatch.setattr(power, "_DETACHED", [])
+    spawned: list[tuple[list[str], dict]] = []
+    monkeypatch.setattr(power.subprocess, "Popen", _fake_popen(spawned))
+
+    text = power.reboot(30)
+
+    assert text == " ".join(power.reboot_command(30))
+    assert spawned and spawned[0][0] == power.reboot_command(30)
+
+
+def test_darwin_gui_immediate_still_uses_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(power.sys, "platform", "darwin")
+    monkeypatch.setattr(power, "_macos_gui_session", lambda: True)
+    called: list[list[str]] = []
+    monkeypatch.setattr(power, "_run", lambda args: called.append(list(args)))
+    monkeypatch.setattr(
+        power.subprocess, "Popen", lambda *a, **k: pytest.fail("delay=0 不该走后台启动")
+    )
+
+    power.shutdown(0)
+
+    assert called == [power.shutdown_command(0)]
+
+
+def test_darwin_delayed_detach_wraps_oserror(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(power.sys, "platform", "darwin")
+    monkeypatch.setattr(power, "_macos_gui_session", lambda: True)
+
+    def boom(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+        raise OSError("找不到 osascript")
+
+    monkeypatch.setattr(power.subprocess, "Popen", boom)
+
+    with pytest.raises(power.PowerError, match="OSError"):
+        power.shutdown(30)

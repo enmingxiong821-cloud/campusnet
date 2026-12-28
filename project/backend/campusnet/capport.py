@@ -57,6 +57,10 @@ def _safe_url(value: object) -> str:
     text = value.strip()
     if not text or len(text) > 2048:
         return ""
+    # 控制字符（含 \r\n\t 与空字节）不进 URL：http.client 会在请求时以 InvalidURL 拒绝，
+    # 不如在解析入口就丢掉（审查 login-protocols-4 收尾）。
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text):
+        return ""
     try:
         parts = urlsplit(text)
     except ValueError:

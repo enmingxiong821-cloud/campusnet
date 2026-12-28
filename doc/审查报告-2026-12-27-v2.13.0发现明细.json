@@ -1288,11 +1288,11 @@
    "title": "committed audit evidence/workpaper 过期且仍含宿主机 SID/主机名，手工脱敏破坏证据完整性",
    "file": "audit/evidence.json",
    "line": 10,
-   "evidence": "evidence.json:10、80 的 output_tail 含 `<UserId>S-1-5-21-4097961392-3268929887-1172605926-1001</UserId>` 与 `<UserId>CXEMCASPIAN6610\\user</UserId>`，:97 `_meta.workdir` 含本机路径；_meta.generated_at 为 2026-12-22T16:03:37+08:00，早于 c916b68（12-23）及之后 v2.9-v2.13 大量改动，C2-02 的 PASS 已不可复现。commit 2cdd0f5 直接手改了 evidence.json/workpaper.md 把用户名替换为 user（仅 16/12 行），说明证据不是原始工具产物；workpaper.md:3-4 仍留 `{{CONTRACT_ID}}/{{NDA_ID}}/{{VENDOR_PRODUCT}}/{{BUILD_ID}}/{{AUDIT_DATE}}` 未解析占位符，却给出 PASS 9/9。",
+   "evidence": "evidence.json:10、80 的 output_tail 含 `<UserId><SID></UserId>` 与 `<UserId><主机名>\\user</UserId>`，:97 `_meta.workdir` 含本机路径；_meta.generated_at 为 2026-12-22T16:03:37+08:00，早于 c916b68（12-23）及之后 v2.9-v2.13 大量改动，C2-02 的 PASS 已不可复现。commit 2cdd0f5 直接手改了 evidence.json/workpaper.md 把用户名替换为 user（仅 16/12 行），说明证据不是原始工具产物；workpaper.md:3-4 仍留 `{{CONTRACT_ID}}/{{NDA_ID}}/{{VENDOR_PRODUCT}}/{{BUILD_ID}}/{{AUDIT_DATE}}` 未解析占位符，却给出 PASS 9/9。",
    "impact": "仓库存档的全 PASS 审计底稿对当前版本是过期/不可信证据；宿主机主机名 + 账户 SID 仍可识别具体机器（与 12-25 声称的脱敏目标不一致）；手工编辑 evidence 后再次 `--run` 会把脱敏旧条目与新真实路径混写，进一步破坏溯源。",
    "fix": "不要把运行产物作为手改文件入库：要么 gitignore evidence.json/workpaper.md，要么在 `_meta` 记录 commit/version 并在 `--run` 时整份重生成；在引擎写 evidence 前对 output_tail 做可配置脱敏（SID、主机名、Users 路径）；清理现有 evidence 中的主机标识并重新在 HEAD 上生成底稿。",
    "confidence": "high",
-   "verify_reason": "evidence.json 的 C1-01 output_tail 仍含 `<UserId>S-1-5-21-4097961392-3268929887-1172605926-1001</UserId>` 与 `<UserId>CXEMCASPIAN6610\\user</UserId>`，C4-02 同样带完整任务 XML，_meta.generated_at=2026-12-22T16:03:37+08:00 且 workdir 为 ``；早于 c916b68（12-23）及之后版本，C2-02 PASS 已不可复现。git show 2cdd0f5 证实对 evidence.json（16 行）与 workpaper.md（12 行）做过手工替换（用户名→user），SID/主机名未清。workpaper.md:3-4 仍为未解析的 {{CONTRACT_ID}}/{{NDA_ID}}/{{VENDOR_PRODUCT}}/{{BUILD_ID}}/{{AUDIT_DATE}} 却给出 PASS 9/9。证据链与脱敏结论均不成立。",
+   "verify_reason": "evidence.json 的 C1-01 output_tail 仍含 `<UserId><SID></UserId>` 与 `<UserId><主机名>\\user</UserId>`，C4-02 同样带完整任务 XML，_meta.generated_at=2026-12-22T16:03:37+08:00 且 workdir 为 ``；早于 c916b68（12-23）及之后版本，C2-02 PASS 已不可复现。git show 2cdd0f5 证实对 evidence.json（16 行）与 workpaper.md（12 行）做过手工替换（用户名→user），SID/主机名未清。workpaper.md:3-4 仍为未解析的 {{CONTRACT_ID}}/{{NDA_ID}}/{{VENDOR_PRODUCT}}/{{BUILD_ID}}/{{AUDIT_DATE}} 却给出 PASS 9/9。证据链与脱敏结论均不成立。",
    "merged_titles": [],
    "id": "P2-66"
   },

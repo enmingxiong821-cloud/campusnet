@@ -103,6 +103,33 @@ def substitute(value, mapping: dict[str, str]):
     return value
 
 
+def build_mapping(target: dict | None, overrides: dict[str, str] | None = None) -> dict[str, str]:
+    """内置占位符 + 目标档案 vars + 命令行覆盖；vars 里可以引用内置占位符（如 {{REPO_ROOT}}）。"""
+    builtin = builtin_vars()
+    target_vars = {
+        str(key): substitute(str(value), builtin)
+        for key, value in ((target or {}).get("vars") or {}).items()
+    }
+    return {**builtin, **target_vars, **(overrides or {})}
+
+
+def resolve_workdir(target: dict | None, target_path: Path, mapping: dict[str, str]) -> Path:
+    """解析目标档案 workdir：支持占位符，缺失目录按配置错误退出 2（不回退 cwd）。"""
+    configured = str((target or {}).get("workdir", "."))
+    resolved = substitute(configured, mapping)
+    workdir = Path(resolved)
+    if workdir.is_absolute():
+        workdir = workdir.resolve()
+    else:
+        workdir = (target_path.parent / workdir).resolve()
+    if not workdir.is_dir():
+        _config_error(
+            f"目标档案 workdir 不存在或不是目录：{configured!r}"
+            f"（相对路径以目标档案所在目录为基准）"
+        )
+    return workdir
+
+
 def unresolved_names(value) -> list[str]:
     """列出仍留在字符串里的占位符名（去重、按出现顺序）。"""
     found: list[str] = []
@@ -499,11 +526,7 @@ def main(argv: list[str] | None = None) -> int:
         if target_path.is_file() else ""
     )
 
-    mapping = {
-        **builtin_vars(),
-        **{k: str(v) for k, v in (target.get("vars") or {}).items()},
-        **_parse_overrides(args.var),
-    }
+    mapping = build_mapping(target, _parse_overrides(args.var))
     spec = substitute(spec, mapping)
     engagement = substitute(
         {**spec.get("engagement", {}), **(target.get("engagement") or {})}, mapping
@@ -520,11 +543,7 @@ def main(argv: list[str] | None = None) -> int:
     workpaper_path = out_dir / "workpaper.md"
     redactor = Redactor(target)
 
-    workdir = Path(target.get("workdir", "."))
-    if not workdir.is_absolute():
-        workdir = (target_path.parent / workdir).resolve()
-    if not workdir.is_dir():
-        workdir = Path.cwd()
+    workdir = resolve_workdir(target, target_path, mapping)
 
     checks = [(cat, ck) for cat in spec["categories"] for ck in cat["checks"]]
 

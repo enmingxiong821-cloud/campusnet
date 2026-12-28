@@ -78,6 +78,42 @@ def test_doctor_reports_unwritable_database_dir(tmp_path, monkeypatch) -> None: 
     assert doctor_mod.exit_code(checks) == 1
 
 
+def test_root_check_creates_missing_data_dir(tmp_path, monkeypatch) -> None:  # noqa: ANN001
+    """审查 ops-platform-5：冻结版首次运行时数据目录还不存在，要先建再写探针。"""
+    target = tmp_path / "fresh-home" / "campusnet"
+    monkeypatch.setattr(doctor_mod, "ROOT", target)
+    monkeypatch.setattr(doctor_mod.sys, "frozen", True, raising=False)
+
+    check = doctor_mod._root_check()
+
+    assert check.status == doctor_mod.OK
+    assert check.name == "数据目录"
+    assert target.is_dir()
+    assert not (target / ".campusnet-doctor.tmp").exists()
+
+
+def test_root_check_fails_when_root_is_a_file(tmp_path, monkeypatch) -> None:  # noqa: ANN001
+    blocker = tmp_path / "blocked"
+    blocker.write_text("not a dir", encoding="utf-8")
+    monkeypatch.setattr(doctor_mod, "ROOT", blocker)
+
+    check = doctor_mod._root_check()
+
+    assert check.status == doctor_mod.FAIL
+    assert "不可写" in check.detail
+
+
+def test_setup_first_run_with_missing_root_does_not_fail(tmp_path, monkeypatch) -> None:  # noqa: ANN001
+    """首次 setup 的 doctor 第 4 步不应因数据目录尚不存在而报 FAIL。"""
+    target = tmp_path / "brand-new" / "data"
+    monkeypatch.setattr(doctor_mod, "ROOT", target)
+
+    checks = doctor_mod.run(probe=False)
+
+    assert _by_name(checks)["仓库目录"].status == doctor_mod.OK
+    assert doctor_mod.exit_code(checks) == 0
+
+
 def test_doctor_probe_uses_account_targets(store, account, monkeypatch) -> None:  # noqa: ANN001
     """探活项要覆盖多目标配置：第一个被拦、第二个放行即算在线。"""
     account.probe_url = "http://127.0.0.1:1/blocked http://127.0.0.1:2/ok"

@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import re
 import time
@@ -57,7 +58,10 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 def eportal_root(portal_url: str) -> str:
     """`scheme://host[:port][/prefix]/eportal`。"""
-    parts = urllib.parse.urlsplit((portal_url or "").strip())
+    try:
+        parts = urllib.parse.urlsplit((portal_url or "").strip())
+    except ValueError:
+        return ""
     if not parts.scheme or not parts.netloc:
         return ""
     path = parts.path or ""
@@ -67,7 +71,10 @@ def eportal_root(portal_url: str) -> str:
 
 
 def _origin(url: str) -> str:
-    parts = urllib.parse.urlsplit((url or "").strip())
+    try:
+        parts = urllib.parse.urlsplit((url or "").strip())
+    except ValueError:
+        return ""
     return f"{parts.scheme}://{parts.netloc}" if parts.scheme and parts.netloc else ""
 
 
@@ -97,12 +104,12 @@ def _request(
     xhr: bool = True,
     timeout: float = _TIMEOUT,
 ) -> tuple[int, str, dict[str, str]]:
-    hdrs = stealth.headers(xhr=xhr, referer=referer, method=method, origin=_origin(referer))
-    data = urllib.parse.urlencode(form).encode("utf-8") if form is not None else None
-    if data is not None:
-        hdrs["Content-Type"] = "application/x-www-form-urlencoded; charset=UTF-8"
-    request = urllib.request.Request(url, data=data, headers=hdrs, method=method)
     try:
+        hdrs = stealth.headers(xhr=xhr, referer=referer, method=method, origin=_origin(referer))
+        data = urllib.parse.urlencode(form).encode("utf-8") if form is not None else None
+        if data is not None:
+            hdrs["Content-Type"] = "application/x-www-form-urlencoded; charset=UTF-8"
+        request = urllib.request.Request(url, data=data, headers=hdrs, method=method)
         with opener.open(request, timeout=timeout) as resp:
             raw = charset_mod.decompress(resp.read(300_000), resp.headers.get("Content-Encoding"))
             hdrs_out = {k.lower(): v for k, v in resp.headers.items()}
@@ -116,7 +123,7 @@ def _request(
         hdrs_out = {k.lower(): v for k, v in (exc.headers or {}).items()}
         raw = charset_mod.decompress(raw, hdrs_out.get("content-encoding"))
         return exc.code, charset_mod.decode(raw), hdrs_out
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException, ValueError) as exc:
         raise RuijieError(f"连不上门户接口（{type(exc).__name__}）") from exc
 
 
@@ -138,7 +145,10 @@ def extract_query_string(text: str, location: str = "") -> str:
 
 def query_string_from_portal(portal_url: str) -> str:
     """门户地址自身带查询串时直接用（如用户从浏览器地址栏复制）。"""
-    parts = urllib.parse.urlsplit((portal_url or "").strip())
+    try:
+        parts = urllib.parse.urlsplit((portal_url or "").strip())
+    except ValueError:
+        return ""
     return parts.query if parts.query else ""
 
 
@@ -339,7 +349,7 @@ def logout(
     if state not in ("success", "offline") and qs:
         # 有些网关只认 GET 的 InterFace.do?method=logout&queryString=...
         emit("submit", "POST 注销未成功，改 GET 重试")
-        url = f"{root}/InterFace.do?method=logout?{urllib.parse.urlencode({'queryString': qs})}"
+        url = f"{root}/InterFace.do?method=logout&{urllib.parse.urlencode({'queryString': qs})}"
         status, text, _ = _request(
             opener, url, method="GET", referer=referer, xhr=True, timeout=timeout
         )

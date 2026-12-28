@@ -27,6 +27,12 @@ from typing import Any, Callable
 from urllib.parse import urlsplit
 
 _FAKE_NETWORKS = (ipaddress.IPv4Network("198.18.0.0/15"),)
+CREATE_NO_WINDOW = 0x08000000
+
+
+def _no_window_flags() -> int:
+    """pythonw 宿主跑 route/ip 时不弹控制台窗（审查 ops-platform-3）。"""
+    return CREATE_NO_WINDOW if os.name == "nt" else 0
 
 
 @dataclass
@@ -64,7 +70,12 @@ def _safe(getter: Callable[[], str] | None) -> str:
 
 def _run(args: list[str], timeout: float = 5.0) -> str:
     try:
-        proc = subprocess.run(args, capture_output=True, timeout=timeout)
+        proc = subprocess.run(
+            args,
+            capture_output=True,
+            timeout=timeout,
+            creationflags=_no_window_flags(),
+        )
     except (OSError, ValueError, subprocess.SubprocessError):
         return ""
     if proc.returncode != 0:
@@ -192,6 +203,26 @@ def default_ssid() -> str:
     return wifi_mod.current_ssid()
 
 
+def _ssid_unavailable_note() -> str:
+    """默认路径读不到 SSID 时，向 wifi 问清原因（审查 ops-platform-4）。
+
+    区分「确实没连无线」（返回空串，沿用原来的不匹配语义）与「平台/工具
+    根本读不到 SSID」（返回明确说明，让跳过原因不是含糊的『SSID 未知』）。
+    """
+    from . import wifi as wifi_mod
+
+    try:
+        probe = wifi_mod.probe_ssid()
+    except Exception:  # noqa: BLE001 - 探测失败按未知处理
+        return ""
+    if probe.status == wifi_mod.SSID_UNSUPPORTED:
+        detail = f"（{probe.detail}）" if probe.detail else ""
+        return f"当前平台无法读取 Wi-Fi SSID{detail}"
+    if probe.status == wifi_mod.SSID_ERROR:
+        return "读取 Wi-Fi SSID 失败"
+    return ""
+
+
 def default_gateway(portal_url: str = "", interface: str = "") -> str:
     return route_gateway(portal_url=portal_url, interface=interface)
 
@@ -213,10 +244,19 @@ def evaluate(
 
     ssid = ""
     if ssid_spec:
-        ssid = _safe(ssid_getter or default_ssid)
+        note = ""
+        if ssid_getter is not None:
+            ssid = _safe(ssid_getter)
+        else:
+            ssid = _safe(default_ssid)
+            if not ssid:
+                note = _ssid_unavailable_note()
         wanted = [part.lower() for part in _split(ssid_spec)]
         if not ssid or not any(part in ssid.lower() for part in wanted):
-            reason = f"SSID {ssid or '未知'} 不匹配 {ssid_spec}"
+            if not ssid and note:
+                reason = f"{note}，跳过 match_ssid={ssid_spec}"
+            else:
+                reason = f"SSID {ssid or '未知'} 不匹配 {ssid_spec}"
             return MatchVerdict(
                 False, True, reason, f"ssid={ssid}|gw=|spec={ssid_spec}|{gw_spec}"
             )

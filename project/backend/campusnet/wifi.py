@@ -16,7 +16,9 @@ from __future__ import annotations
 
 import os
 import re
+import shutil
 import subprocess
+import sys
 import time
 from dataclasses import dataclass
 from typing import Any
@@ -27,6 +29,17 @@ CREATE_NO_WINDOW = 0x08000000
 NETSH_TIMEOUT = 8.0
 CONNECT_WAIT = 30.0
 
+#: probe_ssid() 的状态：读到 SSID / 确认没有无线连接 / 平台或工具不支持 / 查询失败。
+SSID_CONNECTED = "connected"
+SSID_NO_WIRELESS = "no_wireless"
+SSID_UNSUPPORTED = "unsupported"
+SSID_ERROR = "error"
+
+# macOS 较新版本把 airport 从 PATH 拿掉了，但文件还留在框架目录里。
+_AIRPORT_PATHS = (
+    "/System/Library/PrivateFrameworks/Apple80211.framework/Versions/Current/Resources/airport",
+)
+
 
 @dataclass
 class WifiCheck:
@@ -35,6 +48,21 @@ class WifiCheck:
     ok: bool
     detail: str
     ssid: str = ""
+
+
+@dataclass
+class SsidProbe:
+    """一次当前 SSID 探测的结果。
+
+    审查 ops-platform-4：status 用来区分「确实没有无线连接 / 没有无线网卡」
+    与「这个平台（或缺少工具）根本读不到 SSID」。前者按有线放行是合理语义，
+    后者要让 match_ssid / wifi_ssid 给出明确的跳过原因，而不是悄悄判成
+    不匹配（账号永远被跳过）或当成有线（热点保护静默失效）。
+    """
+
+    ssid: str = ""
+    status: str = SSID_ERROR
+    detail: str = ""
 
 
 @dataclass
@@ -69,9 +97,12 @@ class AccessPoint:
 
 
 def _run_netsh(args: list[str], timeout: float = NETSH_TIMEOUT) -> tuple[bool, str]:
-    """跑 netsh 并返回 (成功, 合并输出)。
+    """跑一条系统命令并返回 (成功, 合并输出)。
 
-    刻意不接受环境里的代理配置：这是本机系统调用，与 http_proxy 无关。
+    名字是历史沿用（Windows 上调用的是 netsh）；macOS / Linux 的
+    iwgetid、nmcli、networksetup、airport 也走这里，保持超时、编码与
+    CREATE_NO_WINDOW 的处理只有一份。刻意不接受环境里的代理配置：
+    这是本机系统调用，与 http_proxy 无关。
     """
     kwargs: dict[str, Any] = {}
     if os.name == "nt":
@@ -90,16 +121,19 @@ def _run_netsh(args: list[str], timeout: float = NETSH_TIMEOUT) -> tuple[bool, s
     return proc.returncode == 0, (out + err).strip()
 
 
-def current_ssid() -> str:
-    """当前连上的无线网 SSID；有线连接或网卡关闭时返回空串。
+def _platform() -> str:
+    """当前平台标识（windows / darwin / linux / 其它）。测试可 monkeypatch。"""
+    if os.name == "nt":
+        return "windows"
+    if sys.platform == "darwin":
+        return "darwin"
+    if sys.platform.startswith("linux"):
+        return "linux"
+    return sys.platform or "posix"
 
-    netsh 输出是本地化的，中英文的字段名不同，所以按 `SSID :` 的形状
-    取值而不写死关键词。顺带跳过 BSSID 行——它也叫 SSID 段的邻居，
-    误读会拿到一串 MAC 地址。
-    """
-    ok, out = _run_netsh(["netsh", "wlan", "show", "interfaces"])
-    if not ok:
-        return ""
+
+def _parse_netsh_ssid(out: str) -> str:
+    """从 netsh show interfaces 输出里取 SSID；跳过 BSSID 行。"""
     for line in out.splitlines():
         if "BSSID" in line.upper():
             continue
@@ -110,6 +144,165 @@ def current_ssid() -> str:
             # 于是空 SSID 反而被判成「连着别的网」。
             return m.group(1).strip()
     return ""
+
+
+def _windows_ssid_probe() -> SsidProbe:
+    ok, out = _run_netsh(["netsh", "wlan", "show", "interfaces"])
+    if not ok:
+        return SsidProbe(status=SSID_ERROR, detail=out)
+    ssid = _parse_netsh_ssid(out)
+    if ssid:
+        return SsidProbe(ssid=ssid, status=SSID_CONNECTED)
+    return SsidProbe(status=SSID_NO_WIRELESS, detail="未连接无线网（有线或无线网卡已关闭）")
+
+
+def _tool_missing(out: str) -> bool:
+    """_run_netsh 把 FileNotFoundError 包成 "FileNotFoundError: ..." 字符串。"""
+    return (out or "").lstrip().startswith("FileNotFoundError")
+
+
+def _linux_ssid_probe() -> SsidProbe:
+    """Linux：优先 iwgetid（wireless-tools），其次 NetworkManager 的 nmcli。"""
+    ran = False
+    ok, out = _run_netsh(["iwgetid", "-r"])
+    if not _tool_missing(out):
+        ran = True
+        if ok and out.strip():
+            ssid = out.strip().splitlines()[0].strip()
+            if ssid:
+                return SsidProbe(ssid=ssid, status=SSID_CONNECTED)
+    ok, out = _run_netsh(["nmcli", "-t", "-f", "active,ssid", "dev", "wifi"])
+    if not _tool_missing(out):
+        ran = True
+        if ok:
+            for line in out.splitlines():
+                if ":" not in line:
+                    continue
+                active, _, name = line.partition(":")
+                if active.strip().lower() not in ("yes", "是"):
+                    continue
+                # nmcli -t 把 SSID 里的冒号转义成 \:，反斜杠转义成 \\
+                name = re.sub(r"\\(.)", r"\1", name).strip()
+                if name:
+                    return SsidProbe(ssid=name, status=SSID_CONNECTED)
+    if not ran:
+        return SsidProbe(
+            status=SSID_UNSUPPORTED,
+            detail="缺少 iwgetid / nmcli，无法读取 Wi-Fi SSID",
+        )
+    return SsidProbe(
+        status=SSID_NO_WIRELESS, detail="未连接无线网（有线或无线网卡关闭）"
+    )
+
+
+def _parse_darwin_wifi_devices(out: str) -> list[str]:
+    """解析 networksetup -listallhardwareports：Wi-Fi 端口对应的 Device。"""
+    devices: list[str] = []
+    lines = (out or "").splitlines()
+    for index, line in enumerate(lines):
+        low = line.lower()
+        if not any(token in low for token in ("wi-fi", "airport")) and "无线" not in line:
+            continue
+        for follow in lines[index + 1 : index + 3]:
+            if follow.strip().lower().startswith("device:"):
+                device = follow.split(":", 1)[1].strip()
+                if device:
+                    devices.append(device)
+    return devices
+
+
+def _airport_binary() -> str | None:
+    found = shutil.which("airport")
+    if found:
+        return found
+    for candidate in _AIRPORT_PATHS:
+        if os.path.exists(candidate):
+            return candidate
+    return None
+
+
+def _darwin_ssid_probe() -> SsidProbe:
+    """macOS：networksetup 走系统自带，airport -I 作为兜底。"""
+    tool_found = False
+    ok, out = _run_netsh(["networksetup", "-listallhardwareports"])
+    if _tool_missing(out):
+        networksetup_missing = True
+    else:
+        networksetup_missing = False
+        if ok:
+            tool_found = True
+            text = out or ""
+            devices = _parse_darwin_wifi_devices(text)
+            if not devices and (
+                "hardware port" in text.lower() or "device:" in text.lower()
+            ):
+                # networksetup 正常应答但列表里没有 Wi-Fi 端口：确实没有无线网卡
+                return SsidProbe(status=SSID_NO_WIRELESS, detail="未发现 Wi-Fi 网卡")
+            for device in devices:
+                ok_dev, out_dev = _run_netsh(
+                    ["networksetup", "-getairportnetwork", device]
+                )
+                answer = (out_dev or "").strip()
+                if not ok_dev or not answer:
+                    continue
+                low = answer.lower()
+                if "not associated" in low or "未与" in answer or "未关联" in answer:
+                    continue
+                parts = re.split(r"[:：]", answer, maxsplit=1)
+                if len(parts) != 2:
+                    continue
+                label, name = parts[0], parts[1].strip()
+                low_label = label.lower()
+                if not name:
+                    continue
+                if "wi-fi" in low_label or "airport" in low_label or "网络" in label:
+                    return SsidProbe(ssid=name, status=SSID_CONNECTED)
+        elif not networksetup_missing:
+            tool_found = True
+    airport = _airport_binary()
+    if airport:
+        tool_found = True
+        ok, out = _run_netsh([airport, "-I"])
+        if ok:
+            match = re.search(r"^\s*SSID:\s*(.+?)\s*$", out or "", re.M)
+            if match and match.group(1).strip():
+                return SsidProbe(ssid=match.group(1).strip(), status=SSID_CONNECTED)
+    if not tool_found:
+        return SsidProbe(
+            status=SSID_UNSUPPORTED,
+            detail="缺少 networksetup / airport，无法读取 Wi-Fi SSID",
+        )
+    return SsidProbe(
+        status=SSID_NO_WIRELESS, detail="未连接无线网（有线或无线网卡关闭）"
+    )
+
+
+def probe_ssid() -> SsidProbe:
+    """探测当前 SSID 并带回状态：读到了 / 没有无线连接 / 平台不支持 / 查询失败。"""
+    name = _platform()
+    try:
+        if name == "windows":
+            return _windows_ssid_probe()
+        if name == "darwin":
+            return _darwin_ssid_probe()
+        if name == "linux":
+            return _linux_ssid_probe()
+    except Exception as exc:  # noqa: BLE001 - 探测失败按读不到 SSID 处理
+        return SsidProbe(status=SSID_ERROR, detail=f"{type(exc).__name__}: {exc}")
+    return SsidProbe(
+        status=SSID_UNSUPPORTED,
+        detail=f"当前平台（{name}）不支持读取 Wi-Fi SSID",
+    )
+
+
+def current_ssid() -> str:
+    """当前连上的无线网 SSID；有线连接、网卡关闭或平台读不到时返回空串。
+
+    Windows 走 netsh，输出是本地化的（中英文标签不同），所以按 `SSID :`
+    的形状取值而不写死关键词，并跳过 BSSID 行。macOS / Linux 走各自的
+    系统工具（审查 ops-platform-4）；需要区分「读不到」的原因时用 probe_ssid()。
+    """
+    return probe_ssid().ssid
 
 
 def ensure_campus_wifi(ssid_patterns: list[str], connect_wait: float = CONNECT_WAIT) -> WifiCheck:
@@ -128,10 +321,19 @@ def ensure_campus_wifi(ssid_patterns: list[str], connect_wait: float = CONNECT_W
         # 用户从配置文件读出 ["", ""] 时不该被算成「配了规则且不匹配」。
         return WifiCheck(True, "未配置 SSID 规则，跳过网络身份检查")
 
-    ssid = current_ssid()
+    probe = probe_ssid()
+    ssid = probe.ssid
     if not ssid:
-        # 有线连接是常态，不能因为读不到 SSID 就判定「不在校园网」
-        return WifiCheck(True, "未连接无线网（有线或网卡关闭），跳过身份检查")
+        # 有线连接是常态，不能因为读不到 SSID 就判定「不在校园网」；
+        # 但平台/工具读不到时要把原因说清楚，不再一律说成「有线」。
+        if probe.status == SSID_UNSUPPORTED:
+            return WifiCheck(
+                True,
+                f"当前平台无法读取 Wi-Fi SSID（{probe.detail}），跳过身份检查",
+            )
+        if probe.status == SSID_NO_WIRELESS:
+            return WifiCheck(True, "未连接无线网（有线或网卡关闭），跳过身份检查")
+        return WifiCheck(True, "读不到当前 Wi-Fi SSID（查询失败或超时），跳过身份检查")
 
     if any(p.lower() in ssid.lower() for p in wanted):
         return WifiCheck(True, f"已连接校园网（{ssid}）", ssid)

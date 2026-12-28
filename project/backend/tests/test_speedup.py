@@ -218,7 +218,7 @@ def _install_fake_winreg(monkeypatch: pytest.MonkeyPatch, store: dict | None = N
 
 
 def test_registry_get_set_delete_roundtrip(monkeypatch: pytest.MonkeyPatch) -> None:
-    store = _install_fake_winreg(monkeypatch)
+    _install_fake_winreg(monkeypatch)
     assert sp._reg_get(sp.SYS_PROFILE_KEY, "X") is None
     ok, detail = sp._reg_set(sp.SYS_PROFILE_KEY, "X", 0xFFFFFFFF)
     assert ok and "X=" in detail
@@ -1725,3 +1725,56 @@ def test_speedup_powershell_calls_use_shared_exe(
     assert sp.dns_servers()[0]["servers"] == ["223.5.5.5"]
     assert sp.dns_target_interface() == "以太网"
     assert [call[0] for call in calls] == ["/opt/pwsh", "/opt/pwsh", "/opt/pwsh"]
+
+
+# ---------------------------------------------------------------- 畸形 URL（审查 cli-api-6）
+
+
+def test_speedtest_malformed_urls_are_handled() -> None:
+    """畸形 url 不再让 urlsplit/.port 的 ValueError 冒出来（审查 cli-api-6）。"""
+    for bad in ("http://[bad", "http://example.com:99999/x"):
+        result = sp.speedtest(url=bad, streams=1, seconds=1.0)
+        assert result["ok"] is False
+        assert "url 不合法" in result["error"]
+
+    assert sp.speedtest_multi(urls=["http://[bad"])["ok"] is False
+    assert sp.speedtest_ipv6(urls=["http://[bad"])["ok"] is False
+    assert sp.speedtest_upload(urls=["http://[bad"])["ok"] is False
+    assert sp.speedtest_interfaces(urls=["http://[bad"])["ok"] is False
+    assert sp.speedtest_bound("127.0.0.1", urls=["http://[bad"])["ok"] is False
+
+
+def test_speedtest_multi_skips_malformed_candidates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: dict = {}
+
+    def fake_targets(targets, streams=4, seconds=6.0, timeout=15.0, **kw):  # noqa: ANN001, ANN201, ANN003
+        seen["targets"] = list(targets)
+        return {
+            "ok": True, "mbps": 1.0, "bytes": 1, "seconds": 1.0, "streams": streams,
+            "url": targets[0], "urls": list(targets), "errors": [],
+        }
+
+    monkeypatch.setattr(sp, "_speedtest_targets", fake_targets)
+    out = sp.speedtest_multi(urls=["http://[bad", "http://ok/1"])
+    assert out["ok"] is True
+    assert seen["targets"] == ["http://ok/1"]
+
+
+def test_diagnose_dns_hint_mentions_static_restriction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """docs-consistency-1：--dns 提示要写明仅对自动获取 DNS 的接口生效。"""
+    monkeypatch.setattr(sp.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(sp, "net_adapters", lambda: [])
+    monkeypatch.setattr(sp, "wifi_status", lambda: None)
+    monkeypatch.setattr(sp, "tcp_global", lambda: {})
+    monkeypatch.setattr(sp, "_reg_get", lambda path, name: None)
+    monkeypatch.setattr(sp, "wifi_power_ac", lambda: None)
+    monkeypatch.setattr(sp, "dns_servers", lambda: [{"interface": "以太网", "servers": ["1.1.1.1"]}])
+    monkeypatch.setattr(sp, "rank_dns", lambda: [{"server": "223.5.5.5", "latency_ms": 5.0}])
+    monkeypatch.setattr(sp, "dns_latency", lambda server, **k: 8.0)
+    by_key = {item.key: item for item in sp.diagnose()}
+    assert "静态 DNS" in by_key["dns"].hint
+    assert "仅对自动获取 DNS 的接口生效" in by_key["dns"].hint

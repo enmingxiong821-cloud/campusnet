@@ -378,3 +378,15 @@ def test_request_unreachable_returns_zero() -> None:
         eportal._opener(False), f"http://127.0.0.1:{port}/eportal/", timeout=1
     )
     assert status == 0 and text == ""
+
+
+def test_request_http_exception_returns_zero() -> None:
+    """_request 遇 http.client.HTTPException（BadStatusLine 等）折成 (0, '')（审查 login-protocols-4）。"""
+    import http.client
+
+    class _BoomOpener:
+        def open(self, *a, **k):  # noqa: ANN002, ANN003
+            raise http.client.BadStatusLine("garbage")
+
+    status, text = eportal._request(_BoomOpener(), "http://10.0.0.1/eportal/", timeout=1)
+    assert status == 0 and text == ""

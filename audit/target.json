@@ -1,7 +1,7 @@
 {
   "name": "campusnet-windows",
   "description": "被测产品：校园网自连（campusnet）—— Windows 本机、计划任务（AtStartup）载体。同一产品换机器/换目标档案只改这份档案；换不同产品还需另写 checks 模板与 probes（当前模板为 campusnet 专用）。",
-  "workdir": "..",
+  "workdir": "{{REPO_ROOT}}",
   "engagement": {
     "contract_ref": "{{CONTRACT_ID}}",
     "nda_ref": "{{NDA_ID}}",
@@ -11,9 +11,9 @@
   },
   "vars": {
     "TASK_NAME": "campusnet",
-    "RUN_PY": "utils/run.py",
-    "DB_PATH": "database/campusnet.db",
-    "SRUN_PY": "project/backend/campusnet/srun.py",
+    "RUN_PY": "{{REPO_ROOT}}/utils/run.py",
+    "DB_PATH": "{{REPO_ROOT}}/database/campusnet.db",
+    "SRUN_PY": "{{REPO_ROOT}}/project/backend/campusnet/srun.py",
     "ACCOUNT_ID": "12"
   }
 }

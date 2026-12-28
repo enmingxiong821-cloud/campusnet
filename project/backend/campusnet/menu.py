@@ -44,7 +44,11 @@ def _relaunch_elevated(args: list[str]) -> int:
         + " -Wait -PassThru; exit $p.ExitCode } catch { exit 1 }"
     )
     try:
-        proc = subprocess.run([exe, "-NoProfile", "-Command", script], timeout=600)
+        proc = subprocess.run(
+            [exe, "-NoProfile", "-Command", script],
+            timeout=600,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
     except (OSError, subprocess.SubprocessError):
         return 1
     return 0 if proc.returncode == 0 else 1

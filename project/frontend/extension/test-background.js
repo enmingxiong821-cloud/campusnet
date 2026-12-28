@@ -1049,6 +1049,203 @@ function probeWith(fetchImpl) {
       });
     }
 
+    describe('⑧ 审查 extension-mobile-2/3：门户留空交给本地服务、/api/check 超时');
+
+    console.log('\n[extension-mobile-2：portalUrl 留空 + 本地服务可用]');
+    {
+      // 设置页明示「门户地址留空是合法状态（只探活、登录交给本地服务）」。
+      // 旧代码先判 !portalUrl 直接 no_portal，本地服务永远收不到 /api/check。
+      const storage = { data: { enabled: true, portalUrl: '' } };
+      const calls = [];
+      const { api } = loadBackground(storage, async (url) => {
+        calls.push(url);
+        if (url.endsWith('/api/health')) {
+          return { ok: true, status: 200, json: async () => ({ ok: true }) };
+        }
+        if (url.endsWith('/api/check')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true,
+              results: [{ online: true, state: 'online', message: '网络已放行' }],
+            }),
+          };
+        }
+        return { status: 302, headers: { get: () => 'http://portal/login' } };
+      });
+      const result = await api.checkOnce();
+      check('门户留空时仍把这一轮交给本地服务', () => {
+        eq(result.via, 'local-service', 'via');
+        eq(result.online, true, 'online');
+        truthy(calls.some(u => u.endsWith('/api/check')), '调用了 /api/check');
+        eq(result.reason, undefined, '不该是 no_portal');
+      });
+      check('门户留空交给本地服务时不再记「未配置门户地址」', () => {
+        const messages = (storage.data.events || []).map(e => e.message).join('\n');
+        eq(messages.includes('未配置门户地址'), false, messages);
+      });
+    }
+    {
+      // 门户留空 + 本地服务不可用：仍应回落到 no_portal（不能变成别的错误）
+      const storage = { data: { enabled: true, portalUrl: '' } };
+      const { api } = loadBackground(storage, async (url) => {
+        if (url.includes('127.0.0.1:2268')) throw new Error('Failed to fetch');
+        return { status: 302, headers: { get: () => 'http://portal/login' } };
+      });
+      const result = await api.checkOnce();
+      check('门户留空且本地服务不可用仍判 no_portal', () => {
+        eq(result.reason, 'no_portal');
+        eq(result.online, false);
+      });
+    }
+    {
+      // 门户留空 + 关掉本地服务：扩展无事可做，保持 no_portal
+      const storage = { data: { enabled: true, portalUrl: '', useLocalService: false } };
+      let localCalls = 0;
+      const { api } = loadBackground(storage, async (url) => {
+        if (url.includes('127.0.0.1:2268')) localCalls += 1;
+        return { status: 302, headers: { get: () => 'http://portal/login' } };
+      });
+      const result = await api.checkOnce();
+      check('门户留空且关闭本地服务时不请求本地服务、判 no_portal', () => {
+        eq(result.reason, 'no_portal');
+        eq(localCalls, 0, '本地服务请求次数');
+      });
+    }
+
+    console.log('\n[extension-mobile-3：/api/check 超时与不再回落双登录]');
+    // 迷你 fetch：尊重 AbortSignal，让旧代码的 2 秒超时真的会中止请求
+    function abortableFetch(handler) {
+      return (url, options = {}) => {
+        const { signal } = options;
+        return new Promise((resolve, reject) => {
+          const abortErr = () => {
+            const e = new Error('The operation was aborted.');
+            e.name = 'AbortError';
+            return e;
+          };
+          if (signal && signal.aborted) { reject(abortErr()); return; }
+          const onAbort = () => reject(abortErr());
+          if (signal) signal.addEventListener('abort', onAbort, { once: true });
+          Promise.resolve().then(() => handler(url, options)).then(
+            (v) => { if (signal) signal.removeEventListener('abort', onAbort); resolve(v); },
+            (e) => { if (signal) signal.removeEventListener('abort', onAbort); reject(e); },
+          );
+        });
+      };
+    }
+    {
+      // /api/check 直接 AbortError（等价于超时）→ 不能再回落扩展自己的登录
+      const storage = {
+        data: {
+          enabled: true,
+          portalUrl: 'http://portal/login',
+          username: 'u',
+          password: 'p',
+          probeUrls: ['http://probe.test/x'],
+        },
+      };
+      let posted = 0;
+      const { api } = loadBackground(storage, async (url) => {
+        if (url.endsWith('/api/health')) {
+          return { ok: true, status: 200, json: async () => ({ ok: true }) };
+        }
+        if (url.endsWith('/api/check')) {
+          const e = new Error('aborted');
+          e.name = 'AbortError';
+          throw e;
+        }
+        if (url === 'http://portal/login') {
+          posted += 1;
+          return { ok: true, status: 200, text: async () => '{"result":1}' };
+        }
+        return { status: 302, headers: { get: () => 'http://portal/login' } };
+      });
+      const result = await api.checkOnce();
+      check('/api/check 超时后不回落扩展登录', () => {
+        eq(posted, 0, '扩展不该再向门户 POST 登录');
+        eq(result.via, 'local-service', 'via');
+        eq(result.reason, 'timeout', 'reason');
+        eq(result.online, false, '探活未放行，保持离线');
+      });
+      check('超时日志说明本轮不再由扩展重复登录', () => {
+        const messages = (storage.data.events || []).map(e => e.message).join('\n');
+        truthy(messages.includes('本地服务检测超时'), messages);
+        eq(messages.includes('登录结果'), false, '不该出现扩展登录结果');
+      });
+    }
+    {
+      // 完整检测常超过 2 秒：mock 让 /api/check 2.1 秒后才返回。
+      // 旧代码 2 秒超时会中止并回落扩展登录；新代码 60 秒超时下应正常拿到结果。
+      const storage = {
+        data: {
+          enabled: true,
+          portalUrl: 'http://portal/login',
+          username: 'u',
+          password: 'p',
+          probeUrls: ['http://probe.test/x'],
+        },
+      };
+      let posted = 0;
+      const { api } = loadBackground(storage, abortableFetch(async (url) => {
+        if (url.endsWith('/api/health')) {
+          return { ok: true, status: 200, json: async () => ({ ok: true }) };
+        }
+        if (url.endsWith('/api/check')) {
+          await new Promise(r => setTimeout(r, 2100));
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true,
+              results: [{ online: true, state: 'online', message: '网络已放行' }],
+            }),
+          };
+        }
+        if (url === 'http://portal/login') {
+          posted += 1;
+          return { ok: true, status: 200, text: async () => '{"result":1}' };
+        }
+        return { status: 302, headers: { get: () => 'http://portal/login' } };
+      }));
+      const result = await api.checkOnce();
+      check('超过 2 秒的本地服务检测不被中止、不回落扩展登录', () => {
+        eq(result.via, 'local-service', 'via');
+        eq(result.online, true, 'online');
+        eq(posted, 0, '扩展没发起登录');
+      });
+    }
+    {
+      // /api/health 仍维持 2 秒短超时：健康检查超时应继续回落扩展实现
+      const storage = {
+        data: {
+          enabled: true,
+          portalUrl: 'http://portal/login',
+          username: 'u',
+          password: 'p',
+          probeUrls: ['http://probe.test/x'],
+        },
+      };
+      let posted = 0;
+      const { api } = loadBackground(storage, async (url) => {
+        if (url.endsWith('/api/health')) {
+          const e = new Error('aborted');
+          e.name = 'AbortError';
+          throw e;
+        }
+        if (url === 'http://portal/login') {
+          posted += 1;
+          return { ok: true, status: 200, text: async () => '{"result":1}' };
+        }
+        return { status: 302, headers: { get: () => 'http://portal/login' } };
+      });
+      await api.checkOnce();
+      check('/api/health 超时仍静默回落扩展登录', () => {
+        eq(posted, 1, '扩展发起登录');
+      });
+    }
+
     console.log(`\n=== 结果：${passed} 通过，${failures.length} 失败 ===\n`);
     for (const [name, s] of groupStats) {
       const mark = s.failed === 0 ? 'OK  ' : 'FAIL';

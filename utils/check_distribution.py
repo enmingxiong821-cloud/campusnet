@@ -82,6 +82,15 @@ LOCAL_USER_PATH = re.compile(
 )
 
 
+#: 宿主机标识形态（dev-process-3/4）：Windows 本机账号 SID 与门户 XML 回传的
+#: <UserId> 域账号形态（主机名 + 反斜杠 + user，闭合标签收尾）。只写通用形态，
+#: 不嵌入任何真实主机名/SID 字面量；审查报告明细与审计产物里都出现过它们被
+#: 原样带进入库文件。
+HOST_IDENTIFIER = re.compile(
+    r"S-1-5-21-[0-9-]{6,}|<UserId>[^<\r\n]*\\user</UserId>"
+)
+
+
 #: 会进发布包的顶层文件，逐条对应 .github/workflows/release.yml 的收集步骤。
 #: 漏掉一个「确实会发出去」的文件，等于给它开一个绕过敏感串检查的后门——
 #: 原来这里只有 README/LICENSE/database 两条，install.sh、packaging/、
@@ -184,6 +193,8 @@ def scan_file(
         rules.append("疑似手机号")
     if LOCAL_USER_PATH.search(text):
         rules.append("疑似本机用户路径")
+    if HOST_IDENTIFIER.search(text):
+        rules.append("疑似本机 SID/主机名标识")
     for index, pattern in enumerate(local or [], start=1):
         # 只报编号不报内容：清单里的值本身就是敏感的，不能进 CI 日志。
         if pattern.search(text):

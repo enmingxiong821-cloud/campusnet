@@ -136,3 +136,86 @@ def test_p2_42_ping_uses_origin_health_uri() -> None:
     assert "Uri _healthUri(String baseUrl)" in src
     assert "'$baseUrl/api/health'" not in src, "不能再直接字符串拼接 baseUrl 路径"
     assert "path: '/api/health'" in src
+
+
+# ---------------------------------------------------------------- 审查 v2.15.0 frontend-web-1
+
+
+def test_p2_web1_api_allow_not_ok_keeps_partial_results() -> None:
+    """后端业务失败/部分成功是 HTTP 200 + ok:false 且不带顶层 error。
+
+    api() 要支持 allowNotOk 让调用点读到分项结果，否则这些接口的逐项分支不可达，
+    catch 里只剩没有信息量的「HTTP 200」；同时非 allowNotOk 的错误要带出响应体与
+    真实原因（detail/message/errors）。
+    """
+    src = _read(INDEX)
+    api_body = src[src.index("async function api(path, opts = {})") : src.index("let authRequired = false;")]
+    assert "allowNotOk = false" in api_body
+    assert "const notOk = !!(data && data.ok === false);" in api_body
+    assert "if (!res.ok || (notOk && !allowNotOk))" in api_body
+    assert "data.detail || data.message" in api_body
+    assert "err.status = res.status;" in api_body
+    assert "err.data = data;" in api_body
+    assert "data.ok === false) {" not in api_body, "不能再把 ok:false 一律当整次调用失败"
+
+    slices = {
+        "speedFix": ("async function speedFix(", "const SPEED_KIND_LABEL"),
+        "runSpeedTest": ("async function runSpeedTest(", "function renderIpv6("),
+        "connectWifi": ("async function connectWifi(", "async function runEgressCheck("),
+        "runUsageSample": ("async function runUsageSample(", "function renderDdns("),
+        "ddnsUpdate": ("async function ddnsUpdate(", "async function runUsageCheck("),
+        "runUsageCheck": ("async function runUsageCheck(", "async function runIpv6Check("),
+        "runIpv6Check": ("async function runIpv6Check(", "const TAB_KEYS"),
+    }
+    bodies = {k: src[src.index(a) : src.index(b)] for k, (a, b) in slices.items()}
+    expected = {
+        "speedFix": "/api/speed/fix",
+        "runSpeedTest": "/api/speed/test",
+        "connectWifi": "/api/wifi/connect",
+        "runUsageSample": "/api/usage/sample",
+        "ddnsUpdate": "/api/ddns/update",
+        "runUsageCheck": "/api/usage'",
+        "runIpv6Check": "/api/speed/test",
+    }
+    for name, route in expected.items():
+        body = bodies[name]
+        assert route in body, f"{name} 找不到 {route}"
+        assert "allowNotOk: true" in body, f"{name} 的 {route} 调用应传 allowNotOk: true"
+    # 后端契约里的分项分支仍然存在且可读
+    assert "r.results" in bodies["speedFix"]
+    assert "r.interfaces" in bodies["runSpeedTest"]
+    assert "r.detail" in bodies["connectWifi"]
+    assert "r.alerts" in bodies["runUsageSample"]
+    assert "res.errors" in bodies["ddnsUpdate"]
+
+
+# ---------------------------------------------------------------- 审查 v2.15.0 frontend-web-2
+
+
+def test_p2_web2_settings_save_requires_loaded() -> None:
+    """/api/settings 未成功加载时保存会用 HTML 默认值覆盖整份服务端设置。"""
+    src = _read(INDEX)
+    assert "let settingsLoaded = false;" in src
+
+    load_body = src[src.index("async function loadSettings()") : src.index("function toggleNotifyFields()")]
+    assert "if (settingsLoaded && settingsDirty)" in load_body, "未加载成功时不应被脏标记挡住重读"
+    assert "settingsLoaded = true;" in load_body
+    assert "$('btnSaveSettings').disabled = false;" in load_body
+    assert "if (!settingsLoaded) $('btnSaveSettings').disabled = true;" in load_body
+
+    save_body = src[src.index("async function saveSettings()") : src.index("async function testNotify()")]
+    assert "if (!settingsLoaded) {" in save_body, "未加载守卫不能丢"
+    assert "设置尚未从服务端加载成功" in save_body
+    assert "return;" in save_body[:1500]
+    # 空串不再被 `|| 0` 静默当成 0（关掉采样/抖动），改为显式校验
+    assert "+$('setUsageInterval').value || 0" not in save_body
+    assert "+$('setStealthJitter').value || 0" not in save_body
+    assert "usageIntervalText === ''" in save_body
+    assert "stealthJitterText === ''" in save_body
+    assert "usage_sample_interval: Math.max(0, +usageIntervalText)" in save_body
+    assert "stealth_jitter_pct: Math.min(50, Math.max(0, +stealthJitterText))" in save_body
+
+    # HTML 默认值：通知开关默认「否」，保存按钮在加载成功前禁用
+    assert re.search(r'<select id="setQualityNotify"><option value="0">否</option><option value="1">是</option></select>', src)
+    assert re.search(r'<select id="setDdnsNotify"><option value="0">否</option><option value="1">是</option></select>', src)
+    assert re.search(r'<button id="btnSaveSettings" disabled>', src)

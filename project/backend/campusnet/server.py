@@ -59,11 +59,104 @@ BODY_READ_TIMEOUT = 5.0
 # 来者不拒地开线程，几十个空连接就能把服务饿死。设了之后超时会由
 # handle_one_request 捕获 TimeoutError 并关闭连接，线程随即释放。
 # 10 秒比请求体的 5 秒宽：这里等的是正常的慢客户端，不是已经开始的传输。
+# 审查 security-core-5：这两个都是「整次请求行+头 / 整个请求体」的总截止时间，
+# 由 _DeadlineReader 逐次 recv 前按剩余时间收窄，不是逐次 recv 超时。
 HEADER_READ_TIMEOUT = 10.0
+# 并发连接（线程）上限（审查 security-core-5）：ThreadingHTTPServer 每连接一条
+# 线程且来者不拒，不设上限时一批慢连接就能把线程/内存耗尽。超出上限的新连接
+# 直接关闭，不排队也不开线程。
+MAX_CONNECTIONS = 64
+
+
+class _DeadlineReader:
+    """带「总截止时间」的 socket 读取器，替代 stdlib 无时限的缓冲 rfile。
+
+    审查 security-core-5：socket 的 timeout 是逐次 recv 超时——客户端每几秒发
+    1 字节就能无限续命（1 MiB 体可拖约 48 天）。这里给请求行/请求头与请求体
+    各设一个 time.monotonic() 总截止时间，每次 recv 前取
+    min(单次上限, 剩余时间)；越过截止时间即抛 TimeoutError（子类 OSError）。
+
+    只实现 BaseHTTPRequestHandler / http.client.parse_headers 用到的接口：
+    readline(limit) 与 read(n)。内部缓冲保留多读到的字节，keep-alive 下一条
+    请求仍从缓冲区续读，不会丢数据。
+    """
+
+    def __init__(self, sock: socket.socket, per_read_timeout: float) -> None:
+        self._sock = sock
+        self._per_read = per_read_timeout
+        self._deadline = time.monotonic() + per_read_timeout
+        self._buffer = bytearray()
+        self._closed = False
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    def close(self) -> None:
+        self._closed = True
+        self._buffer.clear()
+
+    def start_request(self, total_timeout: float) -> None:
+        """给当前读取阶段一个总时限：请求头用 HEADER_READ_TIMEOUT，体用 BODY_READ_TIMEOUT。"""
+        self._deadline = time.monotonic() + total_timeout
+
+    def _fill(self) -> bool:
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("读取超过总时限")
+        self._sock.settimeout(min(self._per_read, remaining))
+        chunk = self._sock.recv(65536)
+        if not chunk:
+            return False
+        self._buffer.extend(chunk)
+        return True
+
+    def readline(self, limit: int = -1) -> bytes:
+        max_len = limit if limit is not None and limit > 0 else None
+        while True:
+            newline = self._buffer.find(b"\n")
+            if newline >= 0:
+                end = newline + 1
+                if max_len is not None and end > max_len:
+                    end = max_len
+                data = bytes(self._buffer[:end])
+                del self._buffer[:end]
+                return data
+            if max_len is not None and len(self._buffer) >= max_len:
+                data = bytes(self._buffer[:max_len])
+                del self._buffer[:max_len]
+                return data
+            if not self._fill():
+                data = bytes(self._buffer)
+                self._buffer.clear()
+                return data
+
+    def read(self, size: int = -1) -> bytes:
+        if size is None or size < 0:
+            chunks = [bytes(self._buffer)]
+            self._buffer.clear()
+            while self._fill():
+                chunks.append(bytes(self._buffer))
+                self._buffer.clear()
+            return b"".join(chunks)
+        if size == 0:
+            return b""
+        while len(self._buffer) < size:
+            if not self._fill():
+                break
+        data = bytes(self._buffer[:size])
+        del self._buffer[:size]
+        return data
 
 
 class _QuietServer(ThreadingHTTPServer):
     """客户端半路断开、或往 TLS 端口发明文 HTTP 时，不打整段 traceback。"""
+
+    max_connections = MAX_CONNECTIONS
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._connection_slots = threading.BoundedSemaphore(self.max_connections)
 
     def handle_error(self, request: Any, client_address: Any) -> None:
         import ssl as _ssl
@@ -72,6 +165,23 @@ class _QuietServer(ThreadingHTTPServer):
         if isinstance(exc, (_ssl.SSLError, ConnectionError, TimeoutError)):
             return
         super().handle_error(request, client_address)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        """并发连接已满时直接关掉新连接，不为它新建线程（审查 security-core-5）。"""
+        if not self._connection_slots.acquire(blocking=False):
+            self.close_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._connection_slots.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._connection_slots.release()
 
 
 class ApiError(Exception):
@@ -169,6 +279,20 @@ def _account_from_payload(
         value = payload.get(key, default)
         return default if value is None else value
 
+    # 审查 cli-api-2 / P2-1：密码字段只接受字符串或 JSON null。
+    # - null / 缺省 / 纯空白字符串 = 没提供密码（保留已存密码，主机门禁按未提供处理）；
+    # - 非字符串（false、数字等）直接 400，不再 str() 成 'False' 覆盖已存密码。
+    raw_password = payload.get("password")
+    password_value = base.password
+    if raw_password is None:
+        pass
+    elif not isinstance(raw_password, str):
+        raise ApiError(
+            HTTPStatus.BAD_REQUEST, "password 必须是字符串"
+        )
+    elif raw_password.strip():
+        password_value = raw_password
+
     account = Account(
         id=base.id,
         name=str(take("name", base.name)).strip(),
@@ -178,7 +302,7 @@ def _account_from_payload(
             or "http://www.msftconnecttest.com/connecttest.txt"
         ).strip(),
         username=str(take("username", base.username)).strip(),
-        password=str(take("password", base.password)),
+        password=password_value,
         username_field=str(take("username_field", base.username_field)).strip(),
         password_field=str(take("password_field", base.password_field)).strip(),
         password_mode=str(take("password_mode", base.password_mode) or "plain"),
@@ -202,10 +326,26 @@ def _account_from_payload(
         account.enabled = bool(raw_enabled)
     else:
         raise ApiError(HTTPStatus.BAD_REQUEST, "enabled 必须是 true/false")
-    extra = take("extra_fields", base.extra_fields) or {}
-    account.extra_fields = (
-        {str(k): str(v) for k, v in extra.items()} if isinstance(extra, dict) else {}
-    )
+    # 审查 cli-api-3：extra_fields 非对象（且非 null）返回 400，不再静默清空成 {}
+    # 把已有 capture 模板 / wifi_ssid / user_type 等配置抹掉；值必须是字符串。
+    raw_extra = payload.get("extra_fields")
+    if raw_extra is None:
+        extra = base.extra_fields
+        account_extra = dict(extra) if isinstance(extra, dict) else {}
+    elif not isinstance(raw_extra, dict):
+        raise ApiError(
+            HTTPStatus.BAD_REQUEST, "extra_fields 必须是 JSON 对象（键值均为字符串）"
+        )
+    else:
+        if not all(
+            isinstance(key, str) and isinstance(value, str)
+            for key, value in raw_extra.items()
+        ):
+            raise ApiError(
+                HTTPStatus.BAD_REQUEST, "extra_fields 的键和值都必须是字符串"
+            )
+        account_extra = dict(raw_extra)
+    account.extra_fields = account_extra
 
     # 审查 P3-3 / P3-5：字段不变量校验与凭据导入共用 credentials.validate_account：
     # login_mode / 密码编码白名单、max_retries 1–20、门户与探活地址都必须是
@@ -213,15 +353,42 @@ def _account_from_payload(
     invalid = credentials_mod.validate_account(account)
     if invalid:
         raise ApiError(HTTPStatus.BAD_REQUEST, invalid)
-    if not account.password and existing is not None and not payload.get("password"):
-        account.password = existing.password
     if (
         existing is not None
         and existing.password
-        and not str(payload.get("password") or "").strip()
+        and (raw_password is None or not raw_password.strip())
     ):
         _require_pw_for_host_change(existing, account)
     return account
+
+
+def _utf8_safe_text(value: Any) -> str:
+    """把输入规整成可 UTF-8 编码的字符串（孤立代理项替换为 '?'）。
+
+    审查 security-core-2：json.loads 接受 "\\ud800" 这样的孤立代理项转义，随后
+    encode("utf-8")（令牌比较、配对码哈希）会抛 UnicodeEncodeError，落到分发层
+    通用异常变成 500 并逐请求写 events 表。
+    """
+    text = str(value)
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return text.encode("utf-8", "replace").decode("utf-8")
+    return text
+
+
+def _sanitize_json_value(value: Any) -> Any:
+    """递归把 JSON 里所有字符串做代理项安全化（key 也处理）。"""
+    if isinstance(value, str):
+        return _utf8_safe_text(value)
+    if isinstance(value, dict):
+        return {
+            _utf8_safe_text(key): _sanitize_json_value(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_sanitize_json_value(item) for item in value]
+    return value
 
 
 class ApiHandler(BaseHTTPRequestHandler):
@@ -239,6 +406,25 @@ class ApiHandler(BaseHTTPRequestHandler):
     trust_proxy: bool = False
 
     # ---------- 基础工具 ----------
+    def setup(self) -> None:
+        super().setup()
+        # 审查 security-core-5：stdlib 的 rfile 是无时限缓冲流，逐次 readline/read
+        # 只受 socket 逐次 recv 超时约束，慢速滴流可无限占住线程。改用带总截止
+        # 时间的读取器；先关掉 stdlib 建的那个 makefile，避免重复持有引用。
+        original = self.rfile
+        self.rfile = _DeadlineReader(self.connection, self.timeout or HEADER_READ_TIMEOUT)
+        try:
+            original.close()
+        except Exception:  # noqa: BLE001 - 关闭旧流失败不影响后续读取
+            pass
+
+    def handle_one_request(self) -> None:
+        # 每条请求（keep-alive 复用同一连接时也一样）重新起算请求头总时限。
+        reader = self.rfile
+        if isinstance(reader, _DeadlineReader):
+            reader.start_request(HEADER_READ_TIMEOUT)
+        super().handle_one_request()
+
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002, D102
         return  # 静默，避免刷屏
 
@@ -262,17 +448,30 @@ class ApiHandler(BaseHTTPRequestHandler):
         if length > MAX_REQUEST_BODY:
             self.close_connection = True
             raise ApiError(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "请求体超过 1 MiB 上限")
-        previous_timeout = self.connection.gettimeout()
-        try:
-            self.connection.settimeout(BODY_READ_TIMEOUT)
-            raw = self.rfile.read(length) if length else b""
-        except (TimeoutError, OSError) as exc:
-            self.close_connection = True
-            raise ApiError(
-                HTTPStatus.REQUEST_TIMEOUT, "请求体读取超时或连接中断"
-            ) from exc
-        finally:
-            self.connection.settimeout(previous_timeout)
+        reader = self.rfile
+        if isinstance(reader, _DeadlineReader):
+            # 审查 security-core-5：请求体同样是总截止时间（BODY_READ_TIMEOUT 整段），
+            # 分块读由 _DeadlineReader 在每次 recv 前收窄超时。
+            reader.start_request(BODY_READ_TIMEOUT)
+            try:
+                raw = reader.read(length) if length else b""
+            except (TimeoutError, OSError) as exc:
+                self.close_connection = True
+                raise ApiError(
+                    HTTPStatus.REQUEST_TIMEOUT, "请求体读取超时或连接中断"
+                ) from exc
+        else:
+            previous_timeout = self.connection.gettimeout()
+            try:
+                self.connection.settimeout(BODY_READ_TIMEOUT)
+                raw = self.rfile.read(length) if length else b""
+            except (TimeoutError, OSError) as exc:
+                self.close_connection = True
+                raise ApiError(
+                    HTTPStatus.REQUEST_TIMEOUT, "请求体读取超时或连接中断"
+                ) from exc
+            finally:
+                self.connection.settimeout(previous_timeout)
         if len(raw) != length:
             self.close_connection = True
             raise ApiError(HTTPStatus.BAD_REQUEST, "请求体长度不足")
@@ -291,7 +490,9 @@ class ApiHandler(BaseHTTPRequestHandler):
             ) from exc
         if not isinstance(data, dict):
             raise ApiError(HTTPStatus.BAD_REQUEST, "请求体必须是 JSON 对象")
-        return data
+        # 审查 security-core-2：孤立代理项在这里统一安全化，后面任何
+        # encode("utf-8")（令牌校验、配对码哈希、事件文本）都不会再炸成 500。
+        return _sanitize_json_value(data)
 
     def _is_https(self) -> bool:
         """当前连接是否 HTTPS：TLS 直连，或反代声明了 X-Forwarded-Proto: https。"""
@@ -986,7 +1187,9 @@ def _coerce_setting(key: str, value: Any) -> Any:
     return value
 
 
-def routes_system(store: Store) -> dict[tuple[str, str], Handler]:
+def routes_system(
+    store: Store, manager: MonitorManager
+) -> dict[tuple[str, str], Handler]:
     def health(_: dict[str, Any], h: ApiHandler) -> None:
         h._send(
             HTTPStatus.OK,
@@ -1019,6 +1222,17 @@ def routes_system(store: Store) -> dict[tuple[str, str], Handler]:
                    for key, value in payload.items()}
         for key, value in checked.items():
             store.set_setting(key, value)
+        monitor = manager.monitor
+        if monitor is not None:
+            # 审查 cli-api-4：PUT /api/settings 以前只落库不热更新已构造的 Monitor，
+            # GET /api/monitor 仍报旧值、_next_delay / headless 也继续按旧值跑。
+            # 这里与 POST /api/monitor/start 同口径同步到运行中的实例。
+            if "interval" in checked:
+                from .monitor import Monitor
+
+                monitor.interval = Monitor._clamp(int(checked["interval"]))
+            if "headless" in checked:
+                monitor.headless = bool(checked["headless"])
         stealth.configure_from_store(store)
         h._send(HTTPStatus.OK, {"ok": True, "settings": store.all_settings()})
 
@@ -1409,7 +1623,9 @@ def routes_pair(
         from . import pair as pair_mod
 
         payload = h._read_body()
-        code = str(payload.get("code", "")).strip().upper()
+        # 审查 security-core-2：孤立代理项会让 code_hash 的 encode("utf-8") 抛
+        # UnicodeEncodeError（500 + 写事件），先做 UTF-8 安全化。
+        code = _utf8_safe_text(payload.get("code", "")).strip().upper()
         if not code:
             raise ApiError(HTTPStatus.BAD_REQUEST, "缺少配对码")
         chash = pair_mod.code_hash(code)
@@ -1426,13 +1642,28 @@ def routes_pair(
             raise ApiError(HTTPStatus.UNAUTHORIZED, "配对码无效或已过期")
         now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         if record["expires_at"] < now:
+            # 审查 security-core-3：已用/过期/已锁定同样算失败尝试，统一先过
+            # 来源限速——否则持有已用或已过期码的人可继续无限刷 events（已用
+            # 记录到过期才 purge，过期记录更可能长期留在库里）。
+            if _pair_source_failed(h.client_address):
+                raise ApiError(
+                    HTTPStatus.TOO_MANY_REQUESTS, "尝试次数过多，请稍后再试"
+                )
             store.record_pair_failure(chash)
             store.add_event("配对失败：配对码已过期", level="warning", stage="pair")
             raise ApiError(HTTPStatus.UNAUTHORIZED, "配对码已过期")
         if record["used_at"]:
+            if _pair_source_failed(h.client_address):
+                raise ApiError(
+                    HTTPStatus.TOO_MANY_REQUESTS, "尝试次数过多，请稍后再试"
+                )
             store.add_event("配对失败：配对码已被使用", level="warning", stage="pair")
             raise ApiError(HTTPStatus.UNAUTHORIZED, "配对码已被使用")
         if record["failures"] >= pair_mod.MAX_FAILURES:
+            if _pair_source_failed(h.client_address):
+                raise ApiError(
+                    HTTPStatus.TOO_MANY_REQUESTS, "尝试次数过多，请稍后再试"
+                )
             store.add_event(
                 "配对失败：尝试次数过多已锁定", level="warning", stage="pair"
             )
@@ -1442,6 +1673,10 @@ def routes_pair(
         user_agent = h.headers.get("User-Agent", "")
         if not store.mark_pair_code_used(chash, user_agent):
             # 上面的 used_at 检查到这一步之间，码可能已被另一个并发请求领走。
+            if _pair_source_failed(h.client_address):
+                raise ApiError(
+                    HTTPStatus.TOO_MANY_REQUESTS, "尝试次数过多，请稍后再试"
+                )
             store.add_event("配对失败：配对码已被使用", level="warning", stage="pair")
             raise ApiError(HTTPStatus.UNAUTHORIZED, "配对码已被使用")
         store.add_event("扫码配对成功", level="info", stage="pair")
@@ -1482,7 +1717,9 @@ def routes_auth(auth: ApiAuth | None) -> dict[tuple[str, str], Handler]:
             )
             return
         payload = h._read_body()
-        token = str(payload.get("token", ""))
+        # 审查 security-core-2：token 里的孤立代理项会让 check_token 的
+        # encode("utf-8") 抛 UnicodeEncodeError（500）；先做 UTF-8 安全化。
+        token = _utf8_safe_text(payload.get("token", ""))
         session = auth.login(token)
         if session is None:
             h._send(
@@ -1719,6 +1956,13 @@ def routes_quality(
         url = payload.get("url", "")
         if not isinstance(url, str):
             raise ApiError(HTTPStatus.BAD_REQUEST, "url 必须是字符串")
+        if url.strip():
+            # 审查 cli-api-6：畸形 url（如 http://[bad、端口越界）会让 speedup 里的
+            # urlsplit/.port 抛 ValueError，落成 500 并写 error 事件；这里先按 400 拒。
+            try:
+                _ = urllib.parse.urlsplit(url.strip()).port
+            except ValueError:
+                raise ApiError(HTTPStatus.BAD_REQUEST, "url 不合法") from None
         streams = int(_clamped_float(payload.get("streams", 4), 4, 1, 16))
         seconds = _clamped_float(payload.get("seconds", 6), 6.0, 1.0, 30.0)
         multi = _bool_field(payload, "multi")
@@ -1972,7 +2216,7 @@ def build_handler(
         routes_actions(store, manager),
         routes_monitor(store, manager),
         routes_events(store),
-        routes_system(store),
+        routes_system(store, manager),
         routes_wake(store),
         routes_pair(store, auth),
         routes_quality(store, manager),

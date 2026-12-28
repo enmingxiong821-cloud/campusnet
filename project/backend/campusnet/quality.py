@@ -10,6 +10,7 @@ Monitor 后台按 `quality_interval` 采样（默认 60 秒），也可以 `camp
 
 from __future__ import annotations
 
+import os
 import platform
 import re
 import socket
@@ -21,6 +22,13 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from . import probe as probe_mod
+
+CREATE_NO_WINDOW = 0x08000000
+
+
+def _no_window_flags() -> int:
+    """pythonw 宿主采样 ping/ipconfig 时不弹控制台窗（审查 ops-platform-3）。"""
+    return CREATE_NO_WINDOW if os.name == "nt" else 0
 
 DEFAULT_PING_COUNT = 4
 DEFAULT_PING_TIMEOUT_MS = 1000
@@ -98,6 +106,7 @@ def ping_stats(
             ping_command(host, count, timeout_ms),
             capture_output=True,
             timeout=count * (timeout_ms / 1000.0) + 5,
+            creationflags=_no_window_flags(),
         )
     except (OSError, subprocess.SubprocessError, ValueError):
         return None
@@ -133,13 +142,20 @@ def ping_stats(
 
 
 def tcp_connect_ms(
-    host: str, port: int = DEFAULT_PORT, attempts: int = 3, timeout: float = 2.0
+    host: str,
+    port: int = DEFAULT_PORT,
+    attempts: int = 3,
+    timeout: float = 2.0,
+    *,
+    stop: threading.Event | None = None,
 ) -> dict[str, float | None] | None:
     """TCP 建连耗时（门户/外网服务可达性），返回均值、抖动与失败比例。"""
     if not host:
         return None
     samples: list[float] = []
     for _ in range(max(1, attempts)):
+        if stop is not None and stop.is_set():
+            break
         t0 = time.perf_counter()
         try:
             with socket.create_connection((host, port), timeout=timeout):
@@ -158,14 +174,41 @@ def tcp_connect_ms(
     }
 
 
-def dns_lookup_ms(hostname: str = DNS_TEST_HOST) -> float | None:
-    """域名解析耗时（毫秒）；失败返回 None。"""
+def dns_lookup_ms(
+    hostname: str = DNS_TEST_HOST,
+    *,
+    timeout: float = 2.0,
+    stop: threading.Event | None = None,
+) -> float | None:
+    """域名解析耗时（毫秒）；失败、超时或被停止打断返回 None。
+
+    socket.getaddrinfo 没有超时参数，DNS 卡住时整个后台采样线程会被挂死，
+    stop() 的 join 也跟着失约（审查 monitor-concurrency-2）。放到守护线程里
+    等，带截止时间并响应 stop。
+    """
     if not hostname:
         return None
     t0 = time.perf_counter()
-    try:
-        socket.getaddrinfo(hostname, 80, proto=socket.IPPROTO_TCP)
-    except OSError:
+    done = threading.Event()
+    state: dict[str, BaseException] = {}
+
+    def _resolve() -> None:
+        try:
+            socket.getaddrinfo(hostname, 80, proto=socket.IPPROTO_TCP)
+        except BaseException as exc:  # noqa: BLE001 - 解析失败统一转 None
+            state["error"] = exc
+        finally:
+            done.set()
+
+    worker = threading.Thread(target=_resolve, name="campusnet-dns", daemon=True)
+    worker.start()
+    deadline = time.monotonic() + max(0.05, float(timeout))
+    while not done.wait(0.1):
+        if stop is not None and stop.is_set():
+            return None
+        if time.monotonic() >= deadline:
+            return None
+    if state:
         return None
     return round((time.perf_counter() - t0) * 1000, 2)
 
@@ -176,19 +219,28 @@ def default_gateway() -> str:
     try:
         if system == "windows":
             proc = subprocess.run(
-                ["ipconfig"], capture_output=True, timeout=10
+                ["ipconfig"],
+                capture_output=True,
+                timeout=10,
+                creationflags=_no_window_flags(),
             )
             text = _decode(proc.stdout or b"")
             m = _GATEWAY_RE.search(text)
             return m.group(1) if m else ""
         if system == "darwin":
             proc = subprocess.run(
-                ["route", "-n", "get", "default"], capture_output=True, timeout=5
+                ["route", "-n", "get", "default"],
+                capture_output=True,
+                timeout=5,
+                creationflags=_no_window_flags(),
             )
             m = re.search(r"gateway:\s*(\S+)", _decode(proc.stdout or b""))
             return m.group(1) if m else ""
         proc = subprocess.run(
-            ["ip", "route", "show", "default"], capture_output=True, timeout=5
+            ["ip", "route", "show", "default"],
+            capture_output=True,
+            timeout=5,
+            creationflags=_no_window_flags(),
         )
         m = re.search(r"default via (\S+)", _decode(proc.stdout or b""))
         return m.group(1) if m else ""
@@ -276,7 +328,12 @@ def sample(
         parts = urlsplit(portal_url.strip())
         if parts.hostname:
             portal_host = parts.hostname
-            tcp = tcp_connect_ms(portal_host, portal_port(portal_url), timeout=timeout)
+            if stop is not None:
+                tcp = tcp_connect_ms(
+                    portal_host, portal_port(portal_url), timeout=timeout, stop=stop
+                )
+            else:
+                tcp = tcp_connect_ms(portal_host, portal_port(portal_url), timeout=timeout)
             if tcp:
                 portal_ms = tcp.get("avg_ms")
                 portal_loss = tcp.get("loss_pct")
@@ -287,7 +344,12 @@ def sample(
     ping_target = portal_host or gateway
     ping = ping_stats(ping_target, count=ping_count) if ping_target and not stopped() else None
 
-    dns_ms = None if stopped() else dns_lookup_ms()
+    dns_ms = None
+    if not stopped():
+        if stop is not None:
+            dns_ms = dns_lookup_ms(stop=stop)
+        else:
+            dns_ms = dns_lookup_ms()
 
     t0 = time.perf_counter()
     if stopped():
@@ -296,7 +358,12 @@ def sample(
         canary_ms = None
     else:
         try:
-            pr = probe_mod.probe(canary_url or DEFAULT_CANARY, timeout=timeout)
+            # 账号的 probe_url 支持空格/逗号分隔的多目标，检测主路径走的是
+            # probe_configured；这里若调单 URL 的 probe() 每次都会 InvalidURL、
+            # online 恒 False，触发假的低质量告警（审查 monitor-concurrency-4）。
+            pr = probe_mod.probe_configured(
+                canary_url or DEFAULT_CANARY, timeout=timeout, stop=stop
+            )
             online = bool(pr.online)
             probe_status = pr.status
         except Exception as exc:  # noqa: BLE001 - 探针本身不该抛，这里兜底

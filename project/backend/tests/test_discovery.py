@@ -456,6 +456,71 @@ def test_analyze_deep_keeps_shallow_result_when_no_nested_form(portal_server) ->
     assert candidate.username_field == ""
 
 
+def _counting_fetch(monkeypatch: pytest.MonkeyPatch) -> list[str]:  # noqa: ANN001
+    calls: list[str] = []
+    real_fetch = discovery._fetch
+
+    def fetch(url, timeout=6.0, method="GET", data=None, referer=""):  # noqa: ANN001, ANN202
+        calls.append(url)
+        return real_fetch(url, timeout=timeout, method=method, data=data, referer=referer)
+
+    monkeypatch.setattr(discovery, "_fetch", fetch)
+    return calls
+
+
+def test_analyze_deep_iframe_cycle_is_bounded(portal_server, monkeypatch) -> None:  # noqa: ANN001
+    """security-surface-5：iframe 互指成环不能无限抓取，也不抛 RecursionError。"""
+    from campusnet import portal
+
+    base, handler = portal_server
+    handler.pages["/a"] = '<html><body><iframe src="/b"></iframe></body></html>'
+    handler.pages["/b"] = '<html><body><iframe src="/a"></iframe></body></html>'
+    calls = _counting_fetch(monkeypatch)
+
+    candidate = discovery._analyze_deep(f"{base}/a", handler.pages["/a"], timeout=3.0)
+
+    assert candidate.username_field == ""
+    assert len(calls) <= 2  # /b 抓一次；/b 指回 /a 被 seen 拦下
+    assert len(calls) <= portal.NESTED_PAGE_LIMIT
+
+
+def test_analyze_deep_wide_nesting_respects_global_budget(portal_server, monkeypatch) -> None:  # noqa: ANN001
+    """security-surface-5：多层链式嵌套的总抓取数封顶 NESTED_PAGE_LIMIT。"""
+    from campusnet import portal
+
+    base, handler = portal_server
+    for i in range(12):
+        handler.pages[f"/p{i}"] = f'<html><body><iframe src="/p{i + 1}"></iframe></body></html>'
+    handler.pages["/p12"] = NESTED_LOGIN_HTML
+    calls = _counting_fetch(monkeypatch)
+
+    candidate = discovery._analyze_deep(
+        f"{base}/p0", handler.pages["/p0"], timeout=3.0, depth=12
+    )
+
+    assert candidate.username_field == ""
+    assert len(calls) == portal.NESTED_PAGE_LIMIT
+
+
+def test_analyze_deep_three_level_nesting_decays_depth(portal_server) -> None:  # noqa: ANN001
+    """security-surface-5：三层嵌套按 depth 递减找到登录页；默认 depth 不越界。"""
+    base, handler = portal_server
+    handler.pages["/l0"] = '<html><body><iframe src="/l1"></iframe></body></html>'
+    handler.pages["/l1"] = '<html><body><iframe src="/l2"></iframe></body></html>'
+    handler.pages["/l2"] = '<html><body><iframe src="/l3"></iframe></body></html>'
+    handler.pages["/l3"] = NESTED_LOGIN_HTML
+
+    default_candidate = discovery._analyze_deep(f"{base}/l0", handler.pages["/l0"], timeout=3.0)
+    assert default_candidate.username_field == ""
+
+    candidate = discovery._analyze_deep(
+        f"{base}/l0", handler.pages["/l0"], timeout=3.0, depth=3
+    )
+    assert candidate.url == f"{base}/l3"
+    assert candidate.username_field == "username"
+    assert candidate.password_field == "password"
+
+
 def test_scan_urls_deep_finds_nested_portal(portal_server) -> None:  # noqa: ANN001
     base, handler = portal_server
     handler.pages["/shell"] = IFRAME_SHELL_HTML

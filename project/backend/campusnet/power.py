@@ -49,6 +49,44 @@ def _run(args: list[str]) -> None:
         raise PowerError(output.strip() or f"命令退出码 {proc.returncode}")
 
 
+# 后台启动的 osascript（macOS 延迟关机脚本）保留引用，避免 Popen 被 GC 时
+# 对仍在运行的子进程报 ResourceWarning；下一次启动时顺手清掉已退出的。
+_DETACHED: list[subprocess.Popen] = []
+
+
+def _run_detached(args: list[str]) -> None:
+    """启动一条立即返回的后台命令，不等它跑完。
+
+    审查 ops-platform-6：macOS 图形会话的 `osascript -e 'delay N' -e shutdown`
+    会阻塞 N 秒，走 _run 的 15 秒超时会在 delay 没结束时就把它杀掉，后面的
+    shutdown 语句永远轮不到执行。其它平台的 --delay 都是「安排后立即返回」，
+    这里也用 Popen 分离启动，保持同一语义。
+    """
+    kwargs: dict[str, object] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = CREATE_NO_WINDOW
+    else:
+        kwargs["start_new_session"] = True
+    try:
+        proc = subprocess.Popen(args, **kwargs)
+    except (OSError, ValueError) as exc:
+        raise PowerError(f"{type(exc).__name__}: {exc}") from exc
+    _DETACHED[:] = [
+        item for item in _DETACHED
+        if not hasattr(item, "poll") or item.poll() is None
+    ]
+    _DETACHED.append(proc)
+
+
+def _is_delayed_osascript(command: list[str], delay: int) -> bool:
+    """macOS 图形会话的延迟脚本：osascript 里带 delay N，不能同步等它。"""
+    return delay > 0 and len(command) >= 2 and command[0] == "osascript"
+
+
 def _shutdown_when(delay: int) -> str:
     """POSIX shutdown 的时间参数：0 为 now，其余按分钟向上取整（最少 +1）。
 
@@ -116,14 +154,20 @@ def reboot_command(delay: int = 0) -> list[str]:
 def shutdown(delay: int = 0, *, dry_run: bool = False) -> str:
     command = shutdown_command(delay)
     if not dry_run:
-        _run(command)
+        if _is_delayed_osascript(command, delay):
+            _run_detached(command)
+        else:
+            _run(command)
     return " ".join(command)
 
 
 def reboot(delay: int = 0, *, dry_run: bool = False) -> str:
     command = reboot_command(delay)
     if not dry_run:
-        _run(command)
+        if _is_delayed_osascript(command, delay):
+            _run_detached(command)
+        else:
+            _run(command)
     return " ".join(command)
 
 

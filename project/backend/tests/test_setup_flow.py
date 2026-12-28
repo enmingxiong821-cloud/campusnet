@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 import sys
 
 import pytest
-
 from campusnet import cli as cli_mod
 from campusnet import doctor as doctor_mod
 from campusnet import setup_flow
@@ -118,6 +118,9 @@ def test_install_browser_deps_runs_pip_then_chromium(monkeypatch) -> None:  # no
     ]
     assert all(kw.get("capture_output") is True for _, kw in calls)
     assert [kw.get("timeout") for _, kw in calls] == [600, 900]
+    # 审查 ops-platform-3：pip 与 chromium 都不能弹控制台黑窗（仅 Windows）
+    flags = 0x08000000 if os.name == "nt" else 0
+    assert [kw.get("creationflags") for _, kw in calls] == [flags, flags]
 
 
 def test_install_browser_deps_pip_failure_keeps_stderr_tail(monkeypatch) -> None:  # noqa: ANN001

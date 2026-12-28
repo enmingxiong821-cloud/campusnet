@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import random
 import re
@@ -109,7 +110,7 @@ def _request(
             pass
         raw = charset_mod.decompress(raw, (exc.headers or {}).get("Content-Encoding"))
         return exc.code, charset_mod.decode(raw)
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException, ValueError) as exc:
         raise DrcomError(f"连不上门户接口（{type(exc).__name__}）") from exc
 
 

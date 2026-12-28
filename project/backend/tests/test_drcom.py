@@ -8,7 +8,6 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
-
 from campusnet import drcom, portal
 from campusnet.portal import LoginResult
 from campusnet.probe import ProbeResult
@@ -252,3 +251,26 @@ def test_portal_drcom_legacy_json_rejection_not_fallback(
     )
     result = portal.login(_account(f"{base}/eportal/portal/login"))
     assert result.state == "failed" and result.terminal is True
+
+
+def test_portal_drcom_login_ac_auth_failure_is_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
+    """「AC认证失败」译出的账号不存在也是终态，不该继续撞门户（审查 login-protocols-7）。"""
+    def fake_login(*a, **k):  # noqa: ANN002, ANN003
+        state, message = drcom.interpret({"result": 0, "msg": "AC认证失败"})
+        return state, message, "rcn=yes"
+
+    monkeypatch.setattr(drcom, "login", fake_login)
+    result = portal.drcom_login(_account("http://10.0.0.1/eportal/portal/login"))
+    assert result.state == "failed" and result.terminal is True
+
+
+def test_request_http_exception_becomes_drcom_error() -> None:
+    """_request 遇 http.client.HTTPException 折成 DrcomError，不裸抛（审查 login-protocols-4）。"""
+    import http.client
+
+    class _BoomOpener:
+        def open(self, *a, **k):  # noqa: ANN002, ANN003
+            raise http.client.BadStatusLine("garbage")
+
+    with pytest.raises(drcom.DrcomError):
+        drcom._request(_BoomOpener(), "http://10.0.0.1/eportal/portal/login", timeout=1)

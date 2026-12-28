@@ -144,16 +144,41 @@ def _ps_quote(text: str) -> str:
     return "'" + str(text).replace("'", "''") + "'"
 
 
+def _cmd_command(switch: str, command: str) -> str:
+    """把一条命令拼成 cmd.exe 的 /c 或 /k 参数，并再包一层双引号。
+
+    审查 ops-platform-1 / ops-platform-2：cmd.exe 的引号规则（cmd /? 规则 2）
+    规定 /C、/K 后面的剩余串如果以引号开头且不止两个引号，会无条件剥掉首尾
+    一对引号。list2cmdline 生成的两条路径都含空格时正好有 4 个引号，剥完
+    "C:\\Program Files\\..." 就被截成 C:\\Program，命令根本起不来。外层再包
+    一对引号后，cmd 剥掉的正好是这层壳，里面的命令行原样保留。
+    """
+    return switch + ' "' + command + '"'
+
+
+def _wrap_cmd_switch(arguments: str) -> str:
+    """给 /c、/k 后面的命令补上 cmd.exe 需要的外层引号（其它参数原样返回）。"""
+    stripped = str(arguments).strip()
+    low = stripped.lower()
+    if low.startswith("/c "):
+        return _cmd_command(stripped[:2], stripped[3:])
+    if low.startswith("/k "):
+        return _cmd_command(stripped[:2], stripped[3:])
+    return str(arguments)
+
+
 def elevate_command_line(arguments: str) -> str:
     """把一条命令行包成「以管理员身份运行」的 PowerShell 片段（执行时弹 UAC）。
 
     两处要用：生成自我提权的快捷方式（写成 .lnk 的参数），以及菜单里当场提权重跑。
     引号转义只留这一份——两边各转一次，就容易有一边悄悄转错，
     而转错的后果是提权之后跑的不是原来那条命令，在界面上很难看出来。
+    这里顺带处理 cmd /c、cmd /k 的引号剥除规则：调用方照旧传 "/c " +
+    命令行，含空格路径的那一层引号由这里统一补上（审查 ops-platform-2）。
     """
     return (
         "Start-Process -Verb RunAs -FilePath 'cmd.exe' -ArgumentList "
-        + _ps_quote(arguments)
+        + _ps_quote(_wrap_cmd_switch(arguments))
     )
 
 
@@ -201,7 +226,7 @@ def create_windows(shortcuts: tuple[Shortcut, ...], directory: Path) -> tuple[bo
             + "$s.TargetPath = "
             + _ps_quote("cmd.exe")
             + ";$s.Arguments = "
-            + _ps_quote("/k " + command)
+            + _ps_quote(_cmd_command("/k", command))
             + ";$s.WorkingDirectory = "
             + _ps_quote(str(ROOT))
             + ";$s.Description = "

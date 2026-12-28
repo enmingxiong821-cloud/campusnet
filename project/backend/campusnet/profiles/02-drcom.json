@@ -2,7 +2,7 @@
   "id": "drcom",
   "name": "Dr.COM",
   "match_url": ["eportal/portal", "drcom", "dr.com"],
-  "match_body": ["hiddenpwd", "0mkkey", "drcom"],
+  "match_body": ["hiddenpwd", "eportal/portal", "drcom"],
   "login_mode": "drcom",
   "password_mode": "base64",
   "username_fields": ["DDDDD", "username"],

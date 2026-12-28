@@ -45,45 +45,45 @@ _DROP_HEADERS = {
     "cookie",
 }
 
-# 审查 P2-8：认证/会话类请求头不进模板。Authorization（含 Basic base64(user:pw)）、
-# X-...-Token、X-Api-Key 这类值要么是会话令牌，要么是编码后的凭据，写进模板就等于
-# 以明文落进账号 extra_fields，还会随 /api/accounts 回显；回放时由账号配置或
-# CookieJar 提供，这里直接丢弃并在 notes 里点名。
-_SENSITIVE_HEADER_HINTS = (
-    "authorization",
+# 审查 P2-8 / security-surface-3：凭据类键名只维护这一份词表，查询串、表单、
+# JSON 嵌套键、请求头与字段脱敏共用。大小写不敏感、按「包含」匹配，覆盖
+# pass / passwd / password1 / user_pass / upass、pwd / userpwd / mypwd / upwd、
+# pw、0mkkey、secretKey、token、session、auth 等键名。
+_SENSITIVE_KEY_HINTS = (
     "token",
     "secret",
     "api-key",
     "apikey",
     "api_key",
-    "cookie",
-    "session",
-    "password",
+    "pass",
     "passwd",
-)
-
-# 字段名/查询参数里像凭据的提示词：模板里出现这些名字且值不是占位符时打码（审查 P2-8）。
-_SENSITIVE_VALUE_HINTS = (
-    "token",
-    "secret",
-    "api-key",
-    "apikey",
-    "api_key",
     "password",
-    "passwd",
     "upass",
     "pwd",
-    "sessionid",
-    "session_id",
+    "pw",
+    "upwd",
+    "0mkkey",
+    "key",
+    "session",
+    "auth",
     "authorization",
     "credential",
 )
 
-# 文本（URL / 正文 / 请求头值）里 `token=...`、`pwd: ...` 这类片段（审查 P2-8）。
+# 审查 P2-8：认证/会话类请求头不进模板。值要么是会话令牌，要么是编码后的凭据，
+# 写进模板就等于以明文落进账号 extra_fields；回放时由账号配置或 CookieJar 提供。
+_SENSITIVE_HEADER_HINTS = _SENSITIVE_KEY_HINTS + ("cookie",)
+
+# 字段名/查询参数里像凭据的提示词：模板里出现这些名字且值不是占位符时打码。
+_SENSITIVE_VALUE_HINTS = _SENSITIVE_KEY_HINTS
+
+# 文本（URL / 正文 / 请求头值）里 `token=...`、`pass: ...` 这类片段（审查 P2-8）。
+# 键名前后允许任意字母数字/_.- 前缀后缀：键里只要包含敏感词就整值打码（security-surface-3）。
 _SENSITIVE_KV_RE = re.compile(
     r"(?i)(?P<prefix>^|[?&\s;])"
-    r"(?P<key>[A-Za-z0-9_.-]*(?:token|secret|api[_-]?key|apikey|session[_-]?id|"
-    r"password|passwd|upass|authorization)|pwd)"
+    r"(?P<key>[A-Za-z0-9_.-]*(?:"
+    + "|".join(re.escape(hint) for hint in _SENSITIVE_KEY_HINTS)
+    + r")[A-Za-z0-9_.-]*)"
     r"(?P<sep>\s*[=:]\s*)"
     r"(?P<val>\[\[[A-Za-z0-9_]+\]\]|[^\s&;,#\"']+)"
 )
@@ -762,10 +762,28 @@ def load(extra_fields: dict[str, Any] | None) -> dict[str, Any] | None:
     return data
 
 
+_FORM_BODY_RE = re.compile(r"^[^=&\s]+=[^&]*(?:&[^=&\s]+=[^&]*)*$")
+
+
+def _needs_url_encoding(text: str) -> bool:
+    """占位符所在文本是否 URL 或 urlencoded 正文（这两处替换值必须先编码）。"""
+    stripped = text.strip()
+    if stripped.lower().startswith(("http://", "https://")):
+        return True
+    if not stripped or stripped[0] in "{[":
+        return False
+    return bool(_FORM_BODY_RE.fullmatch(stripped))
+
+
 def render_value(
     value: str, *, username: str, password_encoded: str, password_raw: str
 ) -> str:
-    """把模板里的占位符换成当前账号的值。"""
+    """把模板里的占位符换成当前账号的值。
+
+    审查 login-protocols-2：URL 查询串与 urlencoded 正文里的占位符替换值用
+    quote_plus 编码，密码/账号含 & + # % 空格或中文时回放不会被截断、拆成别的
+    参数或让请求行编码失败；JSON/表单字段值和请求头保持原文，由调用方编码。
+    """
     text = str(value)
     # 审查 P3-10：Basic 凭据按当前账号用户名 + 原始密码现算 base64
     basic = _b64(username + ":" + password_raw)
@@ -777,6 +795,9 @@ def render_value(
         (PH_PW, password_encoded),
         (PH_USER, username),
     )
+    encode = _needs_url_encoding(text)
     for needle, replacement in replacements:
+        if encode:
+            replacement = quote_plus(replacement)
         text = text.replace(needle, replacement)
     return text

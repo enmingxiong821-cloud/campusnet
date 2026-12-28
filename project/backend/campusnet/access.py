@@ -22,6 +22,11 @@ from .paths import API_PORT
 PROBE_TARGET = "8.8.8.8"
 CREATE_NO_WINDOW = 0x08000000
 
+
+def _no_window_flags() -> int:
+    """pythonw 宿主调用 tailscale 时不弹控制台窗（审查 ops-platform-3）。"""
+    return CREATE_NO_WINDOW if os.name == "nt" else 0
+
 # 虚拟网卡的名字是系统或厂商在安装时写死的英文，不跟着界面语言走——而真网卡的
 # 显示名恰好相反（中文系统上是「以太网」「WLAN」）。所以这里用黑名单：认不出
 # 名字的一律当成真网卡，宁可留着也不误杀。
@@ -233,7 +238,12 @@ def tailscale_ip() -> str:
     if not exe:
         return ""
     try:
-        proc = subprocess.run([exe, "ip", "-4"], capture_output=True, timeout=10)
+        proc = subprocess.run(
+            [exe, "ip", "-4"],
+            capture_output=True,
+            timeout=10,
+            creationflags=_no_window_flags(),
+        )
     except (OSError, subprocess.SubprocessError):
         return ""
     if proc.returncode != 0:
@@ -293,7 +303,12 @@ def tailscale_status() -> dict[str, Any]:
     if not exe:
         return empty
     try:
-        proc = subprocess.run([exe, "status", "--json"], capture_output=True, timeout=10)
+        proc = subprocess.run(
+            [exe, "status", "--json"],
+            capture_output=True,
+            timeout=10,
+            creationflags=_no_window_flags(),
+        )
     except (OSError, subprocess.SubprocessError):
         return {"installed": True, "running": False, "logged_in": False,
                 "tailnet": "", "hostname": "", "ip": "", "peers": 0}

@@ -11,7 +11,6 @@ import os
 import re
 
 import pytest
-
 from campusnet import cli
 from campusnet.storage import Account
 
@@ -861,7 +860,7 @@ def test_relaunch_tune_elevated_captures_log(
     class _Proc:
         returncode = 0
 
-    def fake_run(cmd, timeout=None):  # noqa: ANN001, ANN201
+    def fake_run(cmd, timeout=None, **kwargs):  # noqa: ANN001, ANN003, ANN201
         seen["cmd"] = cmd
         log.write_text("19/19 项成功\n", encoding="utf-8")  # 模拟提权进程写完日志
         return _Proc()
@@ -901,7 +900,7 @@ def test_relaunch_elevated_replays_cli_main_argv_not_process_argv(
     class _Proc:
         returncode = 0
 
-    def fake_run(cmd, timeout=None):  # noqa: ANN001, ANN201
+    def fake_run(cmd, timeout=None, **kwargs):  # noqa: ANN001, ANN003, ANN201
         seen["cmd"] = cmd
         return _Proc()
 
@@ -2011,3 +2010,21 @@ def test_failover_error_paths(
     rc = cli.main(["failover", "--switch", "以太网", "--dry-run"])
     err = capsys.readouterr().err
     assert rc == 1 and "失败： 切换失败" in err
+
+
+def test_speedtest_malformed_url_exits_2_without_traceback(
+    monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:  # noqa: ANN001
+    """审查 cli-api-6：speedtest --url 传畸形地址给 stderr 提示 + 退出码 2。"""
+    from campusnet import speedup as speedup_mod
+
+    called: list = []
+    monkeypatch.setattr(
+        speedup_mod, "speedtest", lambda **kwargs: called.append(kwargs)
+    )
+    rc = run(["speedtest", "--url", "http://[bad"], monkeypatch)
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert "url 不合法" in captured.err
+    assert "Traceback" not in captured.err
+    assert called == []

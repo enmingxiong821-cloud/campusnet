@@ -10,7 +10,6 @@ import sys
 import types
 
 import pytest
-
 from campusnet import portal
 from campusnet.portal import (
     _candidate_selectors,
@@ -19,7 +18,6 @@ from campusnet.portal import (
     classify_response,
 )
 from campusnet.storage import Account
-
 
 # ---------- 选择器映射（纯函数） ----------
 
@@ -738,3 +736,94 @@ def test_browser_login_content_exception_becomes_login_result(
     assert result.state == "error"
     assert "打开门户失败" in result.message
     assert captured["browser"].closed is True
+
+
+# ---------- 审查 login-protocols-3：浏览器启动异常折成 LoginResult ----------
+
+
+def _install_raising_playwright(
+    monkeypatch: pytest.MonkeyPatch, *, launch_error=None, startup_error=None
+) -> None:
+    class _Chromium:
+        def launch(self, headless=True, channel=None):
+            raise launch_error or RuntimeError("boom")
+
+    class _PW:
+        chromium = _Chromium()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+    def sync_playwright():
+        if startup_error is not None:
+            raise startup_error
+        return _PW()
+
+    module = types.ModuleType("playwright.sync_api")
+    module.sync_playwright = sync_playwright  # type: ignore[attr-defined]
+    package = types.ModuleType("playwright")
+    package.sync_api = module  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "playwright", package)
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", module)
+
+
+def test_browser_login_launch_exception_becomes_login_result(
+    monkeypatch: pytest.MonkeyPatch, account: Account
+) -> None:
+    _install_raising_playwright(
+        monkeypatch,
+        launch_error=RuntimeError("Executable doesn't exist at .../chrome.exe"),
+    )
+    result = browser_login(account)
+    assert result.state == "error"
+    assert "启动浏览器失败" in result.message
+    assert "Executable doesn't exist" in result.message
+
+
+def test_browser_login_sync_playwright_startup_exception_becomes_login_result(
+    monkeypatch: pytest.MonkeyPatch, account: Account
+) -> None:
+    _install_raising_playwright(monkeypatch, startup_error=RuntimeError("driver missing"))
+    result = browser_login(account)
+    assert result.state == "error"
+    assert "启动浏览器失败" in result.message
+
+
+def test_browser_login_falls_back_to_edge_channel(
+    monkeypatch: pytest.MonkeyPatch, account: Account
+) -> None:
+    """没有 Chrome 时先试系统 Edge channel，再退回内置 Chromium。"""
+    page = _Page(content='{"result":1}', url="http://10.0.0.1/ok")
+    seen: list[str | None] = []
+
+    class _Chromium:
+        def launch(self, headless=True, channel=None):
+            seen.append(channel)
+            if channel == "chrome":
+                raise RuntimeError("no chrome")
+            return _Browser(page, headless)
+
+    class _PW:
+        chromium = _Chromium()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+    module = types.ModuleType("playwright.sync_api")
+    module.sync_playwright = lambda: _PW()  # type: ignore[attr-defined]
+    package = types.ModuleType("playwright")
+    package.sync_api = module  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "playwright", package)
+    monkeypatch.setitem(sys.modules, "playwright.sync_api", module)
+    _patch_probe(monkeypatch, online=True)
+
+    result = browser_login(account)
+    assert result.state == "success"
+    assert seen[0] == "chrome"
+    assert seen[1] == "msedge"

@@ -11,7 +11,6 @@ import json
 from types import SimpleNamespace
 
 import pytest
-
 from campusnet import access
 
 
@@ -504,3 +503,24 @@ def test_report_lists_addresses_and_token(monkeypatch):
     assert any("10.0.0.7" in line for line in lines)
     assert any("100.64.0.5" in line for line in lines)
     assert any("abc" in line for line in lines)
+
+
+# ---- 审查 ops-platform-3：tailscale 子进程不弹黑窗 ----
+
+
+def test_tailscale_calls_pass_creationflags(monkeypatch):
+    import os
+
+    expected = 0x08000000 if os.name == "nt" else 0
+    seen: dict = {}
+    monkeypatch.setattr(access.shutil, "which", lambda _name: "tailscale")
+
+    def fake(args, **kwargs):  # noqa: ANN001, ANN003, ANN202
+        seen[args[1]] = kwargs.get("creationflags")
+        return _result(0, b"{}")
+
+    monkeypatch.setattr(access.subprocess, "run", fake)
+    access.tailscale_status()
+    access.tailscale_ip()
+    assert seen.get("status") == expected
+    assert seen.get("ip") == expected

@@ -505,10 +505,10 @@
             <input type="number" id="setNotifyAfter" min="1" max="99" placeholder="3">
           </label>
           <label><span class="lbl">网络质量变差时通知</span>
-            <select id="setQualityNotify"><option value="1">是</option><option value="0">否</option></select>
+            <select id="setQualityNotify"><option value="0">否</option><option value="1">是</option></select>
           </label>
           <label><span class="lbl">DDNS 更新时通知</span>
-            <select id="setDdnsNotify"><option value="1">是</option><option value="0">否</option></select>
+            <select id="setDdnsNotify"><option value="0">否</option><option value="1">是</option></select>
           </label>
           <label><span class="lbl">后台质量采样</span>
             <select id="setQualityEnabled"><option value="1">开启</option><option value="0">关闭</option></select>
@@ -537,7 +537,8 @@
           </label>
         </div>
         <div class="row">
-          <button id="btnSaveSettings">保存设置</button>
+          <!-- 审查 P2：/api/settings 成功加载前按钮保持禁用，防止用 HTML 默认值覆盖服务端设置 -->
+          <button id="btnSaveSettings" disabled>保存设置</button>
           <button class="ghost" id="btnTestNotify">发送测试通知</button>
           <button class="ghost" id="btnDetectPortal">检测门户地址</button>
           <span class="hint" id="detectResult"></span>
@@ -797,7 +798,11 @@ const STAGE_TEXT = {
 const API_TIMEOUT_MS = 120000;
 
 async function api(path, opts = {}) {
-  const { timeout = API_TIMEOUT_MS, ...init } = opts;
+  // 审查 P2：用量/测速/DDNS/无线等接口在「业务失败 / 部分成功」时回的是
+  // HTTP 200 + ok:false（分项结果、errors、detail 都在响应体里，顶层不一定有 error）。
+  // 默认仍把 ok:false 当调用失败；这些调用点传 allowNotOk:true，按后端契约自己读
+  // 分项结果，否则分项分支不可达、catch 里只剩一句没有信息量的「HTTP 200」。
+  const { timeout = API_TIMEOUT_MS, allowNotOk = false, ...init } = opts;
   const controller = timeout > 0 ? new AbortController() : null;
   const timer = controller ? setTimeout(() => controller.abort(), timeout) : 0;
   let res;
@@ -852,11 +857,17 @@ async function api(path, opts = {}) {
   if (res.status === 401 && authRequired && !authPending && !path.startsWith('/api/auth/') && !path.startsWith('/api/pair/')) {
     showAuth('会话已失效，请重新输入控制台令牌');
   }
-  if (!res.ok || data.ok === false) {
+  const notOk = !!(data && data.ok === false);
+  if (!res.ok || (notOk && !allowNotOk)) {
     // 测速接口失败时给的是 errors 数组（每条流的异常）而不是 error 字符串；
-    // 不带出来就会退化成「HTTP 200」，用户看不懂。
-    const detail = data.error || (Array.isArray(data.errors) && data.errors.length ? data.errors.join('; ') : '');
-    throw new Error(detail || `HTTP ${res.status}`);
+    // 部分接口（wifi/connect）给的是 detail / message；不带出来就会退化成
+    // 「HTTP 200」，用户看不懂。完整响应体挂到 err.data 上供调用方按需读取。
+    const detail = (data && (data.error || data.detail || data.message))
+      || (data && Array.isArray(data.errors) && data.errors.length ? data.errors.join('; ') : '');
+    const err = new Error(detail || `HTTP ${res.status}`);
+    err.status = res.status;
+    err.data = data;
+    throw err;
   }
   return data;
 }
@@ -1628,6 +1639,10 @@ async function probeNow() {
  * 提示，人只会以为自己刚才没改上。有未保存修改时就不自动回填了。
  */
 let settingsDirty = false;
+// 审查 P2：/api/settings 至少成功读回一次之前，表单里只有 HTML 默认值（空的通知地址/
+// 密钥/暂停时段、采样与抖动为空、通知开关默认值等）。此标志未置位时禁用保存并在
+// saveSettings 里直接拒绝，否则一次失败/在途的加载就会把整份服务端设置覆盖成默认值。
+let settingsLoaded = false;
 
 const SETTINGS_FIELDS = ['setInterval', 'setHeadless', 'setAutostart',
   'setNotifyChannel', 'setNotifyUrl', 'setNotifyKey', 'setNotifyAfter',
@@ -1644,7 +1659,9 @@ for (const id of SETTINGS_FIELDS) {
 }
 
 async function loadSettings() {
-  if (settingsDirty) {
+  // 已成功加载后仍有未保存修改时不自动回填（原语义）；从未加载成功时不受脏标记
+  // 阻塞，否则默认值上误输入一次就再也读不回服务端设置。
+  if (settingsLoaded && settingsDirty) {
     toast('设置页还有未保存的修改，未从服务重新读取', '', 'settings-dirty');
     return;
   }
@@ -1676,7 +1693,14 @@ async function loadSettings() {
     $('setStealthRedact').value = (settings.stealth_redact === false) ? '0' : '1';
     $('setStealthMask').value = settings.stealth_mask_network ? '1' : '0';
     toggleNotifyFields();
-  } catch (e) { toast('加载设置失败: ' + e.message, 'err'); }
+    settingsLoaded = true;
+    settingsDirty = false;
+    $('btnSaveSettings').disabled = false;
+  } catch (e) {
+    // 没成功读回过就不要放行保存（成功读过时表单里仍是上次的服务端值，可以保留）。
+    if (!settingsLoaded) $('btnSaveSettings').disabled = true;
+    toast('加载设置失败: ' + e.message, 'err');
+  }
 }
 
 function toggleNotifyFields() {
@@ -1688,6 +1712,21 @@ function toggleNotifyFields() {
 }
 
 async function saveSettings() {
+  // 审查 P2：设置尚未从服务端加载成功时，表单只有 HTML 默认值——此时 PUT 会把服务端的
+  // 通知密钥/Webhook/暂停时段清空、用量采样与轮询抖动写成 0，界面还提示「设置已保存」。
+  if (!settingsLoaded) {
+    toast('设置尚未从服务端加载成功，已拒绝保存以免覆盖服务端配置，请稍后重试', 'err');
+    return;
+  }
+  // 审查 P2：这两个数字框原来用 `+value || 0`，空串会被静默当成 0（关掉采样/抖动）。
+  // 明确校验：留空或非数字就拒绝保存，不猜用户意图。
+  const usageIntervalText = $('setUsageInterval').value.trim();
+  const stealthJitterText = $('setStealthJitter').value.trim();
+  if (usageIntervalText === '' || stealthJitterText === ''
+      || Number.isNaN(+usageIntervalText) || Number.isNaN(+stealthJitterText)) {
+    toast('保存失败：「用量自动采样间隔」与「轮询抖动」不能留空，请填写数字', 'err');
+    return;
+  }
   const body = {
     interval: +$('setInterval').value || 15,
     headless: $('setHeadless').value === '1',
@@ -1715,12 +1754,12 @@ async function saveSettings() {
         quality_interval: Math.max(5, +$('setQualityInterval').value || 60),
         quality_alert_score: Math.min(100, Math.max(0, +$('setQualityScore').value || 50)),
         quality_alert_after: Math.max(1, +$('setQualityAfter').value || 3),
-        usage_sample_interval: Math.max(0, +$('setUsageInterval').value || 0),
+        usage_sample_interval: Math.max(0, +usageIntervalText),
         usage_alert_balance: Math.max(0, +$('setUsageAlertBalance').value || 0),
         usage_alert_used_gb: Math.max(0, +$('setUsageAlertGB').value || 0),
         quiet_hours: $('setQuietHours').value.trim(),
         stealth_profile: $('setStealthProfile').value,
-        stealth_jitter_pct: Math.min(50, Math.max(0, +$('setStealthJitter').value || 0)),
+        stealth_jitter_pct: Math.min(50, Math.max(0, +stealthJitterText)),
         stealth_redact: $('setStealthRedact').value === '1',
         stealth_mask_network: $('setStealthMask').value === '1',
       }});
@@ -1947,9 +1986,10 @@ async function speedFix(restore) {
   await once(btn, async () => {
     try {
       const max = Boolean($('chkSpeedMax') && $('chkSpeedMax').checked);
-      const r = await api('/api/speed/fix', { method: 'POST', body: { confirm: true, restore, max }, timeout: 180000 });
-      const okCount = r.results.filter(x => x.ok).length;
-      toast(`${restore ? '恢复默认' : '一键提速'}：${okCount}/${r.results.length} 项成功`, okCount === r.results.length ? 'ok' : 'err');
+      const r = await api('/api/speed/fix', { method: 'POST', body: { confirm: true, restore, max }, timeout: 180000, allowNotOk: true });
+      const results = Array.isArray(r.results) ? r.results : [];
+      const okCount = results.filter(x => x.ok).length;
+      toast(`${restore ? '恢复默认' : '一键提速'}：${okCount}/${results.length} 项成功`, okCount === results.length ? 'ok' : 'err');
       await loadSpeed();
     } catch (e) { toast('执行失败：' + e.message, 'err'); }
   });
@@ -2016,7 +2056,7 @@ async function runSpeedTest() {
     $('speedTestResult').textContent = busy;
     $('speedTestDetail').innerHTML = '';
     try {
-      const r = await api('/api/speed/test', { method: 'POST', body, timeout: 180000 });
+      const r = await api('/api/speed/test', { method: 'POST', body, timeout: 180000, allowNotOk: true });
       if (r.interfaces) {
         if (r.ok) {
           const best = r.best || {};
@@ -2199,7 +2239,7 @@ async function connectWifi(ssid, btn) {
     // 审查 P3-42：接口 500/超时/非 JSON 时 api() 会 throw；不接住就成 unhandled
     // rejection，按钮虽被 once 解锁但界面毫无反馈（“点了没反应”）。
     try {
-      const r = await api('/api/wifi/connect', { method:'POST', body:{ ssid }, timeout:0 });
+      const r = await api('/api/wifi/connect', { method:'POST', body:{ ssid }, timeout:0, allowNotOk: true });
       toast(`无线：${r.detail}`, r.ok ? 'ok' : 'err');
       if (r.ok) { await loadWifiScan(); await refresh(); }
     } catch (e) { toast('连接失败：' + e.message, 'err'); }
@@ -2293,7 +2333,7 @@ async function runUsageSample() {
   await once($('btnUsageSample'), async () => {
     $('usageHint').textContent = '查询并写入采样…';
     try {
-      const r = await api('/api/usage/sample', { method: 'POST', body: {}, timeout: 30000 });
+      const r = await api('/api/usage/sample', { method: 'POST', body: {}, timeout: 30000, allowNotOk: true });
       renderUsage(r.usage || [], r.error || '');
       await loadUsageHistory();
       const alerts = r.alerts || [];
@@ -2350,7 +2390,7 @@ async function ddnsUpdate(dryRun, btn) {
   await once(btn, async () => {
     try {
       const r = await api('/api/ddns/update', {
-        method: 'POST', body: { dry_run: dryRun, confirm: !dryRun }, timeout: 30000,
+        method: 'POST', body: { dry_run: dryRun, confirm: !dryRun }, timeout: 30000, allowNotOk: true,
       });
       const res = r.result || {};
       const results = Array.isArray(res.results) ? res.results : [];
@@ -2396,7 +2436,7 @@ async function runUsageCheck() {
   await once($('btnUsageCheck'), async () => {
     $('usageHint').textContent = '查询门户会话…';
     try {
-      const r = await api('/api/usage', { timeout: 30000 });
+      const r = await api('/api/usage', { timeout: 30000, allowNotOk: true });
       renderUsage(r.usage || [], r.error || '');
       await loadUsageHistory();
       $('usageHint').textContent = (r.usage || []).length ? '查询完成' : (r.error || '没有已配置账号');
@@ -2412,7 +2452,7 @@ async function runIpv6Check() {
       const st = r.status || {};
       if ($('chkIpv6Speed') && $('chkIpv6Speed').checked) {
         $('ipv6Hint').textContent = '正在走 IPv6 测速…（约 6 秒）';
-        try { st.speed = await api('/api/speed/test', { method: 'POST', body: { ipv6: true }, timeout: 180000 }); }
+        try { st.speed = await api('/api/speed/test', { method: 'POST', body: { ipv6: true }, timeout: 180000, allowNotOk: true }); }
         catch (e) { st.speed = { ok: false, error: e.message }; }
         await loadSpeedHistory();
       }

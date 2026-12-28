@@ -811,7 +811,8 @@ def diagnose() -> list[TuneItem]:
         "ok" if dns_ok else "warn" if current_servers else "unknown",
         f"当前 {current_servers or '未读取到'}；最快候选 {fastest['server'] if fastest else '?'} "
         f"({fastest['latency_ms'] if fastest else '?'} ms)",
-        "校园网内网域名依赖校内 DNS；只想提速公网解析可用 --dns 把首选换成最快的公网 DNS",
+        "校园网内网域名依赖校内 DNS；只想提速公网解析可用 --dns 把首选换成最快的公网 DNS"
+        "（仅对自动获取 DNS 的接口生效，接口是静态 DNS 时会拒绝并提示）",
         True,
     ))
     return items
@@ -1196,6 +1197,20 @@ def _speedtest_targets(
     return out
 
 
+def _is_http_url(url: str) -> bool:
+    """测速地址是否可用（http/https 且能解析）。
+
+    审查 cli-api-6：畸形 url（如 ``http://[bad``、端口越界）会让 urlsplit/.port
+    抛 ValueError；这里按「不可用」处理，不让异常冒成 HTTP 500 / CLI traceback。
+    """
+    try:
+        parts = urlsplit(url)
+        _ = parts.port
+    except ValueError:
+        return False
+    return parts.scheme.lower() in ("http", "https") and bool(parts.hostname)
+
+
 def speedtest(
     url: str = "",
     streams: int = DEFAULT_STREAMS,
@@ -1204,7 +1219,11 @@ def speedtest(
 ) -> dict[str, Any]:
     """多线程并发下载，返回总吞吐 Mbps（bytes*8/elapsed/1e6）。"""
     target = (url or DEFAULT_SPEEDTEST_URL).strip()
-    parts = urlsplit(target)
+    try:
+        parts = urlsplit(target)
+        _ = parts.port
+    except ValueError:
+        return {"ok": False, "error": f"url 不合法: {target}", "mbps": 0.0}
     if parts.scheme.lower() not in ("http", "https"):
         return {"ok": False, "error": f"只支持 http/https: {target}", "mbps": 0.0}
     return _speedtest_targets([target], streams=streams, seconds=seconds, timeout=timeout)
@@ -1224,7 +1243,7 @@ def speedtest_multi(
     全丢光就返回失败。
     """
     candidates = [u.strip() for u in (urls or SPEEDTEST_CANDIDATES) if u and u.strip()]
-    valid = [u for u in candidates if urlsplit(u).scheme.lower() in ("http", "https")]
+    valid = [u for u in candidates if _is_http_url(u)]
     if not valid:
         return {"ok": False, "error": "没有可用的 http/https 测速地址", "mbps": 0.0}
     return _speedtest_targets(valid, streams=streams, seconds=seconds, timeout=timeout)
@@ -1238,7 +1257,7 @@ def speedtest_ipv6(
 ) -> dict[str, Any]:
     """强制走 IPv6（只解析 AAAA）测速；本机没有 IPv6 路由时各流报错、ok=False。"""
     candidates = [u.strip() for u in (urls or IPV6_SPEEDTEST_CANDIDATES) if u and u.strip()]
-    valid = [u for u in candidates if urlsplit(u).scheme.lower() in ("http", "https")]
+    valid = [u for u in candidates if _is_http_url(u)]
     if not valid:
         return {"ok": False, "error": "没有可用的 http/https 测速地址", "mbps": 0.0, "ipv6": True}
     result = _speedtest_targets(valid, streams=streams, seconds=seconds, timeout=timeout, ipv6=True)
@@ -1248,9 +1267,12 @@ def speedtest_ipv6(
 
 def _upload_connection(url: str, timeout: float, source_ip: str = "") -> tuple[http.client.HTTPConnection, str]:
     """建一条指向上传端点的连接，返回 (连接, 请求路径)。"""
-    parts = urlsplit(url)
+    try:
+        parts = urlsplit(url)
+        port = parts.port or (443 if parts.scheme.lower() == "https" else 80)
+    except ValueError as exc:
+        raise ValueError(f"url 不合法: {url}") from exc
     host = parts.hostname or ""
-    port = parts.port or (443 if parts.scheme.lower() == "https" else 80)
     path = parts.path or "/"
     if parts.query:
         path += "?" + parts.query
@@ -1318,7 +1340,7 @@ def speedtest_upload(
     到点就停、当前请求不等响应直接关连接。
     """
     candidates = [u.strip() for u in (urls or UPLOAD_SPEEDTEST_CANDIDATES) if u and u.strip()]
-    valid = [u for u in candidates if urlsplit(u).scheme.lower() in ("http", "https")]
+    valid = [u for u in candidates if _is_http_url(u)]
     if not valid:
         return {"ok": False, "error": "没有可用的 http/https 上传测速地址", "mbps": 0.0, "upload": True}
     streams = max(1, min(int(streams), 16))
@@ -1393,7 +1415,7 @@ def speedtest_bound(
     if not ip:
         return {"ok": False, "error": f"找不到网卡或 IPv4: {bind}", "mbps": 0.0}
     candidates = [u.strip() for u in (urls or SPEEDTEST_CANDIDATES) if u and u.strip()]
-    valid = [u for u in candidates if urlsplit(u).scheme.lower() in ("http", "https")]
+    valid = [u for u in candidates if _is_http_url(u)]
     if not valid:
         return {"ok": False, "error": "没有可用的 http/https 测速地址", "mbps": 0.0}
     result = _speedtest_targets(valid, streams=streams, seconds=seconds, timeout=timeout, source_ip=ip)
@@ -1415,7 +1437,7 @@ def speedtest_interfaces(
     from . import access as access_mod
 
     candidates = [u.strip() for u in (urls or SPEEDTEST_CANDIDATES) if u and u.strip()]
-    valid = [u for u in candidates if urlsplit(u).scheme.lower() in ("http", "https")]
+    valid = [u for u in candidates if _is_http_url(u)]
     if not valid:
         return {"ok": False, "error": "没有可用的 http/https 测速地址", "mbps": 0.0, "interfaces": []}
     adapters = access_mod.physical_ipv4_addresses()

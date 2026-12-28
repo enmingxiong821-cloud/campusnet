@@ -235,8 +235,11 @@ def _account_from_record(item: object) -> tuple[Account | None, str]:
         name = str(item.get("name", "")).strip()
         portal_url = str(item.get("portal_url", "")).strip()
         username = str(item.get("username", "")).strip()
-        if not name or not portal_url or not username:
-            return None, "缺少名称/门户地址/用户名"
+        # 审查 security-core-4：portal_url / username 是否必填交给下面的
+        # validate_account（pppoe/dot1x 允许空 portal_url，API 也允许空 username），
+        # 这里只留名称预检，避免导出→导入静默丢掉合法账号。
+        if not name:
+            return None, "缺少账号名称"
         probe_url = str(item.get("probe_url") or "").strip() or Account.probe_url
         raw_retries = item.get("max_retries")
         if raw_retries in (None, ""):

@@ -97,6 +97,14 @@ def proxy_api(store: Store):  # noqa: ANN001
     assert not thread.is_alive()
 
 
+@pytest.fixture(autouse=True)
+def _reset_pair_source_failures():
+    """配对来源限速表是模块级全局状态；每个用例前后清空，避免串到别的用例。"""
+    server_mod._PAIR_SOURCE_FAILURES.clear()
+    yield
+    server_mod._PAIR_SOURCE_FAILURES.clear()
+
+
 def call(url: str, method: str = "GET", body: dict | None = None) -> tuple[int, dict]:  # noqa: ANN001
     data = json.dumps(body).encode("utf-8") if body is not None else None
     req = urllib.request.Request(url, data=data, method=method)
@@ -3400,3 +3408,333 @@ def test_account_accepts_auto_login_mode(api: _Api) -> None:
     )
     assert status == 201, created
     assert created["account"]["login_mode"] == "auto"
+
+
+# ---------- v2.15.0 全量审查 A 组 P2 回归 ----------
+
+
+def test_login_and_pair_claim_surrogate_fields_return_401_not_500(
+    auth_api: _Api, store: Store
+) -> None:
+    """审查 security-core-2：JSON 孤立代理项 \\ud800 不再 500 / 逐请求写 events。"""
+    store.clear_events()
+    for _ in range(5):
+        status, data = call(
+            f"{auth_api}/api/auth/login", "POST", {"token": "\ud800"}
+        )
+        assert status == 401 and data["ok"] is False
+    assert store.list_events(limit=200) == []
+
+    statuses = [
+        call(f"{auth_api}/api/pair/claim", "POST", {"code": "\ud800"})[0]
+        for _ in range(5)
+    ]
+    assert statuses == [401, 401, 429, 429, 429]
+    events = store.list_events(limit=200)
+    assert len(events) <= 2
+    assert not any("API 处理异常" in e["message"] for e in events)
+
+
+def test_pair_claim_rate_limits_expired_and_used_codes(
+    api: _Api, store: Store
+) -> None:
+    """审查 security-core-3：已过期码 / 已用码同样受来源限速，不能无限写 events。"""
+    from campusnet import pair as pair_mod
+
+    expired = "ABC123"
+    store.add_pair_code(pair_mod.code_hash(expired), "1970-01-01 00:00:00")
+    store.clear_events()
+    statuses = [
+        call(f"{api}/api/pair/claim", "POST", {"code": expired})[0]
+        for _ in range(20)
+    ]
+    assert statuses[:2] == [401, 401]
+    assert statuses[2:] == [429] * 18
+    events = store.list_events(limit=500)
+    assert len(events) == 2
+    assert store.get_pair_code(pair_mod.code_hash(expired))["failures"] == 2
+
+    server_mod._PAIR_SOURCE_FAILURES.clear()
+    used = "XYZ789"
+    chash = pair_mod.code_hash(used)
+    store.add_pair_code(chash, "2999-01-01 00:00:00")
+    assert store.mark_pair_code_used(chash, "ua") is True
+    store.clear_events()
+    statuses = [
+        call(f"{api}/api/pair/claim", "POST", {"code": used})[0]
+        for _ in range(20)
+    ]
+    assert statuses[:2] == [401, 401]
+    assert statuses[2:] == [429] * 18
+    assert len(store.list_events(limit=500)) == 2
+
+
+def test_update_password_blank_or_non_string_keeps_stored(
+    api: _Api, store: Store
+) -> None:
+    """审查 cli-api-2：纯空白按「不修改」保留旧密码；非字符串 400。"""
+    _, created = call(
+        f"{api}/api/accounts",
+        "POST",
+        {
+            "name": "pw",
+            "portal_url": "http://10.0.0.1/login",
+            "username": "u",
+            "password": "orig",
+        },
+    )
+    acc = created["id"]
+    status, data = call(
+        f"{api}/api/accounts/{acc}",
+        "PUT",
+        {"name": "pw", "password": "   "},
+    )
+    assert status == 200, data
+    assert store.get_account(acc).password == "orig"
+
+    for bad in (False, 123, ["x"], {"a": 1}):
+        status, data = call(
+            f"{api}/api/accounts/{acc}",
+            "PUT",
+            {"name": "pw", "password": bad},
+        )
+        assert status == 400 and data["ok"] is False, (bad, data)
+    assert store.get_account(acc).password == "orig"
+
+    # 空白密码 + 换主机：仍按「没提供密码」走主机门禁，旧密码不被送出
+    status, data = call(
+        f"{api}/api/accounts/{acc}",
+        "PUT",
+        {
+            "name": "pw",
+            "portal_url": "http://evil.example/login",
+            "password": "   ",
+        },
+    )
+    assert status == 400 and "密码确认" in data["error"]
+    kept = store.get_account(acc)
+    assert kept is not None
+    assert kept.password == "orig"
+    assert kept.portal_url == "http://10.0.0.1/login"
+
+
+def test_extra_fields_invalid_type_returns_400_and_keeps_stored(
+    api: _Api, store: Store
+) -> None:
+    """审查 cli-api-3：extra_fields 非对象 / 值非字符串返回 400，不静默清空。"""
+    _, created = call(
+        f"{api}/api/accounts",
+        "POST",
+        {
+            "name": "ef",
+            "portal_url": "http://10.0.0.1/login",
+            "username": "u",
+            "extra_fields": {"wifi_ssid": "CAMPUS", "user_type": "cmcc"},
+        },
+    )
+    acc = created["id"]
+    for bad in (["not", "dict"], "text", 3, {"wifi_ssid": 1}):
+        status, data = call(
+            f"{api}/api/accounts/{acc}",
+            "PUT",
+            {"name": "ef", "extra_fields": bad},
+        )
+        assert status == 400 and data["ok"] is False, (bad, data)
+    kept = store.get_account(acc)
+    assert kept is not None
+    assert kept.extra_fields == {"wifi_ssid": "CAMPUS", "user_type": "cmcc"}
+
+    # null 与缺省同义：保留原值
+    status, _ = call(
+        f"{api}/api/accounts/{acc}", "PUT", {"name": "ef", "extra_fields": None}
+    )
+    assert status == 200
+    kept = store.get_account(acc)
+    assert kept is not None and kept.extra_fields == {
+        "wifi_ssid": "CAMPUS",
+        "user_type": "cmcc",
+    }
+
+    status, _ = call(
+        f"{api}/api/accounts",
+        "POST",
+        {
+            "name": "ef2",
+            "portal_url": "http://10.0.0.1/login",
+            "extra_fields": ["x"],
+        },
+    )
+    assert status == 400
+
+
+def test_settings_update_hot_applies_interval_and_headless(
+    api: _Api, store: Store
+) -> None:
+    """审查 cli-api-4：PUT /api/settings 的 interval/headless 同步到已构造的 Monitor。"""
+    monitor = api.manager.ensure(store)
+    assert monitor.interval == 15 and monitor.headless is True
+
+    status, data = call(
+        f"{api}/api/settings", "PUT", {"interval": 300, "headless": False}
+    )
+    assert status == 200, data
+    assert api.manager.monitor is monitor
+    assert monitor.interval == 300
+    assert monitor.headless is False
+    status, data = call(f"{api}/api/monitor")
+    assert status == 200
+    assert data["status"]["interval"] == 300
+    assert data["status"]["headless"] is False
+
+
+def test_speed_test_malformed_url_returns_400_without_error_event(
+    api: _Api, store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """审查 cli-api-6：畸形 url 返回 400，不落成 500 也不写 error 事件。"""
+    called: list = []
+    monkeypatch.setattr(
+        server_mod.speedup,
+        "speedtest",
+        lambda **kwargs: called.append(kwargs) or {"ok": False, "mbps": 0.0},
+    )
+    store.clear_events()
+    for body in (
+        {"url": "http://[bad"},
+        {"url": "http://[bad", "multi": True},
+        {"url": "http://example.com:99999/x"},
+    ):
+        status, data = call(f"{api}/api/speed/test", "POST", body)
+        assert status == 400 and data["ok"] is False, (body, data)
+        assert "url" in data["error"]
+    assert called == []
+    assert not any(e["stage"] == "api" for e in store.list_events(limit=50))
+
+
+def test_slow_header_trickle_hits_total_deadline(
+    api: _Api, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """审查 security-core-5：请求头逐字节滴流不能无限占住线程（总截止时间）。"""
+    monkeypatch.setattr(server_mod, "HEADER_READ_TIMEOUT", 0.3)
+    port = int(str(api).rsplit(":", 1)[1])
+    start = time.monotonic()
+    closed = False
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+        sock.sendall(b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pad: ")
+        while time.monotonic() - start < 1.2:
+            try:
+                sock.sendall(b"a")
+            except OSError:
+                closed = True
+                break
+            sock.settimeout(0.08)
+            try:
+                if sock.recv(4096) == b"":
+                    closed = True
+                    break
+            except TimeoutError:
+                pass
+            time.sleep(0.05)
+    elapsed = time.monotonic() - start
+    assert closed
+    assert elapsed < 1.0
+
+
+def test_slow_body_trickle_hits_total_deadline(
+    api: _Api, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """审查 security-core-5：请求体总截止时间（不是逐次 recv 超时）。
+
+    每次间隔 0.1 秒（< 逐次 recv 超时 0.3 秒）滴流 8 字节共约 0.8 秒：
+    旧实现会读完 8 字节后照常处理（405），新实现应在 0.3 秒总截止时间到点后
+    关闭连接 / 返回 408，绝不会把整段体读完。
+    """
+    monkeypatch.setattr(server_mod, "BODY_READ_TIMEOUT", 0.3)
+    port = int(str(api).rsplit(":", 1)[1])
+    data = b""
+    closed_or_timeout = False
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+        sock.sendall(
+            b"POST /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+            b"Content-Type: application/json\r\nContent-Length: 8\r\n\r\n"
+        )
+        for _ in range(8):
+            try:
+                sock.sendall(b"x")
+            except OSError:
+                closed_or_timeout = True
+                break
+            time.sleep(0.1)
+            sock.settimeout(0.05)
+            try:
+                chunk = sock.recv(4096)
+            except TimeoutError:
+                continue
+            except OSError:
+                closed_or_timeout = True
+                break
+            if chunk == b"":
+                closed_or_timeout = True
+                break
+            data += chunk
+    assert b" 405 " not in data
+    assert closed_or_timeout or b" 408 " in data
+
+
+def test_quiet_server_caps_concurrent_connections(store: Store) -> None:
+    """审查 security-core-5：并发连接超过上限时新连接直接关闭，不开线程。"""
+
+    class _OneConnectionServer(server_mod._QuietServer):
+        max_connections = 1
+
+    manager = MonitorManager()
+    handler = server_mod.build_handler(store, manager)
+    server_mod._install_dispatch(handler)
+    httpd = _OneConnectionServer(("127.0.0.1", 0), handler)
+    httpd.daemon_threads = True
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    port = httpd.server_address[1]
+    try:
+        first = socket.create_connection(("127.0.0.1", port), timeout=5)
+        try:
+            first.sendall(b"G")  # 占住唯一槽位（慢请求头）
+            time.sleep(0.15)
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as second:
+                second.sendall(
+                    b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                    b"Connection: close\r\n\r\n"
+                )
+                second.settimeout(1.0)
+                try:
+                    head = second.recv(4096)
+                except OSError:
+                    head = b""
+            assert b" 200 " not in head
+        finally:
+            first.close()
+        deadline = time.monotonic() + 3.0
+        recovered = False
+        while time.monotonic() < deadline:
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=5) as third:
+                    third.sendall(
+                        b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                        b"Connection: close\r\n\r\n"
+                    )
+                    third.settimeout(1.0)
+                    body = b""
+                    while True:
+                        chunk = third.recv(4096)
+                        if not chunk:
+                            break
+                        body += chunk
+                if b" 200 " in body:
+                    recovered = True
+                    break
+            except OSError:
+                time.sleep(0.05)
+        assert recovered
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=5)

@@ -39,6 +39,14 @@ const DEFAULTS = {
 /** 本地服务地址；扩展自己那套 fetch 登录只是「没装 Python」时的简化替代。 */
 const LOCAL_SERVICE_URL = 'http://127.0.0.1:2268';
 
+/** /api/health 只探服务在不在，2 秒足够。 */
+const LOCAL_HEALTH_TIMEOUT_MS = 2000;
+/**
+ * /api/check 要先由服务端同步跑完一整轮检测（单账号探活默认就等 5 秒，
+ * 之后还有登录与复核）才返回，2 秒必超时；按一轮完整检测放宽到 60 秒。
+ */
+const LOCAL_CHECK_TIMEOUT_MS = 60000;
+
 /**
  * alarm 周期下限。Chrome 对已打包扩展的限制是 30 秒（未打包调试时更宽），
  * 写比它更小的值不会跑得更快，只会让代码与实际行为对不上。
@@ -370,9 +378,13 @@ async function logEvent(level, stage, message, accountId = null) {
  * 浏览器会附上 `Origin: chrome-extension://<id>`，服务端为此专门放行了
  * 「扩展来源 + 回环」这一组合，所以默认配置下不需要令牌。
  */
-async function checkViaLocalService(settings, timeoutMs = 2000) {
+async function checkViaLocalService(
+  settings,
+  healthTimeoutMs = LOCAL_HEALTH_TIMEOUT_MS,
+  checkTimeoutMs = LOCAL_CHECK_TIMEOUT_MS,
+) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const timer = setTimeout(() => controller.abort(), healthTimeoutMs);
   try {
     const health = await fetch(`${LOCAL_SERVICE_URL}/api/health`, {
       signal: controller.signal,
@@ -389,7 +401,7 @@ async function checkViaLocalService(settings, timeoutMs = 2000) {
   // 这一步也要有自己的超时：上面那个 controller 只覆盖 /api/health，
   // 它对应的 setTimeout 已经在 finally 里被清掉了。
   const checkController = new AbortController();
-  const checkTimer = setTimeout(() => checkController.abort(), timeoutMs);
+  const checkTimer = setTimeout(() => checkController.abort(), checkTimeoutMs);
   try {
     const headers = { 'Content-Type': 'application/json' };
     if (settings && settings.apiToken) {
@@ -406,6 +418,13 @@ async function checkViaLocalService(settings, timeoutMs = 2000) {
     const data = await resp.json();
     return data && Array.isArray(data.results) ? data : null;
   } catch (e) {
+    // 审查 extension-mobile-3：超时（AbortError）意味着 POST 已送达、服务端的
+    // handler 不会因客户端断开而中止，这一轮已经由本地服务接手。返回 timedOut
+    // 标记让调用方停手，不能回落扩展自己的 loginByFetch（否则同一门户双登录）。
+    // 其它错误（连不上、非 JSON 等）仍返回 null，维持「静默回落扩展实现」。
+    if (e && e.name === 'AbortError') {
+      return { timedOut: true, results: null };
+    }
     return null;
   } finally {
     clearTimeout(checkTimer);
@@ -450,14 +469,23 @@ async function checkOnce(opts) {
     await logEvent('warning', 'probe', `探活失败 ${probe.status} - ${probe.detail}`);
     await saveState();
 
-    if (!settings.portalUrl) {
-      await logEvent('warning', 'login', '未配置门户地址，跳过自动登录');
-      return { online: false, probe, reason: 'no_portal' };
-    }
-
     // 跑着 Python 版就优先交给它：认证逻辑与这些年踩过的坑都在那边。
+    // 审查 extension-mobile-2：这一段必须在 !portalUrl 判断之前——设置页明示
+    // 「门户地址留空是合法状态（只探活、登录交给本地服务）」，先判 portalUrl
+    // 会让只靠 Python 服务登录的用户永远请求不到 /api/check，本地服务没机会
+    // 接手。portalUrl 只在走扩展自己的 loginByFetch 前才检查。
     if (settings.useLocalService !== false) {
       const served = await checkViaLocalService(settings);
+      if (served && served.timedOut) {
+        // 审查 extension-mobile-3：POST 已送达、服务端还在跑这一轮，不能回落
+        // 扩展自己的 loginByFetch，否则同一门户会同时收到两份登录。
+        state.online = false;
+        state.lastMessage = `本地服务检测超时（可能仍在后台执行）：${probe.detail}`;
+        setBadge('offline');
+        await logEvent('warning', 'service', '本地服务检测超时，本轮不再由扩展重复登录');
+        await saveState();
+        return { online: false, probe, via: 'local-service', reason: 'timeout' };
+      }
       if (served) {
         const results = served.results;
         if (results.length === 0) {
@@ -500,6 +528,12 @@ async function checkOnce(opts) {
         await saveState();
         return { online: allOnline, via: 'local-service', results };
       }
+    }
+
+    // 这里才轮到扩展自己的 fetch 登录，此时没有门户地址就无事可做。
+    if (!settings.portalUrl) {
+      await logEvent('warning', 'login', '未配置门户地址，跳过自动登录');
+      return { online: false, probe, reason: 'no_portal' };
     }
 
     let result;
