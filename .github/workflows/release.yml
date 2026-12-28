@@ -520,4 +520,7 @@ jobs:
             *) latest="--latest" ;;
           esac
           gh release edit "$TAG" --draft=false $latest
-          gh release view "$TAG" --json url,isDraft,isLatest -q '"已公开：\(.url) draft=\(.isDraft) latest=\(.isLatest)"'
+          # gh release view --json 的字段表里没有 isLatest（只有 isDraft/isPrerelease 等）：
+          # v2.15.0 首发时这行报 Unknown JSON field 退出 1，其实 Release 已在上一步公开。
+          # 只用它认的字段；是否 latest 由 gh release edit --latest 负责。
+          gh release view "$TAG" --json url,isDraft,isPrerelease -q '"已公开：\(.url) draft=\(.isDraft) prerelease=\(.isPrerelease)"'

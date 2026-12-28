@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import html
+import ipaddress
 import json
 import re
 import time
@@ -282,9 +283,18 @@ def _usable_portal_url(raw: str, base_url: str) -> str:
     try:
         target = urllib.parse.urljoin(base_url, raw)
         parts = urllib.parse.urlsplit(target)
+        host = parts.hostname or ""
+        _ = parts.port  # 端口越界也要在解析阶段拦下（老版本 split 时不抛）
     except ValueError:
         # 畸形 URL（如未闭合的 IPv6 方括号）不能让登录流程抛异常（审查 P2-10）
         return ""
+    if "[" in parts.netloc or "]" in parts.netloc:
+        # 审查 P2-10（Windows Python 3.10 回归）：3.10 的 urlsplit 不校验方括号里的
+        # 主机名（http://[bad]/x 原样返回，3.11+ 才抛 ValueError）；显式过一遍 IPv6。
+        try:
+            ipaddress.IPv6Address(host.split("%", 1)[0])
+        except ValueError:
+            return ""
     if parts.scheme not in ("http", "https") or not parts.netloc:
         return ""
     return urllib.parse.urlunsplit(parts._replace(fragment=""))
