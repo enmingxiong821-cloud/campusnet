@@ -6,6 +6,48 @@
 变更条目取自提交记录。**未发布**一节是 `main` 上已有、尚未打 tag 的内容；
 这里只记「用户能感知到什么变了」，实现细节看对应提交。
 
+## [2.16.0] - 2026-12-28
+
+### 安全（v2.15.0 全量审查：P1 4 条 + P2 40 条 + P3 108 条）
+- **账号写接口主机门禁**：门户地址比较改 host:port——旧 `portal_url` 为空的 pppoe/dot1x 账号
+  改到任意主机也要求重新填写密码；同主机换端口 / 换 scheme 同样拦截；`extra_fields` 的
+  `captive_api` / `capport_prefer_user_url` / `capport_insecure` 变更也纳入门禁；monitor 只采用
+  与账号门户同 host:port 的 capport user-portal-url。
+- **登录判定**：`http_login` / `capture_login` 遇分类器非终态 failed 先探活确认，放行即成功；
+  明确的凭据错误（含「用户名不存在 / 账号不存在 / AC 认证失败」）仍为终态、不探活。
+- **扩展 UI（MV3 CSP）**：popup.html / options.html 内联脚本抽成 popup.js / options.js 外链，
+  MV3 默认 CSP 下扩展弹窗与设置页恢复可用。
+- **服务端**：公开接口 JSON 孤立代理项 / Infinity 按 400 不 500；pair/claim 过期 / 已用 / 锁定分支
+  同受来源限速；请求头 / 体读超时改总截止时间 + 并发连接上限 64；密码字段只收字符串（空白 =
+  未提供、非字符串 400）；`extra_fields` 类型非法 400 不再清空；`PUT /api/settings` 热更新在跑的
+  监控；测速入口畸形 URL 400。
+- **采集 / 凭据 / 探测**：capture 敏感词三表统一并覆盖 X-Auth / URL userinfo；GET 模板
+  `[[USER]]` / `[[PW]]` 按上下文 URL 编码；bundle events.json 脱敏账号名 / URL 查询串 / KV；
+  discovery 深挖改 BFS + 全局预算；凭据导入去掉空门户 / 空用户名的强预检；updater `*.sha256`
+  旁路接线；ddns 畸形 URL 兜底；POSIX 已有密钥文件收紧 0600 + doctor 密钥权限检查；urlsplit
+  统一走 `safe_urlsplit`（Windows 3.10 与 3.11+ 行为一致）。
+- **登录协议**：02-drcom 不再抢 ACSetting 页；LoginForm 跳过隐藏域猜账号；submit_button 生效；
+  capture_login 保留模板 method；browser_login 启动 / launch 异常折 LoginResult；charset latin-1
+  降级；srun not_online_error 判离线；logout drcom 走 ip/mac 别名；dot1x profile 名 / 安全 XML
+  文件名；ruijie.logout GET 回退 `&` 拼接；parse_forms 剥 script / 注释、未闭合 form 截断。
+- **监控 / 定时**：stop 时提前中断改 skipped（不改在线状态、不计失败、不误伤手动检测）；慢步骤
+  （探活 / 质量采样 / DDNS / 用量 / 通知）响应 stop；账号锁等待可被 stop 打断；质量采样支持多目标
+  probe_url；failover restore 只清恢复成功的 metric + 跨进程锁；usage 时钟回拨、采样失败事件可达；
+  wifi 告警去重。
+- **存储 / CLI**：init_db 先只读 PRAGMA 再切 WAL；env 端口非法回退默认；token_text 只读；WAL /
+  journal 权限收紧；`--portal` 校验 netloc；`usage --account` 负数拒绝；wifi connect 空 patterns
+  400；openapi 响应码按路由；bind interface 校验。
+- **前端 / 扩展 / 移动端**：api() 恢复分项结果与真实原因；设置页加载守卫；monitor stop /
+  progress seq 倒退 / #pair= 失败提示 / 手动登录 hold / quality_score 0 / 停用与 skipped 账号；
+  扩展 409 忙、/api/check 超时 60s 不回落双登录、门户留空仍交本地服务（/api/check 超时不回落）；
+  移动端路径前缀、唤醒目标 host、relay 校验、禁重定向、TLS 提示、controller 释放。
+- **运维 / 检测 / 文档**：shortcuts cmd 引号、UAC 提权、CREATE_NO_WINDOW 补齐、wifi Linux/macOS
+  读 SSID、doctor 首次建目录、macOS 延迟关机分离执行、bootstart verify / uninstall、powerprep
+  解析、speedup QoS 应用名；DET-S5-02 补 reg.exe、DET-S6-02 补 node.exe、DET-S1-02/03 补 pwsh、
+  新增 DET-S3-05 / NET-S3-05、portal.rules `http.accept_enc`；audit 退出码 / `--only` / 占位符；
+  README / CONTRIBUTING / 自测指南等 15 处对齐；CI 发布校验改六格矩阵、远端 tag sha 比对、
+  发布说明取 CHANGELOG、主机标识历史扫描按基线把关。
+
 ## [2.15.0] - 2026-12-28
 
 ### 安全（全量审查 P2 剩余 56 条 + P3 99 条）
