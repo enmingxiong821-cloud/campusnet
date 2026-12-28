@@ -18,7 +18,13 @@ name: campusnet
 
 services:
   tailscale:
-    image: tailscale/tailscale:latest
+    # 审查 P3-55：这个 sidecar 带 NET_ADMIN/SYS_MODULE 且挂 /dev/net/tun，
+    # 不能用可动的 :latest——钉死版本 tag + 镜像摘要（manifest list，含 amd64/arm64），
+    # docker compose pull 不会悄悄换上游版本。
+    # 升级方式：改这两处为新的 vX.Y.Z 与对应摘要（`docker buildx imagetools inspect
+    # tailscale/tailscale:vX.Y.Z` 查 Digest），或等 dependabot 的 docker ecosystem
+    # 提 PR；它若没识别这份文件名，就按本注释手动升级。
+    image: tailscale/tailscale:v1.106.6@sha256:b6f00ab1c0a8423591e587847c58ac21f64c043fc644a161a7f85791dbd94f45
     hostname: campusnet
     restart: unless-stopped
     environment:
