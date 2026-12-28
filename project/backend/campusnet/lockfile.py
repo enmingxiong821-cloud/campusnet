@@ -130,7 +130,13 @@ class SingleInstance:
         except OSError:
             return None
         finally:
-            os.close(fd)
+            # 审查 P3-1（Linux 回归）：读头只是纯解析，关闭 fd 失败也不能往外抛——
+            # release() 在 POSIX 上持锁时先调 holder_pid() 再 unlink，close 异常冒出去
+            # 会让「release 吞掉关闭异常」失效（CI Linux 3.10/3.12/3.13 实测）。
+            try:
+                os.close(fd)
+            except OSError:
+                pass
         try:
             pid = int(raw.split()[0])
         except (ValueError, IndexError):
