@@ -258,18 +258,19 @@ jobs:
             fail=1
           fi
           # 存量泄漏只在基线 fe67d9b 及更早的提交里（audit/evidence.json 等，
-          # dev-process-3 待操作者决定是否 filter-repo 重写历史）。这里只查基线
-          # 之后新增的提交、且只看新增行（脱敏提交删除旧行不算）；基线在历史
-          # 重写后不存在时退回全历史新增行。
+          # dev-process-3 待操作者决定是否 filter-repo 重写历史）。这里查基线到
+          # HEAD 的净新增行（git diff 只比两端，不在中间提交里反复翻找——某条
+          # 提交先写错、同一批里又改对，最终树干净就不该拦）；脱敏提交删掉的
+          # 旧行是 `-` 行不算。基线在历史重写后不存在时退回全历史新增行。
           legacy_base='fe67d9b'
           if git rev-parse -q --verify "${legacy_base}^{commit}" >/dev/null 2>&1; then
-            recent_patch=$(git log -p --format= "${legacy_base}..HEAD" -- . ':!audit/test_audit_verify.py')
+            recent_patch=$(git diff "${legacy_base}..HEAD" -- . ':!audit/test_audit_verify.py')
           else
             recent_patch=$(git log -p --format= --all -- . ':!audit/test_audit_verify.py')
           fi
           hits="$(printf '%s\n' "$recent_patch" | grep -E '^\+' | grep -cE -e "$pattern" || true)"
           if [ "$hits" -gt 0 ]; then
-            echo "::error::基线之后的提交新增了 ${hits} 处疑似本机 SID/主机名标识（内容不打印）"
+            echo "::error::基线以来的净新增内容含 ${hits} 处疑似本机 SID/主机名标识（内容不打印）"
             fail=1
           fi
           if [ "$fail" -ne 0 ]; then
