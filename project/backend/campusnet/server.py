@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import math
 import mimetypes
 import os
 import socket
@@ -49,6 +50,7 @@ from .monitor import _int_setting as _monitor_int_setting
 from .monitor import _keep_setting as _monitor_keep_setting
 from .paths import API_HOST, API_PORT, FRONTEND_DIR, instance_lock_path, stdout_ready
 from .storage import Account, Device, Store, WakePlan
+from .urlsafe import safe_urlsplit
 
 Handler = Callable[[dict[str, Any], "ApiHandler"], Any]
 MAX_REQUEST_BODY = 1024 * 1024
@@ -209,7 +211,7 @@ def _endpoint_of(url: str) -> str:
     https 默认端口也算换目标。
     """
     try:
-        parts = urllib.parse.urlsplit(str(url or "").strip())
+        parts = safe_urlsplit(str(url or "").strip())
         host = (parts.hostname or "").lower()
         if not host:
             return ""
@@ -315,7 +317,9 @@ def _account_from_payload(
     raw_retries = take("max_retries", base.max_retries)
     try:
         account.max_retries = int(raw_retries if raw_retries is not None else 3)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        # 审查 security-core-6：JSON 的 1e400 会解析成 inf，int(inf) 抛 OverflowError；
+        # 与类型错误一样按 400，而不是漏成 500。
         raise ApiError(HTTPStatus.BAD_REQUEST, "max_retries 必须是整数") from None
     if not 1 <= account.max_retries <= 20:
         raise ApiError(HTTPStatus.BAD_REQUEST, "max_retries 应在 1–20 之间")
@@ -388,6 +392,26 @@ def _sanitize_json_value(value: Any) -> Any:
         }
     if isinstance(value, list):
         return [_sanitize_json_value(item) for item in value]
+    return value
+
+
+def _reject_json_constant(name: str) -> Any:
+    """json.loads 的 parse_constant：标准 JSON 不允许 Infinity / NaN（审查 security-core-6）。
+
+    放行这些常量后，它们在后续 int()/float() 处抛 OverflowError 变成 500，
+    或原样落库让响应输出非法 JSON；在解析入口统一按 400 拒绝。
+    """
+    raise ValueError(f"不支持的 JSON 数值: {name}")
+
+
+def _finite_json_value(value: Any) -> Any:
+    """把非有限浮点（旧版本写进库的 NaN / Infinity）换成 null（审查 storage-config-4）。"""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {key: _finite_json_value(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_finite_json_value(item) for item in value]
     return value
 
 
@@ -483,8 +507,11 @@ class ApiHandler(BaseHTTPRequestHandler):
         if not raw:
             return {}
         try:
-            data = json.loads(raw.decode("utf-8"))
-        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            # 审查 security-core-6：parse_constant 拒掉 Infinity / NaN（Python 的
+            # json.loads 默认放行非标准常量）；ValueError 同时覆盖 JSONDecodeError
+            # 与 UnicodeDecodeError。
+            data = json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
+        except ValueError as exc:
             raise ApiError(
                 HTTPStatus.BAD_REQUEST, f"请求体不是合法 JSON: {exc}"
             ) from exc
@@ -512,7 +539,20 @@ class ApiHandler(BaseHTTPRequestHandler):
         extra_headers: dict[str, str] | None = None,
     ) -> None:
         if content_type.startswith("application/json"):
-            body = json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8")
+            try:
+                # 审查 storage-config-4：货真价实的 JSON 不允许 NaN / Infinity；
+                # 存量脏数据（旧版本写进库的）退化成 null，响应仍是合法 JSON。
+                text = json.dumps(
+                    payload, ensure_ascii=False, default=str, allow_nan=False
+                )
+            except (TypeError, ValueError):
+                text = json.dumps(
+                    _finite_json_value(payload),
+                    ensure_ascii=False,
+                    default=str,
+                    allow_nan=False,
+                )
+            body = text.encode("utf-8")
         else:
             body = (
                 payload if isinstance(payload, bytes) else str(payload).encode("utf-8")
@@ -549,7 +589,7 @@ class ApiHandler(BaseHTTPRequestHandler):
         # 畸形请求目标（如绝对 URI 里的非法 IPv6 字面量）会让 urlsplit 抛
         # ValueError：不接住就是连接重置/整段 traceback，按 400 降级（审查 P2-10）。
         try:
-            parsed = urllib.parse.urlsplit(self.path)
+            parsed = safe_urlsplit(self.path)
         except ValueError:
             self.close_connection = True
             self._send(
@@ -738,8 +778,41 @@ def _clamped_float(value: Any, default: float, low: float, high: float) -> float
     """
     try:
         return max(low, min(high, float(value)))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        # 审查 security-core-6：float(10**400) 抛 OverflowError，同样退回默认值。
         return default
+
+
+def _usage_account_id(raw: Any) -> int:
+    """usage 系列接口的 account 过滤值（审查 cli-api-9）。
+
+    缺省 / 空 / 0 = 全部账号；给了就只接受 0–10**9 的整数。非法字符串与负数
+    返回 400，不再被 _clamped_float 静默夹成 0 去查询全部账号（与 /api/events
+    的 account_id 口径一致）。
+    """
+    if raw is None:
+        return 0
+    if isinstance(raw, bool):
+        raise ApiError(HTTPStatus.BAD_REQUEST, f"account 非法: {raw}")
+    if isinstance(raw, int):
+        account_id = raw
+    elif isinstance(raw, float):
+        if not math.isfinite(raw) or not raw.is_integer():
+            raise ApiError(HTTPStatus.BAD_REQUEST, f"account 非法: {raw}")
+        account_id = int(raw)
+    elif isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return 0
+        try:
+            account_id = int(text)
+        except ValueError:
+            raise ApiError(HTTPStatus.BAD_REQUEST, f"account 非法: {raw}") from None
+    else:
+        raise ApiError(HTTPStatus.BAD_REQUEST, f"account 非法: {raw}")
+    if not 0 <= account_id <= 10**9:
+        raise ApiError(HTTPStatus.BAD_REQUEST, f"account 非法: {raw}")
+    return account_id
 
 
 def _confirm_ok(payload: dict[str, Any]) -> bool:
@@ -878,7 +951,7 @@ def routes_actions(
         payload = h._read_body()
         try:
             pause = int(payload.get("pause_seconds", logout_mod.DEFAULT_PAUSE_SECONDS))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             raise ApiError(HTTPStatus.BAD_REQUEST, "pause_seconds 必须是整数") from None
         monitor = manager.ensure(store)
         # 与后台检测共用按账号互斥锁（审查 P2-28）：注销期间后台轮次不会对同一
@@ -1012,8 +1085,9 @@ def routes_monitor(
                 raise ApiError(HTTPStatus.BAD_REQUEST, "interval 必须是整数")
             try:
                 interval_val = int(raw_interval)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 # 以前 int() 抛 ValueError 会被兜成 500 并写事件，按 400 才对（审查 P2-32）。
+                # 审查 security-core-6：1e400 解析出的 inf 让 int() 抛 OverflowError，同样 400。
                 raise ApiError(HTTPStatus.BAD_REQUEST, "interval 必须是整数") from None
             monitor.interval = Monitor._clamp(interval_val)
             store.set_setting("interval", monitor.interval)
@@ -1136,6 +1210,9 @@ _SETTING_RANGES: dict[str, tuple[int, int]] = {
     # 0 表示关闭用量采样（见 usage.sample_interval），必须放行
     "usage_sample_interval": (0, 86400),
     "usage_alert_balance": (0, 1000000),
+    # 审查 storage-config-4：usage.thresholds 会做 int(used_gb * 1024**3)，
+    # 超大值/非有限值会让它抛 OverflowError；上限 1e6 GB 足够覆盖任何校园网套餐。
+    "usage_alert_used_gb": (0, 1000000),
     "max_quality_samples": (50, 200000),
     "max_speed_tests": (50, 200000),
     "max_usage_samples": (50, 200000),
@@ -1168,7 +1245,20 @@ def _coerce_setting(key: str, value: Any) -> Any:
         # 前端 number 输入框可能给出整数；bool 是 int 子类，必须单独挡掉。
         if isinstance(value, bool) or not isinstance(value, (int, float)):
             raise ApiError(HTTPStatus.BAD_REQUEST, f"{key} 需要数字")
-        value = float(value)
+        try:
+            value = float(value)
+        except OverflowError:
+            # 审查 storage-config-4 / security-core-6：10**400 这类超大整数直接 400。
+            raise ApiError(HTTPStatus.BAD_REQUEST, f"{key} 超出允许范围") from None
+        if not math.isfinite(value):
+            # NaN / Infinity 会让 thresholds 抛 OverflowError，或输出非法 JSON。
+            raise ApiError(HTTPStatus.BAD_REQUEST, f"{key} 需要有限数字")
+        bounds = _SETTING_RANGES.get(key)
+        if bounds is not None and not bounds[0] <= value <= bounds[1]:
+            raise ApiError(
+                HTTPStatus.BAD_REQUEST,
+                f"{key} 应在 {bounds[0]}–{bounds[1]} 之间",
+            )
     elif kind is str:
         if not isinstance(value, str):
             raise ApiError(HTTPStatus.BAD_REQUEST, f"{key} 需要字符串")
@@ -1299,7 +1389,7 @@ def routes_system(
                 raise ValueError("host 必须为字符串，port 必须为整数")
             port = int(raw_port)
             bootstart.launch_args(host, port)
-        except (ValueError, TypeError) as exc:
+        except (ValueError, TypeError, OverflowError) as exc:
             raise ApiError(HTTPStatus.BAD_REQUEST, f"启动参数无效：{exc}") from exc
         result = bootstart.install(host=host, port=port, mode=mode, password=password)
         # 事件里只写结果与载体，绝不写请求内容——密码就在那个 body 里。
@@ -1454,7 +1544,7 @@ def routes_wake(store: Store) -> dict[tuple[str, str], Handler]:
         broadcast = str(payload.get("broadcast", "")).strip() or "255.255.255.255"
         try:
             port = int(payload.get("port", 9))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             raise ApiError(HTTPStatus.BAD_REQUEST, "port 必须是整数") from None
         if not 1 <= port <= 65535:
             raise ApiError(HTTPStatus.BAD_REQUEST, f"port 超出 1-65535：{port}")
@@ -1878,6 +1968,9 @@ def routes_wifi() -> dict[tuple[str, str], Handler]:
             wanted = [ssid]
         elif isinstance(patterns, list) and patterns:
             wanted = [str(item).strip() for item in patterns if str(item).strip()]
+            if not wanted:
+                # 审查 cli-api-10：全空白 patterns 不能伪装成「未配置规则，跳过」的成功。
+                raise ApiError(HTTPStatus.BAD_REQUEST, "ssid 或 patterns 不能为空")
         else:
             raise ApiError(HTTPStatus.BAD_REQUEST, "需要 ssid 或 patterns")
         check = wifi_mod.connect_best(wanted)
@@ -1960,7 +2053,7 @@ def routes_quality(
             # 审查 cli-api-6：畸形 url（如 http://[bad、端口越界）会让 speedup 里的
             # urlsplit/.port 抛 ValueError，落成 500 并写 error 事件；这里先按 400 拒。
             try:
-                _ = urllib.parse.urlsplit(url.strip()).port
+                _ = safe_urlsplit(url.strip()).port
             except ValueError:
                 raise ApiError(HTTPStatus.BAD_REQUEST, "url 不合法") from None
         streams = int(_clamped_float(payload.get("streams", 4), 4, 1, 16))
@@ -1989,8 +2082,13 @@ def routes_quality(
                 "both": True,
             }
         elif upload_flag:
-            # 上行：POST 灌数据到 __up 端点
-            result = speedup.speedtest_upload(streams=streams, seconds=seconds)
+            # 上行：POST 灌数据到 __up 端点；显式给了 url 就作为上传端点，
+            # 与 CLI `speedtest --upload --url` 的语义对齐（审查 cli-api-8）。
+            result = speedup.speedtest_upload(
+                urls=[url.strip()] if url.strip() else None,
+                streams=streams,
+                seconds=seconds,
+            )
         elif ipv6_flag:
             # 强制走 IPv6：只解析 AAAA 再连
             result = speedup.speedtest_ipv6(
@@ -2067,7 +2165,7 @@ def routes_quality(
 
     def usage_get(ctx: dict[str, Any], h: ApiHandler) -> None:
         query = ctx["query"]
-        account_id = int(_clamped_float((query.get("account") or ["0"])[0], 0, 0, 10**9))
+        account_id = _usage_account_id((query.get("account") or [None])[0])
         timeout = _clamped_float((query.get("timeout") or ["6"])[0], 6.0, 1.0, 20.0)
         result = usage_mod.collect_all(store, account_id=account_id, timeout=timeout)
         h._send(
@@ -2081,7 +2179,7 @@ def routes_quality(
 
     def usage_sample(_: dict[str, Any], h: ApiHandler) -> None:
         payload = h._read_body()
-        account_id = int(_clamped_float(payload.get("account", 0), 0, 0, 10**9))
+        account_id = _usage_account_id(payload.get("account", 0))
         timeout = _clamped_float(payload.get("timeout", 6.0), 6.0, 1.0, 20.0)
         result = usage_mod.sample(store, account_id=account_id, timeout=timeout)
         h._send(
@@ -2097,7 +2195,7 @@ def routes_quality(
 
     def usage_history(ctx: dict[str, Any], h: ApiHandler) -> None:
         query = ctx["query"]
-        account_id = int(_clamped_float((query.get("account") or ["0"])[0], 0, 0, 10**9))
+        account_id = _usage_account_id((query.get("account") or [None])[0])
         limit = int(_clamped_float((query.get("limit") or ["20"])[0], 20, 1, 2000))
         data = usage_mod.history(store, account_id=account_id, limit=limit)
         h._send(HTTPStatus.OK, {"ok": True, "history": data.get("items") or []})
@@ -2105,7 +2203,7 @@ def routes_quality(
     def usage_summary(ctx: dict[str, Any], h: ApiHandler) -> None:
         """今日增量：靠采样表算，不联网。"""
         query = ctx["query"]
-        account_id = int(_clamped_float((query.get("account") or ["0"])[0], 0, 0, 10**9))
+        account_id = _usage_account_id((query.get("account") or [None])[0])
         data = usage_mod.daily_usage(store, account_id=account_id)
         h._send(
             HTTPStatus.OK,
@@ -2384,7 +2482,7 @@ def require_same_origin(h: ApiHandler, *, token_ok: bool = False) -> None:
     valid = True
     if origin is not None:
         try:
-            parsed = urllib.parse.urlsplit(origin)
+            parsed = safe_urlsplit(origin)
             valid = (
                 parsed.scheme in ("http", "https")
                 and bool(parsed.netloc)
@@ -2456,7 +2554,7 @@ def _install_dispatch(handler: type[ApiHandler]) -> None:
             self._send(exc.status, {"ok": False, "error": exc.message})
             return
         try:
-            parsed = urllib.parse.urlsplit(self.path)
+            parsed = safe_urlsplit(self.path)
         except ValueError:
             # 同 ApiHandler._dispatch：畸形请求目标按 400 处理（审查 P2-10）。
             self.close_connection = True

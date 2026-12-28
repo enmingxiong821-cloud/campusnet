@@ -8,6 +8,7 @@ import stat
 import threading
 import urllib.error
 import urllib.request
+from pathlib import Path
 
 from http.server import ThreadingHTTPServer
 
@@ -178,3 +179,56 @@ def test_auth_protects_business_api_and_keeps_health_public(tmp_path) -> None:  
     finally:
         httpd.shutdown()
         httpd.server_close()
+
+
+# ---------- tests-quality-6：os.link 回退与并发落位分支 ----------
+
+
+def test_token_written_via_o_excl_when_hardlink_unsupported(
+    tmp_path, monkeypatch
+) -> None:  # noqa: ANN001
+    """文件系统不支持 os.link 时退回 O_EXCL 直写，令牌落盘且临时文件清理干净。"""
+    path = tmp_path / "fallback.api-token"
+    monkeypatch.setattr(
+        auth_mod.os,
+        "link",
+        lambda *_a, **_k: (_ for _ in ()).throw(OSError("not supported")),
+    )
+    auth = ApiAuth(path)
+    assert len(auth.token) >= 32
+    assert path.read_text(encoding="utf-8").strip() == auth.token
+    assert list(tmp_path.glob(f".{path.name}.*.tmp")) == []
+
+
+def test_token_link_file_exists_race_keeps_existing_token(
+    tmp_path, monkeypatch
+) -> None:  # noqa: ANN001
+    """os.link 报 FileExistsError 时读并发进程写好的令牌，不覆盖。"""
+    path = tmp_path / "race.api-token"
+    existing = "c" * 40
+
+    def racing_link(_src, dst, *_a, **_k):  # noqa: ANN001, ANN002, ANN003
+        Path(dst).write_text(existing + "\n", encoding="utf-8")
+        raise FileExistsError("另一个进程先落位了")
+
+    monkeypatch.setattr(auth_mod.os, "link", racing_link)
+    auth = ApiAuth(path)
+    assert auth.token == existing
+    assert path.read_text(encoding="utf-8").strip() == existing
+
+
+def test_token_o_excl_fallback_race_keeps_existing_token(
+    tmp_path, monkeypatch
+) -> None:  # noqa: ANN001
+    """os.link 不可用且 O_EXCL 直写撞上已有文件：读旧令牌，不覆盖。"""
+    path = tmp_path / "race2.api-token"
+    existing = "d" * 40
+
+    def racing_link(_src, dst, *_a, **_k):  # noqa: ANN001, ANN002, ANN003
+        Path(dst).write_text(existing + "\n", encoding="utf-8")
+        raise OSError("not supported")
+
+    monkeypatch.setattr(auth_mod.os, "link", racing_link)
+    auth = ApiAuth(path)
+    assert auth.token == existing
+    assert path.read_text(encoding="utf-8").strip() == existing

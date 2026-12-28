@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import os
+import stat
+from pathlib import Path
 
 import pytest
 
@@ -162,16 +165,25 @@ def test_local_key_creates_file_when_missing(
 def test_local_key_survives_unwritable_path(
     monkeypatch: pytest.MonkeyPatch, tmp_path
 ) -> None:  # noqa: ANN001
-    """密钥文件写不下去也要能用——本次会话内随机密钥，不抛异常。"""
+    """密钥文件写不下去也要能用——本次会话内用缓存的临时密钥，不抛异常。
+
+    tests-quality-2：原来 mock 的 Path.write_text 在 _local_key 里从不被调用，
+    用例实际走正常落盘路径；改为让 os.open 抛 OSError 真正覆盖回退分支。
+    """
+    key_file = tmp_path / "obf.key"
     monkeypatch.delenv("CAMPUSNET_OBF_KEY", raising=False)
-    monkeypatch.setenv("CAMPUSNET_KEY_FILE", str(tmp_path / "obf.key"))
+    monkeypatch.setenv("CAMPUSNET_KEY_FILE", str(key_file))
+    monkeypatch.setattr(crypto, "_TEMP_KEY", None)
 
     def boom(*args, **kwargs):
         raise OSError("read-only")
 
-    monkeypatch.setattr(crypto.Path, "write_text", boom)
+    monkeypatch.setattr(crypto.os, "open", boom)
 
-    assert len(crypto._local_key()) == 32
+    first = crypto._local_key()
+    second = crypto._local_key()
+    assert len(first) == 32 and first == second
+    assert not key_file.exists()
 
 
 def test_decode_password_rejects_unknown_mode() -> None:
@@ -320,3 +332,140 @@ def test_local_key_temp_key_is_stable_when_unwritable(
     first = crypto._local_key()
     second = crypto._local_key()
     assert len(first) == 32 and first == second
+
+
+# ---------------------------------------------- security-core-7 密钥文件权限收紧
+
+
+def test_local_key_restricts_existing_key_file_permissions(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:  # noqa: ANN001
+    """security-core-7：POSIX 上读到的已有密钥文件要收紧到 0600。"""
+    key_file = tmp_path / "obf.key"
+    key = crypto.secrets.token_bytes(32)
+    key_file.write_text(
+        base64.urlsafe_b64encode(key).decode("ascii"), encoding="utf-8"
+    )
+    monkeypatch.delenv("CAMPUSNET_OBF_KEY", raising=False)
+    monkeypatch.setenv("CAMPUSNET_KEY_FILE", str(key_file))
+    modes: list[int] = []
+    original_chmod = crypto.Path.chmod
+
+    def recording_chmod(self, mode, *args, **kwargs):  # noqa: ANN001, ANN002, ANN003
+        modes.append(mode)
+        return original_chmod(self, mode, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(crypto.os, "name", "posix")
+        patch.setattr(crypto.Path, "chmod", recording_chmod)
+        assert crypto._local_key() == key
+    assert 0o600 in modes
+
+
+def test_local_key_permission_failure_is_not_treated_as_corrupt(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:  # noqa: ANN001
+    """chmod 失败要明确报错，不能把好密钥改名备份再换新密钥（与 auth 同口径）。"""
+    key_file = tmp_path / "obf.key"
+    original = base64.urlsafe_b64encode(crypto.secrets.token_bytes(32)).decode("ascii")
+    key_file.write_text(original, encoding="utf-8")
+    monkeypatch.delenv("CAMPUSNET_OBF_KEY", raising=False)
+    monkeypatch.setenv("CAMPUSNET_KEY_FILE", str(key_file))
+    with monkeypatch.context() as patch:
+        patch.setattr(crypto.os, "name", "posix")
+        patch.setattr(
+            crypto.Path,
+            "chmod",
+            lambda *_a, **_k: (_ for _ in ()).throw(PermissionError("denied")),
+        )
+        with pytest.raises(RuntimeError, match="0600"):
+            crypto._local_key()
+    assert key_file.read_text(encoding="utf-8") == original
+    assert list(tmp_path.glob("obf.key.corrupt-*.bak")) == []
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX mode bits are not Windows ACLs")
+def test_local_key_permissions_tightened_on_real_posix(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:  # noqa: ANN001
+    key_file = tmp_path / "obf.key"
+    key_file.write_text(
+        base64.urlsafe_b64encode(crypto.secrets.token_bytes(32)).decode("ascii"),
+        encoding="utf-8",
+    )
+    key_file.chmod(0o644)
+    monkeypatch.delenv("CAMPUSNET_OBF_KEY", raising=False)
+    monkeypatch.setenv("CAMPUSNET_KEY_FILE", str(key_file))
+
+    crypto._local_key()
+
+    assert stat.S_IMODE(key_file.stat().st_mode) == 0o600
+
+
+# ---------------------------------------------- tests-quality-6 os.link 回退分支
+
+
+def test_local_key_falls_back_to_o_excl_when_hardlink_unsupported(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:  # noqa: ANN001
+    """文件系统不支持 os.link 时退回 O_EXCL 直写密钥文件，临时文件清理干净。"""
+    key_file = tmp_path / "obf.key"
+    monkeypatch.delenv("CAMPUSNET_OBF_KEY", raising=False)
+    monkeypatch.setenv("CAMPUSNET_KEY_FILE", str(key_file))
+    monkeypatch.setattr(crypto, "_TEMP_KEY", None)
+
+    def no_link(_src, _dst, *_a, **_k):  # noqa: ANN001, ANN002, ANN003
+        raise OSError("hard links not supported")
+
+    monkeypatch.setattr(crypto.os, "link", no_link)
+
+    key = crypto._local_key()
+    assert len(key) == 32
+    stored = base64.urlsafe_b64decode(key_file.read_text(encoding="utf-8").strip())
+    assert stored == key
+    assert crypto._local_key() == key
+    assert list(tmp_path.glob(".*.tmp")) == []
+
+
+def test_local_key_link_race_reads_existing_key(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:  # noqa: ANN001
+    """os.link 报 FileExistsError 时读并发进程先落位的密钥，不覆盖。"""
+    key_file = tmp_path / "obf.key"
+    existing = crypto.secrets.token_bytes(32)
+    monkeypatch.delenv("CAMPUSNET_OBF_KEY", raising=False)
+    monkeypatch.setenv("CAMPUSNET_KEY_FILE", str(key_file))
+    monkeypatch.setattr(crypto, "_TEMP_KEY", None)
+
+    def racing_link(_src, dst, *_a, **_k):  # noqa: ANN001, ANN002, ANN003
+        Path(dst).write_text(
+            base64.urlsafe_b64encode(existing).decode("ascii"), encoding="utf-8"
+        )
+        raise FileExistsError("另一个进程先落位了")
+
+    monkeypatch.setattr(crypto.os, "link", racing_link)
+    assert crypto._local_key() == existing
+    assert (
+        base64.urlsafe_b64decode(key_file.read_text(encoding="utf-8").strip())
+        == existing
+    )
+
+
+def test_local_key_o_excl_race_reads_existing_key(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:  # noqa: ANN001
+    """os.link 不可用且 O_EXCL 直写撞上已有文件：仍读已有密钥，不覆盖。"""
+    key_file = tmp_path / "obf.key"
+    existing = crypto.secrets.token_bytes(32)
+    monkeypatch.delenv("CAMPUSNET_OBF_KEY", raising=False)
+    monkeypatch.setenv("CAMPUSNET_KEY_FILE", str(key_file))
+    monkeypatch.setattr(crypto, "_TEMP_KEY", None)
+
+    def racing_link(_src, dst, *_a, **_k):  # noqa: ANN001, ANN002, ANN003
+        Path(dst).write_text(
+            base64.urlsafe_b64encode(existing).decode("ascii"), encoding="utf-8"
+        )
+        raise OSError("hard links not supported")
+
+    monkeypatch.setattr(crypto.os, "link", racing_link)
+    assert crypto._local_key() == existing

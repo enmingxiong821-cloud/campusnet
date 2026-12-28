@@ -247,3 +247,56 @@ def test_tailscale_sidecar_image_is_pinned() -> None:
     assert "tailscale/tailscale:latest" not in text
     match = re.search(r"image:\s*tailscale/tailscale:(v[0-9.]+)@sha256:([0-9a-f]{64})", text)
     assert match, "tailscale 镜像应写成 tailscale/tailscale:vX.Y.Z@sha256:<64 位 hex>"
+
+
+def test_docs_test_commands_match_ci() -> None:
+    """dev-process-6：AGENTS.md / PR 模板 / CONTRIBUTING 的测试命令必须与 ci.yml 一致。
+
+    上一轮只改了 CONTRIBUTING，AGENTS.md 与 PR 模板仍写缺 detection/audit 的旧命令；
+    三处文档与 ci.yml 从此由这条用例一起钉住。
+    """
+    full = "python -m pytest project/backend/tests detection audit -q"
+    stale = "python -m pytest project/backend/tests -q"
+    ci = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
+    assert full in ci, "ci.yml 的 Python 测试步骤应带 detection audit 两个目录"
+    for rel in ("AGENTS.md", ".github/pull_request_template.md", "CONTRIBUTING.md"):
+        text = (ROOT / rel).read_text(encoding="utf-8")
+        assert full in text, f"{rel} 的测试命令缺 detection/audit 目录"
+        assert stale not in text, f"{rel} 仍是缺 detection/audit 的旧测试命令"
+    agents = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
+    # 公开文档不再以本机 _tmp/ 参考项目为理由；改成通用措辞
+    assert "参考项目源码" not in agents
+    assert "请显式列出测试目录" in agents
+
+
+def test_release_notes_come_from_changelog_section() -> None:
+    """dev-process-9：Release 说明取 CHANGELOG.md 的本版本段，--generate-notes 只作兜底。
+
+    v2.15.0 的 Release 正文只有 Full Changelog 链接：--generate-notes 依赖 PR label，
+    而本仓直推 main 没有 PR。改为 awk 截取 ^## [version] 段传 --notes-file。
+    """
+    text = (WORKFLOWS / "release.yml").read_text(encoding="utf-8")
+    assert "--notes-file" in text, "Release 说明应传 --notes-file"
+    assert "CHANGELOG.md" in text
+    assert 'index($0, "## [" ver "]") == 1' in text, "截取应按版本段头锚定"
+    assert 'index($0, "## [") == 1' in text, "截取应到下一个 ## [ 段头为止"
+    lines = text.splitlines()
+    create = next(line for line in lines if line.strip().startswith("gh release create"))
+    assert "--generate-notes" not in create, "gh release create 不应再无条件 --generate-notes"
+    assert "--draft" in create
+    # 与 workflow 的 awk 规则等价：对 CHANGELOG 的最新已发布段做同一截取，结果非空
+    changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    versions = re.findall(r"^## \[([0-9]+\.[0-9]+\.[0-9]+)\]", changelog, re.M)
+    assert versions, "CHANGELOG.md 应有已发布版本段"
+    header = f"## [{versions[0]}]"
+    section: list[str] = []
+    active = False
+    for line in changelog.splitlines():
+        if line.startswith(header):
+            active = True
+            continue
+        if active and line.startswith("## ["):
+            break
+        if active:
+            section.append(line)
+    assert "\n".join(section).strip(), f"CHANGELOG.md 的 {header} 段截出来是空的"

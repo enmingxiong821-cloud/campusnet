@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import html
 import http.client
-import ipaddress
 import json
 import re
 import time
@@ -30,6 +29,7 @@ from . import session as session_mod
 from . import stealth
 from . import tls as tls_mod
 from .storage import Account
+from .urlsafe import safe_urlsplit
 
 if TYPE_CHECKING:  # srun 只在函数内延迟导入，避免模块级循环依赖
     from .srun import SrunConfig
@@ -155,7 +155,8 @@ def _select_value(token: str) -> str:
         head, body = match.group(1), match.group(2)
         attrs = _attrs(head)
         text = html.unescape(re.sub(r"<[^>]+>", "", body)).strip()
-        value = html.unescape(attrs.get("value", text))
+        # _attrs 已经解过一次实体，这里再 unescape 会把 &amp;lt; 解成 <（审查 login-protocols-12）
+        value = attrs.get("value", text)
         if _SELECTED_RE.search(head):
             return value
         if not first:
@@ -191,11 +192,17 @@ def parse_forms(page_html: str) -> list[LoginForm]:
 
     只用标准库，不引三方解析器：按 <form> 出现位置切片，
     遇到对应 </form> 或下一个 <form> 收尾，容忍嵌套与畸形结构。
+    <script>/<style>/注释里的模板片段不是真表单，解析前先剥掉（审查 login-protocols-12）。
     """
+    page_html = _HTML_COMMENT_RE.sub("", page_html or "")
+    page_html = _SCRIPT_STYLE_BLOCK_RE.sub("", page_html)
     forms: list[LoginForm] = []
     for open_match in _FORM_TAG_RE.finditer(page_html):
+        next_open = _FORM_TAG_RE.search(page_html, open_match.end())
         end_match = _FORM_END_RE.search(page_html, open_match.end())
-        chunk = page_html[open_match.start() : end_match.start() if end_match else len(page_html)]
+        ends = [m.start() for m in (end_match, next_open) if m is not None]
+        end = min(ends) if ends else len(page_html)
+        chunk = page_html[open_match.start() : end]
 
         form = LoginForm(action="", method="GET")
         attrs = _attrs(open_match.group(0))
@@ -224,8 +231,10 @@ def parse_forms(page_html: str) -> list[LoginForm]:
                 continue
             value = tag_attrs.get("value", "")
             if not value and token.lower().startswith("<textarea"):
-                value = re.sub(r"<[^>]+>", "", token)
-            form.fields[name] = html.unescape(value)
+                # _attrs 只解开始标签的属性；正文实体在这里解一次（审查 login-protocols-12）
+                value = html.unescape(re.sub(r"<[^>]+>", "", token))
+            # tag_attrs 已经由 _attrs 解过一次实体，不能再 unescape（审查 login-protocols-12）
+            form.fields[name] = value
             form.types[name] = kind or "text"
         forms.append(form)
     return forms
@@ -300,19 +309,13 @@ def _usable_portal_url(raw: str, base_url: str) -> str:
         return ""
     try:
         target = urllib.parse.urljoin(base_url, raw)
-        parts = urllib.parse.urlsplit(target)
-        host = parts.hostname or ""
-        _ = parts.port  # 端口越界也要在解析阶段拦下（老版本 split 时不抛）
+        # 审查 P2-10（Windows Python 3.10 回归）/ dev-process-7：3.10 的 urlsplit
+        # 不校验方括号里的主机名（http://[bad]/x 原样返回，3.11+ 才抛 ValueError）；
+        # safe_urlsplit 统一补上方括号 IPv6 与端口校验，各站点口径一致。
+        parts = safe_urlsplit(target)
     except ValueError:
-        # 畸形 URL（如未闭合的 IPv6 方括号）不能让登录流程抛异常（审查 P2-10）
+        # 畸形 URL（如未闭合/非法的 IPv6 方括号、端口越界）不能让登录流程抛异常
         return ""
-    if "[" in parts.netloc or "]" in parts.netloc:
-        # 审查 P2-10（Windows Python 3.10 回归）：3.10 的 urlsplit 不校验方括号里的
-        # 主机名（http://[bad]/x 原样返回，3.11+ 才抛 ValueError）；显式过一遍 IPv6。
-        try:
-            ipaddress.IPv6Address(host.split("%", 1)[0])
-        except ValueError:
-            return ""
     if parts.scheme not in ("http", "https") or not parts.netloc:
         return ""
     return urllib.parse.urlunsplit(parts._replace(fragment=""))
@@ -539,15 +542,19 @@ def _fetch(
     referer: str = "",
     timeout: float = 10.0,
     extra_headers: dict[str, str] | None = None,
+    method: str | None = None,
 ) -> tuple[int, str, str, dict[str, str]]:
     try:
+        # 审查 login-protocols-16：显式方法必须透传给 Request；只靠 data 是否为空
+        # 会让 PUT/PATCH/DELETE 变成 POST、无正文 POST 变成 GET。
+        verb = (method or ("POST" if data is not None else "GET")).upper()
         headers = stealth.headers(
             referer=referer, accept="text/html,application/xhtml+xml,*/*;q=0.8",
-            method="POST" if data is not None else "GET",
-            origin=(urllib.parse.urlsplit(referer).scheme + "://" + urllib.parse.urlsplit(referer).netloc) if referer else "",
+            method=verb,
+            origin=(safe_urlsplit(referer).scheme + "://" + safe_urlsplit(referer).netloc) if referer else "",
         )
         headers = _merge_headers(headers, extra_headers)
-        request = urllib.request.Request(url, data=data, headers=headers)
+        request = urllib.request.Request(url, data=data, headers=headers, method=verb)
         with opener.open(request, timeout=timeout) as resp:
             hdrs = {k.lower(): v for k, v in resp.headers.items()}
             raw = charset_mod.decompress(resp.read(200_000), hdrs.get("content-encoding"))
@@ -721,6 +728,10 @@ def _field_from_profile(
     return ""
 
 
+# 审查 login-protocols-16：抓包模板允许的请求方法（白名单，防止畸形方法被原样发出）
+_CAPTURE_METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD")
+
+
 def _capture_headers(
     capture: dict[str, Any], account: Account, referer: str
 ) -> dict[str, str]:
@@ -744,7 +755,7 @@ def _capture_headers(
 def url_host(url: str) -> str:
     """URL 的主机名（小写）；解析失败或空地址返回空串。"""
     try:
-        return (urllib.parse.urlsplit(str(url or "")).hostname or "").lower()
+        return (safe_urlsplit(str(url or "")).hostname or "").lower()
     except ValueError:
         return ""
 
@@ -774,6 +785,10 @@ def capture_login(
     url = render(capture.get("url") or "").strip()
     if not url.lower().startswith(("http://", "https://")):
         return LoginResult("error", "抓包模板缺少有效的提交地址", "")
+    if not url_host(url):
+        # 畸形地址（如非法的 IPv6 方括号、端口越界）在 3.11+ 的 urlsplit 才抛
+        # ValueError；这里先按「缺少有效地址」拒绝，3.10 也不再进到下游崩掉。
+        return LoginResult("error", "抓包模板缺少有效的提交地址", "")
     landing = (account.portal_url or "").strip()
     if landing and url_host(url) != url_host(landing):
         # 账号写权限不该等于能把已存密码提交到任意主机（P1-2）：抓包模板的
@@ -783,7 +798,9 @@ def capture_login(
             "抓包模板的提交地址与账号门户地址不在同一主机，已拒绝回放",
             f"template={url_host(url)} portal={url_host(landing)}",
         )
-    method = str(capture.get("method") or "POST").upper()
+    method = str(capture.get("method") or "POST").strip().upper()
+    if method not in _CAPTURE_METHODS:
+        return LoginResult("error", f"抓包模板的请求方法不受支持：{method}", "")
     insecure_scheme = url.lower().startswith("https")
     cookies = session_mod.load(store, landing or url, account.username)
     opener = _opener(cookies, insecure=insecure_scheme)
@@ -808,7 +825,7 @@ def capture_login(
     elif isinstance(capture.get("fields"), dict):
         payload = {str(key): render(value) for key, value in capture["fields"].items()}
         if method == "GET":
-            parts = urllib.parse.urlsplit(request_url)
+            parts = safe_urlsplit(request_url)
             query = urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
             query.extend(payload.items())
             request_url = urllib.parse.urlunsplit(
@@ -822,14 +839,22 @@ def capture_login(
         body_data = render(capture["body"]).encode("utf-8")
         if content_type and not has_content_type:
             headers["Content-Type"] = content_type
+    # 审查 login-protocols-16：无正文的 POST/PUT/PATCH/DELETE 用空 bytes 保住方法
+    # （urllib 对 data=None 一律发 GET），GET/HEAD 不带正文。
+    submit_data = body_data
+    if method in ("GET", "HEAD"):
+        submit_data = None
+    elif submit_data is None:
+        submit_data = b""
     emit("submit", f"回放抓包请求 {method} {request_url.split('?')[0]}")
     st, body, res_url, _hdrs = _fetch(
         opener,
         request_url,
-        data=body_data if method != "GET" else None,
+        data=submit_data,
         referer=headers.get("Referer", landing),
         timeout=timeout,
         extra_headers=headers,
+        method=method,
     )
     if st == 0:
         return LoginResult("error", "抓包回放请求没发出去", res_url)
@@ -946,11 +971,23 @@ def http_login(
     payload = dict(form.fields)
     for key, value in account.extra_fields.items():
         payload[key] = value
+    if form.submit_field:
+        # 审查 login-protocols-13：依赖提交按钮 name/value 的门户（ASP.NET 等）
+        # 需要把按钮字段一并提交；账号的 submit_button 可覆盖按钮值。
+        payload.setdefault(form.submit_field, form.submit_value)
+        if account.submit_button:
+            payload[form.submit_field] = account.submit_button
     payload[user_field] = account.username
     payload[pass_field] = account.password_encoded
 
     action = form.action or final_url
-    target = urllib.parse.urljoin(final_url, action)
+    try:
+        target = urllib.parse.urljoin(final_url, action)
+        parts = safe_urlsplit(target)
+    except ValueError:
+        # 表单 action 是门户页给的不可信输入；畸形地址（3.11+ urljoin/urlsplit
+        # 都抛 ValueError）按失败返回，不发请求也不抛到调用方。
+        return LoginResult("error", "登录表单提交地址格式不合法", action)
 
     data = None
     method = form.method
@@ -961,7 +998,6 @@ def http_login(
         # 表单 action 自带查询串时不能再拼一个 "?"：那会把原有参数并进第一个
         # 参数的值里（`a=1?user=x`），门户收不到它要的参数。按组件合并，
         # 顺带保住 fragment。
-        parts = urllib.parse.urlsplit(target)
         query = urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
         query.extend(payload.items())
         url = urllib.parse.urlunsplit(parts._replace(query=urllib.parse.urlencode(query)))
@@ -2019,7 +2055,7 @@ def _parse_portal_page_hints(body: str) -> dict[str, str]:
 def _hints_base(url: str) -> str:
     """去掉查询串的 scheme://host[:port]/path，用作提示的次级索引键。"""
     try:
-        parts = urllib.parse.urlsplit((url or "").strip())
+        parts = safe_urlsplit((url or "").strip())
     except ValueError:
         return ""
     if parts.scheme not in ("http", "https") or not parts.netloc:
@@ -2029,7 +2065,7 @@ def _hints_base(url: str) -> str:
 
 def _hints_origin(url: str) -> str:
     try:
-        parts = urllib.parse.urlsplit((url or "").strip())
+        parts = safe_urlsplit((url or "").strip())
     except ValueError:
         return ""
     if parts.scheme not in ("http", "https") or not parts.netloc:
@@ -2110,7 +2146,7 @@ def _page_hints(portal_url: str) -> dict[str, str]:
 def parse_redirect_hints(url: str) -> dict[str, str]:
     """从 302 门户跳转地址的查询串里抠出 ePortal 需要的连接参数。"""
     try:
-        parts = urllib.parse.urlsplit((url or "").strip())
+        parts = safe_urlsplit((url or "").strip())
     except ValueError:
         return {}
     if parts.scheme not in ("http", "https") or not parts.netloc:
@@ -2164,10 +2200,8 @@ def _ip_from_portal_page(portal_url: str, timeout: float = 6.0) -> str:
     带同一个 ip，猜错就直接 auth_info_error。同一次抓取顺带记下 ac_id 与
     enc（srun_*），srun_config_for 不用为了它们再打一次门户。
     """
-    from urllib.parse import urlsplit
-
     try:
-        parts = urlsplit(portal_url)
+        parts = safe_urlsplit(portal_url)
     except ValueError:
         return ""
     if parts.scheme not in ("http", "https"):
@@ -2207,10 +2241,8 @@ def _guess_ip_by_route(portal_url: str) -> str:
     只在前面的页面解析失败时兜底。
     """
     import socket
-    from urllib.parse import urlsplit
-
     try:
-        parts = urlsplit(portal_url)
+        parts = safe_urlsplit(portal_url)
     except ValueError:
         return ""
     host = parts.hostname

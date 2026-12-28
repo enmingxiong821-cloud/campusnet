@@ -63,6 +63,16 @@ def test_wlan_profile_xml_hex_and_escape() -> None:
     assert "校园&网".encode("utf-8").hex().upper() in xml
 
 
+def test_wlan_profile_xml_profile_name_sets_xml_name() -> None:
+    """审查 login-protocols-10：<name> 用配置名，SSID 仍写 SSIDConfig。"""
+    xml = dot1x.wlan_profile_xml("eduroam", profile_name="校园 802.1X")
+    root = ET.fromstring(xml)
+    ns = {"w": "http://www.microsoft.com/networking/WLAN/profile/v1"}
+    assert root.tag.endswith("WLANProfile")
+    assert root.find("w:name", ns).text == "校园 802.1X"
+    assert root.find("w:SSIDConfig/w:SSID/w:name", ns).text == "eduroam"
+
+
 def test_wlan_profile_rejects_empty_ssid() -> None:
     with pytest.raises(ValueError):
         dot1x.wlan_profile_xml("   ")
@@ -147,6 +157,63 @@ def test_connect_wlan_add_failure_stops(monkeypatch: pytest.MonkeyPatch) -> None
     monkeypatch.setattr(dot1x, "_run_netsh", lambda args, timeout=15.0: (False, "拒绝访问"))
     ok, out = dot1x.connect_wlan("eduroam")
     assert ok is False and "拒绝访问" in out
+
+
+def test_connect_wlan_profile_name_matches_xml_and_uses_safe_filename(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """审查 login-protocols-10/11：配置名进 XML <name>，临时文件用固定安全名。"""
+    seen: dict[str, object] = {}
+
+    def fake_temp(xml_text, filename, build_args, timeout=15.0):  # noqa: ANN001, ANN201
+        seen["xml"] = xml_text
+        seen["filename"] = filename
+        seen["add_args"] = build_args("C:/tmp/" + filename)
+        return True, "确定。"
+
+    def fake_run(args, timeout=15.0):  # noqa: ANN001, ANN201
+        seen.setdefault("calls", []).append(list(args))
+        return True, "确定。"
+
+    def fake_userdata(profile, xml, all_users=False):  # noqa: ANN001, ANN201
+        seen["userdata"] = profile
+        return True, "已写入"
+
+    monkeypatch.setattr(dot1x, "_run_with_temp_xml", fake_temp)
+    monkeypatch.setattr(dot1x, "_run_netsh", fake_run)
+    monkeypatch.setattr(dot1x, "_wlan_set_eap_userdata", fake_userdata)
+    ok, _ = dot1x.connect_wlan(
+        "Campus/2.4G",
+        profile_name="校园 802.1X",
+        username="学号",
+        password="pw",
+    )
+    assert ok is True
+    assert seen["filename"] == "wlanprofile.xml"
+    assert "<name>校园 802.1X</name>" in str(seen["xml"])
+    assert seen["userdata"] == "校园 802.1X"
+    calls = seen["calls"]
+    assert isinstance(calls, list)
+    assert calls[-1][1:] == ["wlan", "connect", "name=校园 802.1X", "ssid=Campus/2.4G"]
+
+
+def test_add_lan_profile_sanitizes_profile_filename(monkeypatch: pytest.MonkeyPatch) -> None:
+    """SSID/配置名含 / : 或 .. 时文件名要清洗，不能写失败或逃出临时目录。"""
+    seen: dict[str, str] = {}
+
+    def fake_temp(xml_text, filename, build_args, timeout=15.0):  # noqa: ANN001, ANN201
+        seen["filename"] = filename
+        return True, "确定。"
+
+    monkeypatch.setattr(dot1x, "_run_with_temp_xml", fake_temp)
+    ok, _ = dot1x.add_lan_profile("以太网", "Campus/2.4G")
+    assert ok is True
+    assert seen["filename"] == "Campus_2.4G.xml"
+    ok, _ = dot1x.add_lan_profile("以太网", "../x")
+    assert ok is True
+    name = seen["filename"]
+    assert "/" not in name and "\\" not in name and ".." not in name
+    assert name not in ("", ".xml") and name.endswith(".xml")
 
 
 def test_dot1x_non_windows(monkeypatch: pytest.MonkeyPatch) -> None:

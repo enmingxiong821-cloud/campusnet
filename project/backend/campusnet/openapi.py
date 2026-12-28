@@ -91,6 +91,62 @@ _SUMMARIES: dict[tuple[str, str], str] = {
 }
 
 
+#: 通用错误响应（审查 cli-api-11：响应状态码不能再是一套手写的 200/400/401/403/500）。
+#: 413 来自分发层对所有请求的 1 MiB 请求体上限，任何操作都可能遇到。
+_BASE_RESPONSES: dict[str, str] = {
+    "400": "参数错误",
+    "401": "需要控制台令牌",
+    "403": "跨来源请求被拒绝",
+    "413": "请求体超过 1 MiB 上限",
+    "500": "服务端错误",
+}
+
+#: 返回 201 的创建类路由；其余成功均为 200。
+_CREATED_ROUTES = frozenset(
+    {
+        ("POST", "/api/accounts"),
+        ("POST", "/api/wake-plans"),
+        ("POST", "/api/devices"),
+    }
+)
+
+#: 个别路由除通用状态码外还会返回的状态码与说明。
+_EXTRA_RESPONSES: dict[tuple[str, str], dict[str, str]] = {
+    ("PUT", "/api/accounts/{id}"): {"404": "账号不存在"},
+    ("DELETE", "/api/accounts/{id}"): {"404": "账号不存在"},
+    ("POST", "/api/accounts/{id}/login"): {"404": "账号不存在"},
+    ("POST", "/api/accounts/{id}/logout"): {"404": "账号不存在"},
+    ("POST", "/api/accounts/{id}/resume"): {"404": "账号不存在"},
+    ("POST", "/api/check"): {"409": "后台检测正在进行中，请稍后再试"},
+    ("POST", "/api/bootstart/install"): {"415": "要求 application/json"},
+    ("POST", "/api/bootstart/uninstall"): {"415": "要求 application/json"},
+    ("POST", "/api/power/{action}"): {"404": "不支持的电源操作"},
+    ("POST", "/api/notify/test"): {"502": "测试通知发送失败"},
+    ("DELETE", "/api/wake-plans/{id}"): {"404": "计划不存在"},
+    ("DELETE", "/api/devices/{id}"): {"404": "设备不存在"},
+    ("POST", "/api/devices/{id}/wake"): {"404": "设备不存在"},
+    ("POST", "/api/pair/claim"): {"429": "尝试次数过多，请稍后再试"},
+    ("POST", "/api/failover/switch"): {"404": "没有匹配的出口网卡"},
+    ("POST", "/api/plugins/run"): {"404": "插件不存在"},
+}
+
+
+def _responses(method: str, path: str) -> dict[str, Any]:
+    """按路由给出响应契约：创建类 201，其余 200，再叠加通用与路由专属错误码。"""
+    created = (method, path) in _CREATED_ROUTES
+    responses: dict[str, Any] = {
+        "201" if created else "200": {
+            "description": "已创建" if created else "成功",
+            "content": _JSON,
+        }
+    }
+    for code, description in _BASE_RESPONSES.items():
+        responses[code] = {"description": description}
+    for code, description in _EXTRA_RESPONSES.get((method, path), {}).items():
+        responses.setdefault(code, {"description": description})
+    return responses
+
+
 def versioned(path: str) -> str:
     """把 /api/x 映射到 /api/v1/x；非 /api 路径原样保留。"""
     if path.startswith("/api/"):
@@ -113,13 +169,7 @@ def build(routes: Iterable[tuple[str, str]]) -> dict[str, Any]:
         entry[method.lower()] = {
             "summary": _SUMMARIES.get((method, path), f"{method} {path}"),
             "tags": [_tag(path)],
-            "responses": {
-                "200": {"description": "成功", "content": _JSON},
-                "400": {"description": "参数错误"},
-                "401": {"description": "需要控制台令牌"},
-                "403": {"description": "跨来源请求被拒绝"},
-                "500": {"description": "服务端错误"},
-            },
+            "responses": _responses(method, path),
         }
     return {
         "openapi": "3.1.0",

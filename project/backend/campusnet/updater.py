@@ -20,7 +20,8 @@ import sys
 import urllib.request
 from pathlib import Path
 from typing import Any, Callable
-from urllib.parse import urlsplit
+
+from .urlsafe import safe_urlsplit
 
 UPDATE_API = (
     "https://api.github.com/repos/enmingxiong821-cloud/campusnet/releases/latest"
@@ -35,7 +36,7 @@ _ALLOWED_DOWNLOAD_SUFFIXES = (".githubusercontent.com",)
 def _download_url_ok(url: str) -> bool:
     """下载地址只允许 github.com / *.githubusercontent.com 的 https（审查 P2-11）。"""
     try:
-        parts = urlsplit(url)
+        parts = safe_urlsplit(url)
     except ValueError:
         return False
     if parts.scheme.lower() != "https":

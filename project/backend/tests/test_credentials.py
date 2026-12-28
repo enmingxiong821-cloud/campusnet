@@ -290,3 +290,11 @@ def test_export_import_keeps_pppoe_without_portal_and_empty_username(tmp_path) -
 
     account, reason = cred_mod._account_from_record({"portal_url": "http://10.0.0.1/x"})
     assert account is None and "名称" in reason
+
+
+def test_account_from_record_infinite_retries_is_skipped() -> None:
+    """security-core-6 收尾：max_retries 为 Infinity 的单条记录按 skipped 跳过，不炸整批导入。"""
+    account, reason = cred_mod._account_from_record(
+        {"name": "坏重试", "portal_url": "http://10.0.0.1/x", "max_retries": float("inf")}
+    )
+    assert account is None and "max_retries" in reason

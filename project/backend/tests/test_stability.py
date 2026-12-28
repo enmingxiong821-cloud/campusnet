@@ -80,8 +80,10 @@ def test_monitor_prunes_after_each_round(store, account, online_probe) -> None: 
 
     Monitor(store, interval=10).check_all()
 
-    # 裁剪后只剩最近 5 条，加上「已裁剪 N 条」这条日志本身
-    assert store.event_count() <= 6
+    # 裁剪后只剩最近 5 条，加上「已裁剪 N 条」这条日志本身，加上本轮用量采样
+    # 失败的一条 warning（storage-config-2：http 登录没有用量接口，之前这条事件
+    # 分支不可达，现在可达；它在本轮裁剪之后写入，下一轮才被裁掉）
+    assert store.event_count() <= 7
 
 
 def test_prune_announces_only_once(store, account, online_probe) -> None:  # noqa: ANN001

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import socket
 import threading
 import time
@@ -110,10 +111,19 @@ def http_server():  # noqa: ANN201
         thread.join(timeout=5)
 
 
-def _closed_port() -> int:
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
+@pytest.fixture()
+def refused_port():  # noqa: ANN201
+    """占住但不监听的端口：connect 必被拒绝，且 fixture 存活期间不会被别的服务复用。
+
+    原来的 _closed_port() bind 完立刻 close，系统可能把同一端口重新分配给新监听者，
+    连接就真的连上了——竞态在小概率下让用例假绿/假红。
+    """
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    try:
+        yield int(sock.getsockname()[1])
+    finally:
+        sock.close()
 
 
 # ---------------------------------------------------------------- _http_text
@@ -143,9 +153,9 @@ def test_http_text_timeout(http_server) -> None:  # noqa: ANN001
         ddns._http_text(url + "/text-slow", 0.2)
 
 
-def test_http_text_connection_failure() -> None:
+def test_http_text_connection_failure(refused_port: int) -> None:
     with pytest.raises(ddns.DdnsError, match="自定义 IP 接口请求失败"):
-        ddns._http_text(f"http://127.0.0.1:{_closed_port()}/ip", 1.0)
+        ddns._http_text(f"http://127.0.0.1:{refused_port}/ip", 1.0)
 
 
 # ---------------------------------------------------------------- _http_json
@@ -196,16 +206,38 @@ def test_http_json_rejects_non_json_and_empty(http_server) -> None:  # noqa: ANN
         ddns._http_json("GET", url + "/json-bad", {}, timeout=2.0)
 
 
-def test_http_json_timeout_and_connection_failure(http_server) -> None:  # noqa: ANN001
+def test_http_json_timeout_and_connection_failure(
+    http_server, refused_port: int, monkeypatch: pytest.MonkeyPatch
+) -> None:  # noqa: ANN001
     url, _ = http_server
     with pytest.raises(ddns.DdnsError) as exc:
         ddns._http_json("POST", url + "/json-slow", {}, {"x": 1}, timeout=0.2)
     low = str(exc.value).lower()
     assert "timed out" in low or "timeout" in low
 
+    # 真连一个没人监听的端口：消息必须是底层异常的 Type: msg，而不是 HTTP/JSON 错误
     with pytest.raises(ddns.DdnsError) as exc:
-        ddns._http_json("POST", f"http://127.0.0.1:{_closed_port()}/", {}, {"x": 1}, timeout=0.5)
-    assert ":" in str(exc.value) and "不是 JSON" not in str(exc.value)
+        ddns._http_json(
+            "POST", f"http://127.0.0.1:{refused_port}/", {}, {"x": 1}, timeout=0.5
+        )
+    msg = str(exc.value)
+    assert re.match(
+        r"^(URLError|ConnectionRefusedError|ConnectionResetError|TimeoutError|OSError): ",
+        msg,
+    ), msg
+    assert "不是 JSON" not in msg
+
+    # 确定性映射：urlopen 抛 OSError 时错误文本必须带异常类型与原消息
+    class _BoomOpener:
+        def open(self, request, timeout=None):  # noqa: ANN001, ANN202
+            raise OSError("boom")
+
+    monkeypatch.setattr(
+        ddns.urllib.request, "build_opener", lambda *a, **k: _BoomOpener()
+    )
+    with pytest.raises(ddns.DdnsError) as exc:
+        ddns._http_json("POST", "http://127.0.0.1:1/", {}, {"x": 1}, timeout=0.5)
+    assert str(exc.value) == "OSError: boom"
 
 
 # ---------------------------------------------------------------- 域名拆分 / 服务商错误

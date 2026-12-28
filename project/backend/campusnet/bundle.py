@@ -16,10 +16,11 @@ import zipfile
 from datetime import datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import urlunsplit
 
 from . import __version__
 from .logging_setup import log_dir
+from .urlsafe import safe_urlsplit
 
 _SETTINGS_SECRET_HINTS = ("key", "url", "token", "secret", "password")
 _EXTRA_SECRET_HINTS = (
@@ -93,7 +94,7 @@ def _strip_url_secrets(value: Any) -> Any:
     if not text:
         return text
     try:
-        parts = urlsplit(text)
+        parts = safe_urlsplit(text)
     except ValueError:
         return "***"
     if not parts.scheme and not parts.netloc:

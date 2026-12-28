@@ -15,9 +15,8 @@ import socket
 import subprocess
 from typing import Any
 
-from .auth import ApiAuth
 from .charset import decode as decode_text
-from .paths import API_PORT
+from .paths import API_PORT, api_token_path
 
 PROBE_TARGET = "8.8.8.8"
 CREATE_NO_WINDOW = 0x08000000
@@ -253,10 +252,16 @@ def tailscale_ip() -> str:
 
 
 def token_text() -> str:
+    """只读展示已有控制台令牌；不存在 / 过短 / 读失败都返回空串。
+
+    审查 storage-config-7：以前直接 ApiAuth()，令牌文件不存在时会生成并落盘
+    一个有效令牌——`campusnet access` 这种信息展示命令静默产生了写副作用。
+    """
     try:
-        return ApiAuth().token
-    except Exception:  # noqa: BLE001 - 读令牌失败不该让整条命令崩掉
+        value = api_token_path().read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeError):
         return ""
+    return value if len(value) >= 32 else ""
 
 
 def report(host: str | None = None, port: int = API_PORT) -> list[str]:
@@ -339,13 +344,18 @@ def tailscale_status() -> dict[str, Any]:
 
 
 def _tailnet_name(data: dict[str, Any]) -> str:
+    if not isinstance(data, dict):
+        return ""
     current = data.get("CurrentTailnet") or {}
     name = str(current.get("Name", "")) if isinstance(current, dict) else ""
     if name.endswith(".ts.net"):
         name = name[: -len(".ts.net")]
     if name:
         return name
-    dns = str((data.get("Self") or {}).get("DNSName", ""))
+    self_info = data.get("Self")
+    if not isinstance(self_info, dict):
+        return ""
+    dns = str(self_info.get("DNSName", ""))
     parts = dns.split(".")
     return parts[1] if len(parts) >= 3 else ""
 

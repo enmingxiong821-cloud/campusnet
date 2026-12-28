@@ -832,6 +832,40 @@ def test_aggressive_restore_dry_run_lists_registry_deletes(monkeypatch: pytest.M
     assert any(r.key == "nic_adv" for r in results)
 
 
+def test_qos_policy_matches_pythonw_and_service_exe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """审查 ops-platform-11：只写 python.exe 匹配不到 pythonw.exe（自启）与
+    campusnet.exe（冻结版）；策略条件要覆盖这些进程名，旧条件不全时删掉重建。"""
+    monkeypatch.setattr(
+        sp, "_qos_app_names", lambda: ["python.exe", "pythonw.exe", "campusnet.exe"]
+    )
+
+    script = sp._qos_policy_command(False)[-1]
+
+    for name in ("python.exe", "pythonw.exe", "campusnet.exe"):
+        assert "'" + name + "'" in script
+    assert "AppPathNameMatchCondition $want" in script
+    assert "Remove-NetQosPolicy" in script
+    assert "DSCPAction 46" in script
+
+    remove_script = sp._qos_policy_command(True)[-1]
+    assert "Remove-NetQosPolicy -Name 'CampusNet-Priority'" in remove_script
+
+
+def test_qos_app_names_cover_pythonw_and_frozen_exe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from campusnet import bootstart as boot_mod
+
+    names = sp._qos_app_names()
+    assert "python.exe" in names and "pythonw.exe" in names
+    assert len(names) == len(set(names))
+
+    monkeypatch.setattr(boot_mod, "frozen_prefix", lambda: [r"C:\Apps\campusnet.exe"])
+    assert "campusnet.exe" in sp._qos_app_names()
+
+
 def test_nic_adv_script_apply_and_restore() -> None:
     apply_args = sp._nic_adv_command(True)
     assert apply_args[0] and apply_args[1:3] == ["-NoProfile", "-NonInteractive"]

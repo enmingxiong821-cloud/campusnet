@@ -24,7 +24,8 @@ import re
 import subprocess
 from dataclasses import dataclass
 from typing import Any, Callable
-from urllib.parse import urlsplit
+
+from .urlsafe import safe_urlsplit
 
 _FAKE_NETWORKS = (ipaddress.IPv4Network("198.18.0.0/15"),)
 CREATE_NO_WINDOW = 0x08000000
@@ -138,7 +139,7 @@ def _local_ip_toward(portal_url: str) -> str:
     import socket
 
     try:
-        parts = urlsplit((portal_url or "").strip())
+        parts = safe_urlsplit((portal_url or "").strip())
         host = parts.hostname or ""
         port = parts.port or (443 if parts.scheme == "https" else 80)
     except ValueError:
@@ -159,7 +160,7 @@ def _local_ip_toward(portal_url: str) -> str:
 def _posix_gateway(portal_url: str = "") -> str:
     host = ""
     try:
-        host = urlsplit((portal_url or "").strip()).hostname or ""
+        host = safe_urlsplit((portal_url or "").strip()).hostname or ""
     except ValueError:
         host = ""
     commands: list[list[str]] = []

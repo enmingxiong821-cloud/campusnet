@@ -68,12 +68,47 @@ class _SetupPageState extends State<SetupPage> {
       _checking = true;
       _error = '';
     });
-    final reachable = await ping(baseUrl);
+    final probe = await pingDetailed(baseUrl);
     if (!mounted) return;
     setState(() => _checking = false);
 
-    if (reachable) {
+    if (probe.ok) {
       await _save(baseUrl, relay);
+      return;
+    }
+    if (!mounted) return;
+    if (probe.tlsFailure) {
+      // 审查 extension-mobile-12：https + 自签证书时不能只说「连不上」——
+      // README 建议的 `serve --host 0.0.0.0 --tls` 默认就是自签证书，APP
+      // 默认不信任它，用户会以为地址/网络错了。
+      final saveAnyway = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('证书不被信任'),
+          content: Text(
+            '$baseUrl 用的是 https，但它的证书不被系统信任。\n\n'
+            '控制台用 --tls 启动且没指定证书时会自动生成自签证书，APP 默认不接受，'
+            '所以现在连不上。\n\n'
+            '解决办法：\n'
+            '· 在「控制台地址」里改用 http://（同一局域网内同样可用）\n'
+            '· 或给控制台配一张受信任的证书\n\n'
+            '地址仍可先保存，但证书问题解决前 APP 会一直显示离线。',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(false),
+              child: const Text('返回检查'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.of(context).pop(true),
+              child: const Text('仍然保存'),
+            ),
+          ],
+        ),
+      );
+      if (saveAnyway == true) {
+        await _save(baseUrl, relay);
+      }
       return;
     }
     // 连不上也允许保存：配置本来就该能在电脑关机时做完——不然第一台设备

@@ -8,7 +8,6 @@ import os
 import re
 import shlex
 import sys
-from urllib.parse import urlsplit
 
 from .. import access as access_mod
 from .. import discovery as discovery_mod
@@ -16,6 +15,7 @@ from .. import wifi as wifi_mod
 from ..monitor import MonitorManager
 from ..paths import stdout_ready
 from ..storage import STATE_PAUSED, Store
+from ..urlsafe import safe_urlsplit
 
 # CodeQL 的敏感数据启发式会把「名字/字面量里带 pass word 的字符串」一律当机密，
 # 可下面打印的只是表单字段名（如 upass）、编码方式名（plain/base64）或 CLI 选项名，
@@ -478,7 +478,16 @@ def cmd_usage(args: argparse.Namespace) -> int:
     from .. import usage as usage_mod
 
     store = Store()
-    account_id = int(getattr(args, "account", 0) or 0)
+    # 审查 cli-api-9 收尾：--account 与 API 同口径——缺省/0 = 全部账号，只接受
+    # 非负整数；非法/负数直接报错退出 2，不拿负数去精确过滤。
+    raw_account = getattr(args, "account", 0)
+    try:
+        account_id = int(raw_account or 0)
+    except (TypeError, ValueError):
+        account_id = -1
+    if account_id < 0:
+        print(f"--account 必须是非负整数（0 表示全部账号）：{raw_account}", file=sys.stderr)
+        return 2
     if getattr(args, "summary", False):
         data = usage_mod.daily_usage(store, account_id=account_id)
         if getattr(args, "json", False):
@@ -942,7 +951,7 @@ def cmd_speedtest(args: argparse.Namespace) -> int:
         # 审查 cli-api-6：畸形 --url（如 http://[bad）会让 speedup 里的 urlsplit
         # 抛 ValueError 直出 traceback；这里转成 stderr 提示 + 退出码 2。
         try:
-            _ = urlsplit(url.strip()).port
+            _ = safe_urlsplit(url.strip()).port
         except ValueError:
             print(f"url 不合法：{url}", file=sys.stderr)
             return 2
@@ -1660,7 +1669,10 @@ def cmd_update(args: argparse.Namespace) -> int:
             return 1
         try:
             result = updater_mod.download_asset(
-                target, args.download, timeout=max(30.0, args.timeout * 4)
+                target,
+                args.download,
+                timeout=max(30.0, args.timeout * 4),
+                assets=assets,
             )
         except updater_mod.UpdateError as exc:
             print(str(exc), file=sys.stderr)

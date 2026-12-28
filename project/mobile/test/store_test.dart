@@ -70,6 +70,52 @@ void main() {
       final store = await AppStore.load();
       expect(store.targets, isEmpty);
     });
+
+    test('换控制台 host 后清空旧电脑的唤醒目标（审查 extension-mobile-9）', () async {
+      SharedPreferences.setMockInitialValues({});
+      final store = await AppStore.load();
+      await store.saveBaseUrl('http://10.0.0.5:2268');
+      await store.saveTargets(const [
+        WakeTarget(name: 'old', mac: 'AA:BB:CC:DD:EE:01', host: '10.0.0.5'),
+      ]);
+      expect(store.targets, hasLength(1));
+
+      await store.saveBaseUrl('http://10.0.0.6:2268');
+
+      expect(store.targets, isEmpty);
+      final reloaded = await AppStore.load();
+      expect(reloaded.targets, isEmpty);
+    });
+
+    test('同 host 改端口或路径不清空唤醒目标', () async {
+      SharedPreferences.setMockInitialValues({});
+      final store = await AppStore.load();
+      await store.saveBaseUrl('http://10.0.0.5:2268');
+      await store.saveTargets(const [
+        WakeTarget(name: '5', mac: 'AA:BB:CC:DD:EE:01', host: '10.0.0.5'),
+      ]);
+
+      await store.saveBaseUrl('http://10.0.0.5:3000/x');
+
+      expect(store.targets, hasLength(1));
+    });
+
+    test('host 与 manual 标记随目标一起存取', () async {
+      SharedPreferences.setMockInitialValues({});
+      final store = await AppStore.load();
+      await store.saveTargets(const [
+        WakeTarget(
+          name: '10.0.0.5',
+          mac: 'AA:BB:CC:DD:EE:01',
+          broadcast: '10.0.0.255',
+          host: '10.0.0.5',
+          manual: true,
+        ),
+      ]);
+      final reloaded = await AppStore.load();
+      expect(reloaded.targets.single.host, '10.0.0.5');
+      expect(reloaded.targets.single.manual, isTrue);
+    });
   });
 
   group('normalizeBaseUrl', () {

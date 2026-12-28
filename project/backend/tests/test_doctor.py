@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 
+import pytest
 from campusnet import cli as cli_mod
 from campusnet import doctor as doctor_mod
 
@@ -380,3 +382,27 @@ def test_doctor_run_with_old_db_stays_warn_only(
         assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
     finally:
         conn.close()
+
+
+def test_keyfile_check_reports_env_and_missing(monkeypatch, tmp_path) -> None:  # noqa: ANN001
+    """security-core-7：加密密钥来自环境变量 / 尚未生成时都报 OK。"""
+    monkeypatch.setenv("CAMPUSNET_OBF_KEY", "x" * 32)
+    assert doctor_mod._keyfile_check().status == doctor_mod.OK
+    monkeypatch.delenv("CAMPUSNET_OBF_KEY", raising=False)
+    monkeypatch.setenv("CAMPUSNET_KEY_FILE", str(tmp_path / "nokey"))
+    chk = doctor_mod._keyfile_check()
+    assert chk.status == doctor_mod.OK and "尚未生成" in chk.detail
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX mode bits only")
+def test_keyfile_check_warns_on_loose_permissions(monkeypatch, tmp_path) -> None:  # noqa: ANN001
+    """security-core-7：POSIX 上密钥文件权限过宽报 WARN，0600 报 OK。"""
+    monkeypatch.delenv("CAMPUSNET_OBF_KEY", raising=False)
+    key = tmp_path / "k.key"
+    key.write_text("x", encoding="utf-8")
+    key.chmod(0o644)
+    monkeypatch.setenv("CAMPUSNET_KEY_FILE", str(key))
+    chk = doctor_mod._keyfile_check()
+    assert chk.status == doctor_mod.WARN and "0o600" in chk.detail
+    key.chmod(0o600)
+    assert doctor_mod._keyfile_check().status == doctor_mod.OK

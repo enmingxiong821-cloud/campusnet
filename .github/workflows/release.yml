@@ -521,9 +521,31 @@ jobs:
           case "$VERSION" in
             *-*) pre_args="--prerelease" ;;
           esac
+          # dev-process-9：Release 说明改从 CHANGELOG.md 截取本版本段。v2.15.0 的 Release
+          # 正文只有一句自动生成注释加 Full Changelog 链接——--generate-notes 依赖 PR
+          # label，而本仓流程是直推 main（没有 PR），.github/release.yml 的分类规则永远
+          # 匹配不上，CHANGELOG 里写好的摘要也就上不了 Release 页。
+          # 预发布 tag（v2.13.0-rc1）先剥掉后缀取主干段；段头 ^## [x.y.z]，到下一个
+          # ## [ 段头为止（awk 用 index 字面匹配，版本号里的点不做正则通配）。
+          NOTES_VERSION="$(printf '%s' "$VERSION" | sed -E 's/[-.](alpha|beta|rc)[-.0-9]*$//')"
+          NOTES_FILE="release-notes-${NOTES_VERSION}.md"
+          awk -v ver="$NOTES_VERSION" '
+            index($0, "## [" ver "]") == 1 { f=1; next }
+            f && index($0, "## [") == 1 { f=0 }
+            f { print }
+          ' CHANGELOG.md > "$NOTES_FILE"
+          # 截不出本版本段（比如刚开新版本还没写 CHANGELOG）时才回退 --generate-notes；
+          # 有段就只传 --notes-file，两者不同时给——免得 --generate-notes 的自动说明
+          # 与文件冲突或被它盖掉。
+          notes_args="--generate-notes"
+          if [ -s "$NOTES_FILE" ]; then
+            notes_args="--notes-file ${NOTES_FILE}"
+          else
+            echo "::warning::CHANGELOG.md 里没有 [${NOTES_VERSION}] 段，Release 说明回退 --generate-notes"
+          fi
           gh release create "$TAG" --draft $pre_args \
             --title "校园网自连 v${VERSION}" \
-            --generate-notes
+            $notes_args
           gh release upload "$TAG" \
             dist/campusnet-*.zip \
             dist/campusnet-*.zip.sha256 \

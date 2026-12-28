@@ -104,6 +104,19 @@ def _unlock_fd(fd: int) -> None:
         pass
 
 
+def _close_quietly(fd: int) -> None:
+    """关闭 fd，失败只吞掉——释放/诊断路径不因 close 异常往外抛。
+
+    dev-process-8：close 失败不该把一次诊断（holder_pid / is_held_by_other_process）
+    或释放（release）变成 traceback。Linux 上 OSError 会穿出 release 先例见 P3-1，
+    这里把每一处清理用的 os.close 都收敛到同一个兜底。
+    """
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
 class SingleInstance:
     """基于内核文件锁的互斥锁：进程退出（含被强杀）时会自动释放。
 
@@ -133,10 +146,7 @@ class SingleInstance:
             # 审查 P3-1（Linux 回归）：读头只是纯解析，关闭 fd 失败也不能往外抛——
             # release() 在 POSIX 上持锁时先调 holder_pid() 再 unlink，close 异常冒出去
             # 会让「release 吞掉关闭异常」失效（CI Linux 3.10/3.12/3.13 实测）。
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+            _close_quietly(fd)
         try:
             pid = int(raw.split()[0])
         except (ValueError, IndexError):
@@ -161,7 +171,8 @@ class SingleInstance:
                 return False
             return True
         finally:
-            os.close(fd)
+            # dev-process-8：纯诊断方法，close 失败也不能穿出 OSError。
+            _close_quietly(fd)
 
     def _lock_still_maps_to_path(self, fd: int) -> bool:
         """上锁后确认路径仍指向被锁住的那个 inode。
@@ -199,11 +210,11 @@ class SingleInstance:
             if os.fstat(fd).st_size < _LOCK_BYTE_OFFSET + 1:
                 os.ftruncate(fd, _LOCK_BYTE_OFFSET + 1)
         except OSError:
-            os.close(fd)
+            _close_quietly(fd)
             return False
 
         if not _lock_fd(fd):
-            os.close(fd)
+            _close_quietly(fd)
             return False
         try:
             # 定宽写，盖住上一次可能更长的 PID，后面不留半截数字。
@@ -211,11 +222,11 @@ class SingleInstance:
             os.write(fd, f"{os.getpid():<12}\n".encode("utf-8"))
         except OSError:
             _unlock_fd(fd)
-            os.close(fd)
+            _close_quietly(fd)
             return False
         if not self._lock_still_maps_to_path(fd):
             _unlock_fd(fd)
-            os.close(fd)
+            _close_quietly(fd)
             return False
 
         self._fd = fd
@@ -238,10 +249,7 @@ class SingleInstance:
                 self._safe_unlink()
         if fd is not None:
             _unlock_fd(fd)
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+            _close_quietly(fd)
         if not was_acquired:
             return
         if posix and fd is not None:

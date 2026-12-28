@@ -83,10 +83,16 @@ def test_p2_38_mobile_tables_are_scrollable() -> None:
     assert media, "找不到移动端媒体查询段"
     block = media.group(1)
     assert "#accountTable,#wakePlanList,#deviceList,#eventList{overflow-x:auto}" in block
+    # 审查 tests-quality-11：每个容器必须出现在自己的规则里并带 overflow-x:auto，
+    # 不能再拿「块里任意一处有 overflow-x:auto」当全局通过条件。
     for cid in containers:
-        assert f"#{cid}" in block and "overflow-x:auto" in block, f"缺少 #{cid} 的横向滚动"
+        assert re.search(
+            rf"#{cid}(?:,[^{{}}]*)?\{{[^}}]*overflow-x:auto", block
+        ), f"缺少 #{cid} 的横向滚动规则"
     # 新表格要有下限宽度，避免被压成换行竖条
-    assert "#failoverResult table" in block
+    assert re.search(
+        r"#failoverResult table(?:,[^{}]*)?\{[^}]*min-width:480px", block
+    ), "#failoverResult table 缺少 min-width:480px"
     assert "min-width:480px" in block
 
 

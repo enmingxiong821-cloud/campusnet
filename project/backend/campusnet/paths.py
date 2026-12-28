@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import sys
+import warnings
 from pathlib import Path
 
 
@@ -83,11 +84,39 @@ DB_PATH = db_path()
 # 建表脚本是只读资源：冻结后它在解包目录里，而数据库在数据目录里。
 SCHEMA_PATH = RESOURCE_ROOT / "database" / "schema.sql"
 
-# 后端 API 端口（2001-3000），前端静态端口（1001-2000）
-API_PORT = int(os.environ.get("CAMPUSNET_API_PORT", "2268"))
-WEB_PORT = int(os.environ.get("CAMPUSNET_WEB_PORT", "1268"))
-API_HOST = os.environ.get("CAMPUSNET_API_HOST", "127.0.0.1")
-WEB_HOST = os.environ.get("CAMPUSNET_WEB_HOST", "127.0.0.1")
+def _env_port(name: str, default: int, limits: tuple[int, int]) -> int:
+    """从环境变量读端口：strip 后解析，空串 / 非数字 / 越界都回退默认值。
+
+    审查 storage-config-6：模块级直接 int() 会在 CAMPUSNET_API_PORT= 或 =abc
+    时让 import campusnet.paths 抛 ValueError，所有命令连 --help 都起不来。
+    """
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        warnings.warn(
+            f"{name}={raw!r} 不是有效端口，已回退默认 {default}",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return default
+    low, high = limits
+    if not low <= value <= high:
+        warnings.warn(
+            f"{name}={value} 超出有效范围 {low}-{high}，已回退默认 {default}",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return default
+    return value
+
+
+# 后端 API 端口（常用 2001-3000），前端静态端口曾用 1001-2000。
+# WEB_PORT / WEB_HOST 从未被任何代码引用，保留只会误导排障，已删除。
+API_PORT = _env_port("CAMPUSNET_API_PORT", 2268, (1, 65535))
+API_HOST = os.environ.get("CAMPUSNET_API_HOST", "").strip() or "127.0.0.1"
 
 def frozen_prefix() -> list[str] | None:
     """冻结运行时返回 [exe]；开发环境返回 None（调用方回落到解释器 + run.py）。"""

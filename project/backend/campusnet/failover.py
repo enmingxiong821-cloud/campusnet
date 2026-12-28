@@ -15,7 +15,9 @@ import socket
 import subprocess
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from . import access as access_mod
@@ -29,6 +31,39 @@ DEFAULT_PROBE_TARGET = "www.baidu.com:443"
 # 审查 P3-19：switch/restore 串行化。并发切换时 B 可能在 A 改完度量后把
 # 「当前度量」当原始值；两条 netsh 序列交错还会留下错误的中间态。
 _FAILOVER_LOCK = threading.RLock()
+# 审查 monitor-concurrency-8：CLI 与 HTTP 服务是两个进程，进程内 RLock 挡不住
+# 跨进程交错。再用 lockfile 的跨进程文件锁（锁文件与数据库同目录）串行 switch/restore。
+CROSS_PROCESS_LOCK_TIMEOUT = 30.0
+
+
+def _process_lock_path(store: Any) -> Path | None:
+    """跨进程锁文件路径：跟 store 的数据库放在一起；无数据库路径时不分进程加锁。"""
+    db = getattr(store, "db_path", None) if store is not None else None
+    if not db:
+        return None
+    path = Path(str(db))
+    return path.with_name(path.name + ".failover.lock")
+
+
+@contextmanager
+def _failover_process_lock(store: Any):
+    """在进程内 RLock 之外再拿一把跨进程文件锁，等待超时抛 FailoverError。"""
+    path = _process_lock_path(store)
+    if path is None:
+        yield
+        return
+    from .lockfile import SingleInstance
+
+    lock = SingleInstance(path)
+    deadline = time.monotonic() + max(0.0, float(CROSS_PROCESS_LOCK_TIMEOUT))
+    while not lock.acquire():
+        if time.monotonic() >= deadline:
+            raise FailoverError("另一个进程正在执行双网卡切换或恢复，请稍后重试")
+        time.sleep(0.05)
+    try:
+        yield
+    finally:
+        lock.release()
 
 
 class FailoverError(Exception):
@@ -330,8 +365,8 @@ def switch_to(
     include_virtual=True（或目标本身是虚拟网卡）才纳入。
     """
     # 审查 P3-19：switch/restore 全程串行，防止并发切换互相覆盖原始度量、
-    # 让两条 netsh 序列交错。
-    with _FAILOVER_LOCK:
+    # 让两条 netsh 序列交错。审查 monitor-concurrency-8：跨进程再加文件锁。
+    with _FAILOVER_LOCK, _failover_process_lock(store):
         # 先拒后写：不支持切换的平台不要先把原度量写进 settings，否则一份
         # 永远没法 restore 的脏记录会留在库里。
         if not dry_run and not _is_windows():
@@ -370,19 +405,28 @@ def switch_to(
 
 
 def restore(store: Any, dry_run: bool = False) -> dict[str, Any]:
-    """按切换前保存的度量恢复；没有保存记录时返回空。"""
-    with _FAILOVER_LOCK:
+    """按切换前保存的度量恢复；没有保存记录时返回空。
+
+    审查 monitor-concurrency-7：只清除本次实际恢复成功的网卡记录。当前不在
+    adapters 列表里的已保存网卡（被拔线/禁用，或重启后 InterfaceIndex 变化）
+    在结果里列为 missing，其原始度量记录继续保留，等网卡回来还能恢复。
+    """
+    with _FAILOVER_LOCK, _failover_process_lock(store):
         saved = _load_saved(store)
         if not saved:
-            return {"ok": True, "restored": [], "dry_run": dry_run, "message": "没有保存的度量记录"}
+            return {"ok": True, "restored": [], "missing": [], "dry_run": dry_run, "message": "没有保存的度量记录"}
         items = {str(item.index): item for item in adapters(include_virtual=True)}
         restored: list[str] = []
+        missing: list[str] = []
+        restored_keys: set[str] = set()
         try:
             for index_text, metric in saved.items():
                 item = items.get(index_text)
                 if item is None:
+                    missing.append(index_text)
                     continue
                 restored.append(_apply_metric(item, metric, dry_run=dry_run))
+                restored_keys.add(index_text)
         except FailoverError as exc:
             # 中途失败不清理保存记录：已改回的网卡不会重复写，剩下的一次可继续。
             raise FailoverError(
@@ -390,8 +434,16 @@ def restore(store: Any, dry_run: bool = False) -> dict[str, Any]:
                 needs_admin=exc.needs_admin,
             ) from exc
         if store is not None and not dry_run:
+            remaining = {
+                key: value for key, value in saved.items() if key not in restored_keys
+            }
             try:
-                store.set_setting(METRICS_KEY, {})
+                store.set_setting(METRICS_KEY, remaining)
             except Exception:  # noqa: BLE001
                 pass
-        return {"ok": True, "restored": restored, "dry_run": dry_run}
+        return {
+            "ok": True,
+            "restored": restored,
+            "missing": missing,
+            "dry_run": dry_run,
+        }

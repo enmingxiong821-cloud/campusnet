@@ -12,12 +12,13 @@ import urllib.request
 import zlib
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urljoin
 
 from . import bind as bind_mod
 from . import charset as charset_mod
 from . import stealth
 from . import tls as tls_mod
+from .urlsafe import safe_urlsplit
 
 DEFAULT_PROBES = (
     "http://www.msftconnecttest.com/connecttest.txt",
@@ -180,7 +181,7 @@ def probe(
     # 本地文件读出来当正文（online 分支的 detail 就是正文前 120 字节），而 API 的
     # url 参数是外部可控的；ftp:// 同理。这里挡在发请求之前。
     try:
-        scheme = urlsplit(url).scheme.lower()
+        scheme = safe_urlsplit(url).scheme.lower()
     except ValueError:
         # 审查 P2-10：畸形 URL（如 http://[::1）不能让「永不抛异常」的探活炸掉
         return ProbeResult(False, "bad_url", f"URL 无法解析：{url}", url)
@@ -222,7 +223,10 @@ def probe(
     except urllib.error.HTTPError as exc:
         location = exc.headers.get("Location", "") if exc.headers else ""
         if exc.code in (301, 302, 303, 307, 308) and location:
-            location = urljoin(exc.geturl() or url, location)
+            try:
+                location = urljoin(exc.geturl() or url, location)
+            except ValueError:
+                return ProbeResult(False, "bad_url", f"URL 无法解析：{location}", location)
             # 跳到门户才是掉线；跳到同站 https 属正常跳转
             if is_portal_url(location):
                 return ProbeResult(False, "redirected", f"HTTP {exc.code} -> {location}", location)
@@ -252,6 +256,10 @@ def probe(
         return ProbeResult(False, "unreachable", str(reason), url)
     except (TimeoutError, socket.timeout):
         return ProbeResult(False, "timeout", "探测超时", url)
+    except ValueError:
+        # 3.11+ 的 urllib 处理 Location 时会先 urlparse；畸形方括号在 opener 内部
+        # 就抛 ValueError。与 3.10 走完重定向后的 bad_url 对齐（dev-process-7）。
+        return ProbeResult(False, "bad_url", f"URL 无法解析：{url}", url)
     except Exception as exc:  # noqa: BLE001 - 探活必须永不抛异常
         return ProbeResult(False, "error", f"{type(exc).__name__}: {exc}", url)
 
@@ -327,7 +335,7 @@ def probe_configured(
 def detect_portal_url(start_url: str, timeout: float = 5.0) -> str | None:
     """从普通网址的 302 跳转里找出认证门户地址。"""
     try:
-        parts = urlsplit(start_url)
+        parts = safe_urlsplit(start_url)
     except ValueError:
         # 审查 P2-10：畸形 URL 直接当作找不到门户，不往上抛
         return None
@@ -341,9 +349,12 @@ def detect_portal_url(start_url: str, timeout: float = 5.0) -> str | None:
     except urllib.error.HTTPError as exc:
         location = exc.headers.get("Location", "") if exc.headers else ""
         if exc.code in (301, 302, 303, 307, 308) and location:
-            location = urljoin(exc.geturl() or start_url, location)
             try:
-                ok_scheme = urlsplit(location).scheme in ("http", "https")
+                location = urljoin(exc.geturl() or start_url, location)
+            except ValueError:
+                return None
+            try:
+                ok_scheme = safe_urlsplit(location).scheme in ("http", "https")
             except ValueError:
                 ok_scheme = False
             if ok_scheme and is_portal_url(location):

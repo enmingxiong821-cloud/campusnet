@@ -13,7 +13,8 @@
   dot1x 触发后复检再报成功；eportal 补 `user_ip` 别名；profile 失败标记优先于成功标记；
   `classify_response` 接受 301/307/308；`parse_forms` 认 `<select>` 与无 type 的 `<button>`；
   嵌套登录页 302 跟随；复检改用 `probe_configured`；有线 802.1X 默认接口枚举；
-  ePortal 规则去掉 `wlanuserip` 指纹、锐捷补 `interface.do`；PPPoE 凭据先入系统凭据库再拨号；
+  ePortal 规则去掉 `wlanuserip` 指纹、锐捷补 `interface.do`；PPPoE 凭据先入系统凭据库再拨号
+  （条目不存在时仍回退带口令的 rasdial）；
   auto_login 保留最具体失败原因。
 - **服务端 / 监控**：配对 URL 按 TLS 出 scheme 并校验 Host；手动 login/logout 与 check_all 互斥；
   quiet_hours 不再被 UNKNOWN 升级误伤；`stop()` 等待覆盖阻塞步；`confirm` 严格布尔；

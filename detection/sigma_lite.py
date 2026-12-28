@@ -32,6 +32,7 @@ AGG_RE = re.compile(
     re.I,
 )
 QUANTIFIER_RE = re.compile(r"\b(1|all)\s+of\s+([A-Za-z_][A-Za-z0-9_*]*)", re.I)
+ALLOWED_MODIFIERS = frozenset({"all", "contains", "startswith", "endswith", "re"})
 
 
 class RuleError(ValueError):
@@ -81,7 +82,14 @@ def validate_rule(rule: dict[str, Any]) -> list[str]:
     for name, body in selections.items():
         if not isinstance(body, (dict, list)):
             issues.append(f"selection {name} 必须是映射或列表")
-    base_condition = str(detection["condition"]).split("|", 1)[0]
+            continue
+        # 审查 detection-audit-15：字段修饰符与聚合子句在校验阶段就拦下，
+        # 不能等到求值（甚至日志里没有同 logsource 事件时静默跳过）才炸。
+        _validate_selection(name, body, issues)
+    condition_text = str(detection["condition"])
+    base_condition, _, agg_clause = condition_text.partition("|")
+    if agg_clause and not AGG_RE.match(agg_clause):
+        issues.append(f"不支持的聚合条件：{agg_clause.strip() or '(空)'}")
     # 审查 P2-68：token 正则必须含 `*`，否则 `1 of selection_*` 会被截成
     # `selection_` 而误报不存在；量词模式本身也要能匹配到至少一个 selection。
     referenced = set(
@@ -98,6 +106,32 @@ def validate_rule(rule: dict[str, Any]) -> list[str]:
     if rule.get("falsepositives") in (None, []):
         issues.append("缺少 falsepositives")
     return issues
+
+
+def _validate_selection(name: str, body: Any, issues: list[str]) -> None:
+    if isinstance(body, list):
+        for item in body:
+            if isinstance(item, (dict, list)):
+                _validate_selection(name, item, issues)
+            else:
+                issues.append(f"selection {name} 列表元素必须是映射")
+        return
+    if not isinstance(body, dict):
+        return
+    for spec in body:
+        spec_str = str(spec)
+        bits = spec_str.split("|")
+        field, modifiers = bits[0], bits[1:]
+        if not field:
+            issues.append(f"selection {name} 字段名不能为空：{spec_str!r}")
+            continue
+        unknown = [m for m in modifiers if m not in ALLOWED_MODIFIERS]
+        if unknown:
+            issues.append(
+                f"selection {name} 字段 {spec_str} 含不支持的修饰符：{', '.join(unknown)}"
+            )
+        if len([m for m in modifiers if m != "all"]) > 1:
+            issues.append(f"selection {name} 字段 {spec_str} 修饰符过多")
 
 
 def fnmatch(name: str, pattern: str) -> bool:
@@ -363,8 +397,13 @@ def evaluate_rule(rule: dict[str, Any], events: list[dict[str, Any]]) -> set[int
 
 def load_rules(directory: Path | str) -> list[dict[str, Any]]:
     root = Path(directory)
+    # 审查 detection-audit-11：--rules 拼错/指向普通文件时不能静默当成 0 条规则
+    if not root.is_dir():
+        raise OSError(f"规则目录不存在或不是目录：{root}")
     rules = [load_rule(path) for path in sorted(root.glob("*.yml"))]
     rules += [load_rule(path) for path in sorted(root.glob("*.yaml"))]
+    if not rules:
+        raise ValueError(f"规则目录里没有任何 .yml/.yaml 规则：{root}")
     ids = [rule["id"] for rule in rules]
     duplicates = {rid for rid in ids if ids.count(rid) > 1}
     if duplicates:
@@ -380,9 +419,13 @@ def load_events(path: Path | str) -> list[dict[str, Any]]:
         if not line.strip() or line.lstrip().startswith("#"):
             continue
         try:
-            events.append(json.loads(line))
+            event = json.loads(line)
         except json.JSONDecodeError as exc:
             raise ValueError(f"{path}:{lineno} 不是合法 JSON：{exc}") from exc
+        # 审查 detection-audit-12：合法 JSON 但不是对象（如 [1,2]）也是坏夹具
+        if not isinstance(event, dict):
+            raise ValueError(f"{path}:{lineno} 每行必须是 JSON 对象")
+        events.append(event)
     return events
 
 

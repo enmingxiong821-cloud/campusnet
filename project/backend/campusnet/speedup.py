@@ -23,16 +23,18 @@ import re
 import socket
 import struct
 import subprocess
+import sys
 import threading
 import time
 import urllib.request
 from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
 
 from . import stealth
 from . import tls as tls_mod
 from .quality import _decode as _decode_text
+from .urlsafe import safe_urlsplit
 
 DEFAULT_SPEEDTEST_URL = "https://speed.cloudflare.com/__down?bytes=20000000"
 # 没显式给 URL 时按顺序试：一个地址被 WAF/限流挡了（实测 Cloudflare 对
@@ -561,18 +563,54 @@ def _nic_power_command(disable: bool) -> list[str]:
     return [_powershell_exe(), "-NoProfile", "-NonInteractive", "-Command", script]
 
 
+def _qos_app_names() -> list[str]:
+    """QoS 策略要匹配的可执行文件名（Windows QoS 按文件名精确匹配）。
+
+    审查 ops-platform-11：无人值守自启用的进程是 pythonw.exe（bootstart 优先选它），
+    冻结版是 campusnet.exe，只写 python.exe 时服务自身流量命中不了策略。这里把
+    python.exe / pythonw.exe 与当前解释器（或冻结版）的进程名一起列上。
+    """
+    names = ["python.exe", "pythonw.exe"]
+    frozen = None
+    try:
+        from .bootstart import frozen_prefix
+
+        frozen = frozen_prefix()
+    except Exception:  # noqa: BLE001 - 取不到冻结前缀就退回当前解释器
+        frozen = None
+    candidate = Path(frozen[0]).name if frozen else Path(sys.executable).name
+    if candidate and candidate.lower().endswith(".exe"):
+        names.append(candidate)
+    result: list[str] = []
+    for name in names:
+        if name and name not in result:
+            result.append(name)
+    return result
+
+
 def _qos_policy_command(remove: bool) -> list[str]:
-    """给本机 python 流量打 DSCP 46（EF）；路由器/交换机支持 WMM/QoS 时会优先转发。"""
+    """给本机 python / 服务进程流量打 DSCP 46（EF）；路由器/交换机支持 WMM/QoS 时会优先转发。"""
     if remove:
         script = (
             "Remove-NetQosPolicy -Name 'CampusNet-Priority' -Confirm:$false "
             "-ErrorAction SilentlyContinue"
         )
     else:
+        names = _qos_app_names()
+        quoted = ",".join("'" + name.replace("'", "''") + "'" for name in names)
+        # 已存在的旧策略可能只匹配 python.exe（旧版本建的）：条件不含这次要覆盖的
+        # 进程名时删掉重建，否则升级后重跑 --fix --max 还是匹配不到服务进程。
         script = (
-            "if (-not (Get-NetQosPolicy -Name 'CampusNet-Priority' -ErrorAction SilentlyContinue)) { "
-            "New-NetQosPolicy -Name 'CampusNet-Priority' -AppPathNameMatchCondition 'python.exe' "
-            "-DSCPAction 46 -NetworkProfile All -ErrorAction Stop | Out-Null }"
+            "$n = 'CampusNet-Priority';"
+            f"$want = @({quoted});"
+            "$p = Get-NetQosPolicy -Name $n -ErrorAction SilentlyContinue;"
+            "if ($p) {"
+            "$have = @($p.AppPathNameMatchCondition) | ForEach-Object { [string]$_ };"
+            "$miss = @($want | Where-Object { $have -notcontains $_ });"
+            "if ($miss.Count -eq 0) { exit 0 };"
+            "Remove-NetQosPolicy -Name $n -Confirm:$false -ErrorAction SilentlyContinue };"
+            "New-NetQosPolicy -Name $n -AppPathNameMatchCondition $want "
+            "-DSCPAction 46 -NetworkProfile All -ErrorAction Stop | Out-Null"
         )
     return [_powershell_exe(), "-NoProfile", "-NonInteractive", "-Command", script]
 
@@ -892,7 +930,7 @@ def apply_fixes(
     if aggressive:
         run_cmd("nic_power", "网卡电源管理 → 禁用（不因省电断网）", _nic_power_command(True))
         run_cmd("nic_adv", "网卡高级属性 → 关中断合并/节能，RSS 队列与收发缓冲区调到上限", _nic_adv_command(True))
-        run_cmd("qos_priority", "QoS 策略 → 本机 python 流量 DSCP 46（EF）", _qos_policy_command(False))
+        run_cmd("qos_priority", "QoS 策略 → 本机 Python/服务进程流量 DSCP 46（EF）", _qos_policy_command(False))
         run_cmd(
             "tcp_pacing",
             "TCP 节奏整形 → always（按 pacing 平滑发包，减少突发丢包）",
@@ -1204,7 +1242,7 @@ def _is_http_url(url: str) -> bool:
     抛 ValueError；这里按「不可用」处理，不让异常冒成 HTTP 500 / CLI traceback。
     """
     try:
-        parts = urlsplit(url)
+        parts = safe_urlsplit(url)
         _ = parts.port
     except ValueError:
         return False
@@ -1220,7 +1258,7 @@ def speedtest(
     """多线程并发下载，返回总吞吐 Mbps（bytes*8/elapsed/1e6）。"""
     target = (url or DEFAULT_SPEEDTEST_URL).strip()
     try:
-        parts = urlsplit(target)
+        parts = safe_urlsplit(target)
         _ = parts.port
     except ValueError:
         return {"ok": False, "error": f"url 不合法: {target}", "mbps": 0.0}
@@ -1268,7 +1306,7 @@ def speedtest_ipv6(
 def _upload_connection(url: str, timeout: float, source_ip: str = "") -> tuple[http.client.HTTPConnection, str]:
     """建一条指向上传端点的连接，返回 (连接, 请求路径)。"""
     try:
-        parts = urlsplit(url)
+        parts = safe_urlsplit(url)
         port = parts.port or (443 if parts.scheme.lower() == "https" else 80)
     except ValueError as exc:
         raise ValueError(f"url 不合法: {url}") from exc

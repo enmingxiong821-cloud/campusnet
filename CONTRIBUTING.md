@@ -8,7 +8,7 @@
 ```bash
 python utils/run.py doctor       # 一键自检运行环境
 python utils/run.py serve        # 启动控制台（http://127.0.0.1:2268）
-python utils/run.py console      # 打开控制台（含局域网访问地址与令牌）
+python utils/run.py console      # 在浏览器打开控制台（局域网访问地址与令牌用 access 查看）
 ```
 
 ## 测试

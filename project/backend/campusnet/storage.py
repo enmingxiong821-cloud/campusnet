@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sqlite3
 import threading
@@ -18,6 +19,20 @@ from .paths import db_path as db_path_default
 
 _WRITE_LOCK = threading.Lock()
 SCHEMA_VERSION = 9
+_JOURNAL_MODE_WARNED = False
+
+
+def _note_journal_mode(mode: str) -> None:
+    """日志模式不是 wal 时告警一次（如 NFS/SMB 上 SQLite 无法启用 WAL）。"""
+    global _JOURNAL_MODE_WARNED
+    normalized = (mode or "").strip().lower()
+    if normalized == "wal" or _JOURNAL_MODE_WARNED:
+        return
+    _JOURNAL_MODE_WARNED = True
+    logging.getLogger(__name__).warning(
+        "SQLite 未能切换到 WAL 日志模式（当前 %s）：并发读写会退化，继续按现有模式运行",
+        normalized or "unknown",
+    )
 
 STATE_UNKNOWN = "unknown"
 STATE_ONLINE = "online"
@@ -195,11 +210,12 @@ class Store:
         库里存着账号密码（加密后）与通知 Webhook 的密钥，而 sqlite 建文件用的是
         umask（通常 0644）——同机其他用户读得到。加密密钥文件本来就是 0600 建出来的
         （见 crypto），库却一直敞着。WAL 模式下还有 -wal / -shm 两个旁挂文件，
-        正文会落在那里，一并收紧。Windows 不看 POSIX 权限位，跳过。
+        正文会落在那里，一并收紧；WAL 未生效的环境（回滚日志模式）还会有
+        -journal（事务期间含改动页正文），同样要收紧。Windows 不看 POSIX 权限位，跳过。
         """
         if os.name != "posix":
             return
-        for suffix in ("", "-wal", "-shm"):
+        for suffix in ("", "-wal", "-shm", "-journal"):
             target = Path(f"{self.db_path}{suffix}")
             try:
                 if target.exists():
@@ -236,20 +252,27 @@ class Store:
             conn.close()
 
     def init_db(self) -> None:
-        # 审查 P3-28：版本已等于当前 schema 时只做读取校验 + 确认 WAL 模式，
+        # 审查 P3-28：版本已等于当前 schema 时只做读取校验，
         # 不再跑全量 CREATE TABLE/INDEX、不再 BEGIN IMMEDIATE 抢写锁、也不再
         # 无条件回写 user_version（那会脏库头，在只读介质上直接报 readonly）。
         # doctor / bundle / status 这类只读命令经 Store() 走的就是这条快路径。
+        # 审查 storage-config-1：快路径先用不带 = 的 PRAGMA journal_mode 只读查询
+        # 当前模式（不改写库头）；只有不是 WAL 且确实可写时才持写锁切换，只读库 /
+        # 只读介质上捕获 readonly 错误后按现有模式继续。
         with self._connection() as conn:
             version = conn.execute("PRAGMA user_version").fetchone()[0]
             if version > SCHEMA_VERSION:
                 raise RuntimeError(
                     f"数据库版本 {version} 高于当前支持的 {SCHEMA_VERSION}，拒绝降级运行"
                 )
+            mode = ""
             if version == SCHEMA_VERSION:
-                # 已是 WAL 时该 PRAGMA 不改写库头，只回读当前模式。
-                conn.execute("PRAGMA journal_mode = WAL")
-                return
+                row = conn.execute("PRAGMA journal_mode").fetchone()
+                mode = str(row[0]).strip().lower() if row and row[0] is not None else ""
+        if version == SCHEMA_VERSION:
+            if mode != "wal":
+                self._switch_to_wal()
+            return
         schema = SCHEMA_PATH.read_text(encoding="utf-8")
         with _WRITE_LOCK, self._connection() as conn:
             version = conn.execute("PRAGMA user_version").fetchone()[0]
@@ -257,7 +280,7 @@ class Store:
                 raise RuntimeError(
                     f"数据库版本 {version} 高于当前支持的 {SCHEMA_VERSION}，拒绝降级运行"
                 )
-            conn.execute("PRAGMA journal_mode = WAL")
+            self._set_wal(conn)
             conn.execute("BEGIN IMMEDIATE")
             # 获得写锁后重读，覆盖独立进程并发初始化的情形。
             version = conn.execute("PRAGMA user_version").fetchone()[0]
@@ -284,6 +307,23 @@ class Store:
             # 审查 P2-29：建库 / 迁移的写事务让 -wal/-shm 按 umask 落了盘，事务没结束
             # 前它们一直敞着；连接关闭时虽会被删掉，这里仍在事务内补一次收紧。
             self._restrict_permissions()
+
+    @staticmethod
+    def _set_wal(conn: sqlite3.Connection) -> None:
+        """切 WAL 并检查返回模式：不支持 WAL 的文件系统会静默保持旧模式。"""
+        row = conn.execute("PRAGMA journal_mode = WAL").fetchone()
+        _note_journal_mode(str(row[0]) if row and row[0] is not None else "")
+
+    def _switch_to_wal(self) -> None:
+        """最新库但当前不是 WAL：可写才切换；只读库 / 只读介质静默保持原模式。"""
+        with _WRITE_LOCK, self._connection() as conn:
+            try:
+                row = conn.execute("PRAGMA journal_mode = WAL").fetchone()
+            except sqlite3.OperationalError:
+                # attempt to write a readonly database：只读命令不该因此失败
+                return
+            self._restrict_permissions()
+            _note_journal_mode(str(row[0]) if row and row[0] is not None else "")
 
     @staticmethod
     def _migrate_v2(conn: sqlite3.Connection) -> None:

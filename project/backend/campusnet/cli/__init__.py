@@ -203,7 +203,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_usage.add_argument("--json", action="store_true", help="输出 JSON")
     p_usage.set_defaults(func=cmd_usage)
 
-    p_ddns = sub.add_parser("ddns", help="动态域名：把本机/出口 IPv4 写到域名 A 记录（Cloudflare）")
+    p_ddns = sub.add_parser("ddns", help="动态域名：把本机/出口 IPv4 写到域名 A 记录（Cloudflare / 阿里云 / DNSPod）")
     p_ddns.add_argument("--configure", action="store_true", help="保存配置（令牌加密入库）")
     p_ddns.add_argument(
         "--provider",

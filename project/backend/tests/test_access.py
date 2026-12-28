@@ -352,19 +352,33 @@ def test_tailscale_ip_raises(monkeypatch):
 # ---- token_text ----
 
 
-def test_token_text_returns_token(monkeypatch):
-    class FakeAuth:
-        token = "abc123"
+def test_token_text_reads_existing_token_file(tmp_path, monkeypatch):
+    """审查 storage-config-7：只读展示已有令牌，不再实例化会创建令牌的 ApiAuth。"""
+    token_file = tmp_path / "console.api-token"
+    token = "k" * 43
+    token_file.write_text(token + "\n", encoding="utf-8")
+    monkeypatch.setenv("CAMPUSNET_API_TOKEN_FILE", str(token_file))
+    assert access.token_text() == token
 
-    monkeypatch.setattr(access, "ApiAuth", lambda: FakeAuth())
-    assert access.token_text() == "abc123"
+
+def test_token_text_missing_file_is_empty_without_side_effect(tmp_path, monkeypatch):
+    """文件不存在时返回空串，绝不能顺手生成并落盘一个新令牌。"""
+    token_file = tmp_path / "missing.api-token"
+    monkeypatch.setenv("CAMPUSNET_API_TOKEN_FILE", str(token_file))
+    assert access.token_text() == ""
+    assert not token_file.exists()
 
 
-def test_token_text_swallows_error(monkeypatch):
-    def boom():
-        raise RuntimeError("boom")
+def test_token_text_rejects_short_token(tmp_path, monkeypatch):
+    token_file = tmp_path / "short.api-token"
+    token_file.write_text("abc123\n", encoding="utf-8")
+    monkeypatch.setenv("CAMPUSNET_API_TOKEN_FILE", str(token_file))
+    assert access.token_text() == ""
 
-    monkeypatch.setattr(access, "ApiAuth", boom)
+
+def test_token_text_swallows_read_error(tmp_path, monkeypatch):
+    # 目录当成令牌文件：read_text 必然抛 OSError，返回空串而不是崩掉整条命令
+    monkeypatch.setenv("CAMPUSNET_API_TOKEN_FILE", str(tmp_path))
     assert access.token_text() == ""
 
 
@@ -439,6 +453,19 @@ def test_tailscale_status_non_dict(monkeypatch):
     assert got["peers"] == 0
 
 
+def test_tailscale_status_non_dict_self_does_not_crash(monkeypatch):
+    """审查 storage-config-10：Self 字段不是对象时降级为空 tailnet，不抛 AttributeError。"""
+    monkeypatch.setattr(access.shutil, "which", lambda _name: "/usr/bin/tailscale")
+    payload = {"Self": "oops", "Peer": {}}
+    monkeypatch.setattr(
+        access.subprocess, "run", lambda *a, **k: _result(0, json.dumps(payload).encode())
+    )
+    got = access.tailscale_status()
+    assert got["installed"] is True
+    assert got["tailnet"] == ""
+    assert got["hostname"] == ""
+
+
 # ---- _tailnet_name ----
 
 
@@ -458,6 +485,13 @@ def test_tailnet_name_dns_fallback():
 
 def test_tailnet_name_empty():
     assert access._tailnet_name({}) == ""
+
+
+def test_tailnet_name_non_dict_self_falls_back_to_empty():
+    """审查 storage-config-10：Self 不是对象时不能直接 .get 抛异常。"""
+    assert access._tailnet_name({"Self": "oops"}) == ""
+    assert access._tailnet_name({"Self": ["x"]}) == ""
+    assert access._tailnet_name("not-a-dict") == ""
 
 
 # ---- guide ----

@@ -50,6 +50,28 @@ def _contrast(fg: str, bg: str) -> float:
     return (hi + 0.05) / (lo + 0.05)
 
 
+def _slice_between(src: str, start: str, end: str) -> str:
+    """截取 src 里从 start 到其后第一个 end 之间的片段。"""
+    assert start in src, f"找不到起点 {start!r}"
+    i = src.index(start)
+    assert end in src[i:], f"找不到终点 {end!r}"
+    return src[i : i + src[i:].index(end)]
+
+
+def _balanced_block(src: str, open_index: int) -> str:
+    """从 open_index 处的 `{` 起按花括号配平截取整段块（含两端花括号）。"""
+    assert src[open_index] == "{"
+    depth = 0
+    for i in range(open_index, len(src)):
+        if src[i] == "{":
+            depth += 1
+        elif src[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return src[open_index : i + 1]
+    raise AssertionError("花括号不配平")
+
+
 # ---------------------------------------------------------------- P3-36
 
 
@@ -151,9 +173,15 @@ def test_p3_41_json_abort_not_swallowed() -> None:
 
 def test_p3_42_connect_wifi_catches_errors() -> None:
     src = _read(INDEX)
-    body = src[src.index("async function connectWifi(") : src.index("async function runEgressCheck(")]
-    assert "try {" in body and "} catch (e)" in body
-    assert "连接失败：" in body and "toast(" in body
+    body = _slice_between(src, "async function connectWifi(", "async function runEgressCheck(")
+    # 审查 tests-quality-11：按花括号配平截出 try 块，断言 api 调用真被 try 包住，
+    # 而不是只在函数里出现 try { / catch 两个通用 token。
+    try_at = body.index("try {")
+    try_block = _balanced_block(body, body.index("{", try_at))
+    assert "api('/api/wifi/connect'" in try_block, "try 必须包住连接请求本身"
+    catch_at = body.index("} catch (e)", try_at)
+    catch_block = _balanced_block(body, body.index("{", catch_at))
+    assert "toast(" in catch_block and "连接失败：" in catch_block, "catch 里要有可见失败提示"
 
 
 # ---------------------------------------------------------------- P3-43
@@ -161,11 +189,19 @@ def test_p3_42_connect_wifi_catches_errors() -> None:
 
 def test_p3_43_bootstart_unlocks_button_on_failure() -> None:
     src = _read(INDEX)
-    load_body = src[src.index("async function loadBootstart()") : src.index("async function setBootstart(")]
-    assert "return true;" in load_body and "return false;" in load_body
-    set_body = src[src.index("async function setBootstart(") : src.index("// 计划任务模式要一次当前 Windows 账户密码")]
-    assert "const restored = await loadBootstart();" in set_body
-    assert "if (!restored) btn.disabled = false;" in set_body
+    load_body = _slice_between(src, "async function loadBootstart()", "async function setBootstart(")
+    try_at = load_body.index("try {")
+    try_block = _balanced_block(load_body, load_body.index("{", try_at))
+    assert "api('/api/bootstart')" in try_block
+    assert "return true;" in try_block, "读取成功要在 try 内返回 true"
+    catch_at = load_body.index("} catch (e)", try_at)
+    catch_block = _balanced_block(load_body, load_body.index("{", catch_at))
+    assert "return false;" in catch_block, "读取失败必须在 catch 内返回 false"
+    set_body = _slice_between(src, "async function setBootstart(", "// 计划任务模式要一次当前 Windows 账户密码")
+    catch_at = set_body.index("} catch (e)")
+    set_catch = _balanced_block(set_body, set_body.index("{", catch_at))
+    assert "const restored = await loadBootstart();" in set_catch, "恢复逻辑要在 catch 里"
+    assert "if (!restored) btn.disabled = false;" in set_catch, "读取也失败要解锁按钮"
 
 
 # ---------------------------------------------------------------- P3-44
@@ -276,11 +312,22 @@ def test_p3_50_login_redirect_origin_checked() -> None:
 
 def test_p3_51_local_service_skips_paused_unknown() -> None:
     bg = _read(BACKGROUND)
-    assert "!item.skipped" in bg
-    assert "item.state !== 'paused'" in bg
-    assert "item.state !== 'unknown'" in bg
-    assert "reason: 'undecided'" in bg
-    assert "const prevOnline = state.online;" in bg
+    # 审查 tests-quality-11：先按函数/分支切片，断言这些判断真位于本地服务处理块内，
+    # 而不是在整份 background.js 里任意位置出现同名 token 就算通过。
+    check_body = _slice_between(bg, "async function checkOnce(opts)", "async function applySchedule()")
+    assert "const prevOnline = state.online;" in check_body
+    svc_at = check_body.index("if (settings.useLocalService !== false) {")
+    svc_block = _balanced_block(check_body, check_body.index("{", svc_at))
+    assert "checkViaLocalService(settings)" in svc_block
+    assert re.search(
+        r"const decisive = results\.filter\(item => item && !item\.skipped\s*"
+        r"&& item\.state !== 'paused' && item\.state !== 'unknown'\);",
+        svc_block,
+    ), "判定过滤要同时排除 skipped / paused / unknown"
+    undecided_at = svc_block.index("if (!decisive.length)")
+    undecided_block = _balanced_block(svc_block, svc_block.index("{", undecided_at))
+    assert "state.online = prevOnline;" in undecided_block
+    assert "reason: 'undecided'" in undecided_block
 
 
 # ---------------------------------------------------------------- P3-52
@@ -303,3 +350,151 @@ def test_p3_53_options_polling_catches_rejections() -> None:
     assert "catch (e)" in refresh_body[:600]
     load_body = opts[opts.index("async function loadSettings()"): opts.index("function parseExtra()")]
     assert "try {" in load_body and "catch (e)" in load_body
+
+
+# ---------------------------------------------------------------- 审查 v2.15.0 frontend-web-4
+
+
+def test_web4_monitor_stop_reads_stopped_field() -> None:
+    """前端要读取 /api/monitor/stop 的 stopped 字段，线程仍在收尾时显示「正在停止…」。"""
+    src = _read(INDEX)
+    assert "let _monitorStopping = false;" in src
+    body = _slice_between(src, "async function toggleMonitor()", "async function probeNow()")
+    assert "const r = await api('/api/monitor/stop'" in body
+    assert "r && r.stopped === false" in body, "不能无视响应的 stopped 字段"
+    assert "正在停止" in body
+    assert "toast('监控已停止', 'ok')" in body
+    status_body = _slice_between(src, "function renderStatus()", "function renderCards()")
+    assert "const stopping = _monitorStopping && m.alive;" in status_body
+    assert "stopping ? '正在停止…'" in status_body
+    refresh_body = _slice_between(src, "async function refresh()", "async function loadInterfaces()")
+    assert "if (!state.monitor.alive) _monitorStopping = false;" in refresh_body
+
+
+# ---------------------------------------------------------------- 审查 v2.15.0 frontend-web-5
+
+
+def test_web5_progress_seq_resets_when_server_restarts() -> None:
+    """服务端重启后 seq 归零，前端不能再用 Math.max 压住新序号。"""
+    src = _read(INDEX)
+    sync_body = _slice_between(src, "async function syncProgressBase()", "function fmtClock(")
+    assert "base.seq < progress.seq" in sync_body, "要识别服务端 seq 回退"
+    assert "progress.seq = base.seq;" in sync_body
+    assert "progress.seq = Math.max(progress.seq, base.seq)" not in sync_body
+    poll_body = _slice_between(src, "async function pollProgress()", "async function resetProgress()")
+    assert "data.seq < progress.seq" in poll_body, "pollProgress 也要处理 seq 回退"
+    assert "progress.items = [];" in poll_body
+
+
+# ---------------------------------------------------------------- 审查 v2.15.0 frontend-web-6
+
+
+def test_web6_pair_failure_without_auth_never_opens_auth_modal() -> None:
+    """免令牌模式下配对失败不能 showAuth（会置 authPending 把轮询锁死）。"""
+    src = _read(INDEX)
+    body = _slice_between(
+        src, "async function claimPairFromHash()", "$('btnGenPair').onclick = generatePair;"
+    )
+    catch_body = body[body.index("} catch (e) {"):]
+    assert "if (authRequired && !authAuthenticated) {" in catch_body
+    assert "showAuth('配对失败：' + e.message)" in catch_body
+    assert "toast('配对失败：' + e.message, 'err')" in catch_body
+    show_at = catch_body.index("showAuth(")
+    toast_at = catch_body.index("toast('配对失败")
+    assert show_at < toast_at and "} else {" in catch_body[show_at:toast_at]
+    assert catch_body.count("showAuth(") == 1, "showAuth 只能在需要令牌的分支里"
+
+
+# ---------------------------------------------------------------- 审查 v2.15.0 frontend-web-7
+
+
+def test_web7_pair_claim_retried_from_poll_and_hash_kept_on_network_error() -> None:
+    """启动时服务未就绪要由轮询补试 #pair= 配对；只有 400/401 才清 hash。"""
+    src = _read(INDEX)
+    body = _slice_between(
+        src, "async function claimPairFromHash()", "$('btnGenPair').onclick = generatePair;"
+    )
+    assert "const dead = !!(e && (e.status === 400 || e.status === 401));" in body
+    assert "if (dead) location.hash = '';" in body, "只有码失效（400/401）才清除 hash"
+    assert "location.hash = '';" in body[: body.index("} catch (e) {")], "成功路径仍要清 hash"
+    timer_body = _slice_between(src, "state.timer = setInterval(async () => {", "}, 10000);")
+    assert "if (location.hash.includes('pair=') && await claimPairFromHash()) return;" in timer_body
+    init_at = timer_body.index("if (!authReady)")
+    pair_at = timer_body.index("claimPairFromHash()")
+    auth_at = timer_body.index("if (authPending || (authRequired && !authAuthenticated)) return;")
+    assert init_at < pair_at < auth_at, "配对补试要排在 initAuth 之后、令牌守卫之前"
+
+
+# ---------------------------------------------------------------- 审查 v2.15.0 frontend-web-8
+
+
+def test_web8_manual_login_holds_progress_panel() -> None:
+    """手动登录期间 /api/progress 的 checking 恒 false，面板不能被轮询提前隐藏。"""
+    src = _read(INDEX)
+    assert "hold: false" in src
+    poll_body = _slice_between(src, "async function pollProgress()", "async function resetProgress()")
+    assert "!progress.hold" in poll_body
+    action_body = _slice_between(src, "async function rowAction(act, id, btn)", "let _eventsSig")
+    login_body = _slice_between(action_body, "if (act === 'login') {", "} else if (act === 'logout') {")
+    assert "progress.hold = true;" in login_body
+    assert "progress.hold = false;" in login_body
+    finally_body = login_body[login_body.index("finally {"):]
+    assert "clearInterval(watcher);" in finally_body
+    assert "progress.active = false;" in finally_body, "请求失败时 finally 要显式收尾面板"
+    assert "renderProgress();" in finally_body
+
+
+# ---------------------------------------------------------------- 审查 v2.15.0 frontend-web-9
+
+
+def test_web9_quality_alert_score_zero_not_silently_replaced() -> None:
+    """分数线 0 是合法值，不能再用 `|| 50` 静默改成 50。"""
+    src = _read(INDEX)
+    save_body = _slice_between(src, "async function saveSettings()", "async function testNotify()")
+    assert "+$('setQualityScore').value || 50" not in save_body
+    assert "Number.isFinite(qs)" in save_body
+    assert "quality_alert_score: qualityAlertScore," in save_body
+    assert "Math.min(100, Math.max(0, qs))" in save_body
+
+
+# ---------------------------------------------------------------- 审查 v2.15.0 frontend-web-10
+
+
+def test_web10_disabled_accounts_excluded_from_status_and_counts() -> None:
+    """停用账号不参与检测，顶栏状态/卡片计数/可用率/最近检测时间只算启用账号。"""
+    src = _read(INDEX)
+    net_body = _slice_between(src, "function netState()", "function lastCheckedAt()")
+    assert "const list = all.filter(a => a.enabled);" in net_body
+    checked_body = _slice_between(src, "function lastCheckedAt()", "function renderStatus()")
+    assert "if (a.enabled) best = Math.max(best, tsToMs(a.last_checked_at));" in checked_body
+    cards_body = _slice_between(src, "function renderCards()", "function acctTime(a)")
+    assert "const enabled = list.filter(a => a.enabled);" in cards_body
+    assert "const online = enabled.filter(" in cards_body
+    assert "const offline = enabled.filter(" in cards_body
+    assert "Math.round(online.length / enabled.length * 100)" in cards_body
+    assert "enabled.filter(a => a.last_state === 'unknown' && a.last_checked_at" in cards_body
+    sig_body = _slice_between(src, "function accountSig()", "function renderAccounts()")
+    assert "a.enabled ? 1 : 0," in sig_body
+    acct_body = _slice_between(src, "function renderAccounts()", "function esc(s)")
+    assert "已停用" in acct_body
+
+
+# ---------------------------------------------------------------- 审查 v2.15.0 frontend-web-11
+
+
+def test_web11_skipped_accounts_not_reported_as_unconfirmed() -> None:
+    """按规则跳过的账号要显示「按规则跳过」，不能计入「在线未确认」。"""
+    src = _read(INDEX)
+    helpers = _slice_between(src, "function lastResultMap()", "function netState()")
+    assert "state.monitor.last_results" in helpers
+    assert "r.reason === 'match_skip' ? '按规则跳过'" in helpers
+    probe_body = _slice_between(src, "async function probeNow()", "let settingsDirty = false;")
+    assert "!x.online && !x.skipped && !['offline', 'failed'].includes(x.state)" in probe_body
+    assert "const skipped = results.filter(x => x.skipped);" in probe_body
+    assert "个按规则跳过" in probe_body
+    cards_body = _slice_between(src, "function renderCards()", "function acctTime(a)")
+    assert "skippedIds" in cards_body
+    assert "!skippedIds.has(a.id)" in cards_body
+    assert "个按规则跳过" in cards_body
+    acct_body = _slice_between(src, "function renderAccounts()", "function esc(s)")
+    assert "accountSkipText(a, results)" in acct_body

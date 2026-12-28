@@ -9,7 +9,6 @@ xxtea 加密这块在实现时错过两次：
 
 from __future__ import annotations
 
-import ipaddress
 import json
 import threading
 import urllib.parse
@@ -788,20 +787,13 @@ def test_srun_login_resolves_ip_once(monkeypatch) -> None:
     assert result.detail == "ip=10.20.30.40"
 
 
-def test_local_ip_helper_uses_route() -> None:
-    """本机有到门户网段的默认路由时，应取到一个合法的本机出口 IPv4。
-
-    原来写成 `if ip: assert ip.count(".") == 3`。取不到 IP 时整个测试体是空的，
-    报告里照样是 passed——真正该拦住的退化（函数抛异常、或返回 "..." 这类垃圾）
-    一个都拦不住；而 `count(".")` 本身就太松，`999.999.999.999` 也能过。
-    改成取不到就显式 skip（让「这条其实没验证」在报告里看得见），断言交给 ipaddress。
-    """
+def test_local_ip_helper_uses_route(monkeypatch: pytest.MonkeyPatch) -> None:
+    """页面读不到时退回路由猜测；打桩避免真对 10.10.10.10:80 发请求（tests-quality-10）。"""
     from campusnet import portal
 
-    ip = portal._local_ip_for_portal("http://10.10.10.10/x")
-    if not ip:
-        pytest.skip("当前环境没有到 10.10.10.10 的路由，取不到出口 IP")
-    assert ipaddress.ip_address(ip).version == 4
+    monkeypatch.setattr(portal, "_fetch_portal_page", lambda *a, **k: "")
+    monkeypatch.setattr(portal, "_guess_ip_by_route", lambda url: "10.20.30.40")
+    assert portal._local_ip_for_portal("http://10.10.10.10/x") == "10.20.30.40"
 
 
 def test_local_ip_helper_rejects_bad_scheme() -> None:
@@ -867,6 +859,9 @@ def _run_auth_state(monkeypatch: pytest.MonkeyPatch, payload: dict | Exception):
         # 只有设备数 -> 已认证
         ({"res": "ok", "error": "ok", "online_ip": "10.110.3.4",
           "online_device_total": 2}, True),
+        # 标准无会话应答 error=not_online_error -> 门户明确告知本机不在线（login-protocols-15）
+        ({"error": "not_online_error", "online_ip": "10.110.3.4",
+          "user_name": "", "online_device_total": "0"}, False),
         # 实测无会话形状：注意 online_device_total 是字符串 "0"，
         # 直接用真值判断会被当成「有会话」，这是修过的真实缺陷
         ({"error": "ok", "online_ip": "10.110.3.4", "online_ip6": "",
@@ -884,6 +879,23 @@ def test_auth_state_three_states(
 ) -> None:
     got, detail = _run_auth_state(monkeypatch, payload)
     assert got is expected, f"{payload} -> {got}（{detail}）"
+
+
+def test_auth_state_not_online_error_is_explicit_offline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """not_online_error 是 SRUN 标准无会话应答：False（已离线），不能是 None。"""
+    got, detail = _run_auth_state(
+        monkeypatch,
+        {
+            "error": "not_online_error",
+            "online_ip": "10.110.3.4",
+            "user_name": "",
+            "online_device_total": "0",
+        },
+    )
+    assert got is False
+    assert "无本机会话" in detail
 
 
 def test_auth_state_returns_none_on_network_error(monkeypatch: pytest.MonkeyPatch) -> None:

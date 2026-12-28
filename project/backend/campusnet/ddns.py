@@ -28,6 +28,7 @@ from typing import Any
 from . import access, crypto, diagnose, egress, ipv6
 from .charset import decode_bytes
 from .storage import Store
+from .urlsafe import safe_urlsplit
 
 CONFIG_KEY = "ddns_config"
 LAST_KEY = "ddns_last"
@@ -148,7 +149,12 @@ def save_config(
     if source == "interface" and not source_arg:
         raise DdnsError("source=interface 需要 source_arg：网卡名（如 以太网）或本机地址")
     if source == "api":
-        parsed = urllib.parse.urlsplit(source_arg)
+        try:
+            parsed = safe_urlsplit(source_arg)
+        except ValueError as exc:
+            raise DdnsError(
+                "source=api 的 source_arg 不是合法 URL（必须是 http(s):// 地址）"
+            ) from exc
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
             raise DdnsError("source=api 的 source_arg 必须是 http(s):// 地址")
     if source == "command" and not source_arg:
@@ -273,7 +279,12 @@ def _interface_address(name: str, record_type: str) -> tuple[str, str]:
 
 
 def _http_text(url: str, timeout: float) -> str:
-    parsed = urllib.parse.urlsplit(url or "")
+    try:
+        parsed = safe_urlsplit(url or "")
+    except ValueError as exc:
+        raise DdnsError(
+            "source=api 的 source_arg 不是合法 URL（必须是 http(s):// 地址）"
+        ) from exc
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         raise DdnsError("source=api 的 source_arg 必须是 http(s):// 地址")
     request = urllib.request.Request(

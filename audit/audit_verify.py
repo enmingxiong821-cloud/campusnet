@@ -22,9 +22,10 @@
   - 带 side_effects 的检查（触网、读/写生产库）默认记为 SKIPPED，只有 --only 显式点名
     或 --allow-side-effects 才执行；
   - 默认输出目录是系统临时目录下的 audit-verify（不写仓库），用 --out-dir 指定存档目录；
-  - 写 evidence.json 前对 output_tail / command / _meta.workdir 做脱敏（SID、主机名、
-    Users 路径），并在 _meta 记录 git commit/version、模板 sha256 与目标档案 sha256；
-    --only 合并旧 evidence 时校验这两个指纹，不匹配即丢弃（审查 P3-97）。
+  - 写 evidence.json 前对 output_tail / command / _meta.workdir / _meta.vars 做脱敏
+    （SID、主机名、Users 路径），并在 _meta 记录 git commit/version、模板 sha256、
+    目标档案 sha256、platform、解析后的 workdir 与 --var 覆盖；--only 合并旧 evidence
+    时校验这些指纹，任一不匹配即丢弃（审查 P3-97 / detection-audit-6）。
 
 判定语义（按顺序）:
   FAIL         输出命中 fail_on（优先于 pass_on，不论退出码）
@@ -33,7 +34,9 @@
   INCONCLUSIVE 退出码 0 且两者都没命中
   SKIPPED      检查项声明了 platforms 且本机不在其中，或 side_effects 未显式启用
 
-退出码: 0 全部 PASS（或 dry-run / --list）; 1 有 FAIL/INCONCLUSIVE/ERROR; 2 配置错误。
+退出码: 0 全部 PASS（或 dry-run / --list）; 1 有 FAIL/INCONCLUSIVE/ERROR;
+2 配置错误（参数、模板/目标档案校验失败、--target 非文件、输出目录不可写、
+--only 前缀未匹配任何检查项）。
 """
 
 from __future__ import annotations
@@ -208,6 +211,9 @@ def side_effects_of(ck: dict) -> list[str]:
 
 def load_target(path: Path) -> dict:
     """读目标档案。文件不存在时返回空档案（此时模板里的占位符原样保留）。"""
+    # 审查 detection-audit-7：路径存在但不是文件（如目录）按配置错误退出 2
+    if path.exists() and not path.is_file():
+        _config_error(f"目标档案存在但不是文件: {path}")
     if not path.is_file():
         return {}
     try:
@@ -526,7 +532,8 @@ def main(argv: list[str] | None = None) -> int:
         if target_path.is_file() else ""
     )
 
-    mapping = build_mapping(target, _parse_overrides(args.var))
+    overrides = _parse_overrides(args.var)
+    mapping = build_mapping(target, overrides)
     spec = substitute(spec, mapping)
     engagement = substitute(
         {**spec.get("engagement", {}), **(target.get("engagement") or {})}, mapping
@@ -544,6 +551,11 @@ def main(argv: list[str] | None = None) -> int:
     redactor = Redactor(target)
 
     workdir = resolve_workdir(target, target_path, mapping)
+    workdir_display = redactor(str(workdir))
+    # 审查 detection-audit-6：--var 覆盖也写进证据指纹（脱敏后），跨 --var 不合并旧证据
+    var_fingerprint = {
+        str(key): redactor(str(value)) for key, value in sorted(overrides.items())
+    }
 
     checks = [(cat, ck) for cat in spec["categories"] for ck in cat["checks"]]
 
@@ -554,7 +566,11 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{ck['id']:<8} {tag:<24} {ck['name']}")
         return 0
 
-    out_dir.mkdir(parents=True, exist_ok=True)
+    # 审查 detection-audit-7：--out-dir 指向已存在文件/不可写时按配置错误退出 2
+    try:
+        out_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        _config_error(f"输出目录不可用: {out_dir}: {exc}")
 
     previous: dict[str, dict] = {}
     if not args.fresh and evidence_path.is_file():
@@ -568,7 +584,11 @@ def main(argv: list[str] | None = None) -> int:
             old_meta = raw.get("_meta") if isinstance(raw.get("_meta"), dict) else {}
             same_spec = old_meta.get("spec_sha256") == spec_sha256
             same_target = old_meta.get("target_sha256") == target_sha256
-            if same_spec and same_target:
+            # 审查 detection-audit-6：平台 / 解析后的 workdir / --var 覆盖也参与指纹比较
+            same_platform = old_meta.get("platform") == sys.platform
+            same_workdir = old_meta.get("workdir") == workdir_display
+            same_vars = old_meta.get("vars") == var_fingerprint
+            if same_spec and same_target and same_platform and same_workdir and same_vars:
                 previous = {k: v for k, v in raw.items() if not k.startswith("_")}
     valid_ids = {ck["id"] for _cat, ck in checks}
     # 审查 P3-97：已删除/改名的检查项不进 results，避免陈旧 FAIL 卡退出码
@@ -578,6 +598,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.run:
         only = _split_ids(args.only)
         skip = _split_ids(args.skip)
+        # 审查 detection-audit-8：--only 前缀一个都匹配不到时按配置错误退出 2，
+        # 不能静默输出 PASS 0/0 并照常重写 evidence/_meta
+        if only:
+            unmatched = [
+                prefix for prefix in only
+                if not any(ck["id"].startswith(prefix) for _cat, ck in checks)
+            ]
+            if unmatched:
+                _config_error(f"--only 前缀未匹配任何检查项: {', '.join(unmatched)}")
         # 审查 P2-66：全量 --run 整份重生成，不把旧 commit 的条目混写进来；
         # 只有 --only 局部执行才合并已有 evidence（--fresh 强制清空）。
         if not only and not args.fresh:
@@ -618,12 +647,18 @@ def main(argv: list[str] | None = None) -> int:
             "target_sha256": target_sha256,
             "commit": commit,
             "version": version,
-            "workdir": redactor(str(workdir)),
+            "workdir": workdir_display,
+            "vars": var_fingerprint,
             "redacted": redactor.enabled,
         }
         payload = dict(results)
         payload["_meta"] = meta
-        evidence_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        try:
+            evidence_path.write_text(
+                json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+        except OSError as exc:
+            _config_error(f"写入证据失败: {evidence_path}: {exc}")
 
     generated_at = ""
     if evidence_path.is_file() and args.run:
@@ -634,11 +669,15 @@ def main(argv: list[str] | None = None) -> int:
         generated_at=generated_at,
     )
     out = redactor(out)
-    workpaper_path.write_text(out, encoding="utf-8")
+    try:
+        workpaper_path.write_text(out, encoding="utf-8")
+    except OSError as exc:
+        _config_error(f"写入底稿失败: {workpaper_path}: {exc}")
     print(out)
     print(f"[artifact] 底稿 {workpaper_path}")
     print(f"[artifact] 证据 {evidence_path if args.run else '(未执行，--run 生成)'}")
-    left = unresolved_names(spec)
+    # 审查 detection-audit-5：模板之外，engagement（含目标档案里的合同/产品字段）也要扫
+    left = unresolved_names({"spec": spec, "engagement": engagement})
     if left:
         print(f"[占位符] 未解析（保留原样）：{', '.join(left)}")
     if args.run:

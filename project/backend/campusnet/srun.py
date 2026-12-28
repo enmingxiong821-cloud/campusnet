@@ -39,6 +39,7 @@ from . import stealth
 from .charset import decode as decode_body
 from .charset import decompress
 from .tls import portal_context
+from .urlsafe import safe_urlsplit
 
 # SRUN 加密常量，三段密文都依赖它们，错一个就是 sign_error
 DEFAULT_AC_ID = "1"
@@ -52,7 +53,7 @@ def ac_id_from_url(url: str) -> str:
     取不到或不是数字返回空串，由调用方回落默认值。
     """
     try:
-        query = urllib.parse.parse_qs(urllib.parse.urlsplit(url or "").query)
+        query = urllib.parse.parse_qs(safe_urlsplit(url or "").query)
     except ValueError:
         return ""
     for key in ("ac_id", "acid"):
@@ -87,6 +88,11 @@ FAILURE_MARKERS = {
     "sign_error": "签名校验失败（ac_id 或加密算法与门户版本不匹配）",
     "RD000": "门户要求人工处理",
 }
+
+# rad_user_info 里门户明确告知本机没有会话的错误码（审查 login-protocols-15）：
+# 标准无会话应答是 {"error":"not_online_error","user_name":"","online_device_total":"0"}。
+# 只收语义明确的离线码，未知错误码仍按「问不出来」返回 None，不能当成掉线。
+_AUTH_STATE_OFFLINE_ERRORS = ("not_online_error",)
 
 
 class SrunError(Exception):
@@ -491,7 +497,10 @@ def portal_origin(url: str) -> str:
     接口路径会落进查询串里（?ac_id=1&theme=pro/cgi-bin/get_challenge），
     门户回的是 HTML 页面甚至空响应，JSON 解析当场失败。
     """
-    parts = urllib.parse.urlsplit((url or "").strip())
+    try:
+        parts = safe_urlsplit((url or "").strip())
+    except ValueError:
+        return (url or "").strip().rstrip("/")
     if parts.scheme and parts.netloc:
         return f"{parts.scheme}://{parts.netloc}"
     return (url or "").strip().rstrip("/")
@@ -530,7 +539,11 @@ class SrunConfig:
     def referer(self) -> str:
         """/cgi-bin/* 请求附带的 Referer：门户页本身；没配页面地址时用标准页。"""
         base = (self.base_url or "").strip()
-        if "srun_portal" in urllib.parse.urlsplit(base).path:
+        try:
+            path = safe_urlsplit(base).path
+        except ValueError:
+            path = ""
+        if "srun_portal" in path:
             return base
         return f"{self.origin}/srun_portal_pc?ac_id={self.ac_id}&theme=pro"
 
@@ -733,6 +746,9 @@ def auth_state(config: SrunConfig) -> tuple[bool | None, str]:
     if not res and not error:
         return None, "门户响应无法判读（无 res/error 字段）"
     if error and error != "ok":
+        if error in _AUTH_STATE_OFFLINE_ERRORS:
+            # 门户明确回答「本机没有会话」：是 False（已离线），不是问不出来
+            return False, "门户在线表中无本机会话"
         # some_parameter_error 之类：接口存在但参数不合，多半是版本差异
         return None, f"门户未接受查询（{error or res}）"
     # 带 user_name / online_device_total 才说明真的有会话。

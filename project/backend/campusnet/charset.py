@@ -60,16 +60,22 @@ def from_meta(head: bytes) -> str:
 
 
 def sniff(raw: bytes, content_type: str | None = None, declared: str = "") -> str:
-    """综合判定页面编码，返回可用的 codec 名。"""
+    """综合判定页面编码，返回可用的 codec 名。
+
+    latin-1（ISO-8859-1 / windows-1252）对任意字节都能解码成功，所以响应头 /
+    <meta> 里的 latin-1 声明不进入优先候选，只在最后兜底（审查 login-protocols-14）；
+    只有调用方显式传的 declared 才按原样优先。
+    """
     header = from_header(content_type)
     meta = from_meta(raw)
-    if header == "latin-1" and meta and meta != "latin-1":
-        # HTTP 头里的 ISO-8859-1 多半是服务器默认值，不是页面真实编码；而 latin-1
-        # 对任意字节都解码成功，会让 meta 声明的 GBK 永远没机会被选中（审查 P2）。
-        header = ""
     candidates: list[str] = []
-    for name in (declared, header, meta):
-        if name and name not in candidates:
+    if declared:
+        candidates.append(declared)
+    # HTTP 头里的 ISO-8859-1 多半是 Tomcat/JSP 的服务器默认值，不是页面真实编码；
+    # meta 缺失时若让 latin-1 进优先候选，GBK 正文永远轮不到 utf-8/gb18030 试解码，
+    # 整页被解成乱码（审查 login-protocols-14）。
+    for name in (header, meta):
+        if name and name != "latin-1" and name not in candidates:
             candidates.append(name)
 
     for name in candidates:

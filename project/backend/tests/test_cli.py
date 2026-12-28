@@ -1617,6 +1617,23 @@ def test_bind_command_rejects_missing_account(isolated_store, capsys: pytest.Cap
     assert "不存在" in capsys.readouterr().err
 
 
+def test_bind_command_rejects_invalid_interface_like_api(
+    isolated_store, capsys: pytest.CaptureFixture
+) -> None:  # noqa: ANN001
+    """审查 cli-api-12：脏网卡名不能绕过 validate_account 写进库。"""
+    from campusnet.storage import Store
+
+    acc_id = Store().list_accounts()[0].id
+    for bad in ("X" * 100, "eth0\nx", "eth\t0"):
+        assert cli.main(["bind", str(acc_id), bad]) == 2
+        assert "网卡名" in capsys.readouterr().err
+        assert Store().get_account(acc_id).interface == ""
+    # 正常名字照旧可写
+    assert cli.main(["bind", str(acc_id), "WLAN"]) == 0
+    capsys.readouterr()
+    assert Store().get_account(acc_id).interface == "WLAN"
+
+
 def test_add_auto_mode_and_option_escape_hatch(isolated_store, capsys: pytest.CaptureFixture) -> None:  # noqa: ANN001
     code = cli.main(
         [

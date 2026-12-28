@@ -17,8 +17,8 @@
             "{{TASK_NAME}}",
             "/xml"
           ],
-          "pass_on": "(?is)^(?=.*<BootTrigger\\b)(?=.*<LogonType>\\s*(?!InteractiveToken\\b)\\w+\\s*</LogonType>)",
-          "fail_on": "(?is)^(?!.*<BootTrigger\\b).*$|<LogonType>\\s*InteractiveToken\\s*</LogonType>|找不到|cannot find|ERROR: The system cannot find",
+          "pass_on": "(?is)^(?=.*<BootTrigger\\b)(?=.*<LogonType>\\s*(?:S4U|Password|ServiceAccount)\\s*</LogonType>)",
+          "fail_on": "(?is)^(?!.*<BootTrigger\\b).*$|<LogonType>\\s*InteractiveToken(?:OrPassword)?\\s*</LogonType>|找不到|cannot find|ERROR: The system cannot find",
           "pass_criteria": "任务 XML 含 <BootTrigger>（开机触发）且 <LogonType> 非 InteractiveToken（S4U / Password / ServiceAccount）；重启后无需登录即出现服务进程",
           "fail_criteria": "任务不存在、触发器只有 AtLogOn、或运行身份要求交互式登录",
           "platforms": [

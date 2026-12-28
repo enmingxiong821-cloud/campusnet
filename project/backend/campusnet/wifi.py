@@ -133,16 +133,22 @@ def _platform() -> str:
 
 
 def _parse_netsh_ssid(out: str) -> str:
-    """从 netsh show interfaces 输出里取 SSID；跳过 BSSID 行。"""
+    """从 netsh show interfaces 输出里取 SSID；跳过 BSSID 行。
+
+    审查 ops-platform-12：多块无线网卡时 netsh 按接口分块输出，未连接的那块是
+    空的「SSID :」行。第一版正则对空值行也会命中并返回 ''，于是后面已连接网卡
+    的 SSID 永远读不到；这里改成空值继续找，直到找到非空 SSID 为止。
+    """
     for line in out.splitlines():
         if "BSSID" in line.upper():
             continue
-        m = re.match(r"\s*SSID\s*:\s*(.+?)\s*$", line, re.IGNORECASE)
+        m = re.match(r"\s*SSID\s*:\s*(.*?)\s*$", line, re.IGNORECASE)
         if m:
-            # 必须 strip：无线网卡开着但 SSID 段为空时，正则会回溯匹配到
-            # 那一个空格并返回 ' '。它是 truthy，会让调用方跳过「有线」分支，
-            # 于是空 SSID 反而被判成「连着别的网」。
-            return m.group(1).strip()
+            # 必须 strip：无线网卡开着但 SSID 段为空时，旧正则 `\s*(.+?)\s*$`
+            # 会回溯匹配到那一个空格并返回 ' '（truthy，会让调用方跳过「有线」分支）。
+            ssid = m.group(1).strip()
+            if ssid:
+                return ssid
     return ""
 
 
@@ -579,7 +585,9 @@ def connect_best(
     """扫描后连到信号最好的已保存 AP；没有扫描结果时退回旧逻辑。"""
     wanted = [p.strip() for p in patterns if p and p.strip()]
     if not wanted:
-        return WifiCheck(True, "未配置 SSID 规则，跳过无线连接")
+        # 审查 cli-api-10 收尾：显式传入的空规则不是「跳过」，返回失败；跳过语义
+        # 只留给内部未配置规则的路径（如 connect_campus_wifi）。
+        return WifiCheck(False, "SSID 规则为空，无法选择要连接的无线网")
     current = current_ssid()
     if current and _matches(current, wanted):
         return WifiCheck(True, f"已连接校园网（{current}）", current)

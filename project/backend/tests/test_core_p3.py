@@ -118,6 +118,69 @@ def test_p3_1_posix_release_unlinks_while_still_holding_lock(
         pass
 
 
+def test_lock_holder_pid_swallows_close_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """审查 tests-quality-5：holder_pid 关闭 fd 失败也不能往外抛。
+
+    release() 在 POSIX 上持锁时先调 holder_pid() 再 unlink，os.close 的 OSError
+    若是冒出去，v2.15.0 发布时 Linux 3.10/3.12/3.13 CI 红的回归就再没有用例钉住。
+    """
+    from campusnet import lockfile
+
+    lock = lockfile.SingleInstance(tmp_path / "tq5_close.lock")
+    assert lock.acquire() is True
+    real_close = os.close
+
+    def close_then_fail(fd: int) -> None:
+        real_close(fd)  # 真关掉，避免测试自己泄漏 fd
+        raise OSError("关闭 fd 失败")
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(lockfile.os, "close", close_then_fail)
+            assert lock.holder_pid() == os.getpid()
+            # 关闭失败被吞掉，持锁状态不受影响
+            assert lock.acquired is True
+            assert lock._fd is not None  # noqa: SLF001
+    finally:
+        lock.release()
+
+
+def test_lock_acquire_write_pid_failure_unlocks_and_closes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """审查 tests-quality-5：拿到锁后写 PID 失败必须解锁、关闭 fd 并返回 False。"""
+    from campusnet import lockfile
+
+    lock = lockfile.SingleInstance(tmp_path / "tq5_write.lock")
+    real_close = os.close
+    real_unlock = lockfile._unlock_fd  # noqa: SLF001
+    unlocked: list[int] = []
+    closed: list[int] = []
+
+    def record_unlock(fd: int) -> None:
+        unlocked.append(fd)
+        real_unlock(fd)
+
+    def record_close(fd: int) -> None:
+        closed.append(fd)
+        real_close(fd)
+
+    def write_fails(*_args: object, **_kwargs: object) -> int:
+        raise OSError("写 PID 失败")
+
+    monkeypatch.setattr(lockfile, "_unlock_fd", record_unlock)
+    monkeypatch.setattr(lockfile.os, "close", record_close)
+    monkeypatch.setattr(lockfile.os, "write", write_fails)
+
+    assert lock.acquire() is False
+    assert lock.acquired is False
+    assert lock._fd is None  # noqa: SLF001
+    assert unlocked, "写 PID 失败前拿到的锁必须解开"
+    assert closed == unlocked, "解锁后必须关闭同一个 fd"
+
+
 # ---------------------------------------------------------------- P3-3 portal_url
 
 
@@ -367,6 +430,8 @@ def test_p3_19_failover_concurrent_switch_is_serialized_and_keeps_original(
         active["now"] += 1
         active["max"] = max(active["max"], active["now"])
         time.sleep(0.02)
+        # 真的把网卡当前度量改成目标值：没有锁时后到者会把改后的值当原始值记下
+        adapter.metric = metric
         applied.append((adapter.index, metric))
         active["now"] -= 1
         return f"cmd {adapter.index} {metric}"
@@ -395,6 +460,39 @@ def test_p3_19_failover_concurrent_switch_is_serialized_and_keeps_original(
     assert not errors
     assert active["max"] == 1, "并发 switch_to 必须串行执行 netsh 序列"
     # 原始度量只记一次，后来者不能把改后的值当原始值覆盖
+    assert store.get_setting(failover.METRICS_KEY) == {"1": 25, "2": 30}
+
+
+def test_p3_19_saved_metric_kept_after_metric_changed_by_switch(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """审查 tests-quality-12：切换真的改掉 adapter.metric 后，后来者不能覆盖原始值。
+
+    旧用例的 fake_apply 不改 metric，两轮都会记下 {1:25,2:30}，即使锁被删掉断言也绿。
+    """
+    primary = _adapter("以太网", index=1, metric=25)
+    backup = _adapter("WLAN", "10.0.0.3", index=2, metric=30)
+    monkeypatch.setattr(failover, "_is_windows", lambda: True)
+    monkeypatch.setattr(
+        failover, "adapters", lambda include_virtual=False: [primary, backup]
+    )
+
+    def fake_apply(adapter, metric, dry_run=False):  # noqa: ANN001, ANN202
+        adapter.metric = metric
+        return f"cmd {adapter.index} {metric}"
+
+    monkeypatch.setattr(failover, "_apply_metric", fake_apply)
+
+    failover.switch_to(primary, store)
+    assert store.get_setting(failover.METRICS_KEY) == {"1": 25, "2": 30}
+    # 第一轮切换确实改掉了两块网卡的当前度量（不是原地不动）
+    assert primary.metric == failover.PREFERRED_METRIC
+    assert backup.metric != 30
+
+    failover.switch_to(backup, store)
+    # 第二轮看到的是改后的度量，但原始记录仍是第一次的原值
+    assert backup.metric == failover.PREFERRED_METRIC
+    assert primary.metric == max(failover.BACKUP_METRIC, 25)
     assert store.get_setting(failover.METRICS_KEY) == {"1": 25, "2": 30}
 
 

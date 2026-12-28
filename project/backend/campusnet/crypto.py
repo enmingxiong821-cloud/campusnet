@@ -166,6 +166,24 @@ def _dpapi_unprotect(raw: bytes) -> bytes | None:
         return None
 
 
+class KeyPermissionError(RuntimeError):
+    """POSIX 上密钥文件权限无法收紧：拒绝继续，不能按「损坏」改名换新密钥。"""
+
+
+def _restrict_key_permissions(key_file: Path) -> None:
+    """POSIX 上把已有密钥文件收紧到 0600（与 auth 令牌同一口径，security-core-7）。"""
+    if os.name != "posix":
+        return
+    try:
+        key_file.chmod(0o600)
+    except OSError as exc:
+        raise KeyPermissionError(
+            f"密钥文件 {key_file} 权限无法收紧到 0600：{type(exc).__name__}: {exc}。"
+            "该文件可解开库里所有账号密码与门户会话 Cookie，"
+            "请确认它归当前运行用户所有并手动设为 0600 后重试。"
+        ) from exc
+
+
 def _read_key_file(key_file: Path) -> bytes:
     """读取已有密钥；损坏时抛错而不是覆盖——覆盖等于永久丢掉所有旧密文。"""
     try:
@@ -180,6 +198,8 @@ def _read_key_file(key_file: Path) -> bytes:
             f"密钥文件 {key_file} 长度不对（{len(raw)} 字节，应为 32）。"
             "已保留原文件不覆盖；请先备份再处理。"
         )
+    # 旧版本或外部改松权限留在磁盘上的密钥文件（常见 0644）在这里收紧。
+    _restrict_key_permissions(key_file)
     return raw
 
 
@@ -214,6 +234,10 @@ def _local_key() -> bytes:
     if key_file.exists():
         try:
             return _read_key_file(key_file)
+        except KeyPermissionError:
+            # 权限收紧失败不是「文件损坏」：不能改名备份再换新密钥把旧密钥晾到一边，
+            # 与 auth 令牌权限收紧失败拒绝启动同一口径。
+            raise
         except RuntimeError as exc:
             # 损坏的旧密钥不覆盖，改名备份后生成新密钥：程序照常能用，
             # 旧密文也还有用备份密钥恢复的机会。

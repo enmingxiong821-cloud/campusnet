@@ -759,6 +759,48 @@ def test_verify_task_not_run_yet_is_not_confirmed(
     assert "尚未运行" in detail
 
 
+def test_verify_task_never_run_1999_timestamp_is_not_confirmed(
+    fake_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """审查 ops-platform-7：真实 PowerShell 对从未运行过的任务给出的是
+    RUN=1999-11-30…（非空），不是 NOT_RUN；Python 侧也要报「尚未运行」，
+    不能误导成「很可能没有按预期触发，请重新安装」。"""
+    _force(monkeypatch, "windows")
+    monkeypatch.setattr(boot_mod, "task_registered", lambda: True)
+    _ps_returns(
+        monkeypatch,
+        "BOOT=2026-10-12T08:00:00.0000000Z\n"
+        "RUN=1999-11-30T00:00:00.0000000+08:00",
+    )
+
+    ok, detail = boot_mod.verify()
+
+    assert ok is False
+    assert "尚未运行" in detail
+    assert "重新安装" not in detail
+
+
+def test_verify_windows_script_guards_pre_2000_last_run_time(
+    fake_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """审查 ops-platform-7：PowerShell 侧要按 Year 判断「从未运行」，不能再对
+    DateTime 直接做真值判断（恒真，NOT_RUN 分支不可达）。"""
+    _force(monkeypatch, "windows")
+    monkeypatch.setattr(boot_mod, "task_registered", lambda: True)
+    scripts: list[str] = []
+    monkeypatch.setattr(boot_mod.shutil, "which", lambda name: "powershell")
+    monkeypatch.setattr(
+        boot_mod,
+        "_run_powershell_script",
+        lambda script: (scripts.append(script) or (True, "NOT_RUN")),
+    )
+
+    ok, detail = boot_mod.verify()
+
+    assert ok is False and "尚未运行" in detail
+    assert "LastRunTime.Year" in scripts[0]
+
+
 def test_verify_task_ran_before_boot_is_not_effective(
     fake_home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1570,6 +1612,128 @@ def test_linux_uninstall_disable_failure_still_removes_unit(
     assert not unit.exists()
     assert "disable 失败" in result.detail
     assert "systemctl --user disable campusnet.service" in result.detail
+
+
+# ---------- 审查 ops-platform-9：系统级载体 uninstall 要如实提示需 root ----------
+# ---------- 审查 ops-platform-10：Linux 用户级双载体同步 ----------
+
+
+def test_linux_uninstall_reports_system_unit_leftover(
+    fake_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """系统级单元 uninstall 删不掉（需 root），不能报成「未安装开机自启动」。"""
+    _force(monkeypatch, "linux")
+    system_unit = boot_mod._linux_system_unit_path()
+    system_unit.parent.mkdir(parents=True, exist_ok=True)
+    system_unit.write_text("[Unit]\n", encoding="utf-8")
+    monkeypatch.setattr(boot_mod.shutil, "which", lambda _name: None)
+
+    result = boot_mod.uninstall()
+
+    assert result.success is False
+    assert result.installed is True
+    assert result.path == system_unit
+    assert "root" in result.detail and "systemctl disable --now" in result.detail
+    assert "未安装" not in result.detail
+    assert system_unit.exists()
+
+    # 用户级载体照常清掉，且提示里说明用户级已移除、系统级仍在
+    desktop = boot_mod._linux_desktop_path()
+    desktop.parent.mkdir(parents=True, exist_ok=True)
+    desktop.write_text("[Desktop Entry]\n", encoding="utf-8")
+    result2 = boot_mod.uninstall()
+    assert not desktop.exists()
+    assert "已移除用户级自启动" in result2.detail
+    assert result2.installed is True and result2.success is False
+
+
+def test_darwin_uninstall_reports_launchdaemon_leftover(
+    fake_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """LaunchDaemon 同理：uninstall 只删 LaunchAgent，系统级要提示需 root。"""
+    _force(monkeypatch, "darwin")
+    daemon = boot_mod._macos_daemon_plist_path()
+    daemon.parent.mkdir(parents=True, exist_ok=True)
+    daemon.write_text("<plist/>", encoding="utf-8")
+
+    result = boot_mod.uninstall()
+
+    assert result.success is False and result.installed is True
+    assert result.path == daemon
+    assert "root" in result.detail and "launchctl bootout" in result.detail
+    assert "未安装" not in result.detail
+
+
+def test_linux_install_with_systemctl_cleans_old_desktop_carrier(
+    fake_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """从 XDG 退路切到 systemd 用户单元后，旧的 .desktop 要清掉，避免登录时拉起两份。"""
+    _force(monkeypatch, "linux")
+    desktop = boot_mod._linux_desktop_path()
+    desktop.parent.mkdir(parents=True, exist_ok=True)
+    desktop.write_text("[Desktop Entry]\n", encoding="utf-8")
+    monkeypatch.setattr(boot_mod.shutil, "which", lambda _name: "/usr/bin/systemctl")
+    monkeypatch.setattr(boot_mod, "_run_quiet", lambda args, **kwargs: (True, ""))
+    monkeypatch.setattr(boot_mod, "verify_launch", lambda: (True, ""))
+
+    result = boot_mod.install(port=2268)
+
+    assert result.installed and boot_mod._linux_unit_path().exists()
+    assert not desktop.exists()
+    assert "清理" in result.detail
+
+
+def test_linux_status_prefers_enabled_user_unit_over_desktop(
+    fake_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """双载体并存且 user unit 已启用：SSH（无桌面会话）下不能被 desktop 分支
+    截胡报成「登录时不会被执行」，要报已启用的 user unit 并点出旧载体。"""
+    _force(monkeypatch, "linux")
+    unit = boot_mod._linux_unit_path()
+    desktop = boot_mod._linux_desktop_path()
+    for path in (unit, desktop):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("x", encoding="utf-8")
+    _clear_desktop_env(monkeypatch)
+    monkeypatch.setattr(boot_mod.shutil, "which", lambda _name: "/usr/bin/systemctl")
+    calls: list[list[str]] = []
+
+    def run(args, **kwargs):  # noqa: ANN001, ANN003, ANN202
+        calls.append(list(args))
+        if "is-enabled" in args:
+            return True, "enabled"
+        return True, "active"
+
+    monkeypatch.setattr(boot_mod, "_run_quiet", run)
+
+    result = boot_mod.status()
+
+    assert result.installed is True and result.effective is True
+    assert result.path == unit
+    assert "已启用 systemd" in result.detail
+    assert "XDG" in result.detail
+    assert calls == [["/usr/bin/systemctl", "--user", "is-enabled", "campusnet.service"]]
+
+
+def test_linux_status_falls_back_to_desktop_when_unit_not_enabled(
+    fake_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """unit 存在但没启用、旧 XDG 还在时，如实报 XDG 载体。"""
+    _force(monkeypatch, "linux")
+    unit = boot_mod._linux_unit_path()
+    desktop = boot_mod._linux_desktop_path()
+    for path in (unit, desktop):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("x", encoding="utf-8")
+    _clear_desktop_env(monkeypatch)
+    monkeypatch.setattr(boot_mod.shutil, "which", lambda _name: "/usr/bin/systemctl")
+    monkeypatch.setattr(boot_mod, "_run_quiet", lambda args, **kwargs: (False, "disabled"))
+
+    result = boot_mod.status()
+
+    assert result.installed is True and result.path == desktop
+    assert result.effective is False
+    assert "XDG" in result.detail
 
 
 # ---------- 审查 P3-87：自启动载体不再双写/无限写 autostart.log ----------

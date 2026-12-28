@@ -42,6 +42,8 @@ class PowerItem:
     detail: str
     fixable: bool = False
     undo: str = ""
+    #: 纯提示项（软件读不到、只能人工去 BIOS 看），不计入 exit_code（ops-platform-15）。
+    advisory: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -264,22 +266,101 @@ def _check_wake_on_lan(fix: bool) -> PowerItem:
     )
 
 
+def _physical_adapter_identifiers() -> list[str]:
+    """物理网卡的别名与设备描述（用于和 powercfg 的唤醒设备名单比对）。
+
+    审查 ops-platform-14：`powercfg /devicequery wake_armed` 打印的是设备描述
+    （驱动名，如 "Realtek Gaming 2.5GbE Family Controller"），而 Get-NetAdapter
+    的 Name 常是用户起的别名（如「以太网」）。两边都取，匹配任一即算网卡在名单里。
+    """
+    script = (
+        "Get-NetAdapter -Physical -ErrorAction SilentlyContinue | "
+        "ForEach-Object { [pscustomobject]@{ Name = $_.Name; "
+        "Description = $_.InterfaceDescription } } | ConvertTo-Json -Compress"
+    )
+    ok, text = _run([_powershell_exe(), "-NoProfile", "-Command", script])
+    if not ok or not text.strip():
+        return []
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError:
+        return []
+    if isinstance(data, dict):
+        data = [data]
+    identifiers: list[str] = []
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        for key in ("Name", "Description"):
+            value = str(item.get(key, "") or "").strip()
+            if value and value not in identifiers:
+                identifiers.append(value)
+    return identifiers
+
+
+def _wake_adapter_identifiers() -> list[str]:
+    """和 wake_armed 名单比对用的网卡标识（物理网卡 + 唤醒设置里读到的别名）。"""
+    identifiers: list[str] = []
+    for item in _physical_adapter_identifiers():
+        if item not in identifiers:
+            identifiers.append(item)
+    allowed, denied = _wake_magic_adapters()
+    for item in [*allowed, *denied]:
+        if item and item not in identifiers:
+            identifiers.append(item)
+    return identifiers
+
+
+def _match_wake_devices(devices: list[str], identifiers: list[str]) -> list[str]:
+    """从 wake_armed 输出行里挑出属于网卡的条目。
+
+    大小写不敏感的双向包含：设备行常带实例编号后缀（如 "(001)"），适配器别名
+    也可能只是设备描述的一部分。过短的标识（不足 3 字符）不参与，避免误配。
+    """
+    wanted = [item.strip().lower() for item in identifiers if len(item.strip()) >= 3]
+    if not wanted:
+        return []
+    hits: list[str] = []
+    for device in devices:
+        low = device.strip().lower()
+        if not low:
+            continue
+        if any(ident in low or low in ident for ident in wanted):
+            hits.append(device)
+    return hits
+
+
 def _check_wake_armed(fix: bool = False) -> PowerItem:
     """powercfg 里当前真正能唤醒系统的设备（对应 UU 的「允许唤醒此计算机」）。
 
     `WakeOnMagicPacket` 只是网卡自己的开关；Windows 还要把设备加入
     「允许此设备唤醒计算机」名单，WOL 才会在 S5 生效。`--fix` 对网卡执行
     `powercfg /deviceenablewake`（需管理员），与 UU 安装时勾选的状态一致。
+
+    审查 ops-platform-14：键盘/鼠标默认就在 wake_armed 名单里，不能把「名单
+    非空」当「网卡已允许唤醒」——必须拿名单与网卡标识比对，只有网卡命中才算 OK。
     """
     undo = '改回去：powercfg /devicedisablewake "<网卡名>"'
     ok, text = _run(["powercfg", "/devicequery", "wake_armed"])
     if not ok:
         return PowerItem("可唤醒设备", MANUAL, "无法读取（powercfg 不可用）")
     devices = [line.strip() for line in text.splitlines() if line.strip()]
-    if devices:
-        shown = ", ".join(devices[:3]) + ("…" if len(devices) > 3 else "")
+    identifiers = _wake_adapter_identifiers()
+    armed = _match_wake_devices(devices, identifiers)
+    if armed:
+        shown = ", ".join(armed[:3]) + ("…" if len(armed) > 3 else "")
         return PowerItem("可唤醒设备", OK, shown, fixable=True, undo=undo)
     if not fix:
+        if devices:
+            shown = ", ".join(devices[:3]) + ("…" if len(devices) > 3 else "")
+            return PowerItem(
+                "可唤醒设备",
+                WARN,
+                f"允许唤醒名单里只有 {shown} 等设备，没有识别到物理网卡——"
+                "WOL 在 S5 仍会失效；用 --fix 尝试允许网卡唤醒（需管理员）",
+                fixable=True,
+                undo=undo,
+            )
         return PowerItem(
             "可唤醒设备",
             WARN,
@@ -289,6 +370,14 @@ def _check_wake_armed(fix: bool = False) -> PowerItem:
         )
     allowed, denied = _wake_magic_adapters()
     names = list(dict.fromkeys(allowed + denied))
+    # powercfg /devicequery wake_programmable 里的设备名才是 /deviceenablewake
+    # 认识的名字（通常是设备描述，而非适配器别名）；把其中的网卡条目也列入。
+    ok_prog, prog_text = _run(["powercfg", "/devicequery", "wake_programmable"])
+    if ok_prog and prog_text.strip():
+        programmable = [line.strip() for line in prog_text.splitlines() if line.strip()]
+        for name in _match_wake_devices(programmable, identifiers):
+            if name not in names:
+                names.append(name)
     if not names:
         return PowerItem(
             "可唤醒设备", MANUAL,
@@ -442,14 +531,29 @@ def _check_time_skew() -> PowerItem:
     return PowerItem("时间偏差", OK, f"与目标相差约 {int(skew)} 秒")
 
 
+def _parse_wmic_baseboard(text: str) -> str:
+    """从 `wmic baseboard get Manufacturer,Product` 输出里取主板厂商。
+
+    审查 ops-platform-8：wmic 的行结束是 \\r\\r\\n 且末尾还有空行，splitlines()
+    会切出一串空串，旧代码取 [-1] 恒为 ''，主板总被报成「未知主板」。
+    这里过滤空行后从后往前找第一条不是表头的数据行。
+    """
+    lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
+    for line in reversed(lines):
+        if line.lower().startswith("manufacturer"):
+            continue
+        match = re.search(r"(\S+)\s+(.+)$", line)
+        if match:
+            return match.group(1).strip() or "未知主板"
+    return "未知主板"
+
+
 def _check_bios_ac_recovery() -> PowerItem:
     """BIOS「来电自启」读不到（软件层面拿不到），只给主板型号与键位指引。"""
     ok, text = _run(["wmic", "baseboard", "get", "Manufacturer,Product"])
     board = "未知主板"
     if ok:
-        match = re.search(r"(.+?)\s+(.+)", text.splitlines()[-1] if text.splitlines() else "")
-        if match:
-            board = match.group(1).strip() or "未知主板"
+        board = _parse_wmic_baseboard(text)
     else:
         # Win11 24H2 / Server 2025 起 wmic 默认已移除：换 CIM 查一次
         ok2, text2 = _run([
@@ -458,12 +562,17 @@ def _check_bios_ac_recovery() -> PowerItem:
             "if ($b) { ($b.Manufacturer + ' ' + $b.Product).Trim() }",
         ])
         if ok2 and text2.strip():
-            board = text2.strip().splitlines()[-1].strip() or "未知主板"
+            lines = [line.strip() for line in text2.splitlines() if line.strip()]
+            if lines:
+                board = lines[-1] or "未知主板"
     return PowerItem(
         "BIOS 来电自启",
         MANUAL,
         f"{board}：软件读不到这项设置，需进 BIOS 手动改——开机按 Del/F2 进 BIOS，"
         "找 Restore AC Power Loss / After Power Loss / AC Power Recovery，设为 Power On",
+        # 审查 ops-platform-15：BIOS 设置软件永远读不到，这条只是提示、不是待办；
+        # 以前它恒为 MANUAL，导致 Windows 上 power prep 的退出码恒为 1。
+        advisory=True,
     )
 
 
@@ -610,5 +719,10 @@ def render(items: list[PowerItem], *, as_json: bool = False) -> str:
 
 
 def exit_code(items: list[PowerItem]) -> int:
-    """MANUAL 也算「有未竟事项」返回 1；OK/FIXED/WARN 都是能用的状态。"""
-    return 1 if any(item.status == MANUAL for item in items) else 0
+    """只有仍需人工处理的 MANUAL 项才算「有未竟事项」返回 1。
+
+    审查 ops-platform-15：BIOS 来电自启是纯提示（advisory=True，软件读不到），
+    以前它在 Windows 上恒为 MANUAL、退出码恒为 1；现在提示项不计入，
+    OK/FIXED/WARN 也都是能用的状态。
+    """
+    return 1 if any(item.status == MANUAL and not item.advisory for item in items) else 0

@@ -6,7 +6,7 @@
 
 <!-- 贴命令和结果。文档里出现的命令必须自己跑过。 -->
 
-- [ ] `python -m pytest project/backend/tests -q` 全绿
+- [ ] `python -m pytest project/backend/tests detection audit -q` 全绿
 - [ ] 动到扩展时：`node project/frontend/extension/test-background.js` 全绿
 
 ## 自查

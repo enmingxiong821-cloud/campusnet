@@ -306,11 +306,71 @@ def test_wake_armed_variants(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(powerprep, "_run", lambda args, timeout=20: (True, "  \n "))
     assert powerprep._check_wake_armed().status == powerprep.WARN
 
-    text = "\n".join(f"设备 {i}" for i in range(1, 6))
+    # 审查 ops-platform-14：键盘/鼠标默认就在 wake_armed 名单里。旧用例拿「设备 1..5」
+    # 断言非空即 OK，正是被这个 bug 误导；现在只有非网卡设备时必须 WARN。
+    text = "\n".join(
+        ["HID Keyboard Device", "HID-compliant mouse (001)", *[f"设备 {i}" for i in range(1, 5)]]
+    )
     monkeypatch.setattr(powerprep, "_run", lambda args, timeout=20: (True, text))
+    monkeypatch.setattr(powerprep, "_wake_magic_adapters", lambda: ([], ["以太网"]))
     item = powerprep._check_wake_armed()
-    assert item.status == powerprep.OK
+    assert item.status == powerprep.WARN
+    assert item.fixable is True
+    assert "HID Keyboard Device" in item.detail
     assert "…" in item.detail  # 超过 3 个时截断
+
+
+def test_wake_armed_requires_nic_in_list(monkeypatch: pytest.MonkeyPatch) -> None:
+    nic = "Realtek Gaming 2.5GbE Family Controller"
+    lines = [
+        "HID-compliant mouse (001)",
+        "HID Keyboard Device (002)",
+        nic,
+        "USB Root Hub",
+    ]
+    monkeypatch.setattr(powerprep, "_run", lambda args, timeout=20: (True, "\n".join(lines)))
+    monkeypatch.setattr(powerprep, "_physical_adapter_identifiers", lambda: ["以太网", nic])
+    monkeypatch.setattr(powerprep, "_wake_magic_adapters", lambda: ([], ["以太网"]))
+
+    item = powerprep._check_wake_armed()
+
+    assert item.status == powerprep.OK
+    assert nic in item.detail
+    assert "HID" not in item.detail  # 详情只列命中的网卡条目
+
+    # 命中插座越多越截断
+    many = "\n".join(f"NIC {i}" for i in range(1, 6))
+    monkeypatch.setattr(powerprep, "_run", lambda args, timeout=20: (True, many))
+    monkeypatch.setattr(powerprep, "_physical_adapter_identifiers", lambda: ["NIC"])
+    item2 = powerprep._check_wake_armed()
+    assert item2.status == powerprep.OK and "…" in item2.detail
+
+
+def test_wake_armed_fix_runs_even_when_hid_devices_listed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """旧逻辑见名单非空就不修；HID 在名单里时网卡始终没被 deviceenablewake。"""
+    nic = "Realtek Gaming 2.5GbE Family Controller"
+    monkeypatch.setattr(powerprep, "_physical_adapter_identifiers", lambda: ["以太网", nic])
+    monkeypatch.setattr(powerprep, "_wake_magic_adapters", lambda: ([], ["以太网"]))
+    monkeypatch.setattr(powerprep, "_is_admin", lambda: True)
+    calls: list[list[str]] = []
+
+    def fake_run(args, timeout=20):  # noqa: ANN001, ANN202
+        calls.append(list(args))
+        if args[:2] == ["powercfg", "/devicequery"] and args[-1] == "wake_armed":
+            return True, "HID Keyboard Device (002)\nHID-compliant mouse (001)"
+        if args[:2] == ["powercfg", "/devicequery"] and args[-1] == "wake_programmable":
+            return True, f"{nic}\nHID Keyboard Device (002)"
+        return True, ""
+
+    monkeypatch.setattr(powerprep, "_run", fake_run)
+
+    item = powerprep._check_wake_armed(fix=True)
+
+    assert item.status == powerprep.FIXED
+    assert ["powercfg", "/deviceenablewake", nic] in calls
+    assert ["powercfg", "/deviceenablewake", "以太网"] in calls
 
 
 def test_sleep_timeout_variants(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -405,6 +465,31 @@ def test_bios_ac_recovery_reads_board(monkeypatch: pytest.MonkeyPatch) -> None:
 
     monkeypatch.setattr(powerprep, "_run", lambda args, timeout=20: (False, ""))
     assert "未知主板" in powerprep._check_bios_ac_recovery().detail
+
+
+def test_bios_ac_recovery_handles_wmic_crlf_and_blank_lines(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """审查 ops-platform-8：wmic 输出是 \\r\\r\\n 且末尾带空行，旧代码取
+    splitlines()[-1] 恒为空串，主板总被报成「未知主板」。"""
+    text = "Manufacturer  Product\r\r\nASUS  PRIME B450M\r\r\n\r\r\n"
+    monkeypatch.setattr(powerprep, "_run", lambda args, timeout=20: (True, text))
+    item = powerprep._check_bios_ac_recovery()
+    assert "ASUS" in item.detail and "未知主板" not in item.detail
+
+    # 只有表头 + 空行：仍应是未知主板，不能把表头当厂商
+    header_only = "Manufacturer  Product\r\r\n\r\r\n"
+    monkeypatch.setattr(powerprep, "_run", lambda args, timeout=20: (True, header_only))
+    assert "未知主板" in powerprep._check_bios_ac_recovery().detail
+
+    # wmic 不在时走 CIM 回退，输出带尾空行也要取到最后一条非空行
+    def fake_run(args, timeout=20):  # noqa: ANN001, ANN202
+        if args[:1] == ["wmic"]:
+            return False, ""
+        return True, "ASUS PRIME B450M\n\n"
+
+    monkeypatch.setattr(powerprep, "_run", fake_run)
+    assert "ASUS" in powerprep._check_bios_ac_recovery().detail
 
 
 def test_linux_wol_variants(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -572,6 +657,20 @@ def test_exit_code_fixed_is_zero() -> None:
     assert powerprep.exit_code([powerprep.PowerItem("a", powerprep.FIXED, "")]) == 0
     assert powerprep.exit_code([powerprep.PowerItem("a", powerprep.WARN, "")]) == 0
     assert powerprep.exit_code([powerprep.PowerItem("a", powerprep.MANUAL, "")]) == 1
+
+
+def test_exit_code_ignores_advisory_bios_item(monkeypatch: pytest.MonkeyPatch) -> None:
+    """审查 ops-platform-15：BIOS 来电自启是纯提示项（advisory），不计入退出码；
+    否则它在 Windows 上恒为 MANUAL，power prep --json 的退出码恒为 1。"""
+    monkeypatch.setattr(powerprep, "_run", lambda args, timeout=20: (False, ""))
+    bios = powerprep._check_bios_ac_recovery()
+    assert bios.advisory is True
+
+    ok_item = powerprep.PowerItem("快速启动", powerprep.OK, "好")
+    assert powerprep.exit_code([ok_item, bios]) == 0
+    # 真正待办的 MANUAL 仍计数
+    todo = powerprep.PowerItem("自动登录", powerprep.MANUAL, "未开启")
+    assert powerprep.exit_code([ok_item, bios, todo]) == 1
 
 
 def test_wake_armed_fix_enables_adapter(monkeypatch: pytest.MonkeyPatch) -> None:

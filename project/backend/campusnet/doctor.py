@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__, bootstart, ports
+from . import crypto as crypto_mod
 from . import probe as probe_mod
 from .lockfile import SingleInstance, pid_alive
 from .paths import (
@@ -164,6 +165,25 @@ def _token_check() -> Check:
     if mode & 0o077:
         return Check("控制台令牌", WARN, f"权限过宽 {oct(mode)}（建议 0o600）：{path}")
     return Check("控制台令牌", OK, f"权限 {oct(mode)}：{path}")
+
+
+def _keyfile_check() -> Check:
+    """本机加密密钥文件权限（security-core-7）：POSIX 上读取时会收紧到 0600，这里只报状态。"""
+    if os.environ.get("CAMPUSNET_OBF_KEY"):
+        return Check("加密密钥", OK, "来自环境变量 CAMPUSNET_OBF_KEY，无本机密钥文件")
+    path = Path(
+        os.environ.get("CAMPUSNET_KEY_FILE") or crypto_mod._key_file_path()
+    ).expanduser()
+    if not path.exists():
+        return Check("加密密钥", OK, f"尚未生成（{path}），首次加密写入时创建（0600）")
+    if os.name != "posix":
+        return Check("加密密钥", OK, f"已存在（{path}），Windows 权限由 ACL 管理")
+    mode = stat_mod.S_IMODE(path.stat().st_mode)
+    if mode & 0o077:
+        return Check(
+            "加密密钥", WARN, f"权限过宽 {oct(mode)}（应为 0o600，下次读取会自动收紧）：{path}"
+        )
+    return Check("加密密钥", OK, f"权限 {oct(mode)}：{path}")
 
 
 def _bootstart_check() -> Check:
@@ -337,6 +357,7 @@ def run(
         [
             _lock_check(),
             _token_check(),
+            _keyfile_check(),
             _bootstart_check(),
             _port_check(host, port),
             _log_check(),

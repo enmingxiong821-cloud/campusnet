@@ -5,7 +5,6 @@ from __future__ import annotations
 import re
 import threading
 import time
-import urllib.parse
 from dataclasses import dataclass, field
 from dataclasses import replace as dataclasses_replace
 from datetime import datetime
@@ -28,6 +27,7 @@ from .storage import (
     Account,
     Store,
 )
+from .urlsafe import safe_urlsplit
 
 # 常规检测间隔。掉线检测的延迟上限就是这个值：15 秒一轮，一轮一次小请求，
 # 比早先的 60 秒少等 45 秒——「断了自动重连」的体感全在这里。
@@ -43,7 +43,7 @@ def _endpoint_key(url: str) -> str:
     user-portal-url 只有和账号已配门户同 host:port 才采用。
     """
     try:
-        parts = urllib.parse.urlsplit(str(url or "").strip())
+        parts = safe_urlsplit(str(url or "").strip())
         host = (parts.hostname or "").lower()
         if not host:
             return ""
@@ -277,6 +277,13 @@ class Monitor:
         self._quiet_announced: set[tuple[int, str, str]] = set()
         # 网络匹配跳过事件去重：(账号, 当前网络指纹)。同一网络状态下只写一条。
         self._match_announced: set[tuple[int, str]] = set()
+        # Wi-Fi 身份告警去重：(账号, 状态指纹)。热点下每轮都写同一条 warning
+        # 会刷满事件表，只有状态变化时才写（审查 monitor-concurrency-10）。
+        self._wifi_announced: set[tuple[int, str]] = set()
+        # check_all 的新鲜标志按线程存放：_loop 走 check_all（保留测试注入
+        # 入口），try_check_all 把「本轮是否真正跑了检测」记在调用线程上，
+        # 避免其它线程并发尝试抢锁污染循环线程的判断（审查 monitor-concurrency-5）。
+        self._fresh_local = threading.local()
         # 已发送 WOL 的进程内去重：(plan_id, 日期)。mark_wake_plan_run 写库失败时
         # last_run_at 没更新，下一轮 should_fire 仍为 True，靠它避免重复发魔术包
         # （审查 P3-20）。
@@ -457,63 +464,75 @@ class Monitor:
                 if self._stop.is_set():
                     break
                 ok = True
+                fresh = True
                 try:
-                    results = self.check_all()
-                    # 任一账号还没放行就继续留在热身窗口里密集重试。
-                    # 键名必须是 online —— CheckOutcome.as_dict() 出的就是它。
-                    # 这里曾写成 r.get("ok")，而 as_dict 里根本没有 ok 这个键，
-                    # 于是 all() 恒为 False，热身窗口永远退不出去：
-                    # interval 配 300 秒也只能每 15 秒跑一轮，
-                    # 「一轮成功即转常规」这个核心承诺整个落空。
-                    # 已有门户会话但连通未确认时不重复认证，按常规间隔复核，
-                    # 避免密集空转；这不代表 online=True，CLI 仍返回失败码。
-                    # 暂停中的账号既不算失败也不算恢复：用户主动下线后，
-                    # 不该因为「没网」被拉回 retry_interval 密集重试。
-                    # 审查 P3-22：没有启用账号时 results 为空，按 all_ok 处理——
-                    # 旧写法空结果恒为 False，会让 daemon 按 retry_interval（~5 秒）
-                    # 永久空转，而不是按 interval 等待。
-                    ok = all(
-                        r.get("online")
-                        or r.get("state") in (STATE_UNKNOWN, STATE_PAUSED)
-                        for r in results
-                    )
-                    all_unknown = _all_unknown(results)
-                    self._unknown_rounds = self._unknown_rounds + 1 if all_unknown else 0
-                    if self._unknown_rounds >= UNKNOWN_ESCALATE_AFTER:
-                        # 连续几轮都只是「门户说有会话、连通未确认」：不再按常规
-                        # 间隔干等，切 retry_interval 复核，并留一条事件说明。
-                        ok = False
-                        if self._unknown_rounds == UNKNOWN_ESCALATE_AFTER:
-                            self._safe_add_event(
-                                f"连续 {self._unknown_rounds} 轮连通未确认（STATE_UNKNOWN），"
-                                "改为按重试间隔复核",
-                                level="warning",
-                                stage="monitor",
-                                state=STATE_UNKNOWN,
-                            )
+                    results, fresh = self._check_round()
+                    if fresh:
+                        # 任一账号还没放行就继续留在热身窗口里密集重试。
+                        # 键名必须是 online —— CheckOutcome.as_dict() 出的就是它。
+                        # 这里曾写成 r.get("ok")，而 as_dict 里根本没有 ok 这个键，
+                        # 于是 all() 恒为 False，热身窗口永远退不出去：
+                        # interval 配 300 秒也只能每 15 秒跑一轮，
+                        # 「一轮成功即转常规」这个核心承诺整个落空。
+                        # 已有门户会话但连通未确认时不重复认证，按常规间隔复核，
+                        # 避免密集空转；这不代表 online=True，CLI 仍返回失败码。
+                        # 暂停中的账号既不算失败也不算恢复：用户主动下线后，
+                        # 不该因为「没网」被拉回 retry_interval 密集重试。
+                        # 审查 P3-22：没有启用账号时 results 为空，按 all_ok 处理——
+                        # 旧写法空结果恒为 False，会让 daemon 按 retry_interval（~5 秒）
+                        # 永久空转，而不是按 interval 等待。
+                        ok = all(
+                            r.get("online")
+                            or r.get("state") in (STATE_UNKNOWN, STATE_PAUSED)
+                            for r in results
+                        )
+                        all_unknown = _all_unknown(results)
+                        self._unknown_rounds = (
+                            self._unknown_rounds + 1 if all_unknown else 0
+                        )
+                        if self._unknown_rounds >= UNKNOWN_ESCALATE_AFTER:
+                            # 连续几轮都只是「门户说有会话、连通未确认」：不再按常规
+                            # 间隔干等，切 retry_interval 复核，并留一条事件说明。
+                            ok = False
+                            if self._unknown_rounds == UNKNOWN_ESCALATE_AFTER:
+                                self._safe_add_event(
+                                    f"连续 {self._unknown_rounds} 轮连通未确认（STATE_UNKNOWN），"
+                                    "改为按重试间隔复核",
+                                    level="warning",
+                                    stage="monitor",
+                                    state=STATE_UNKNOWN,
+                                )
+                    # fresh=False：锁被手动检测等占着，拿到的是上一轮的陈旧
+                    # last_results。不能拿它推进 _unknown_rounds、写假事件或
+                    # 触发收尾任务，短等后再试（审查 monitor-concurrency-5）。
                 except Exception as exc:  # noqa: BLE001 - 循环线程不能因单次异常退出
                     self._safe_add_event(
                         f"监控循环异常: {exc}", level="error", stage="monitor"
                     )
                     ok = False
+                if fresh:
+                    try:
+                        if not self._stop.is_set():
+                            self._dispatch_wake_plans()
+                    except Exception as exc:  # noqa: BLE001 - 唤醒调度异常不污染重连节奏
+                        self._safe_add_event(
+                            f"唤醒计划调度异常: {exc}", level="error", stage="wake"
+                        )
+                    try:
+                        # 网络质量采样：按 quality_interval 节流，失败只记事件，
+                        # 绝不打断探活/重连节奏。
+                        if not self._stop.is_set():
+                            self._maybe_sample_quality()
+                    except Exception as exc:  # noqa: BLE001
+                        self._safe_add_event(
+                            f"网络质量采样异常: {exc}", level="error", stage="quality"
+                        )
                 try:
-                    if not self._stop.is_set():
-                        self._dispatch_wake_plans()
-                except Exception as exc:  # noqa: BLE001 - 唤醒调度异常不污染重连节奏
-                    self._safe_add_event(
-                        f"唤醒计划调度异常: {exc}", level="error", stage="wake"
-                    )
-                try:
-                    # 网络质量采样：按 quality_interval 节流，失败只记事件，
-                    # 绝不打断探活/重连节奏。
-                    if not self._stop.is_set():
-                        self._maybe_sample_quality()
-                except Exception as exc:  # noqa: BLE001
-                    self._safe_add_event(
-                        f"网络质量采样异常: {exc}", level="error", stage="quality"
-                    )
-                try:
-                    delay = self._next_delay(started_at, ok)
+                    if not fresh:
+                        # 短等后重试：不按常规/重试间隔干等，也不叠加陈旧结果的影响。
+                        delay = min(1.0, float(self.retry_interval))
+                    else:
+                        delay = self._next_delay(started_at, ok)
                 except Exception as exc:  # noqa: BLE001 - 读设置失败不能让循环停摆
                     self._safe_add_event(
                         f"计算下一轮间隔异常: {exc}", level="error", stage="monitor"
@@ -708,6 +727,32 @@ class Monitor:
                     stage="wake",
                 )
 
+    def _wifi_warn_once(
+        self, account: Account, fingerprint: str, message: str
+    ) -> None:
+        """Wi-Fi 身份告警按 (账号, 状态指纹) 去重，只在状态变化时写事件。
+
+        审查 monitor-concurrency-10：热点下每轮检测都会失败，无条件写 warning
+        会以默认 15 秒一轮刷满 2000 条事件表并持续触发裁剪。重复轮次仍由调用方
+        emit_progress，只是不再写事件。
+        """
+        key = (account.id, fingerprint)
+        if key in self._wifi_announced:
+            return
+        if len(self._wifi_announced) > 256:
+            self._wifi_announced.clear()
+        self._wifi_announced.add(key)
+        self._safe_add_event(
+            message, level="warning", stage="wifi", account_id=account.id
+        )
+
+    def _wifi_clear_announced(self, account_id: int) -> None:
+        """账号回到校园网（或连回成功）后清掉旧告警指纹，下次故障重新告警一次。"""
+        if self._wifi_announced:
+            self._wifi_announced = {
+                key for key in self._wifi_announced if key[0] != account_id
+            }
+
     def _check_network_identity(self, account: Account) -> None:
         """SSID 身份检查，结果只记事件，不阻断流程。
 
@@ -740,6 +785,7 @@ class Monitor:
                 if check.ok:
                     # 审查 P3-21：身份检查里的写事件全部走 _safe_add_event，
                     # 写库失败也不能把异常抛进检测主流程。
+                    self._wifi_clear_announced(account.id)
                     self._safe_add_event(
                         f"{account.name}: 无线已自动连回 - {check.detail}",
                         level="info",
@@ -748,31 +794,29 @@ class Monitor:
                     )
                     self.emit_progress(account, "wifi", check.detail)
                     return
-                self._safe_add_event(
+                self._wifi_warn_once(
+                    account,
+                    f"connect:{check.detail}|{check.ssid}",
                     f"{account.name}: 无线自动连回失败 - {check.detail}",
-                    level="warning",
-                    stage="wifi",
-                    account_id=account.id,
                 )
                 self.emit_progress(account, "warn", check.detail)
                 return
         except Exception as exc:  # noqa: BLE001 - 身份检查失败绝不能打断检测
-            self._safe_add_event(
+            self._wifi_warn_once(
+                account,
+                f"error:{type(exc).__name__}:{exc}",
                 f"{account.name}: 网络身份检查异常 - {type(exc).__name__}: {exc}",
-                level="warning",
-                stage="wifi",
-                account_id=account.id,
             )
             return
         if check.ok:
+            self._wifi_clear_announced(account.id)
             self.emit_progress(account, "wifi", check.detail)
             return
         self.emit_progress(account, "warn", check.detail)
-        self._safe_add_event(
+        self._wifi_warn_once(
+            account,
+            f"mismatch:{check.detail}|{check.ssid}",
             f"{account.name}: {check.detail}",
-            level="warning",
-            stage="wifi",
-            account_id=account.id,
         )
 
     def _portal_recheck(self, account: Account) -> tuple[bool | None, str]:
@@ -797,10 +841,16 @@ class Monitor:
             return None, "srun 模块不可用"
         if not (account.login_mode == "srun" or srun_mod.is_srun_portal(base)):
             # 非 SRUN：带持久化 Cookie 打开门户页看是否仍返回登录表单。
-            return portal.session_state(account, store=self.store, timeout=1.5)
+            try:
+                return portal.session_state(account, store=self.store, timeout=1.5)
+            except Exception as exc:  # noqa: BLE001 - 判据查询失败绝不能打断检测
+                return None, f"{type(exc).__name__}: {exc}"
 
-        config = portal.srun_config_for(account, timeout=AUTH_STATE_TIMEOUT)
         try:
+            # srun_config_for 也可能抛错（门户地址畸形等），与 auth_state 一起
+            # 收进异常隔离，不能穿出 check_account 把在线结果改判成 check_error
+            # （审查 monitor-concurrency-6）。
+            config = portal.srun_config_for(account, timeout=AUTH_STATE_TIMEOUT)
             return srun_mod.auth_state(config)
         except Exception as exc:  # noqa: BLE001 - 判据查询失败绝不能打断检测
             return None, f"{type(exc).__name__}: {exc}"
@@ -828,7 +878,10 @@ class Monitor:
         self._last_session_check[account.id] = now
         ok, detail = self._portal_recheck(account)
         if ok is False:
-            self.store.add_event(
+            # 审查 monitor-concurrency-6：这里原先直接 store.add_event，它在
+            # 在线放行分支里先于 set_state/构造 outcome 执行，一次 DB 写失败
+            # 就会把在线结果改判成 check_error UNKNOWN。统一走 _safe_add_event。
+            self._safe_add_event(
                 f"{account.name}: 会话保活复核：门户暂未列出会话（{detail}），探活仍放行，不重复登录",
                 level="warning",
                 stage="session",
@@ -1121,7 +1174,8 @@ class Monitor:
         key = (account.id, quiet_spec, today)
         if key not in self._quiet_announced:
             self._quiet_announced.add(key)
-            self.store.add_event(
+            # 审查 monitor-concurrency-6：写事件失败不能覆盖静默时段结果。
+            self._safe_add_event(
                 f"{account.name}: {message}",
                 level="info",
                 stage="quiet_hours",
@@ -1161,7 +1215,8 @@ class Monitor:
         _notify 不把这轮算进「连续失败」计数（审查 monitor-concurrency-1）。
         """
         self.store.set_state(account.id, STATE_OFFLINE)
-        self.store.add_event(
+        # 审查 monitor-concurrency-6：中断事件写失败也不能把中断结果改判成异常。
+        self._safe_add_event(
             f"{account.name}: 检测已中断（收到停止指令），未执行登录",
             level="warning",
             stage="login",
@@ -1687,6 +1742,17 @@ class Monitor:
         results, _fresh = self.try_check_all()
         return results
 
+    def _check_round(self) -> tuple[list[dict[str, Any]], bool]:
+        """_loop 的一轮：走 check_all，同时拿到本轮结果是否新鲜。
+
+        check_all 是既有入口（测试会直接注入替换），必须继续经过它；
+        try_check_all 把新鲜标志写进调用线程的 thread-local，循环线程读回
+        自己的那一份，不会被并发抢锁的其它线程干扰（审查 monitor-concurrency-5）。
+        """
+        self._fresh_local.fresh = True
+        results = self.check_all()
+        return results, bool(getattr(self._fresh_local, "fresh", True))
+
     def try_check_all(self) -> tuple[list[dict[str, Any]], bool]:
         """跑一轮检测，返回 (结果, 是否本轮新鲜结果)（审查 P3-18）。
 
@@ -1694,7 +1760,9 @@ class Monitor:
         甚至空结果」——后者不该当成检测结论展示。
         """
         if not self._lock.acquire(blocking=False):
+            self._fresh_local.fresh = False
             return self.last_results, False
+        self._fresh_local.fresh = True
         self.running = True
         try:
             accounts = self.store.list_accounts(enabled_only=True)

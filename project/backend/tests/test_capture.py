@@ -865,3 +865,115 @@ def test_capture_login_raw_form_body_encodes_special_char_credentials(
         password_raw=pw,
     )
     assert rendered.endswith("upass=" + urllib.parse.quote_plus(_b64(pw)))
+
+
+# ---------- security-surface-8 / tests-quality-7：脱敏与解析分支 ----------
+
+
+def test_build_capture_drops_x_auth_header() -> None:
+    """security-surface-8：X-Auth 这类独立 auth 头也要丢弃并写进 notes。"""
+    draft = capture.build_capture(
+        "curl 'http://portal.school/login' -H 'X-Auth: session-abc'",
+        username="alice",
+        password="pw",
+    )
+    assert "X-Auth" not in draft.capture["headers"]
+    assert "session-abc" not in json.dumps(draft.capture, ensure_ascii=False)
+    assert any("敏感请求头" in note and "X-Auth" in note for note in draft.notes)
+
+
+def test_build_capture_masks_percent_encoded_userinfo_password() -> None:
+    """security-surface-8：URL userinfo 里百分号编码的密码也要换成占位符。"""
+    draft = capture.build_capture(
+        "curl 'http://alice:p%40ss@portal.school/login'",
+        username="alice",
+        password="p@ss",
+    )
+    url = draft.capture["url"]
+    assert capture.PH_USER in url and capture.PH_PW in url
+    assert "alice" not in url and "p%40ss" not in url and "p@ss" not in url
+    blob = json.dumps(draft.capture, ensure_ascii=False)
+    assert "p%40ss" not in blob and "p%40ss" not in draft.as_dict()["url"]
+    rendered = capture.render_value(
+        url, username="alice", password_encoded="p@ss", password_raw="p@ss"
+    )
+    assert rendered == "http://alice:p%40ss@portal.school/login"
+
+
+def test_build_capture_masks_unknown_userinfo_password_and_notes() -> None:
+    """userinfo 里的密码与当前密码对不上时打码并写 notes，不把未知口令留在模板里。"""
+    draft = capture.build_capture(
+        "curl 'http://alice:other-secret@portal.school/login'",
+        username="alice",
+        password="p@ss",
+    )
+    assert draft.capture["url"] == "http://[[USER]]:***@portal.school/login"
+    assert "other-secret" not in json.dumps(draft.capture, ensure_ascii=False)
+    assert any("打码" in note and "URL 用户信息" in note for note in draft.notes)
+
+
+def test_build_capture_raw_body_replaces_placeholders_and_masks_kv() -> None:
+    """tests-quality-7：非表单原始正文里的账号/密码替换为占位符，敏感 KV 打码记账。"""
+    text = (
+        "curl 'http://p/api' -H 'Content-Type: application/json' "
+        "--data-raw 'userId=u1&upass=pw-plain&token=tok-raw'"
+    )
+    draft = capture.build_capture(
+        text,
+        username="u1",
+        password="pw-plain",
+        username_field="userId",
+        password_field="upass",
+    )
+    body = draft.capture["body"]
+    assert "userId=[[USER]]" in body and "upass=[[PW]]" in body
+    assert "u1" not in body and "pw-plain" not in body and "tok-raw" not in body
+    assert "token=***" in body
+    assert any("打码" in note and "正文" in note for note in draft.notes)
+
+
+def test_build_capture_drops_host_header_and_masks_header_kv() -> None:
+    """tests-quality-7：_DROP_HEADERS（Host）不进模板，普通头里的 token= 值打码记账。"""
+    text = (
+        "curl 'http://p/login' -H 'Host: p.example' -H 'X-Dbg: token=abc123' "
+        "-H 'Content-Type: application/x-www-form-urlencoded' "
+        "--data-raw 'userId=u1&upass=pw-plain'"
+    )
+    draft = capture.build_capture(text, username="u1", password="pw-plain")
+    headers = draft.capture["headers"]
+    assert "Host" not in headers
+    assert headers["X-Dbg"] == "token=***"
+    assert "abc123" not in json.dumps(draft.capture, ensure_ascii=False)
+    assert any("打码" in note and "X-Dbg" in note for note in draft.notes)
+
+
+def test_build_capture_user_option_password_mismatch_note() -> None:
+    """tests-quality-7：-u 用户名一致但密码与当前密码不同，要提示会按当前账号重算。"""
+    draft = capture.build_capture(
+        "curl 'http://p/login' -u u1:otherpw",
+        username="u1",
+        password="pw-plain",
+    )
+    assert draft.capture["headers"]["Authorization"] == "Basic [[BASIC]]"
+    assert any("密码与当前密码不一致" in note for note in draft.notes)
+
+
+def test_build_capture_cookie_hint_without_value() -> None:
+    """tests-quality-7：-b/--cookie 只记 cookies_hint，不把 cookie 值写进模板。"""
+    draft = capture.build_capture("curl 'http://p/login' -b 'sid=secret-cookie'", username="u1")
+    assert draft.capture.get("cookies_hint") is True
+    assert "secret-cookie" not in json.dumps(draft.capture, ensure_ascii=False)
+
+
+def test_parse_curl_data_urlencode_and_url_option() -> None:
+    """tests-quality-7：--data-urlencode（带等号/不带等号）与 --url 选项。"""
+    parsed = capture.parse_curl(
+        "curl --data-urlencode 'raw=中文' --url http://p/login"
+    )
+    assert parsed.url == "http://p/login"
+    assert parsed.fields == {"raw": "中文"}
+
+    parsed2 = capture.parse_curl(
+        "curl 'http://p/login' -H 'Content-Type: text/plain' --data-urlencode 'plainwords'"
+    )
+    assert parsed2.body == "plainwords" and parsed2.fields == {}

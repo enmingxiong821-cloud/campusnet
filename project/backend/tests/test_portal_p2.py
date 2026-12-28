@@ -36,6 +36,73 @@ def test_usable_portal_url_malformed_url_returns_empty() -> None:
     assert portal.portal_frame_urls(html, "http://10.0.0.1/") == []
 
 
+# ---------- tests-quality-4：_usable_portal_url 直接单测（含 3.10 方括号分支） ----------
+
+
+@pytest.mark.parametrize(
+    "raw,expected",
+    [
+        ("http://[2001:db8::1]/x", "http://[2001:db8::1]/x"),
+        ("https://[2001:db8::1]:8443/login", "https://[2001:db8::1]:8443/login"),
+        ("http://[bad]/x", ""),
+        ("http://[::1]:70000/x", ""),
+        ("", ""),
+        ("javascript:alert(1)", ""),
+        ("ftp://10.0.0.1/x", ""),
+    ],
+)
+def test_usable_portal_url_direct_cases(raw: str, expected: str) -> None:
+    assert portal._usable_portal_url(raw, "http://10.0.0.1/") == expected
+
+
+def test_usable_portal_url_validates_bracketed_host_without_split_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """模拟 3.10 的 urlsplit（不校验方括号主机）走通显式 IPv6 校验分支。"""
+
+    class _LegacyParts:
+        def __init__(self, netloc: str) -> None:
+            self.scheme = "http"
+            self.netloc = netloc
+            self.path = "/x"
+            self.query = ""
+            self.fragment = ""
+
+        @property
+        def hostname(self) -> str:
+            host = self.netloc.rsplit("@", 1)[-1]
+            if host.startswith("[") and "]" in host:
+                return host[1 : host.index("]")]
+            return host.split(":", 1)[0]
+
+        @property
+        def port(self) -> int | None:
+            return None
+
+        def _replace(self, **kwargs: object) -> "_LegacyParts":
+            return self
+
+    current: dict[str, _LegacyParts] = {}
+    monkeypatch.setattr(
+        portal.urllib.parse, "urljoin", lambda base, raw: raw
+    )
+    monkeypatch.setattr(
+        portal.urllib.parse, "urlsplit", lambda url: current["parts"]
+    )
+    monkeypatch.setattr(
+        portal.urllib.parse,
+        "urlunsplit",
+        lambda parts: f"{parts.scheme}://{parts.netloc}{parts.path}",
+    )
+    current["parts"] = _LegacyParts("[bad]")
+    assert portal._usable_portal_url("http://[bad]/x", "") == ""
+    current["parts"] = _LegacyParts("[2001:db8::1]")
+    assert (
+        portal._usable_portal_url("http://[2001:db8::1]/x", "")
+        == "http://[2001:db8::1]/x"
+    )
+
+
 # ---------- P2-12：Dr.COM 旧式表单回退判定 ----------
 
 
@@ -450,6 +517,210 @@ def test_http_login_credential_failure_does_not_probe(monkeypatch: pytest.Monkey
     monkeypatch.setattr(portal.probe_mod, "probe_configured", boom)
     result = portal.http_login(acc, timeout=2.0)
     assert result.state == "failed" and result.terminal
+
+
+# ---------- tests-quality-13：http_login 主流程分支覆盖 ----------
+
+_HTTP_FORM = (
+    '<form action="/do" method="post">'
+    '<input name="username" type="text">'
+    '<input name="password" name="password"></form>'
+)
+
+
+def _http_acc(**kwargs) -> Account:  # noqa: ANN003
+    base = dict(
+        name="http-branches",
+        portal_url="http://10.0.0.1/login",
+        probe_url="http://probe.example/ok",
+        username="u",
+        password="p",
+        login_mode="http",
+    )
+    base.update(kwargs)
+    return Account(**base)
+
+
+def test_http_login_empty_portal_url_returns_error() -> None:
+    result = portal.http_login(_http_acc(portal_url="   "))
+    assert result.state == "error" and "未配置门户地址" in result.message
+
+
+def test_http_login_unreachable_portal_returns_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        portal,
+        "_fetch_follow",
+        lambda *a, **k: (0, "", "http://10.0.0.1/login", {"error": "timed out"}),
+    )
+    result = portal.http_login(_http_acc())
+    assert result.state == "error" and "连不上门户" in result.message
+
+
+def test_http_login_http_error_status_returns_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        portal, "_fetch_follow", lambda *a, **k: (500, "boom", "http://10.0.0.1/login", {})
+    )
+    result = portal.http_login(_http_acc())
+    assert result.state == "error" and "HTTP 500" in result.message
+
+
+def test_http_login_no_form_returns_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        portal,
+        "_fetch_follow",
+        lambda *a, **k: (200, "<html><body>no form</body></html>", "http://10.0.0.1/login", {}),
+    )
+    monkeypatch.setattr(portal, "_nested_login_page", lambda *a, **k: None)
+    result = portal.http_login(_http_acc())
+    assert result.state == "error" and "没找到登录表单" in result.message
+    assert result.detail == "forms=0"
+
+
+def test_http_login_unrecognized_fields_returns_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    page = '<form action="/do" method="post"><input name="foo" value="1"></form>'
+    monkeypatch.setattr(
+        portal, "_fetch_follow", lambda *a, **k: (200, page, "http://10.0.0.1/login", {})
+    )
+    result = portal.http_login(_http_acc())
+    assert result.state == "error" and "未能识别账号/密码字段" in result.message
+
+
+def test_http_login_get_merges_action_query(monkeypatch: pytest.MonkeyPatch) -> None:
+    """method=get 且 action 自带查询串时按组件合并，不能拼出 ?x=1?user=。"""
+    page = (
+        '<form action="/login?x=1" method="get">'
+        '<input name="username" type="text">'
+        '<input name="password" name="password"></form>'
+    )
+    monkeypatch.setattr(
+        portal,
+        "_fetch_follow",
+        lambda *a, **k: (200, page, "http://10.0.0.1/index", {}),
+    )
+    seen: dict = {}
+
+    def fake_fetch(opener, url, data=None, referer="", timeout=10.0, extra_headers=None):  # noqa: ANN001
+        seen.update(url=url, data=data)
+        return 200, '{"result":1}', "http://10.0.0.1/ok", {}
+
+    monkeypatch.setattr(portal, "_fetch", fake_fetch)
+    monkeypatch.setattr(
+        portal.probe_mod,
+        "probe_configured",
+        lambda *a, **k: ProbeResult(True, "online", "ok", ""),
+    )
+    result = portal.http_login(_http_acc())
+    assert result.ok, result
+    assert seen["data"] is None
+    assert "?x=1?" not in seen["url"]
+    parts = urllib.parse.urlsplit(seen["url"])
+    assert parts.path == "/login"
+    assert parts.query == "x=1&username=u&password=p"
+
+
+def test_http_login_extra_fields_override_form_fields(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    page = (
+        '<form action="/do" method="post">'
+        '<input type="hidden" name="tenant" value="default">'
+        '<input name="username" type="text">'
+        '<input name="password" name="password"></form>'
+    )
+    acc = _http_acc(extra_fields={"tenant": "custom", "extra": "1"})
+    monkeypatch.setattr(
+        portal, "_fetch_follow", lambda *a, **k: (200, page, "http://10.0.0.1/login", {})
+    )
+    posted: dict[str, list[str]] = {}
+
+    def fake_fetch(opener, url, data=None, referer="", timeout=10.0, extra_headers=None):  # noqa: ANN001
+        posted.update(
+            urllib.parse.parse_qs((data or b"").decode("utf-8"), keep_blank_values=True)
+        )
+        return 200, '{"result":1}', "http://10.0.0.1/ok", {}
+
+    monkeypatch.setattr(portal, "_fetch", fake_fetch)
+    monkeypatch.setattr(
+        portal.probe_mod,
+        "probe_configured",
+        lambda *a, **k: ProbeResult(True, "online", "ok", ""),
+    )
+    result = portal.http_login(acc)
+    assert result.ok, result
+    assert posted == {
+        "tenant": ["custom"],
+        "extra": ["1"],
+        "username": ["u"],
+        "password": ["p"],
+    }
+
+
+def test_http_login_success_without_probe_saves_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """门户返回 success 但复检未放行：仍算受理成功并保存会话。"""
+    monkeypatch.setattr(
+        portal, "_fetch_follow", lambda *a, **k: (200, _HTTP_FORM, "http://10.0.0.1/login", {})
+    )
+    monkeypatch.setattr(
+        portal, "_fetch", lambda *a, **k: (200, '{"result":1}', "http://10.0.0.1/ok", {})
+    )
+    monkeypatch.setattr(
+        portal.probe_mod,
+        "probe_configured",
+        lambda *a, **k: ProbeResult(False, "redirected", "portal", "x"),
+    )
+    saves: list[tuple] = []
+    monkeypatch.setattr(
+        portal.session_mod, "save", lambda *a, **k: saves.append(a) or True
+    )
+    store = object()
+    result = portal.http_login(_http_acc(), timeout=2.0, store=store)
+    assert result.state == "success" and "探活未放行" in result.message
+    assert saves and saves[0][0] is store
+
+
+def test_fetch_preserves_explicit_method_on_the_wire() -> None:
+    """_fetch 把 method 透传到 Request：PUT 发 PUT，空正文 POST 也发 POST。"""
+    from http.cookiejar import CookieJar
+
+    from campusnet import portal as portal_mod
+
+    methods: list[str] = []
+
+    class _VerbHandler(BaseHTTPRequestHandler):
+        def _record(self):  # noqa: ANN202
+            length = int(self.headers.get("Content-Length") or 0)
+            if length:
+                self.rfile.read(length)
+            methods.append(self.command)
+            self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        do_PUT = _record  # noqa: N815
+        do_POST = _record  # noqa: N815
+
+        def log_message(self, *args):  # noqa: ANN002
+            return
+
+    with _server(_VerbHandler) as base:
+        opener = portal_mod._opener(CookieJar())
+        status, *_ = portal_mod._fetch(
+            opener, base + "/put", data=b"x=1", method="PUT", timeout=2.0
+        )
+        assert status == 200
+        status, *_ = portal_mod._fetch(
+            opener, base + "/post", data=b"", method="POST", timeout=2.0
+        )
+        assert status == 200
+    assert methods == ["PUT", "POST"]
 
 
 def test_capture_login_probe_overrides_nonterminal_failed(monkeypatch: pytest.MonkeyPatch) -> None:

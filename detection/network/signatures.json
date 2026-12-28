@@ -47,6 +47,9 @@
         ],
         "path_suffix": [
           "/portal/page/loadConfig"
+        ],
+        "query_contains_all": [
+          "program_index="
         ]
       },
       "falsepositives": [
@@ -198,6 +201,33 @@
       "falsepositives": [
         "脚本化门户测试工具",
         "代理层剥离/改写 Accept-Encoding"
+      ]
+    },
+    {
+      "id": "NET-S3-05",
+      "title": "锐捷 ePortal 明文登录提交（pageInfo 无 RSA 公钥，passwordEncrypt=false）",
+      "attack": [
+        "T1071.001"
+      ],
+      "level": "low",
+      "match": {
+        "method": [
+          "POST"
+        ],
+        "path_suffix": [
+          "/eportal/InterFace.do"
+        ],
+        "query_contains_all": [
+          "method=login"
+        ],
+        "body_contains_all": [
+          "passwordEncrypt=false",
+          "queryString="
+        ]
+      },
+      "falsepositives": [
+        "浏览器正常使用锐捷门户",
+        "门户 pageInfo 未返回 RSA 公钥时的明文回退"
       ]
     }
   ]

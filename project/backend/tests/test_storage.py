@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import sqlite3
 import stat
@@ -628,3 +629,114 @@ def test_init_db_skips_ddl_and_write_lock_when_version_current(
     assert "BEGIN IMMEDIATE" not in upper
     assert "PRAGMA USER_VERSION =" not in upper
     assert "PRAGMA JOURNAL_MODE" in upper
+    # 审查 storage-config-1：已是 WAL 时只回读模式，不再执行带 = 的切换语句
+    assert "PRAGMA JOURNAL_MODE =" not in upper
+
+
+class _JournalModeConn:
+    """包一层真实连接：拦下 `PRAGMA journal_mode = ...` 模拟只读 / 不支持 WAL。"""
+
+    def __init__(self, real, action):
+        self._real = real
+        self._action = action
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return self._real.__exit__(*exc)
+
+    def execute(self, sql, *args):
+        if "journal_mode" in sql and "=" in sql:
+            if self._action == "readonly":
+                raise sqlite3.OperationalError("attempt to write a readonly database")
+            if self._action == "noop":
+                return _FakeCursor("delete")
+        return self._real.execute(sql, *args)
+
+
+class _FakeCursor:
+    def __init__(self, value):
+        self._value = value
+
+    def fetchone(self):
+        return (self._value,)
+
+
+def test_init_db_switches_delete_db_to_wal_when_writable(tmp_db) -> None:  # noqa: ANN001
+    """审查 storage-config-1：最新 schema 的 DELETE 模式库，可写时仍升级为 WAL。"""
+    Store(tmp_db)
+    with _sqlite(tmp_db) as conn:
+        assert conn.execute("PRAGMA journal_mode = DELETE").fetchone()[0].lower() == "delete"
+    Store(tmp_db)
+    with _sqlite(tmp_db) as conn:
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+
+
+def test_init_db_survives_readonly_delete_db(tmp_db, monkeypatch) -> None:  # noqa: ANN001
+    """审查 storage-config-1：只读库 / 只读介质上 Store() 不再抛 readonly 错误。"""
+    Store(tmp_db)
+    with _sqlite(tmp_db) as conn:
+        assert conn.execute("PRAGMA journal_mode = DELETE").fetchone()[0].lower() == "delete"
+    original = sqlite3.connect
+    monkeypatch.setattr(
+        storage_mod.sqlite3,
+        "connect",
+        lambda *a, **k: _JournalModeConn(original(*a, **k), "readonly"),
+    )
+    Store(tmp_db)  # 不该抛 OperationalError
+
+    check = original(tmp_db)
+    try:
+        assert check.execute("PRAGMA journal_mode").fetchone()[0].lower() == "delete"
+    finally:
+        check.close()
+
+
+def test_init_db_warns_once_when_wal_not_supported(
+    tmp_db, monkeypatch, caplog
+) -> None:  # noqa: ANN001
+    """审查 storage-config-8：WAL 切换返回旧模式（如 NFS）时告警一次且不崩。"""
+    Store(tmp_db)
+    with _sqlite(tmp_db) as conn:
+        assert conn.execute("PRAGMA journal_mode = DELETE").fetchone()[0].lower() == "delete"
+    monkeypatch.setattr(storage_mod, "_JOURNAL_MODE_WARNED", False)
+    original = sqlite3.connect
+    monkeypatch.setattr(
+        storage_mod.sqlite3,
+        "connect",
+        lambda *a, **k: _JournalModeConn(original(*a, **k), "noop"),
+    )
+    with caplog.at_level(logging.WARNING, logger="campusnet.storage"):
+        Store(tmp_db)
+        Store(tmp_db)
+    messages = [r.getMessage() for r in caplog.records if "WAL" in r.getMessage()]
+    assert len(messages) == 1
+    assert "delete" in messages[0]
+
+
+def test_note_journal_mode_ignores_wal_and_warns_once(monkeypatch, caplog) -> None:  # noqa: ANN001
+    monkeypatch.setattr(storage_mod, "_JOURNAL_MODE_WARNED", False)
+    with caplog.at_level(logging.WARNING, logger="campusnet.storage"):
+        storage_mod._note_journal_mode("WAL")
+        storage_mod._note_journal_mode("delete")
+        storage_mod._note_journal_mode("truncate")
+    assert len(caplog.records) == 1
+    assert "delete" in caplog.records[0].getMessage()
+
+
+def test_restrict_permissions_covers_journal_sidecar(tmp_db, monkeypatch) -> None:  # noqa: ANN001
+    """审查 storage-config-8：回滚日志 -journal 旁挂文件也要收紧到 0600。"""
+    store = Store(tmp_db)
+    journal = Path(f"{tmp_db}-journal")
+    journal.write_text("x", encoding="utf-8")
+    seen: list[tuple[str, int]] = []
+    monkeypatch.setattr(storage_mod.os, "name", "posix")
+    monkeypatch.setattr(
+        storage_mod.os, "chmod", lambda path, mode: seen.append((str(path), mode))
+    )
+    store._restrict_permissions()
+    assert (str(journal), 0o600) in seen

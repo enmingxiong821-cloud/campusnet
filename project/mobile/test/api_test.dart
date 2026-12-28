@@ -12,7 +12,7 @@ import 'package:flutter_test/flutter_test.dart';
 
 /// 一个只会应答 `/api/devices` 与 `/api/devices/{id}/wake` 的假中转设备。
 class _FakeRelay {
-  _FakeRelay({this.devices = const []});
+  _FakeRelay({this.devices = const [], this.prefix = ''});
 
   /// 对的那个令牌。测试里另外几条用例故意传错的。
   ///
@@ -22,6 +22,7 @@ class _FakeRelay {
   static const expectedToken = 'good-token';
 
   final List<Map<String, Object>> devices;
+  final String prefix;
   final List<String> paths = [];
   final List<String?> seenTokens = [];
   late final HttpServer server;
@@ -37,7 +38,7 @@ class _FakeRelay {
         return;
       }
       await request.drain<void>();
-      if (request.uri.path == '/api/devices') {
+      if (request.uri.path == '$prefix/api/devices') {
         request.response.write(jsonEncode({'ok': true, 'devices': devices}));
       } else if (request.uri.path.endsWith('/wake')) {
         request.response.write(jsonEncode({'ok': true}));
@@ -45,6 +46,29 @@ class _FakeRelay {
         request.response.statusCode = HttpStatus.notFound;
       }
       await request.response.close();
+    });
+  }
+
+  String get url => 'http://127.0.0.1:${server.port}';
+
+  Future<void> stop() => server.close(force: true);
+}
+
+/// 一个按自定义回调应答的极简 HTTP 服务，用于探活/异常响应用例。
+class _TinyServer {
+  _TinyServer(this.handler);
+
+  final Future<void> Function(HttpRequest request) handler;
+  final List<String> paths = [];
+  late final HttpServer server;
+
+  Future<void> start() async {
+    server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    server.listen((request) async {
+      paths.add(request.uri.path);
+      await handler(request);
+    }, onError: (_) {
+      // TLS 握手字节打到明文端口时服务端解析请求可能报错，忽略即可。
     });
   }
 
@@ -173,6 +197,170 @@ void main() {
         await relayWake('http://[', 'good-token', 'AA:BB:CC:DD:EE:FF'),
         RelayOutcome.unreachable,
       );
+    });
+
+    test('中转地址带 /index.html 时走根路径接口，不再拼出 /index.html/api', () async {
+      final relay = _FakeRelay(
+        devices: [
+          {'id': 7, 'mac': 'AC:45:EF:49:B7:F4'},
+        ],
+      );
+      await relay.start();
+      addTearDown(relay.stop);
+
+      final outcome = await relayWake('${relay.url}/index.html', 'good-token', 'ac45ef49b7f4');
+
+      expect(outcome, RelayOutcome.ok);
+      expect(relay.paths, ['GET /api/devices', 'POST /api/devices/7/wake']);
+    });
+
+    test('中转地址带反代前缀时保留前缀拼接口路径', () async {
+      final relay = _FakeRelay(
+        devices: [
+          {'id': 7, 'mac': 'AC:45:EF:49:B7:F4'},
+        ],
+        prefix: '/campusnet',
+      );
+      await relay.start();
+      addTearDown(relay.stop);
+
+      final outcome = await relayWake('${relay.url}/campusnet', 'good-token', 'ac45ef49b7f4');
+
+      expect(outcome, RelayOutcome.ok);
+      expect(relay.paths, [
+        'GET /campusnet/api/devices',
+        'POST /campusnet/api/devices/7/wake',
+      ]);
+    });
+
+    test('200 但不是设备表（门户劫持 HTML）判 failed，不是 notFound', () async {
+      final server = _TinyServer((request) async {
+        request.response.headers.set('content-type', 'text/html; charset=utf-8');
+        request.response.write('<html>请先登录校园网</html>');
+        await request.response.close();
+      });
+      await server.start();
+      addTearDown(server.stop);
+
+      final outcome = await relayWake(server.url, 'good-token', 'AA:BB:CC:DD:EE:FF');
+      expect(outcome, RelayOutcome.failed);
+      expect(server.paths, ['/api/devices']);
+    });
+
+    test('200 的 JSON 缺 ok/devices 结构判 failed，不是 notFound', () async {
+      final server = _TinyServer((request) async {
+        request.response.headers.set('content-type', 'application/json; charset=utf-8');
+        request.response.write(jsonEncode({'ok': false, 'error': '未登录'}));
+        await request.response.close();
+      });
+      await server.start();
+      addTearDown(server.stop);
+
+      final outcome = await relayWake(server.url, 'good-token', 'AA:BB:CC:DD:EE:FF');
+      expect(outcome, RelayOutcome.failed);
+    });
+
+    test('非 UTF-8 的错误页判 failed（连上了但回包看不懂），不是 unreachable', () async {
+      final server = _TinyServer((request) async {
+        request.response.headers.set('content-type', 'text/html');
+        request.response.add([0xff, 0xfe, 0x80, 0x81]);
+        await request.response.close();
+      });
+      await server.start();
+      addTearDown(server.stop);
+
+      final outcome = await relayWake(server.url, 'good-token', 'AA:BB:CC:DD:EE:FF');
+      expect(outcome, RelayOutcome.failed);
+    });
+  });
+
+  group('ping 探活', () {
+    test('200 且是 {ok:true} 的 JSON 才算可达', () async {
+      final server = _TinyServer((request) async {
+        request.response.headers.set('content-type', 'application/json; charset=utf-8');
+        request.response.write(jsonEncode({'ok': true, 'version': '1.0'}));
+        await request.response.close();
+      });
+      await server.start();
+      addTearDown(server.stop);
+
+      expect(await ping(server.url), isTrue);
+      expect(server.paths, ['/api/health']);
+    });
+
+    test('200 但被门户劫持成 HTML 登录页判不可达', () async {
+      final server = _TinyServer((request) async {
+        request.response.headers.set('content-type', 'text/html; charset=utf-8');
+        request.response.write('<html>校园网登录</html>');
+        await request.response.close();
+      });
+      await server.start();
+      addTearDown(server.stop);
+
+      expect(await ping(server.url), isFalse);
+    });
+
+    test('200 的 JSON 没有 ok:true 判不可达', () async {
+      final server = _TinyServer((request) async {
+        request.response.headers.set('content-type', 'application/json');
+        request.response.write(jsonEncode({'ok': false}));
+        await request.response.close();
+      });
+      await server.start();
+      addTearDown(server.stop);
+
+      expect(await ping(server.url), isFalse);
+    });
+
+    test('不跟随重定向：被 302 到门户登录页判不可达', () async {
+      final server = _TinyServer((request) async {
+        if (request.uri.path == '/login') {
+          request.response.headers.set('content-type', 'application/json');
+          request.response.write(jsonEncode({'ok': true}));
+        } else {
+          request.response.statusCode = HttpStatus.found;
+          request.response.headers.set('location', '/login');
+        }
+        await request.response.close();
+      });
+      await server.start();
+      addTearDown(server.stop);
+
+      expect(await ping(server.url), isFalse);
+      expect(server.paths, ['/api/health']);
+    });
+
+    test('反代前缀保留：/campusnet 打到 /campusnet/api/health', () async {
+      final server = _TinyServer((request) async {
+        if (request.uri.path == '/campusnet/api/health') {
+          request.response.headers.set('content-type', 'application/json');
+          request.response.write(jsonEncode({'ok': true}));
+        } else {
+          request.response.statusCode = HttpStatus.notFound;
+        }
+        await request.response.close();
+      });
+      await server.start();
+      addTearDown(server.stop);
+
+      expect(await ping('${server.url}/campusnet'), isTrue);
+      expect(await ping('${server.url}/index.html'), isFalse);
+      expect(server.paths, ['/campusnet/api/health', '/api/health']);
+    });
+
+    test('https 连到非 TLS/自签端口时标记 tlsFailure', () async {
+      final server = _TinyServer((request) async {
+        await request.response.close();
+      });
+      await server.start();
+      addTearDown(server.stop);
+
+      final result = await pingDetailed(
+        'https://127.0.0.1:${server.server.port}',
+        timeout: const Duration(milliseconds: 800),
+      );
+      expect(result.ok, isFalse);
+      expect(result.tlsFailure, isTrue);
     });
   });
 }

@@ -104,6 +104,46 @@ def test_current_ssid_skips_bssid_line(monkeypatch: pytest.MonkeyPatch) -> None:
     assert wifi_mod.current_ssid() == ""
 
 
+def test_current_ssid_skips_disconnected_interface_block(monkeypatch: pytest.MonkeyPatch) -> None:
+    """审查 ops-platform-12：多块无线网卡时，第一块未连接网卡的空 SSID 行不能
+    让解析提前返回空串——后面已连接网卡的 SSID 才是当前连接。"""
+    raw = (
+        "接口名称 : WLAN\n"
+        "    状态 : 已断开连接\n"
+        "    SSID : \n"
+        "    BSSID : 00:00:00:00:00:00\n"
+        "\n"
+        "接口名称 : WLAN 2\n"
+        "    状态 : 已连接\n"
+        "    SSID : CAMPUS\n"
+        "    BSSID : 8c:85:90:11:22:33\n"
+    )
+    monkeypatch.setattr(wifi_mod, "_run_netsh", lambda args, timeout=8.0: (True, raw))
+
+    assert wifi_mod.current_ssid() == "CAMPUS"
+    probe = wifi_mod.probe_ssid()
+    assert probe.status == wifi_mod.SSID_CONNECTED and probe.ssid == "CAMPUS"
+
+
+def test_multi_interface_hotspot_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    """多网卡场景下读到的若是手机热点，身份检查照样要拦。"""
+    raw = (
+        "接口名称 : WLAN\n"
+        "    状态 : 已断开连接\n"
+        "    SSID : \n"
+        "    BSSID : 00:00:00:00:00:00\n"
+        "\n"
+        "接口名称 : WLAN 2\n"
+        "    状态 : 已连接\n"
+        "    SSID : MyPhone\n"
+        "    BSSID : 8c:85:90:11:22:33\n"
+    )
+    monkeypatch.setattr(wifi_mod, "_run_netsh", lambda args, timeout=8.0: (True, raw))
+
+    check = wifi_mod.ensure_campus_wifi(["CAMPUS"])
+    assert check.ok is False and check.ssid == "MyPhone"
+
+
 def test_current_ssid_empty_when_netsh_fails(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         wifi_mod, "_run_netsh", lambda args, timeout=8.0: (False, "没有找到无线接口")
@@ -637,6 +677,14 @@ def test_connect_best_no_profiles_and_no_target(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr(wifi_mod, "saved_profiles", lambda: ["Other"])
     check = wifi_mod.connect_best(["CAMPUS"])
     assert check.ok is False and "没有匹配" in check.detail
+
+
+def test_connect_best_empty_rules_is_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    """cli-api-10 收尾：显式传入的空规则不是「跳过」，返回失败。"""
+    monkeypatch.setattr(wifi_mod, "current_ssid", lambda: "CAMPUS")
+    for empty in ([], ["", "  "]):
+        check = wifi_mod.connect_best(empty)
+        assert check.ok is False and "SSID 规则为空" in check.detail
 
 
 def test_scan_returns_empty_on_non_windows_and_failure(monkeypatch: pytest.MonkeyPatch) -> None:

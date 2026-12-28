@@ -30,6 +30,7 @@ class WakeView extends StatefulWidget {
     required this.onRetry,
     required this.onAwoke,
     required this.onEditRelay,
+    this.tlsFailure = false,
   });
 
   final String baseUrl;
@@ -44,6 +45,9 @@ class WakeView extends StatefulWidget {
   /// 去配置页改中转设置。多绕一步是刻意的——中转的校验（地址合法、令牌非空）
   /// 只能有一份，放这儿再写一遍迟早跟配置页跑偏。
   final VoidCallback onEditRelay;
+
+  /// 最近一次探活是否失败在 TLS 证书校验上（审查 extension-mobile-12）。
+  final bool tlsFailure;
 
   @override
   State<WakeView> createState() => _WakeViewState();
@@ -62,10 +66,16 @@ class _WakeViewState extends State<WakeView> {
   /// 轮询，等机器真起来了又把人拽进控制台，而他明明已经放弃了。
   int _generation = 0;
 
-  String get _host => Uri.parse(widget.baseUrl).host;
+  String get _host => hostOfBaseUrl(widget.baseUrl);
 
-  WakeTarget? get _target =>
-      widget.store.targets.isEmpty ? null : widget.store.targets.first;
+  /// 审查 extension-mobile-9：只取归属当前控制台的唤醒目标（旧数据 host 为空
+  /// 视为归属未记录）。别的电脑的 MAC 绝不能拿来发 WOL。
+  WakeTarget? get _target {
+    for (final target in widget.store.targets) {
+      if (target.host.isEmpty || target.host == _host) return target;
+    }
+    return null;
+  }
 
   @override
   void dispose() {
@@ -186,37 +196,16 @@ class _WakeViewState extends State<WakeView> {
 
   Future<void> _editMac() async {
     final current = _target;
-    final controller = TextEditingController(
-      text: current == null ? '' : formatMac(current.mac),
-    );
+    // 审查 extension-mobile-13：controller 交给对话框自己的 State 持有、在它
+    // 真正离开树时 dispose。showDialog 的 future 在 pop 那一刻就完成，而路由
+    // 退场动画（默认 150ms）期间 TextField 仍在树上——在 await 之后立刻
+    // dispose 会让 EditableText 退场时碰到已释放的 controller，debug 断言。
     final value = await showDialog<String>(
       context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('网卡 MAC'),
-        content: TextField(
-          controller: controller,
-          autofocus: true,
-          autocorrect: false,
-          decoration: const InputDecoration(
-            hintText: 'AA:BB:CC:DD:EE:FF',
-            helperText: '控制台的「远程开机」区域能看到本机网卡 MAC',
-            border: OutlineInputBorder(),
-          ),
-          onSubmitted: (text) => Navigator.of(context).pop(text),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(context).pop(),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(context).pop(controller.text),
-            child: const Text('保存'),
-          ),
-        ],
+      builder: (context) => _MacDialog(
+        initial: current == null ? '' : formatMac(current.mac),
       ),
     );
-    controller.dispose();
     if (value == null || !mounted) return;
 
     final String mac;
@@ -227,7 +216,10 @@ class _WakeViewState extends State<WakeView> {
       return;
     }
     // 广播地址存空：发的时候按当前控制台地址现算，比存一个可能过期的值可靠。
-    await widget.store.saveTargets([WakeTarget(name: _host, mac: mac)]);
+    // host 标记归属、manual 标记用户手填（自动同步不再覆盖，审查 extension-mobile-9）。
+    await widget.store.saveTargets([
+      WakeTarget(name: _host, mac: mac, host: _host, manual: true),
+    ]);
     if (!mounted) return;
     setState(() => _error = '');
   }
@@ -264,6 +256,18 @@ class _WakeViewState extends State<WakeView> {
               textAlign: TextAlign.center,
               style: theme.textTheme.bodyMedium?.copyWith(height: 1.5),
             ),
+            if (widget.tlsFailure) ...[
+              const SizedBox(height: 12),
+              Text(
+                'TLS 证书不被信任：控制台多半用的是自签证书。'
+                '请把控制台地址改用 http://，或给控制台配一张受信任的证书。',
+                textAlign: TextAlign.center,
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: theme.colorScheme.error,
+                  height: 1.5,
+                ),
+              ),
+            ],
             const SizedBox(height: 28),
             const Divider(),
             const SizedBox(height: 20),
@@ -411,6 +415,56 @@ class _WakeViewState extends State<WakeView> {
           ),
         ),
         TextButton(onPressed: widget.onEditRelay, child: const Text('改中转设置')),
+      ],
+    );
+  }
+}
+
+/// 「改 MAC」对话框：TextEditingController 由对话框自己的 State 持有，
+/// 在路由退场动画结束、组件真正 dispose 时释放（审查 extension-mobile-13）。
+class _MacDialog extends StatefulWidget {
+  const _MacDialog({required this.initial});
+
+  final String initial;
+
+  @override
+  State<_MacDialog> createState() => _MacDialogState();
+}
+
+class _MacDialogState extends State<_MacDialog> {
+  late final TextEditingController _controller =
+      TextEditingController(text: widget.initial);
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('网卡 MAC'),
+      content: TextField(
+        controller: _controller,
+        autofocus: true,
+        autocorrect: false,
+        decoration: const InputDecoration(
+          hintText: 'AA:BB:CC:DD:EE:FF',
+          helperText: '控制台的「远程开机」区域能看到本机网卡 MAC',
+          border: OutlineInputBorder(),
+        ),
+        onSubmitted: (text) => Navigator.of(context).pop(text),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.of(context).pop(_controller.text),
+          child: const Text('保存'),
+        ),
       ],
     );
   }

@@ -41,6 +41,7 @@ from . import session as session_mod
 from . import srun as srun_mod
 from . import wifi as wifi_mod
 from .storage import STATE_OFFLINE, STATE_ONLINE, STATE_UNKNOWN, Account, Store
+from .urlsafe import safe_urlsplit
 
 ProgressCallback = Callable[[str, str], None]
 
@@ -184,11 +185,14 @@ def _logout_drcom(
         return STATE_ERROR, "未配置门户地址", ""
     cookies = session_mod.load(store, base, account.username)
     extra = account.extra_fields or {}
+    # 审查 login-protocols-9：与 Dr.COM 登录同口径解析 user_ip / user_mac 等别名，
+    # 否则 discovery 写回的隐藏域原名字段被忽略，drcom.logout 回落猜 IP/MAC。
+    ip, mac = portal_mod._login_ip_mac(extra)
     return drcom_mod.logout(
         base,
         account.username,
-        ip=str(extra.get("ip") or ""),
-        mac=str(extra.get("mac") or ""),
+        ip=ip,
+        mac=mac,
         timeout=10.0,
         on_progress=emit,
         cookies=cookies,
@@ -297,8 +301,8 @@ def _same_host(url: str, base_url: str) -> bool:
     真需要跨站的复杂门户用 browser 模式人工点。
     """
     try:
-        target = urllib.parse.urlsplit(url).hostname or ""
-        base = urllib.parse.urlsplit(base_url).hostname or ""
+        target = safe_urlsplit(url).hostname or ""
+        base = safe_urlsplit(base_url).hostname or ""
     except ValueError:
         return False
     return bool(target) and target.lower() == base.lower()

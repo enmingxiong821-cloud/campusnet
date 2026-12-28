@@ -5,10 +5,20 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-import urllib.parse
 
 from ..paths import stdout_ready
 from ..storage import Account, Store
+from ..urlsafe import safe_urlsplit
+
+
+def _interface_error(interface: str) -> str | None:
+    """网卡名校验：与 credentials.validate_account / API 的约束同口径。
+
+    审查 cli-api-12：cmd_bind 直接写账号 interface 曾绕过这道校验。
+    """
+    if len(interface) > 64 or any(ch in interface for ch in "\r\n\t"):
+        return "网卡名不合法（最多 64 字符，不含控制字符）"
+    return None
 
 
 def cmd_add(args: argparse.Namespace) -> int:
@@ -60,19 +70,21 @@ def cmd_add(args: argparse.Namespace) -> int:
         return 2
     if portal:
         try:
-            portal_parts = urllib.parse.urlsplit(portal)
+            portal_parts = safe_urlsplit(portal)
         except ValueError:
             print("campusnet add: error: 门户地址格式不合法", file=sys.stderr)
             return 2
-        if portal_parts.scheme not in ("http", "https"):
+        if portal_parts.scheme not in ("http", "https") or not portal_parts.netloc:
+            # 审查 cli-api-7：与 API / validate_account 对齐，补上 netloc 检查
+            # （"http:" / "http://" 这种没有主机的地址以前能入库）。
             print(
-                "campusnet add: error: 门户地址必须以 http:// 或 https:// 开头",
+                "campusnet add: error: 门户地址必须是 http:// 或 https:// 开头的绝对地址",
                 file=sys.stderr,
             )
             return 2
     if probe:
         try:
-            probe_parts = urllib.parse.urlsplit(probe)
+            probe_parts = safe_urlsplit(probe)
         except ValueError:
             print("campusnet add: error: 探活地址格式不合法", file=sys.stderr)
             return 2
@@ -82,11 +94,9 @@ def cmd_add(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 2
-    if len(interface) > 64 or any(ch in interface for ch in "\r\n\t"):
-        print(
-            "campusnet add: error: 网卡名不合法（最多 64 字符，不含控制字符）",
-            file=sys.stderr,
-        )
+    interface_err = _interface_error(interface)
+    if interface_err:
+        print(f"campusnet add: error: {interface_err}", file=sys.stderr)
         return 2
     if not 1 <= int(args.max_retries) <= 20:
         print("campusnet add: error: --max-retries 应在 1–20 之间", file=sys.stderr)
@@ -235,6 +245,12 @@ def cmd_bind(args: argparse.Namespace) -> int:
         _print_bind(account, bind_mod.describe(account.interface))
         return 0
 
+    interface_err = _interface_error(target)
+    if interface_err:
+        # 审查 cli-api-12：不能绕过 validate_account 写入 API 会拒绝的脏网卡名。
+        print(f"campusnet bind: error: {interface_err}", file=sys.stderr)
+        return 2
+
     account.interface = target
     store.update_account(account.id, account)
     info = bind_mod.describe(target)
@@ -329,7 +345,9 @@ def cmd_cred(args: argparse.Namespace) -> int:
         report = cred_mod.import_accounts(
             Store(), envelope, passphrase, dry_run=args.dry_run
         )
-    except (cred_mod.ExportError, OSError) as exc:
+    except (cred_mod.ExportError, OSError, OverflowError) as exc:
+        # 审查 security-core-6：导出里 max_retries 为 Infinity 时 int(inf) 抛
+        # OverflowError（credentials 内部漏接），不能让 CLI 甩 traceback。
         print(f"导入失败：{exc}", file=sys.stderr)
         return 2
     print(report.summary())

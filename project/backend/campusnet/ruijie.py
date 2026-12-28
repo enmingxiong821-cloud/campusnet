@@ -30,6 +30,7 @@ from . import charset as charset_mod
 from . import stealth
 from . import tls as tls_mod
 from .drcom import local_ip, local_mac
+from .urlsafe import safe_urlsplit
 
 ProgressCallback = Callable[[str, str], None]
 
@@ -59,7 +60,7 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 def eportal_root(portal_url: str) -> str:
     """`scheme://host[:port][/prefix]/eportal`。"""
     try:
-        parts = urllib.parse.urlsplit((portal_url or "").strip())
+        parts = safe_urlsplit((portal_url or "").strip())
     except ValueError:
         return ""
     if not parts.scheme or not parts.netloc:
@@ -72,7 +73,7 @@ def eportal_root(portal_url: str) -> str:
 
 def _origin(url: str) -> str:
     try:
-        parts = urllib.parse.urlsplit((url or "").strip())
+        parts = safe_urlsplit((url or "").strip())
     except ValueError:
         return ""
     return f"{parts.scheme}://{parts.netloc}" if parts.scheme and parts.netloc else ""
@@ -146,7 +147,7 @@ def extract_query_string(text: str, location: str = "") -> str:
 def query_string_from_portal(portal_url: str) -> str:
     """门户地址自身带查询串时直接用（如用户从浏览器地址栏复制）。"""
     try:
-        parts = urllib.parse.urlsplit((portal_url or "").strip())
+        parts = safe_urlsplit((portal_url or "").strip())
     except ValueError:
         return ""
     return parts.query if parts.query else ""

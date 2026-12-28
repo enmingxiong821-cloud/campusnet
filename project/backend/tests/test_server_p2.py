@@ -144,6 +144,122 @@ def test_pair_url_rejects_foreign_host_and_falls_back(
     assert parsed.hostname == "127.0.0.1"
 
 
+@pytest.mark.parametrize("host", ["[::1]:2268", "[2001:db8::1]:2268"])
+def test_pair_url_accepts_ipv6_literal_host(proxy_api: _Api, host: str) -> None:
+    """审查 tests-quality-8：Host 带方括号 IPv6 字面量时链接格式要正确。"""
+    status, data = call(f"{proxy_api}/api/pair", "POST", {}, headers={"Host": host})
+    assert status == 200
+    assert data["url"] == f"http://{host}/#pair={data['code']}"
+
+
+def _pair_stub(host: str, address: object) -> SimpleNamespace:
+    return SimpleNamespace(
+        headers={"Host": host} if host else {},
+        server=SimpleNamespace(server_address=address),
+    )
+
+
+@pytest.mark.parametrize(
+    "address", [("0.0.0.0", 2268), ("::", 2268), ("", 2268), ("0.0.0.0", "")]
+)
+def test_pair_public_host_wildcard_listener_falls_back_to_loopback(
+    address: tuple
+) -> None:
+    """审查 tests-quality-8：监听在通配地址时配对链接回退 127.0.0.1。"""
+    stub = _pair_stub("", address)
+    expected = "127.0.0.1:2268" if address[1] else "127.0.0.1"
+    assert server_mod._pair_public_host(stub) == expected
+
+
+def test_pair_public_host_foreign_header_on_wildcard_listener_falls_back() -> None:
+    stub = _pair_stub("evil.example:2268", ("0.0.0.0", 2268))
+    assert server_mod._pair_public_host(stub) == "127.0.0.1:2268"
+
+
+def test_endpoint_of_malformed_url_returns_empty() -> None:
+    """审查 tests-quality-8：畸形 URL / 越界端口不能让 _endpoint_of 抛异常。"""
+    assert server_mod._endpoint_of("http://[bad]/x") == ""
+    assert server_mod._endpoint_of("") == ""
+    assert server_mod._endpoint_of("http://10.0.0.1:99999/x") == ""
+    assert server_mod._endpoint_of("http://10.0.0.1/x") == "10.0.0.1:80"
+    assert server_mod._endpoint_of("https://10.0.0.1/x") == "10.0.0.1:443"
+
+
+def test_update_old_malformed_portal_returns_400_not_500(
+    api: _Api, store: Store
+) -> None:
+    """审查 tests-quality-8：库中旧账号门户是畸形 URL 时 P1-2 门禁按 400 降级。"""
+    acc_id = store.add_account(
+        Account(
+            name="旧畸形",
+            portal_url="http://[bad]/x",
+            username="u",
+            **{PW_KEY: "pw"},
+        )
+    )
+    # 换到正常门户、没重填密码：旧值解析失败 -> 比较键为 "" -> 按换主机 400
+    status, data = call(
+        f"{api}/api/accounts/{acc_id}",
+        "PUT",
+        {"name": "旧畸形", "portal_url": "http://10.0.0.1/login", "username": "u"},
+    )
+    assert status == 400 and "密码确认" in data["error"], data
+    # 新值同样是畸形地址：validate_account 先按 400 拒绝
+    status, data = call(
+        f"{api}/api/accounts/{acc_id}",
+        "PUT",
+        {"name": "旧畸形", "portal_url": "http://[bad]/x", "username": "u"},
+    )
+    assert status == 400 and "门户地址" in data["error"], data
+    # 带上密码确认即可改回正常地址
+    status, data = call(
+        f"{api}/api/accounts/{acc_id}",
+        "PUT",
+        {
+            "name": "旧畸形",
+            "portal_url": "http://10.0.0.1/login",
+            "username": "u",
+            PW_KEY: "pw",
+        },
+    )
+    assert status == 200, data
+
+
+def test_update_broken_capture_template_does_not_500(
+    api: _Api, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """审查 tests-quality-8：capture 模板畸形或加载抛错时 P1-2 门禁降级不 500。"""
+    from campusnet import capture as capture_mod
+
+    _, created = call(
+        f"{api}/api/accounts",
+        "POST",
+        {
+            "name": "坏模板",
+            "portal_url": "http://10.0.0.1/login",
+            "username": "u",
+            PW_KEY: "pw",
+            "extra_fields": {"capture": "{not json"},
+        },
+    )
+    acc = created["id"]
+    body = {
+        "name": "坏模板",
+        "portal_url": "http://10.0.0.1/login",
+        "username": "u",
+        "extra_fields": {"capture": "{not json"},
+    }
+    status, data = call(f"{api}/api/accounts/{acc}", "PUT", body)
+    assert status == 200, data
+
+    def boom(_extra):  # noqa: ANN001, ANN202
+        raise RuntimeError("坏模板")
+
+    monkeypatch.setattr(capture_mod, "load", boom)
+    status, data = call(f"{api}/api/accounts/{acc}", "PUT", body)
+    assert status == 200, data
+
+
 # ---------- P2-32 confirm / 布尔参数严格校验 ----------
 
 

@@ -724,6 +724,7 @@ def install(
             effective=True,
         )
     systemctl = shutil.which("systemctl") if name == "linux" else None
+    desktop_note = ""
     try:
         if name == "windows":
             _write_entry(path, windows_launcher_text(host, port))
@@ -756,6 +757,20 @@ def install(
                     return BootStatus(
                         True, False, path, f"单元已写入但 enable 失败：{message}", False
                     )
+                # 审查 ops-platform-10：以前无 systemd 时的退路载体（XDG autostart）
+                # 不清理，登录时会被 desktop 与 user unit 各拉起一份服务；status 又
+                # 先查 desktop，SSH 下会把已启用的 unit 误报成「不会被执行」。
+                old_desktop = _linux_desktop_path()
+                if old_desktop.exists():
+                    try:
+                        old_desktop.unlink()
+                        desktop_note = "；已清理旧的 XDG 登录自启动"
+                    except OSError as exc:
+                        desktop_note = (
+                            f"；旧的 XDG 登录自启动删不掉：{old_desktop}"
+                            f"（{type(exc).__name__}: {exc}），"
+                            "请手动删除，否则登录时会重复拉起"
+                        )
             elif is_wsl():
                 # WSL 没有桌面会话，XDG autostart 不会被读取：写了等于没写。
                 return BootStatus(
@@ -787,6 +802,7 @@ def install(
                 # 用户级单元的天花板就是「登录后启动」，不是没装好。不说清楚，
                 # 用户在「重启后停在登录界面」这个场景里会以为已经生效了。
                 note = f"（登录后才会拉起；{unattended_hint()}）"
+            note = f"{note}{desktop_note}"
         else:
             effective = has_desktop_session()
             if effective:
@@ -801,6 +817,32 @@ def install(
     return BootStatus(
         True, True, path, f"已注册开机自启动{note}", True, effective=effective
     )
+
+
+def _system_carrier_leftover(name: str) -> tuple[Path, str] | None:
+    """系统级载体是否还在，以及需 root 的手动移除命令（审查 ops-platform-9）。
+
+    status()/verify() 认 /etc/systemd/system 的单元与 /Library/LaunchDaemons 的
+    LaunchDaemon（审查 P2-54），但 uninstall 只能删用户级位置。系统级载体存在时
+    必须明确说「还需 root 手动移除」，不能报成「未安装开机自启动」。
+    """
+    if name == "linux":
+        unit = _linux_system_unit_path()
+        if unit.exists():
+            return unit, (
+                f"系统级 systemd 单元仍在（{unit}），需 root 手动移除："
+                f"sudo systemctl disable --now {SYSTEMD_UNIT} && "
+                f"sudo rm {unit} && sudo systemctl daemon-reload"
+            )
+    if name == "darwin":
+        daemon = _macos_daemon_plist_path()
+        if daemon.exists():
+            return daemon, (
+                f"系统级 LaunchDaemon 仍在（{daemon}），需 root 手动移除："
+                f"sudo launchctl bootout system/{LAUNCHDAEMON_LABEL}; "
+                f"sudo rm {daemon}"
+            )
+    return None
 
 
 def uninstall() -> BootStatus:
@@ -855,6 +897,12 @@ def uninstall() -> BootStatus:
                 return BootStatus(True, False, unit_path, detail, False)
 
     suffix = ("；" + "；".join(warnings)) if warnings else ""
+    leftover = _system_carrier_leftover(name)
+    if leftover is not None:
+        # 审查 ops-platform-9：系统级载体删不掉（需 root），但也不能报「未安装」。
+        leftover_path, hint = leftover
+        prior = "已移除用户级自启动；" if (removed or task_removed) else ""
+        return BootStatus(True, True, leftover_path, f"{prior}{hint}{suffix}", False)
     if removed:
         return BootStatus(True, False, removed[0], "已移除开机自启动" + suffix)
     if task_removed:
@@ -962,15 +1010,9 @@ def status() -> BootStatus:
         if system is not None and system.installed and system.effective:
             return system
         desktop = _linux_desktop_path()
-        if desktop.exists():
-            effective = has_desktop_session()
-            detail = (
-                "已注册 XDG 登录自启动"
-                if effective
-                else "已写入 XDG autostart，但当前环境没有桌面会话，登录时不会被执行"
-            )
-            return BootStatus(True, True, desktop, detail, True, effective=effective)
         unit = _linux_unit_path()
+        # 审查 ops-platform-10：用户单元与 XDG 并存时先看 user unit（与系统级
+        # 优先一致）；旧顺序先查 desktop，SSH 下会把已启用的 unit 报成不会执行。
         if unit.exists():
             systemctl = shutil.which("systemctl")
             if not systemctl:
@@ -984,12 +1026,27 @@ def status() -> BootStatus:
                 )
             ok, message = _run_quiet([systemctl, "--user", "is-enabled", SYSTEMD_UNIT])
             enabled = ok and message.strip() == "enabled"
+            if enabled:
+                detail = f"已启用 systemd 登录自启动；{unattended_hint()}"
+                if desktop.exists():
+                    detail += (
+                        f"；另外还有旧的 XDG 登录自启动（{desktop}），"
+                        "登录时会重复拉起，建议删除或重装"
+                    )
+                return BootStatus(True, True, unit, detail, True, effective=True)
+            # 单元未启用但旧的 XDG 载体还在：退到下面如实报 desktop，别一处都不认。
+            if not desktop.exists():
+                return BootStatus(
+                    True, False, unit, f"单元未确认启用：{message}", True, effective=False
+                )
+        if desktop.exists():
+            effective = has_desktop_session()
             detail = (
-                f"已启用 systemd 登录自启动；{unattended_hint()}"
-                if enabled
-                else f"单元未确认启用：{message}"
+                "已注册 XDG 登录自启动"
+                if effective
+                else "已写入 XDG autostart，但当前环境没有桌面会话，登录时不会被执行"
             )
-            return BootStatus(True, enabled, unit, detail, True, effective=enabled)
+            return BootStatus(True, True, desktop, detail, True, effective=effective)
         if system is not None:
             # 系统级单元存在但未启用/未在运行：如实报它的状态，别说「未安装」。
             return system
@@ -1040,6 +1097,16 @@ def _verify_linux_system_unit() -> tuple[bool, str]:
     )
 
 
+def _last_run_is_never(run: str) -> bool:
+    """计划任务的 LastRunTime 是否表示「从未运行过」。
+
+    审查 ops-platform-7：从未运行过的任务返回 1999-11-30T00:00:00（不是空值），
+    部分环境还可能是 [datetime]::MinValue（0001-01-01）。2000 年以前一律当未运行。
+    """
+    year = (run or "").strip()[:4]
+    return year.isdigit() and int(year) < 2000
+
+
 def verify() -> tuple[bool, str]:
     """自证「无需登录即运行」到底有没有真的生效。
 
@@ -1066,7 +1133,10 @@ def verify() -> tuple[bool, str]:
             "$b = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime;"
             f"$i = Get-ScheduledTaskInfo -TaskName {_ps_quote(TASK_NAME)}"
             " -ErrorAction SilentlyContinue;"
-            "if ($i -and $i.LastRunTime) {"
+            # 审查 ops-platform-7：从未运行过的任务 LastRunTime 不是 $null，而是
+            # 1999-11-30T00:00:00（COM 时间零点附近），旧写法会走 RUN 分支被误判成
+            # 「运行早于开机，请重新安装」。2000 年以前一律当「尚未运行」。
+            "if ($i -and $i.LastRunTime -and $i.LastRunTime.Year -ge 2000) {"
             "  Write-Output ('BOOT=' + $b.ToUniversalTime().ToString('o'));"
             "  Write-Output ('RUN=' + $i.LastRunTime.ToUniversalTime().ToString('o'))"
             "} else { Write-Output 'NOT_RUN' }"
@@ -1084,6 +1154,10 @@ def verify() -> tuple[bool, str]:
                 run = line[4:].strip()
         if not boot or not run:
             return False, "读取到的时间格式不对，暂无法自证"
+        # 审查 ops-platform-7 的 Python 兜底：旧脚本/其它来源可能直接把 1999-11-30
+        # 当作 RUN 传回来，同样按「尚未运行」而不是「请重新安装」。
+        if _last_run_is_never(run):
+            return False, "任务已注册，但开机后尚未运行过——重启一次后再跑本命令验证"
         # 时间戳同为 ISO-8601 UTC，字符串比较等价于时间比较。
         if run >= boot:
             return True, "任务在本次开机后已运行——无需登录自启已生效"

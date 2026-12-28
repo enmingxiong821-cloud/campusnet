@@ -144,6 +144,14 @@ def load_baseline(path: Path | str | None = None) -> dict[str, list[str]]:
     if path is None:
         path = Path(__file__).with_name("browser_baseline.json")
     data = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"{path}: 基线顶层必须是对象")
+    # 审查 detection-audit-13：夹具基线（_fixture_only=true）不能当真基线用于告警
+    if data.get("_fixture_only") is True:
+        raise ValueError(
+            f"{path}: _fixture_only=true，夹具基线不能用于判定；"
+            "请按 detection/README.md 重抓真实浏览器 ClientHello 并改为 false"
+        )
     return {
         "chrome": [str(v) for v in data.get("chrome", [])],
         "edge": [str(v) for v in data.get("edge", [])],

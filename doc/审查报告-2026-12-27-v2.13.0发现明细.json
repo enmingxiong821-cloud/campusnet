@@ -80,6 +80,36 @@
    "P3": 6
   }
  },
+ "disposition": {
+  "updated": "2026-12-28",
+  "by": "dev-process-5（v2.15.0 全量审查 D 组）",
+  "note": "每条 item 末尾的 status（fixed/partial/not_done）与 commit 是逐条处置状态；commit 按存档第 44–45 节的提交批次填——P2 首批 12 条=b8350c9、P2 其余 56 条=40721ce、P3 文档一致性 14 条=c996179、P3 其余 85 条=c9efd87（P3-55 单独 99f5246）；不确定的条目按批次标 fixed 并在 notes 说明。",
+  "counts": {
+   "fixed": 171,
+   "partial": 6,
+   "not_done": 1
+  },
+  "commit_batches": {
+   "P0-1": "fa4ac82",
+   "P1-1..P1-8": "610b5be",
+   "P2-1/P2-2/P2-3/P2-5/P2-6/P2-16/P2-27/P2-48/P2-53/P2-58/P2-59/P2-60": "b8350c9",
+   "P2 其余 56 条": "40721ce",
+   "P3 文档一致性 14 条（P3-65、P3-72…P3-79、P3-81…P3-85）": "c996179",
+   "P3-55": "99f5246",
+   "P3 其余 84 条": "c9efd87"
+  },
+  "partial": [
+   "P3-12",
+   "P3-19",
+   "P3-27",
+   "P3-50",
+   "P3-64",
+   "INFO-1"
+  ],
+  "not_done": [
+   "INFO-2"
+  ]
+ },
  "items": [
   {
    "severity": "P0",
@@ -95,7 +125,9 @@
    "confidence": "high",
    "verify_reason": "已实测复现：auth_required=True 内存服务上，无令牌 `GET http://x//api/settings` 返回 200 且响应含 notify_key；`POST http://x//api/accounts` 返回 201 写入账号；对照 `/api/settings` 与 stdlib 折叠后的 origin-form `//api/settings` 均 401。根因属实：Python 3.13 http.server parse_request 仅折叠以 `//` 开头的 self.path（gh-87389），绝对形式不折叠；urlsplit 得 path=`//api/settings`，_match_route 用 strip('/') 仍命中模板，而 1958/1976/1989 三处门禁都用 startswith('/api/') 为 False 被跳过；POST 也仍要过 require_same_origin，但无 Origin 即放行。serve() 生产路径确实在 2091 行安装 _install_dispatch。绑非回环并启用令牌时局域网无令牌可读设置/建号/关机，P0 成立。",
    "merged_titles": [],
-   "id": "P0-1"
+   "id": "P0-1",
+   "status": "fixed",
+   "commit": "fa4ac82"
   },
   {
    "severity": "P1",
@@ -114,7 +146,9 @@
    "merged_titles": [
     "排查包 bundle 未脱敏 ddns_config：key_id/source_arg/zone/token_obf 原样入包，违背『凭据一律不进包』"
    ],
-   "id": "P1-1"
+   "id": "P1-1",
+   "status": "fixed",
+   "commit": "610b5be"
   },
   {
    "severity": "P1",
@@ -130,7 +164,9 @@
    "confidence": "high",
    "verify_reason": "server.py:127-130 对 extra_fields 无白名单直接 {str(k):str(v)} 落库，:149-160 portal_url/probe_url 只校验 http(s) 前缀，:165-166 未带 password 字段则保留旧密码；portal.py:703-704 http_login 优先用 extra_fields.capture 走 capture_login，capture_login 用 render_value 将 [[PW]] 渲染为真实 password 并 POST 到模板 URL（capture.py:474-488，portal.py:611-684）；无 capture 时 http_login 亦把 payload[pass_field]=account.password 提交到 portal_url/表单 action（portal.py:777-815），且 extra_fields 全部并入 payload。写入方把 portal_url 指向攻击者主机（配好 username_field/password_field，或写 capture 模板）后调 POST /api/accounts/{id}/login 或等监控轮询即可拿到明文密码；API 其余接口只回 has_password（storage.py:66-69）。证据与路径均成立。",
    "merged_titles": [],
-   "id": "P1-2"
+   "id": "P1-2",
+   "status": "fixed",
+   "commit": "610b5be"
   },
   {
    "severity": "P1",
@@ -146,7 +182,9 @@
    "confidence": "high",
    "verify_reason": "portal.py:962-979 逐行核对属实：wait_for_timeout(3000) 固定等待，973 行 classify_response(content, 200, final_url)，975-979 只在 result.ok 时参考 check.online，result.ok=False 时直接 return result（即使 probe 已 online）。注意 test_browser_login.py:448 的 test_browser_login_still_on_login_page_fails 断言「登录页 URL+探活在线→failed」，说明该优先级是现有设计而非笔误，但慢门户（RADIUS>3s）或成功页 URL 不被 classify 识别时会把网络已放行判成失败并触发 monitor 同轮重试，影响成立。维持 P1。",
    "merged_titles": [],
-   "id": "P1-3"
+   "id": "P1-3",
+   "status": "fixed",
+   "commit": "610b5be"
   },
   {
    "severity": "P1",
@@ -162,7 +200,9 @@
    "confidence": "high",
    "verify_reason": "capture.py:411-418 只对原始字符串做 replace(pw, '[[PW]]') 与未编码 username 的查询串正则，parse_qsl/百分号编码值不处理；GET 登录或密码含特殊字符时编码后的密码不匹配，模板原样保留可还原凭据。cli/net.py:1455-1456 将 draft.capture json.dumps 写入 extra_fields['capture']，storage.py add/update_account 对 extra_fields 直接 json.dumps 明文落库（账号密码字段走 crypto.obfuscate/DPAPI）；cli/net.py:1472-1478 的 --json 会打印含 URL 的 capture。测试 test_capture.py:189 只覆盖原文 username 占位。维持 P1。",
    "merged_titles": [],
-   "id": "P1-4"
+   "id": "P1-4",
+   "status": "fixed",
+   "commit": "610b5be"
   },
   {
    "severity": "P1",
@@ -178,7 +218,9 @@
    "confidence": "high",
    "verify_reason": "portal.py:505-574 核对：classify_response 全程未调用 looks_already_authenticated（59 行），probe.is_portal_url 只要 URL 含 portal/login/auth 等即真（probe.py:250-252）。仓库内真实抓包 _tmp/review/portal.js 确实把 ./srun_portal_success 与 /srun_portal_success 作为成功跳转页（srun_portal_success 含 portal 子串）；http_login 经 _fetch 不跟随 302（_NoRedirect），302 空正文使 01-srun 的 success_markers（login_ok/e0000）不命中，最终命中 568 行返回 failed 且 terminal=False。测试只覆盖「登录页 URL→failed」，无成功页用例。成立，维持 P1。",
    "merged_titles": [],
-   "id": "P1-5"
+   "id": "P1-5",
+   "status": "fixed",
+   "commit": "610b5be"
   },
   {
    "severity": "P1",
@@ -197,7 +239,9 @@
    "merged_titles": [
     "只给 --tls-cert 或 --tls-key 之一时被静默忽略，改用自签证书"
    ],
-   "id": "P1-6"
+   "id": "P1-6",
+   "status": "fixed",
+   "commit": "610b5be"
   },
   {
    "severity": "P1",
@@ -216,7 +260,9 @@
    "merged_titles": [
     "UAC 提权重跑用 list2cmdline 拼给 cmd /c，与同文件自述「list2cmdline 不管 shell 元字符」矛盾"
    ],
-   "id": "P1-7"
+   "id": "P1-7",
+   "status": "fixed",
+   "commit": "610b5be"
   },
   {
    "severity": "P1",
@@ -232,7 +278,9 @@
    "confidence": "high",
    "verify_reason": "stealth.py:210 明确写 `Accept-Encoding: prof.get(\"accept_encoding\", \"gzip, deflate\")`，三个 PROFILE 也都配了 `gzip, deflate`；probe.py:187/314、portal.py:430、srun.py:562、drcom.py:95、ruijie.py:100 均走 stealth.headers()（opener_headers 只取 UA/Accept/Accept-Language，urllib 补的也是 identity 而非 gzip）。DET-S2-02.yml:30、DET-S3-04.yml:26、signatures.json NET-S2-01/NET-S3-04 的 match 都硬性要求 accept_encoding==identity，对现役请求恒不命中；http_fixtures 正例（如第 1/29/32/34/35/37 行）断言的是旧的 identity 行为，verify_network 全绿只是夹具自证。detection/* 与 stealth.py 同在 c916b68 引入且此后未改；README:107 仍称 identity 是最稳一层。严重度维持 P1（检测交付物核心规则对当前版本整体失效）。",
    "merged_titles": [],
-   "id": "P1-8"
+   "id": "P1-8",
+   "status": "fixed",
+   "commit": "610b5be"
   },
   {
    "severity": "P2",
@@ -248,7 +296,9 @@
    "confidence": "high",
    "verify_reason": "实测 _account_from_payload({'password': None, 'name': None, 'username': None}, 已有密码 real-secret 的 base) 返回 name='None'、username='None'、password='None'。因 str(None)='None' 为真值，165 行「空串=保留旧值」条件不成立，旧密码被字面量覆盖；96/102-105/109 的 str(take(...)) 属实。P2 成立。",
    "merged_titles": [],
-   "id": "P2-1"
+   "id": "P2-1",
+   "status": "fixed",
+   "commit": "b8350c9"
   },
   {
    "severity": "P2",
@@ -264,7 +314,9 @@
    "confidence": "high",
    "verify_reason": "代码核实 crypto.py:219 以 O_EXCL 创建 0 字节文件、226 行才 os.write。实测两线程（阻塞首线程 os.write）：第二线程读到 0 字节文件被 _read_key_file 抛 RuntimeError「长度不对（0 字节）」；POSIX 上 replace 备份会成功，第一线程继续向已改名 inode 写 key A，同时 key B 写入原路径，形成两把密钥，之后 v2 MAC 校验失败静默返回空密码。P2 成立。",
    "merged_titles": [],
-   "id": "P2-2"
+   "id": "P2-2",
+   "status": "fixed",
+   "commit": "b8350c9"
   },
   {
    "severity": "P2",
@@ -280,7 +332,9 @@
    "confidence": "high",
    "verify_reason": "实测（monkeypatch os.open 抛 PermissionError + _dpapi_protect 返回 None，模拟 POSIX/DPAPI 不可用且密钥路径不可写）：两次 _local_key() 返回值不同；obfuscate('s3cret') 产出 v2. 令牌，紧接着同进程 deobfuscate 返回 ''。crypto.py 内外无任何模块级缓存或锁（仅 65/95 两处调用）。test_crypto.py:162-174 mock 的 Path.write_text 在新路径已不再调用（现走 os.open/os.write），该回退零覆盖。P2 成立。",
    "merged_titles": [],
-   "id": "P2-3"
+   "id": "P2-3",
+   "status": "fixed",
+   "commit": "b8350c9"
   },
   {
    "severity": "P2",
@@ -299,7 +353,9 @@
    "merged_titles": [
     "扫码配对链接硬编码 http://，--tls 或反代 https 下生成的链接不可用"
    ],
-   "id": "P2-4"
+   "id": "P2-4",
+   "status": "fixed",
+   "commit": "40721ce"
   },
   {
    "severity": "P2",
@@ -315,7 +371,9 @@
    "confidence": "high",
    "verify_reason": "代码核实 selfcert.py:207-215 直接把未填充 DigestInfo 做私钥幂运算。纯 Python 复算 pow(sig,e,n)：结果长度为 modulus 字节数，末尾等于 DigestInfo、前缀全为 0x00，而非 EM 要求的 00 01 FF..FF 00，签名不符合 RFC 8017 PKCS#1 v1.5；openssl verify -check_ss_sig 会判签名失败。TLS 握手测试仍过是因为自签证书作信任锚时默认不校验其自签名。P2 合理。",
    "merged_titles": [],
-   "id": "P2-5"
+   "id": "P2-5",
+   "status": "fixed",
+   "commit": "b8350c9"
   },
   {
    "severity": "P2",
@@ -331,7 +389,9 @@
    "confidence": "high",
    "verify_reason": "代码顺序属实：1222 行先 store.add_event 再 1225 行 _pair_source_failed 判锁并返回 429，锁定后每次仍 INSERT 一条事件。storage.add_event(400-418) 无上限，裁剪只在监控线程每轮检查末（monitor.py:1372/1398），--no-autostart 时不裁剪。/api/pair/claim 在 public_api(1920) 且无 Origin 的 POST 可过 require_same_origin，局域网未认证客户端可高速刷库造成 events 膨胀与 SQLite 写锁争用。P2 成立。",
    "merged_titles": [],
-   "id": "P2-6"
+   "id": "P2-6",
+   "status": "fixed",
+   "commit": "b8350c9"
   },
   {
    "severity": "P2",
@@ -347,7 +407,9 @@
    "confidence": "high",
    "verify_reason": "bundle.py:55-67 _redact_account 仅 out['username']=_mask_username(...)，name/portal_url/probe_url 由 dict(public) 原样保留；storage.py:59-82 Account.public() 确实返回 name/portal_url/probe_url；cli/account.py:90 name=args.name 由用户自由填写（常填学号/姓名）。实测 _redact_account({'name':'2023123456','username':'2023123456','portal_url':'http://10.0.0.1/eportal/?token=abc','probe_url':'http://x/y?t=1','extra_fields':{}}) 中 name 与两个 URL 均未打码，username 打码被 name 完全旁路；test_bundle.py 的账号 name 为「宿舍」未暴露问题。",
    "merged_titles": [],
-   "id": "P2-7"
+   "id": "P2-7",
+   "status": "fixed",
+   "commit": "40721ce"
   },
   {
    "severity": "P2",
@@ -363,7 +425,9 @@
    "confidence": "high",
    "verify_reason": "capture.py:36-43 _DROP_HEADERS 只含 content-length/host/connection/accept-encoding/cookie；:402-409 其余头仅做 password→[[PW]] 字符串替换后原样进 headers_out。实测 build_capture(\"... -H 'Authorization: Bearer tok' ...\") 的 capture['headers']['Authorization'] 保留原值；:366-378 templated 只对扁平 JSON/fields 顶层匹配密码值，嵌套 JSON 与非密码凭据保留明文。cli/net.py:1455 将 capture json.dumps 后写入账号 extra_fields（SQLite 明文，不走 crypto.obfuscate）；storage.py:75 Account.public() 原样返回 extra_fields，GET /api/accounts 暴露，--json 也打印整个 capture（cli/net.py:1469-1481）。bundle 虽按 key 打码 capture（bundle.py:28），数据库与 API 响应无保护。",
    "merged_titles": [],
-   "id": "P2-8"
+   "id": "P2-8",
+   "status": "fixed",
+   "commit": "40721ce"
   },
   {
    "severity": "P2",
@@ -379,7 +443,9 @@
    "confidence": "high",
    "verify_reason": "discovery.py:449-461 与 :487-500 的 302 跟随循环均直接 jump=urljoin(url, hdrs['location']) 后 _fetch(jump)，无 scheme 校验；_fetch_opener（discovery.py:102-111）用 build_opener(_NoProxy(), _NoRedirect(), HTTPSHandler(ctx))，未替换默认 FileHandler，还设置了 portal_context(insecure=True)。实测 discovery._fetch('file:///C:/Windows/win.ini', 2.0) 返回 (None, 92, 'file:///C:/Windows/win.ini')，即本地文件被读出并交给 analyze_portal/_analyze_deep 解析进 report.candidates；对照 probe.py:177-181 明确为 FileHandler 做了 scheme 白名单而 discovery 302 分支漏掉。入口 GET /api/discover?seed=... 与 `campusnet discover --seed` 均使用该路径（server.py:495-512）。",
    "merged_titles": [],
-   "id": "P2-9"
+   "id": "P2-9",
+   "status": "fixed",
+   "commit": "40721ce"
   },
   {
    "severity": "P2",
@@ -395,7 +461,9 @@
    "confidence": "high",
    "verify_reason": "probe.py:177 `scheme = urlsplit(url).scheme.lower()` 在 try 外，实测 probe.probe('http://[::1') 抛 ValueError: Invalid IPv6 URL，违反同文件 :246「探活必须永不抛异常」；probe.py:310 detect_portal_url 的 urlsplit(start_url) 同样无保护（/api/detect-portal，server.py:480-493）；discovery.is_url:715 实测同样抛 ValueError（discover() 在 :643 先调 is_url，/api/discover 走 _dispatch 的 except Exception 返回 500 并记事件，server.py:1999-2008）；server.py:149-156 _account_from_payload 的 urlsplit(portal_url)/urlsplit(probe_url) 无 try，POST/PUT /api/accounts 返 500 而非 400；doctor.py:160-168 _probe_checks 对每个启用账号直接 probe_configured 且无 try/except，doctor.run(probe=True)（CLI 默认）会抛 traceback；cli/account.py:92 probe_url=args.probe 无校验。",
    "merged_titles": [],
-   "id": "P2-10"
+   "id": "P2-10",
+   "status": "fixed",
+   "commit": "40721ce"
   },
   {
    "severity": "P2",
@@ -411,7 +479,9 @@
    "confidence": "high",
    "verify_reason": "updater.py:150-164 `want = expected_digest(asset)` 为空时 `if want and digest != want` 整段跳过，直接 os.replace(partial, target) 返回 verified=False；expected_digest:105-110 仅在 digest 为 sha256:<64hex> 时返回值；cli/net.py:1551-1553 只在输出里标「未校验」后 return 0，没有阻断、没有下载 *.sha256 sidecar（模块 docstring:6-7 仅建议人工对照）；updater.py:122-124 只查 url.startswith('https://')，urlopen 用默认 opener（跟随重定向、无大小上限），标准库 HTTPRedirectHandler 允许 https→http 重定向。证据属实。",
    "merged_titles": [],
-   "id": "P2-11"
+   "id": "P2-11",
+   "status": "fixed",
+   "commit": "40721ce"
   },
   {
    "severity": "P2",
@@ -427,7 +497,9 @@
    "confidence": "high",
    "verify_reason": "drcom.py:221-222 仅在 root 为空时返回 ('error','未配置门户地址')；227-232 缺 rcn 时自己走旧版 JSONP 直登，interpret（183-203）只返回 success/already_online/failed（rcn 相关消息也是 state=failed）。因此 portal.py:1520-1524 的 state=='error' and 'rcn' in message 分支生产不可达；tests/test_drcom.py:211-221 用 monkeypatch 伪造 drcom.login 返回 ('error','门户未下发 rcn 令牌')，测的是不存在的契约。成立，P2。",
    "merged_titles": [],
-   "id": "P2-12"
+   "id": "P2-12",
+   "status": "fixed",
+   "commit": "40721ce"
   },
   {
    "severity": "P2",
@@ -443,7 +515,9 @@
    "confidence": "medium",
    "verify_reason": "portal.py:1821 用 probe_mod._build_opener，probe.py:86-95 挂了 _NoRedirect，入口 302 时 opener.open 抛 HTTPError 被 1826 的 except Exception 吞掉返回空串，页面 CONFIG 提示全丢。1842-1844 _local_ip_for_portal 在 bind_mod.current() 非空时直接 return bound，_ip_from_portal_page 永不调用，ac_id/enc 提示永远进不了 _page_hints（remember_redirect_hints 的 parse_redirect_hints 不解析 ac_id/enc）；test_portal.py:250-257 还断言绑定时不抓页面。成立，P2。",
    "merged_titles": [],
-   "id": "P2-13"
+   "id": "P2-13",
+   "status": "fixed",
+   "commit": "40721ce"
   },
   {
    "severity": "P2",
@@ -459,7 +533,9 @@
    "confidence": "medium",
    "verify_reason": "portal.py:941-947 对 account.extra_fields 每个键遍历 _candidate_selectors（1117-1125，5 个选择器），每次 page.fill(selector, value, timeout=1500) 异常即 continue；Playwright fill 对不存在或不可见/不可编辑元素会等满 timeout 才抛。extra_fields 常见 0MKKey/user_ip/user_mac/capture 等隐藏或非表单键，每键最坏 7.5s，明显拖慢甚至撞上层超时。成立，P2。",
    "merged_titles": [],
-   "id": "P2-14"
+   "id": "P2-14",
+   "status": "fixed",
+   "commit": "40721ce"
   },
   {
    "severity": "P2",
@@ -475,7 +551,9 @@
    "confidence": "high",
    "verify_reason": "portal.py:884-971 结构核对：892-896 的 page.goto 与 967 的 page.content 都在只有 finally: browser.close() 的 try 内，无 except，Playwright TimeoutError/Error 直接穿出 browser_login。调用方 monitor.py:1215 的 portal.login 无本地 try，会到 check_all 的 per-account except（1337-1370）记「本轮检测异常」STATE_UNKNOWN；server.py:514-556 login_now 无 try，server._dispatch:309-318 兜底返回 500 并记 API 异常事件。成立，P2。",
    "merged_titles": [],
-   "id": "P2-15"
+   "id": "P2-15",
+   "status": "fixed",
+   "commit": "40721ce"
   },
   {
    "severity": "P2",
@@ -491,7 +569,9 @@
    "confidence": "medium",
    "verify_reason": "charset.py:62-74 候选顺序 (declared, from_header, from_meta)，逐个 raw.decode(name) 成功即返回；_ALIASES 27-29 把 iso-8859-1/windows-1252 归一成 latin-1，而 latin-1 对任意字节永不抛 UnicodeDecodeError，所以 header 声明 latin-1 时 meta 的 gbk/utf-8 永远不参与。中文乱码后 classify_response 的密码错误/成功标记失效（terminal 丢失、成功页文案丢失）。成立，P2。",
    "merged_titles": [],
-   "id": "P2-16"
+   "id": "P2-16",
+   "status": "fixed",
+   "commit": "b8350c9"
   },
   {
    "severity": "P2",
@@ -507,7 +587,9 @@
    "confidence": "medium",
    "verify_reason": "dot1x.py:279-314 connect_lan 的 ok 来自 netsh lan reconnect 退出码（只是触发异步认证）；portal.py:1948-1953 只要 ok 就探活，未放行仍返回 LoginResult('success','802.1X 已触发，但复检未放行')，且 1945-1947 失败分支无 terminal。错密码时服务器 login_now 会写 logged_in，monitor 对 failed 也无冷却。成立，P2。",
    "merged_titles": [],
-   "id": "P2-17"
+   "id": "P2-17",
+   "status": "fixed",
+   "commit": "40721ce"
   },
   {
    "severity": "P2",
@@ -523,7 +605,9 @@
    "confidence": "high",
    "verify_reason": "portal.py:1557-1559 在 extra 含 user_ip 时 pop 掉 hints 的 wlanuserip/ip；1560 行 options={**hints,**extra} 里有 user_ip 但 1566 行只读 wlanuserip 或 ip，eportal.py:152 的 _option(opts,'wlanuserip','ip') 也不认 user_ip，于是 ip 为空并回退 local_ip(base)。对照 srun_config_for:1417 明确读 ip 或 user_ip。结果显式 user_ip 既没生效又抹掉了抓到的 wlanuserip。成立，P2。",
    "merged_titles": [],
-   "id": "P2-18"
+   "id": "P2-18",
+   "status": "fixed",
+   "commit": "40721ce"
   },
   {
    "severity": "P2",
@@ -539,7 +623,9 @@
    "confidence": "medium",
    "verify_reason": "portal.py:514-521 先遍历 profile.success_markers 命中即 return success，再查 failure_markers，536-541 的通用 passworderror/密码错误排在更后；profiles 02/03/04/05/06/07/08/09/10/11/12/99 的 success_markers 均为页面级文案「登录成功/认证成功」。失败回显页或内联脚本同时含指导文案与密码错误时先判 success 且 terminal=False。仓库真实抓包 portal.js 中「认证成功」出现 7 次（含注释/字符串），说明此类字样在门户前端资源里很常见。成立，P2（触发依赖页面同时含两类文案）。",
    "merged_titles": [],
-   "id": "P2-19"
+   "id": "P2-19",
+   "status": "fixed",
+   "commit": "40721ce"
   },
   {
    "severity": "P2",
@@ -555,7 +641,9 @@
    "confidence": "medium",
    "verify_reason": "portal.py:1368-1375：有表单→False、嵌套页有表单→False，之后对整页小写文本扫「登录成功/认证成功/已在线/already online/already_authenticated」命中即 True，不剥离 script/style、不校验 URL 成功特征。monitor.py:668 对非 srun 账号走 session_state，1035-1055 在 auth_ok=True 时直接 STATE_UNKNOWN 跳过重登，真实掉线会因页面脚本文案长期不重连。test_session.py:94-100 仅验证该机制本身。成立，P2（依赖页面内联文案）。",
    "merged_titles": [],
-   "id": "P2-20"
+   "id": "P2-20",
+   "status": "fixed",
+   "commit": "40721ce"
   },
   {
    "severity": "P2",
@@ -571,7 +659,9 @@
    "confidence": "high",
    "verify_reason": "portal.py:313-315：_fetch 挂 _NoRedirect（391 行），3xx 以 HTTPError 返回、body 常为空，sub_final 已由 _fetch:453-456 给出 Location 绝对地址，但 314 行因 not sub 直接 continue，不跟 Location 也不重抓；discovery.py:430-461 的 _analyze_deep 已实现 3xx while 循环跟 Location。壳页 iframe/meta/JS 指向会 302 的地址时 http_login 报「门户页面里没找到登录表单」。成立，P2。",
    "merged_titles": [],
-   "id": "P2-21"
+   "id": "P2-21",
+   "status": "fixed",
+   "commit": "40721ce"
   },
   {
    "severity": "P2",
@@ -587,7 +677,9 @@
    "confidence": "high",
    "verify_reason": "grep 确认 portal.py 692/818/974/1239/1487/1530/1582/1629/1908/1948 全部调 probe_mod.probe(account.probe_url)，而 monitor.py:969/1225、logout.py:511 用 probe_configured（支持空格/逗号/换行多地址与 probe 插件，probe.py:285-305）。多地址 probe_url 被整体当一个畸形 URL 请求→offline；818 行还传 insecure=insecure（入参默认 False）而非 723 行算出的 insecure_scheme。成立，P2。",
    "merged_titles": [],
-   "id": "P2-22"
+   "id": "P2-22",
+   "status": "fixed",
+   "commit": "40721ce"
   },
   {
    "severity": "P2",
@@ -603,7 +695,9 @@
    "confidence": "medium",
    "verify_reason": "portal.py:1879-1888 从 access.physical_ipv4_addresses() 选网卡；access.py 的该函数基于 ipconfig 解析并 _is_lan_address 过滤 link-local（169.254）等，802.1X 未认证的有线口通常无 IPv4 或仅 APIPA → 返回 []→ _default_dot1x_interface 返回 ''；portal.py:1935 用它调 dot1x.connect_lan('') → dot1x.add_lan_profile 245-246 行直接返回「缺少有线接口名」，随后 802.1X 认证失败。test_dot1x_pppoe.py:304-312 也以空列表返回 '' 为预期。成立，P2。",
    "merged_titles": [],
-   "id": "P2-23"
+   "id": "P2-23",
+   "status": "fixed",
+   "commit": "40721ce"
   },
   {
    "severity": "P2",
@@ -619,7 +713,9 @@
    "confidence": "medium",
    "verify_reason": "probe.py:140-146 _canary_matches 对空正文直接 True；probe() 203-212 对默认探针（_canary 或 final in DEFAULT_PROBES）只看 _canary_matches，不区分 204 无正文探针与 msftconnecttest 这类应有正文的探针；193 行 portal 判定对空正文也不触发。因此默认探针收到 200 空正文即判 online，违背 canary 防劫持语义。现有测试只用自定义 URL 测 204，未覆盖默认探针空正文。成立，P2。",
    "merged_titles": [],
-   "id": "P2-24"
+   "id": "P2-24",
+   "status": "fixed",
+   "commit": "40721ce"
   },
   {
    "severity": "P2",
@@ -635,7 +731,9 @@
    "confidence": "high",
    "verify_reason": "复核 monitor.py:135-140 `_all_unknown` 只判断 state==STATE_UNKNOWN and not online and not skipped；quiet_hours 分支（1076-1104）在探活失败且门户复核未返回 True 后返回的正是 online=False、skipped=False 的 STATE_UNKNOWN CheckOutcome（1081-1090）。_loop 393-406 连续 3 轮（UNKNOWN_ESCALATE_AFTER=3，monitor.py:83）后把 ok 置 False 并写「门户会话存在」的误导升级事件，_next_delay 536-548 走 retry_interval=5（DEFAULT_RETRY_INTERVAL，jitter 后约 4.25-5.75s）。同一轮里 1014-1021 每轮先 set_state(OFFLINE) 并写一条探活失败 warning，1034-1035 每轮仍调用 _portal_recheck（SRUN 5s 超时 GET，非 SRUN 打开门户页），因此静默时段确会每 ~5s 打一轮并刷事件。另有 skipped 账号使 all() 为 False 抑制其他 UNKNOWN 升级、异常构造的 UNKNOWN（1361-1367）同样计入。tests/test_monitor.py:1319-1415 只测单次 sample 与禁登录，未覆盖循环节流。",
    "merged_titles": [],
-   "id": "P2-25"
+   "id": "P2-25",
+   "status": "fixed",
+   "commit": "40721ce"
   },
   {
    "severity": "P2",
@@ -651,7 +749,9 @@
    "confidence": "medium",
    "verify_reason": "monitor.py:304-314 只 join(timeout=5.0)；_stop 仅在重试循环顶部（1185-1192）与退避（1250-1254）响应。单步耗时核实：probe_any 对每个目标串行 timeout=5（probe.py:255-266, 285-305，多地址可达 10s）；capport fetch timeout=6（monitor.py:911-915）；SRUN _portal_recheck AUTH_STATE_TIMEOUT=5（monitor.py:53, 670-678）；非 SRUN portal.session_state（668，timeout 1.5 且可嵌套再取一次）；quality.sample 的 ipconfig timeout=10（quality.py:178-180）、ping timeout=count*1+5≈9s（97-101）、tcp 3×2s（135-158）、getaddrinfo 无超时（161-170），且 stop 只在步骤之间检查。`while not self._stop.is_set()` 与 `_wake.clear()` 之间存在竞态（monitor.py:367-370），stop 恰在此置位会被 clear 掉并跑完一轮 check_all。前端 index.html:1419-1423 无视 /api/monitor/stop 返回的 stopped 字段固定 toast『监控已停止』；MonitorManager.restart 1542-1544 在 stop 返回 False 时抛 RuntimeError（当前仅测试调用）；serve 退出 finally 调用 manager.stop() 忽略返回值（server.py:2193-2198）。",
    "merged_titles": [],
-   "id": "P2-26"
+   "id": "P2-26",
+   "status": "fixed",
+   "commit": "40721ce"
   },
   {
    "severity": "P2",
@@ -667,7 +767,9 @@
    "confidence": "high",
    "verify_reason": "quality.py:268-321 在 stopped() 后把 online=False、probe_status='stopped'、各测量值留 None，随后 318-321 的 `if latency_ms is None and not online` 给出 score=0, grade='差'，正常返回 QualitySample 且无 aborted 标记。monitor.py:475-483 sample_quality 无条件 add_quality_sample、设置 last_quality 并调用 _handle_quality_alert；后者 503-508 对 score<threshold 递增 _quality_low_streak，可误发质量告警事件/通知。_maybe_sample_quality 只在调用前查 _stop（458-459），采样中 stop 落点即命中。tests/test_quality.py:299-315 只断言返回对象字段，未覆盖入库与 streak。",
    "merged_titles": [],
-   "id": "P2-27"
+   "id": "P2-27",
+   "status": "fixed",
+   "commit": "b8350c9"
   },
   {
    "severity": "P2",
@@ -683,7 +785,9 @@
    "confidence": "medium",
    "verify_reason": "server.py:534-550 login_now 直接 portal.login、585-602 logout_now 直接 logout_mod.logout_account，均不获取 Monitor._lock（该锁只在 check_all 1337-1339/1394-1396 内持有）；check_account 本身不加锁（monitor.py:714-759），portal.py/srun.py/session.py 也无模块级锁。logout_account 的 pause 在注销请求与探活复核之后才写入（logout.py:509-530），而 check_account 只在入口查一次 pause（738-756）；在途轮次可越过该检查在 pause 写入后完成登录，造成会话在线但界面显示暂停。前端 rowAction（index.html:1208-1244）仅用 once(btn) 禁自身按钮，未与 state.monitor.checking 互斥。autostart 默认 True（server.py:2136-2138 读 setting 默认 True），默认即并发可达。",
    "merged_titles": [],
-   "id": "P2-28"
+   "id": "P2-28",
+   "status": "fixed",
+   "commit": "40721ce"
   },
   {
    "severity": "P2",
@@ -699,7 +803,9 @@
    "confidence": "high",
    "verify_reason": "storage.py:210-222 connect() 中 sqlite3.connect 后只执行 PRAGMA foreign_keys=ON（连接参数、不触碰库文件），随即第 221 行 _restrict_permissions()；SQLite 在 WAL 模式下直到首个实际访问库文件的读写事务才创建 -wal/-shm，因此 chmod 时旁挂文件尚不存在，随后按 umask（典型 0644）创建；最后一个连接干净关闭时 SQLite 删除 -wal/-shm。Store.__init__（storage.py:186-190）里的 chmod 同样在 init_db 连接关闭之后，文件已被删。test_storage.py:405-413 的断言用 `if side.exists():` 包着，实际恒被跳过。全仓无其它对 -wal/-shm 的 chmod。",
    "merged_titles": [],
-   "id": "P2-29"
+   "id": "P2-29",
+   "status": "fixed",
+   "commit": "40721ce"
   },
   {
    "severity": "P2",
@@ -715,7 +821,9 @@
    "confidence": "high",
    "verify_reason": "storage.py:814-822 prune_usage_samples 用全局 `id NOT IN (SELECT id ... ORDER BY id DESC LIMIT ?)` 保留最新 2000 行（不分账号）；monitor.py:1468 每小时调用并读 max_usage_samples（默认 2000，monitor.py:44）。usage.py:21-22/243-248 允许 usage_sample_interval 低至 60 秒（0=关闭），前端 setUsageInterval min=0 可设 60。60 秒采样下 2 个启用账号即 2880 行/天 > 2000，小时内裁剪会删掉当日最早样本；usage.py:290-335 daily_usage 以窗口内首行为基线做相邻正差累加，被删掉的当天前段用量静默丢失。另 storage.py:824-844 usage_samples_since 默认 limit=5000 且 ORDER BY id ASC LIMIT ?，server.py:1640-1644 /api/usage/summary 不带 account 时 account_id=0 全账号查询，当天总行数超 5000 时尾部最新样本被截掉。",
    "merged_titles": [],
-   "id": "P2-30"
+   "id": "P2-30",
+   "status": "fixed",
+   "commit": "40721ce"
   },
   {
    "severity": "P2",
@@ -731,7 +839,9 @@
    "confidence": "high",
    "verify_reason": "cli/system.py:47-52 bootstart install --mode task 直接调用 getpass 无 try/except；cli/account.py:227-235 _read_passphrase 的两次 getpass 同样无保护；menu.py:133 guided_add 的 getpass 未捕获，且 run_menu(menu.py:377-388) 只捕获 SystemExit，EOFError/KeyboardInterrupt 会穿出；utils/run.py 无顶层捕获。对比 menu.py:81-88、cli/power.py:36-39 均已显式捕获 (EOFError, KeyboardInterrupt)。重定向 stdin / 无控制台宿主下 getpass 抛 EOFError 直出整段 traceback 属实，维持 P2。",
    "merged_titles": [],
-   "id": "P2-31"
+   "id": "P2-31",
+   "status": "fixed",
+   "commit": "40721ce"
   },
   {
    "severity": "P2",
@@ -747,7 +857,9 @@
    "confidence": "high",
    "verify_reason": "逐一核对：power_action(948)、doctor_power_fix(975)、routes_ddns.update_(1328)、failover switch_(1368)/restore_(1406)、speed_fix(1655) 均为 `if not payload.get(\"confirm\")`，JSON 字符串 \"false\" 在 Python 为真值，会通过确认门禁；speed_fix 1659 `restore = bool(payload.get(\"restore\"))` 与 1667 `include_dns=bool(payload.get(\"dns\"))`、failover 1371 `include_virtual = bool(payload.get(\"all\"))`、monitor.start(683 `int(payload[\"interval\"])` 未捕获异常→dispatch 兜成 500、686/689 `bool(payload[...])`) 同样按真值。请求仍需通过认证/同源/回环门禁，故非未授权漏洞，但参数语义与类型校验缺失属实，维持 P2。",
    "merged_titles": [],
-   "id": "P2-32"
+   "id": "P2-32",
+   "status": "fixed",
+   "commit": "40721ce"
   },
   {
    "severity": "P2",
@@ -763,7 +875,9 @@
    "confidence": "high",
    "verify_reason": "cli/net.py:545-576 在 save_config 后先打印「DDNS 已配置：…」，之后仅检查 `if not config[\"token_obf\"]` 才返回 2，其余 return 0；而 ddns.py:184-191 configured() 对 cloudflare 还要求 zone 非空、对 aliyun/dnspod 要求 key_id 非空；ddns.py:900-902 update() 在 not configured(config) 时抛「DDNS 未配置」。因此只给 --token 不给 --zone（或非 cloudflare 不给 --key-id）时退出码 0 但实际未配置，证据成立，维持 P2。",
    "merged_titles": [],
-   "id": "P2-33"
+   "id": "P2-33",
+   "status": "fixed",
+   "commit": "40721ce"
   },
   {
    "severity": "P2",
@@ -779,7 +893,9 @@
    "confidence": "high",
    "verify_reason": "cli/net.py:396-409 --server 仅按 rpartition(\":\") 拆分且无 try，任意 host（如 nonexistent.invalid、[::1]）原样传给 egress_mod.status；egress.py:145 stun_exchange 在 try 块之前调用 _resolve，egress.py:134-138 _resolve 的 socket.getaddrinfo 对不可解析主机/带方括号 IPv6 抛 socket.gaierror(OSError)；nat_mapping(195-198) 只捕获 EgressError，status(271) 无保护，cli.main(665-668) 与 utils/run.py 无顶层捕获，整段 traceback 直出且 --json 无结构化输出。证据成立，维持 P2。",
    "merged_titles": [],
-   "id": "P2-34"
+   "id": "P2-34",
+   "status": "fixed",
+   "commit": "40721ce"
   },
   {
    "severity": "P2",
@@ -795,7 +911,9 @@
    "confidence": "high",
    "verify_reason": "属实：resetProgress()（index.html:934-939）置 seq=0、items=[] 后，probeNow（1440-1441）与 rowAction('login')（1210-1212）立即 pollProgress()；服务端 /api/progress?seq=0 走 monitor.progress_since(0) 返回缓冲中所有 p.seq>0 条目（monitor.py:267-277），_progress 只在 emit_progress 追加、超过 progress_cap 才裁剪（248-260），check_all（1337-1396）与 emit_progress 都不清空缓冲。因此手动“立即检测”/行内登录开头及页面加载后首次 10 秒轮询（2638）都会把上一轮旧进度与旧时间戳渲染回面板（renderProgress 取 slice(-40)）；pollProgress（916-932）无并发/序号守卫，900ms watcher 与 10s 轮询并发拿到同一 seq 时会重复 push 同批条目。P2 维持。",
    "merged_titles": [],
-   "id": "P2-35"
+   "id": "P2-35",
+   "status": "fixed",
+   "commit": "40721ce"
   },
   {
    "severity": "P2",
@@ -811,7 +929,9 @@
    "confidence": "high",
    "verify_reason": "属实：renderAccounts 冻结路径（index.html:1157-1165）只更新 trs[i].querySelector('.sub-time') 的 textContent 为 acctTime(a)，而暂停行唯一的 .sub-time 正是 pauseTip（1171-1180，暂停时 acctTime 分支不渲染）。暂停期间 monitor.py:738-756 对暂停账号提前 return，不写 state/last_checked_at/last_ok_at，accountSig（1131-1140，含 paused 布尔）保持不变，故 10 秒轮询稳定命中冻结路径，把“自动重连暂停至 HH:MM:SS”覆盖成“上次在线…/检测于…/空串”，v2.9.0 起宣传的暂停提示最多存活 10 秒。P2 维持。",
    "merged_titles": [],
-   "id": "P2-36"
+   "id": "P2-36",
+   "status": "fixed",
+   "commit": "40721ce"
   },
   {
    "severity": "P2",
@@ -827,7 +947,9 @@
    "confidence": "high",
    "verify_reason": "属实：index.html 仅 1138、1170、1172 三处使用 paused_until，均以 Date.now()/1000 比较并用 toLocaleTimeString() 按浏览器时区显示；server.py:372-381 已按服务器时钟同时给出 pause_remaining（注释“前端据此把「下线」按钮换成「恢复」，不必自己记时间”），但前端全文从未读取（grep 无命中）。两端时钟或时区有偏差时，暂停判据在错误时刻翻转：手机快则提前把“恢复”换回“下线”（再点会重复 /logout 重置暂停），手机慢则暂停已结束仍显示“恢复”，显示的时刻也按手机时区换算。属边界/局部缺陷，P2 维持。",
    "merged_titles": [],
-   "id": "P2-37"
+   "id": "P2-37",
+   "status": "fixed",
+   "commit": "40721ce"
   },
   {
    "severity": "P2",
@@ -843,7 +965,9 @@
    "confidence": "high",
    "verify_reason": "属实：@media(max-width:640px)（index.html:193-215）只有 206 行给 #accountTable,#wakePlanList,#deviceList,#eventList 设 overflow-x:auto，全文件无其它表格滚动容器规则；.panel 在 51 行 overflow:hidden。新增的 #speedItems(349)、#speedTestDetail(362)、#speedHistory(369)、#ipv6Result(379)、#failoverResult(389)、#wifiScanResult(398)、#egressResult(407)、#usageResult(418) 等均直接把 <table> 放 panel-body 内：failover 7 列（1939-1950，末列含“切到此出口”按钮）、wifi 7 列（2000-2012，末列含“连接”按钮），仅 7 列 padding 7×28=196px 就已占据 360px 屏的可用宽度，表格必然超宽被 .panel 裁掉右侧列与按钮，203-205 行注释自证该机制。P2 维持。",
    "merged_titles": [],
-   "id": "P2-38"
+   "id": "P2-38",
+   "status": "fixed",
+   "commit": "40721ce"
   },
   {
    "severity": "P2",
@@ -859,7 +983,9 @@
    "confidence": "high",
    "verify_reason": "属实：index.html:478-483 的 #setNotifyUrl/#setNotifyKey 未设 password 类型与 autocomplete；loadSettings（1499-1500）把 /api/settings 返回的 settings.notify_url/notify_key 直接回填写入；server.py:846/849 返回 store.all_settings()（storage.py:546-555 原样反序列化全部键），notify_key 即 Bark/Telegram/企业微信/钉钉/飞书/Server酱/Gotify 的 token（notify.py:134-169 channel_url）。打开设置页即可在文本框中看到已保存凭据原文，切换渠道隐藏 label 后值仍留在 DOM；server.py:1937 注释也把含 notify_key 的 settings 列为敏感读面。P2 维持。",
    "merged_titles": [],
-   "id": "P2-39"
+   "id": "P2-39",
+   "status": "fixed",
+   "commit": "40721ce"
   },
   {
    "severity": "P2",
@@ -875,7 +1001,9 @@
    "confidence": "high",
    "verify_reason": "复核 popup.html:193-207 与 background.js:398-402：checkNow 走 checkOnce()，后者在 !settings.enabled || state.checking 时直接 return {skipped:true}，onMessage 仍回 {ok:true, result:{skipped:true}}；popup 只要 r.ok 就 refresh()，只在无 portalUrl 时禁用 btnPortal（popup.html:165），btnCheck 在监控关闭（默认 enabled=false）时可用，点击后先短暂显示「检测中…」再被 refresh 覆盖成「监控未开启」，没有任何错误/提示。test-background.js:397-406 确实把「未开启监控时直接跳过」锁为预期。证据与路径均成立。",
    "merged_titles": [],
-   "id": "P2-40"
+   "id": "P2-40",
+   "status": "fixed",
+   "commit": "40721ce"
   },
   {
    "severity": "P2",
@@ -891,7 +1019,9 @@
    "confidence": "high",
    "verify_reason": "在 C:/src/flutter/bin/cache/dart-sdk/lib/io 核实：TlsException implements IOException（secure_socket.dart:1454），HandshakeException extends TlsException（1483），SocketException/HttpException 各自 implements IOException，均非彼此子类；api.dart:36-43 只捕 SocketException/TimeoutException/HttpException/FormatException，HttpClient 未设 badCertificateCallback（mobile/lib 与 android 下均无），证书不被信任时抛出的 HandshakeException 会穿出 ping() 的 finally。调用方 setup_page.dart:67-73 在 _checking=true 后 await ping 无 try，异常后 _checking 永为 true、按钮永久禁用且无提示；console_page.dart:60-67 _probe 同样无 try，_probing 永为 true 且刷新按钮被禁用（213 行）；wake_view.dart:96-162 _wake 全程无 try，157 行 ping 抛出后 _waiting 保持 true。store.dart:158 明确接受 https，store_test.dart:84-86 有 https 用例。证据成立。",
    "merged_titles": [],
-   "id": "P2-41"
+   "id": "P2-41",
+   "status": "fixed",
+   "commit": "40721ce"
   },
   {
    "severity": "P2",
@@ -907,7 +1037,9 @@
    "confidence": "high",
    "verify_reason": "api.dart:31 直接拼 '$baseUrl/api/health'；store.dart:166-169 显式保留非 '/' 的 uri.path，store_test.dart:81-87 锁定 'https://a.example.com:8443/x' 原样保留。server.py 的 _dispatch（1916-1960）对 '/x/api/health' 不命中任何路由（_match_route 只按整段匹配，且该路径不以 /api/ 开头，跳过鉴权/回环门禁后调用 _serve_static），_serve_static（335-365）在 FRONTEND_DIR/x/api/health 不存在时回 404；ping 只看 statusCode==200 即判不可达。console_page.dart:57 拼 '${baseUrl}/#pair=$code' 与注入 JS 的根相对 '/api/power/info'（104 行）基准也不一致。证据属实，用户粘贴带路径地址（如浏览器地址栏的 /index.html）会被 normalizeBaseUrl 接受后全链路不可达。",
    "merged_titles": [],
-   "id": "P2-42"
+   "id": "P2-42",
+   "status": "fixed",
+   "commit": "40721ce"
   },
   {
    "severity": "P2",
@@ -923,7 +1055,9 @@
    "confidence": "medium",
    "verify_reason": "Dockerfile:10 确为 `FROM python:3.15-slim`（无 digest），git show 3dfdf32 证实是 dependabot 从 3.12 升到 3.15；ci.yml:60 矩阵只有 3.10/3.12/3.13；release.yml 的 build-image 只 buildx 构建/推送，不在镜像里跑任何命令或测试；pyproject.toml:5 target-version=py310。对外发布的容器确实运行在 CI 从未执行过的解释器上，且浮动 tag 不可复现。",
    "merged_titles": [],
-   "id": "P2-43"
+   "id": "P2-43",
+   "status": "fixed",
+   "commit": "40721ce"
   },
   {
    "severity": "P2",
@@ -939,7 +1073,9 @@
    "confidence": "high",
    "verify_reason": "逐条核对属实：release.yml:201 `python -m pip install pyinstaller` 无版本无哈希；release.yml:41、ci.yml:71 `pip install --upgrade pip pytest pytest-cov pyyaml` 均未钉版本；ci.yml:141 `pip install pytest playwright` 未钉版本；utils/requirements-dev.txt 只有 `>=` 下界且 CI 完全不引用它（README.md:789/934 只让开发者装它）；全仓唯一 pin 是 ci.yml:35 内联的 `ruff==0.17.8`；.github/dependabot.yml 的 pip 目录仅 `/utils`，看不到 workflow 内联写死的包。对外发布的 exe/单文件确由 tag 当天 PyPI 最新 PyInstaller 产出，构建不可复现。",
    "merged_titles": [],
-   "id": "P2-44"
+   "id": "P2-44",
+   "status": "fixed",
+   "commit": "40721ce"
   },
   {
    "severity": "P2",
@@ -955,7 +1091,9 @@
    "confidence": "high",
    "verify_reason": "coverage 日志 dot1x.py missing 328-414，即 _wlan_set_eap_userdata 除 os.name!=\"nt\" 提前返回(:326-327)外的整个 ctypes/WLAN API 实现。test_dot1x_pppoe.py:428-431 仅测非 Windows 返回；:419、:446、:461 均 monkeypatch 掉 _wlan_set_eap_userdata。函数签名 / 内部 ctypes.WinDLL(\"wlanapi\") 硬编码，无 netwatch.start(iphlpapi=...) 式参数注入缝，Windows CI 也无法在无 wlanapi bug 的情况下验证结构体与错误码映射。",
    "merged_titles": [],
-   "id": "P2-45"
+   "id": "P2-45",
+   "status": "fixed",
+   "commit": "40721ce"
   },
   {
    "severity": "P2",
@@ -971,7 +1109,9 @@
    "confidence": "high",
    "verify_reason": "coverage 日志 ddns.py missing 276-291（_http_text 整个函数）与 479-497（_http_json 整个函数，含 HTTPError 取 body、URLError/OSError、JSON 解析失败），以及 199-204、506、545、569、616、670、799-800、853、874-875、927、948、1043-1058、1072-1073。grep test_ddns.py：13 处 monkeypatch.setattr(ddns, \"_http_json\", ...) 与 :750 打桩 _http_text，没有任何测试执行真实传输层。",
    "merged_titles": [],
-   "id": "P2-46"
+   "id": "P2-46",
+   "status": "fixed",
+   "commit": "40721ce"
   },
   {
    "severity": "P2",
@@ -987,7 +1127,9 @@
    "confidence": "high",
    "verify_reason": "coverage 日志 relay.py 184 语句缺 45 行（76%）：missing 58, 64-65, 67, 86, 112-113, 115-116, 119-120, 122, 132-133, 140-141, 186-190, 193-194, 207-208, 212-213, 219-221, 223-224, 227-229, 232-234, 244-246, 248-249, 252-254, 263-264，覆盖 X-WOL-Token 回退、_parse_json 错误、客户端错误映射、非法广播、限速清理与 429、do_POST 全部分支、allowed_macs_from_env。test_relay.py 共 91 行仅覆盖 healthz/401/403 白名单/基本唤醒/GET 404。cli/power.py 覆盖日志 missing 106-123，即 _run_relay 除无 token 提前返回外的启动/异常/白名单输出分支全未测（test_cli.py:1131 只测无 token 返回 2）。",
    "merged_titles": [],
-   "id": "P2-47"
+   "id": "P2-47",
+   "status": "fixed",
+   "commit": "40721ce"
   },
   {
    "severity": "P2",
@@ -1003,7 +1145,9 @@
    "confidence": "high",
    "verify_reason": "conftest.py:19 tmp_db 非 autouse，仅 isolated_log_dir(:31) 与 _reset_stealth_config(:49) 是 autouse。paths.py:59-62 db_path() 无 CAMPUSNET_DB 时返回 DATABASE_DIR/campusnet.db；storage.py:186-190 Store.__init__ 立即 init_db()，243-265 执行 BEGIN IMMEDIATE 与 PRAGMA user_version。test_cli.py:459 test_check_missing_account_returns_two（无任何 fixtures）→cli/net.py:41 Store()；test_capture.py:432/447 经 cli/net.py:1412 Store()；test_failover.py:107/237 经 cli/net.py:1135 Store()，均无 DB 隔离 fixture（test_failover 的用例只打桩 failover 函数）。仓库 database/campusnet.db 实际存在（1499136 字节）。",
    "merged_titles": [],
-   "id": "P2-48"
+   "id": "P2-48",
+   "status": "fixed",
+   "commit": "b8350c9"
   },
   {
    "severity": "P2",
@@ -1019,7 +1163,9 @@
    "confidence": "high",
    "verify_reason": "coverage 日志 server.py missing 61-66, 246, 2116-2134, 2182，正是 serve() 的 tls/tls_cert/tls_key 整段装配（默认证书目录、selfcert、load_cert_chain 失败 SystemExit、wrap_socket、scheme=https）、_QuietServer.handle_error 的 SSLError/ConnectionError/TimeoutError 静默分支以及 _is_https 的 trust_proxy X-Forwarded-Proto 分支。test_server.py:2768 test_tls_server_marks_cookie_secure 自建 SSLContext 并 wrap _QuietServer，未调 serve(tls=...)；:2278/:2314 等 serve 用例通过 _patch_serve_env 把 _QuietServer 换成假类且不传 tls。grep tests 目录无 X-Forwarded-Proto/_is_https 断言（仅 test_server.py:84 构造 trust_proxy=True handler、:423 测 env flag）。",
    "merged_titles": [],
-   "id": "P2-49"
+   "id": "P2-49",
+   "status": "fixed",
+   "commit": "40721ce"
   },
   {
    "severity": "P2",
@@ -1035,7 +1181,9 @@
    "confidence": "high",
    "verify_reason": "coverage 日志 cli/net.py 1049 语句缺 221 行（79%）：cmd_quality(749) 主体 751-796 全缺；cmd_tune(1021) 1029-1063/1067-1076 全缺（test_cli.py:809-874 仅测 _tune_needs_elevation、提权触发、_relaunch_tune_elevated）；cmd_failover 1140-1217 文本/restore/错误分支、cmd_egress 398-424、cmd_ddns 563-642、cmd_update 1547/1562-1569、cmd_bundle 1587-1589 缺失。cli/system.py 缺 77-96（cmd_notify 全函数，含 77ab249 刚改的 CHANNELS 标签输出）与 130-161（cmd_menu 全函数，含 pythonw/CONIN$ 恢复分支）；test_cli.py:73/85 仅在 parser 命令集合断言命令名存在。",
    "merged_titles": [],
-   "id": "P2-50"
+   "id": "P2-50",
+   "status": "fixed",
+   "commit": "40721ce"
   },
   {
    "severity": "P2",
@@ -1051,7 +1199,9 @@
    "confidence": "high",
    "verify_reason": "coverage 日志 portal.py missing 307, 309-323（_nested_login_page 循环体）、443-457（_fetch 的 HTTPError 分支，含 3xx+Location 作为 final）、491-501（_fetch_follow 重定向循环）、518（classify_response 命中 profile.success_markers 返回 success）；eportal.py missing 82-90（_request 的 HTTPError/URLError 分支）。grep tests：test_auto_login.py:73 与 test_logout.py:193/242/268/519/527 打桩 _fetch_follow；mock_portal.py do_POST 无 3xx 响应；test_eportal 用固定 200 假服务。test_session.py:94 测的是 session_state 自己的成功标记分支而非 classify_response。",
    "merged_titles": [],
-   "id": "P2-51"
+   "id": "P2-51",
+   "status": "fixed",
+   "commit": "40721ce"
   },
   {
    "severity": "P2",
@@ -1070,7 +1220,9 @@
    "merged_titles": [
     "database/config.example.yml 与实现全面脱节：无任何 YAML 加载器，键名/默认值与真实设置不一致"
    ],
-   "id": "P2-52"
+   "id": "P2-52",
+   "status": "fixed",
+   "commit": "40721ce"
   },
   {
    "severity": "P2",
@@ -1086,7 +1238,9 @@
    "confidence": "high",
    "verify_reason": "powerprep.py:485 用 re.search(r\"Wake-on:\\s*(\\S+)\", out) 无行锚点，真实 ethtool 输出里 \"Supports Wake-on: pumbg\" 排在 \"Wake-on: d\" 之前，已用标准 ethtool 文本复现：match.group(0)='Wake-on: pumbg'，\"g\" in 'pumbg' 恒真，supports_g 永远 True，disabled 为空、--fix 不可达。477 行 ifaces 正则也已复现会把 link/ether 的 MAC 字节段（00/54/12/ff 等）当网卡名；tests/test_powerprep.py:415-431 的 fixture 确实只写单行 'Wake-on: g'/'Wake-on: d'，掩盖了缺陷。结论成立，P2 合理。",
    "merged_titles": [],
-   "id": "P2-53"
+   "id": "P2-53",
+   "status": "fixed",
+   "commit": "b8350c9"
   },
   {
    "severity": "P2",
@@ -1102,7 +1256,9 @@
    "confidence": "medium",
    "verify_reason": "bootstart.status() 780-841 仅探测 _linux_desktop_path()/_linux_unit_path()（~/.config 下用户级）、entry_path()（~/Library/LaunchAgents 等）；verify() 892-917 只检查 _linux_unit_path() 与 _macos_plist_path()；全仓 grep 无 /etc/systemd/system 或 /Library/LaunchDaemons 的探测。README:598-604 与 bootstart.unattended_hint 120-128、packaging/campusnet.service 与 com.campusnet.daemon.plist 头注释明确推荐系统级部署；utils/boot-acceptance.py:38-46 check_boot_entry 直接复用 status()。按文档装完系统级单元后 status 报「未安装开机自启动」、verify 报「未安装 systemd 单元」、验收第 1 项 FAIL 均为真实代码路径。P2 合理。",
    "merged_titles": [],
-   "id": "P2-54"
+   "id": "P2-54",
+   "status": "fixed",
+   "commit": "40721ce"
   },
   {
    "severity": "P2",
@@ -1118,7 +1274,9 @@
    "confidence": "high",
    "verify_reason": "bootstart.py:216-218 对 proc.stdout/stderr 用 .decode(\"utf-8\", \"replace\")，而同文件 _run_quiet 622-626 已用 decode_bytes。本机实测 PowerShell 5.1 经管道写出的字节为 GBK（Write-Output '拒绝访问 denied' 输出十六进制 be dc be f8 b7 c3 ce ca，即 GBK 拒绝访问；[Console]::OutputEncoding.WebName 为 gb2312），utf-8 replace 会全变 U+FFFD，_looks_like_permission_denied（230-242）中的「拒绝访问」token 无法命中，只剩 HRESULT 0x80070005 等兜底。证据成立，P2 合理。",
    "merged_titles": [],
-   "id": "P2-55"
+   "id": "P2-55",
+   "status": "fixed",
+   "commit": "40721ce"
   },
   {
    "severity": "P2",
@@ -1134,7 +1292,9 @@
    "confidence": "medium",
    "verify_reason": "shortcuts.py:248-282 create_posix 对 directory.mkdir（251）、path.write_text（261/267）、path.chmod（280）均无 try/except OSError，create() 299-303 也未包裹；调用链 setup_flow.py:98 直接解包（失败后 100-101 行还设计了友好提示，但异常时走不到）、cli/system.py:118 与 cli/account.py:292 同样无兜底。cli/__init__.py main()（665-668）只是 return int(args.func(args))，无全局 except，故桌面目录不可写（XDG_DESKTOP_DIR 指向只读/不可写路径、只读 home 等）会抛 PermissionError traceback 并跳过 setup 后续 3/4、4/4。与 Windows 分支 create_windows 返回 (False,message) 的契约不一致。P2 合理（边界缺陷）。",
    "merged_titles": [],
-   "id": "P2-56"
+   "id": "P2-56",
+   "status": "fixed",
+   "commit": "40721ce"
   },
   {
    "severity": "P2",
@@ -1150,7 +1310,9 @@
    "confidence": "medium",
    "verify_reason": "speedup.py:802-818 apply_fixes(include_dns=True) 直接 netsh set dnsservers static + add index=2，未做 _dns_is_auto 检查也未保存原 DNS 来源/列表；调用方 cli/net.py:1043-1049、server.py:1666-1672 只把接口名写入 settings(tune_dns_interface)。restore_defaults 895-908 对该接口只执行 source=dhcp，无法回到原静态 DNS；模块头第 8 行仍写「逐项应用可逆」且 703 行自己提醒内网域名依赖校内 DNS。P2 合理。",
    "merged_titles": [],
-   "id": "P2-57"
+   "id": "P2-57",
+   "status": "fixed",
+   "commit": "40721ce"
   },
   {
    "severity": "P2",
@@ -1166,7 +1328,9 @@
    "confidence": "high",
    "verify_reason": "README:138-158 把单文件版列为正式分发方式，paths.py:42/89-91 提供 IS_FROZEN/frozen_prefix()，仓库根 dist/campusnet.exe 存在；但 plugins.py:168 无 frozen 分支，冻结时 sys.executable 是 campusnet 可执行文件，`campusnet -I main.py` 会被 argparse 拒绝，插件全部执行失败；setup_flow.py:57-68 的 [sys.executable, \"-m\", \"pip\", ...] / -m playwright 同理（setup_flow.install_browser_deps 由 cmd_setup --with-browser 与 menu.py:179 调用），单文件版必然拿到非 0 退出码。全仓 grep 只有 bootstart/shortcuts 处理了 frozen_prefix。P2 合理。",
    "merged_titles": [],
-   "id": "P2-58"
+   "id": "P2-58",
+   "status": "fixed",
+   "commit": "b8350c9"
   },
   {
    "severity": "P2",
@@ -1182,7 +1346,9 @@
    "confidence": "high",
    "verify_reason": "plugins.py:145-150 设置 PYTHONIOENCODING=utf-8，但 168 行以 [sys.executable, \"-I\", entry] 启动；-I 蕴含 -E，PYTHON* 环境变量被忽略。本机实测 `PYTHONIOENCODING=utf-8 python -c` 输出 stdin/stdout 编码 utf-8/utf-8，而加 -I 后均为 gbk/gbk。宿主侧以 UTF-8 写 stdin（161-164）、以 utf-8 解 stdout/stderr（239/245），自带示例 plugins/notify_echo/main.py 又用 ensure_ascii=False 读写中文，中文 payload 会乱码或解码失败。证据成立，P2 合理（修复建议 -X utf8 正确，-X utf8 不受 -E 影响）。",
    "merged_titles": [],
-   "id": "P2-59"
+   "id": "P2-59",
+   "status": "fixed",
+   "commit": "b8350c9"
   },
   {
    "severity": "P2",
@@ -1198,7 +1364,9 @@
    "confidence": "high",
    "verify_reason": "powerprep.py:323 直接把 PRAGMA/ powercfg 的十六进制索引当 minutes。本机只读执行 powercfg /query SCHEME_CURRENT SUB_SLEEP STANDBYIDLE 实测输出「可能的设置单位: 秒」，当前直流值 0x00000258(=600s=10 分钟)，证明索引单位是秒；而 powercfg /change standby-timeout-ac 参数单位是分钟。故 30 分钟睡眠(0x708=1800)会被显示成 1800 分钟，undo 字符串写 1800 会把睡眠超时设成 30 小时。tests/test_powerprep.py:356-363 用十进制 '30' 断言「30 分钟」，确按分钟建模。P2 合理。",
    "merged_titles": [],
-   "id": "P2-60"
+   "id": "P2-60",
+   "status": "fixed",
+   "commit": "b8350c9"
   },
   {
    "severity": "P2",
@@ -1214,7 +1382,9 @@
    "confidence": "medium",
    "verify_reason": "已逐处核实：diagnose.py:140 subprocess.run(cmd, capture_output=True, timeout=...) 无 creationflags；plugins.py:167 Popen 无；speedup.py:121 _run 无（被 apply_fixes/diagnose 的 netsh、powershell、ping 路径广泛调用）；setup_flow.py:57/65 的 pip/playwright 无。对照 power.py:41/101、powerprep.py:53-54、bootstart.py:205/616 等均传 0x08000000。默认 Windows 用户级自启 bootstart.windows_launcher_text + python_executable() 优先 pythonw.exe，pythonw 无控制台，其后代控制台程序（ping/netsh/powershell/python.exe）会各自分配可见控制台窗口；/api/diagnose、/api/plugins/run、/api/speed/fix（server.py:1720-1727）可达。P2 合理。",
    "merged_titles": [],
-   "id": "P2-61"
+   "id": "P2-61",
+   "status": "fixed",
+   "commit": "40721ce"
   },
   {
    "severity": "P2",
@@ -1230,7 +1400,9 @@
    "confidence": "high",
    "verify_reason": "cooldown_probe.py:64-65 只替换 `monitor_mod.probe_mod.probe` 与 `monitor_mod.portal.login`，account.portal_url 设为 http://10.0.0.1/eportal/portal/login 且注释称非 SRUN 会短路。但 monitor.py:650-668 的 `_portal_recheck` 对非 SRUN 分支改为 `return portal.session_state(account, store=self.store, timeout=1.5)`，portal.py:1339-1356 的 session_state 用 urllib `_fetch_follow` 真实 GET 该 URL。monitor.py:1035 在探活失败后无条件调用 `_portal_recheck`（capport_captive 为假时），因此 probe 的每轮 check 都会发起 1.5s 超时的真实网络请求；若 10.0.0.1 有响应且被 `looks_already_authenticated` 判为已认证，会在登录前以 STATE_UNKNOWN/attempts=0 提前返回，VERDICT terminal_retries=0/cooldown_written=no → C4-01 FAIL。checks.spec.json:140 的“不发网络请求”已不成立。",
    "merged_titles": [],
-   "id": "P2-62"
+   "id": "P2-62",
+   "status": "fixed",
+   "commit": "40721ce"
   },
   {
    "severity": "P2",
@@ -1246,7 +1418,9 @@
    "confidence": "high",
    "verify_reason": "verify_network.py:180 运行时计算 `tokens[\"$PYTHON_JA3\"] = ja3_mod.python_ja3()`，:192 又把同一值作为 `python=` 传入 classify；ja3.py:152-154 的判定就是 `if ja3 == python: return \"python-ssl\"`，因此 tls_fixtures.jsonl 第 1/3 行的 $PYTHON_JA3 正例恒真，无法发现 JA3 组装/解析错误（第 2/5/6 行浏览器基线取自 baseline 首个值 :184-187）。同时 classify 默认以运行分类器主机的当前解释器 OpenSSL 指纹作全等比较，部署到 Zeek/网络侧或不同 Python/OpenSSL 版本的传感器时，真实 Python 客户端 JA3 不再等于传感器的 python_ja3()，high 级 DET-S6-01 会漏报。",
    "merged_titles": [],
-   "id": "P2-63"
+   "id": "P2-63",
+   "status": "fixed",
+   "commit": "40721ce"
   },
   {
    "severity": "P2",
@@ -1262,7 +1436,9 @@
    "confidence": "high",
    "verify_reason": "srun_params.py:21 只匹配 `\"double_stack\"\\s*:\\s*\"...\"` 字面量，而 srun.py:636 现为 `\"double_stack\": config.double_stack,`（默认值在 SrunConfig dataclass srun.py:513）。实测 `python audit/probes/srun_params.py project/backend/campusnet/srun.py` 输出 `double_stack=? captchaVal=` 且退出码 1；checks.spec.json:85 fail_on 含 `double_stack=\\?`，故 C2-02 必 FAIL。committed evidence.json 的 C2-02 仍为 PASS（`double_stack=0 captchaVal=`，生成于 2026-12-22，早于 12-23 的 c916b68 改动），确认过期。",
    "merged_titles": [],
-   "id": "P2-64"
+   "id": "P2-64",
+   "status": "fixed",
+   "commit": "40721ce"
   },
   {
    "severity": "P2",
@@ -1278,7 +1454,9 @@
    "confidence": "high",
    "verify_reason": "audit_verify.py:218-225：run_check 拿到 rc 后完全不参与判定，先 `re.search(ck[\"pass_on\"], out, re.S)` 再 fail_on（该顺序在 docstring:17-22 有声明，但 rc 被忽略确实存在）。实测 `re.search(r'(?im)\\b(probe|portal_state|login)\\b', 'Traceback ... campusnet\\\\probe.py ...')` 为 True，即 C5-01 在命令崩溃输出路径时会误判 PASS；checks.spec.json:193-195 的 pass_on 只要求三类事件中任一出现，与 pass_criteria“三类齐全”不符；空字符串 pass_on 经 re.compile 合法且 re.search 恒真（实测 True）。C4-02（:165）pass_on 只验 `<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>`，不验 pass_criteria 要求的 RestartOnFailure；C3-02（:112-129）pass_criteria 声称进程列表与环境变量，命令只枚举 Win32_Process CommandLine。",
    "merged_titles": [],
-   "id": "P2-65"
+   "id": "P2-65",
+   "status": "fixed",
+   "commit": "40721ce"
   },
   {
    "severity": "P2",
@@ -1294,7 +1472,9 @@
    "confidence": "high",
    "verify_reason": "evidence.json 的 C1-01 output_tail 仍含 `<UserId><SID></UserId>` 与 `<UserId><主机名>\\user</UserId>`，C4-02 同样带完整任务 XML，_meta.generated_at=2026-12-22T16:03:37+08:00 且 workdir 为 ``；早于 c916b68（12-23）及之后版本，C2-02 PASS 已不可复现。git show 2cdd0f5 证实对 evidence.json（16 行）与 workpaper.md（12 行）做过手工替换（用户名→user），SID/主机名未清。workpaper.md:3-4 仍为未解析的 {{CONTRACT_ID}}/{{NDA_ID}}/{{VENDOR_PRODUCT}}/{{BUILD_ID}}/{{AUDIT_DATE}} 却给出 PASS 9/9。证据链与脱敏结论均不成立。",
    "merged_titles": [],
-   "id": "P2-66"
+   "id": "P2-66",
+   "status": "fixed",
+   "commit": "40721ce"
   },
   {
    "severity": "P2",
@@ -1310,7 +1490,9 @@
    "confidence": "high",
    "verify_reason": "audit_verify.py:123-126 收集缺字段后不跳过，:127 直接 `ck[\"id\"]`，:130 `ck[\"command\"]`，:132 `ck[\"pass_on\"]`/`fail_on`；实测缺 id 的模板抛 `KeyError('id')` 而非结构化配置错误（现有 test_load_spec_rejects_missing_field 只删 impact，恰好绕开）。:151 `raise SystemExit(\"配置校验失败:...\")` 在 Python 中退出码为 1（`_parse_overrides`/`load_target` 的 SystemExit(str) 同），而 docstring:24 与 audit/README.md 退出码表写配置错误为 2，调用方无法区分配置错误与审计 FAIL。空字符串 pass_on 能通过 re.compile 且 run_check 对任意输出恒命中（实测 True）。",
    "merged_titles": [],
-   "id": "P2-67"
+   "id": "P2-67",
+   "status": "fixed",
+   "commit": "40721ce"
   },
   {
    "severity": "P2",
@@ -1326,7 +1508,9 @@
    "confidence": "high",
    "verify_reason": "sigma_lite.py:85-87 用 `\\b[A-Za-z_][A-Za-z0-9_]*\\b` 抽引用名，对 `1 of selection_*` 只能抽到 `selection_`（* 不在字符类内，且 :91 的 `if \"*\" in token` 分支永远等不到带 * 的 token）；随后 fnmatch(name, \"selection_\") 不匹配任何 selection，:95 报“condition 引用了不存在的 selection：selection_”。实测 validate_rule 返回该错误而 `_eval_condition(\"1 of selection_*\", ...)` 返回 True；模块 docstring:8 与 test_detection.py:60 均宣称/测试该语法（测试只直调 _eval_condition 绕过校验器）。现有 17 条规则未用该语法，故 CI 未暴露。",
    "merged_titles": [],
-   "id": "P2-68"
+   "id": "P2-68",
+   "status": "fixed",
+   "commit": "40721ce"
   },
   {
    "severity": "P3",
@@ -1342,7 +1526,9 @@
    "confidence": "medium",
    "verify_reason": "lockfile.py:219-234 顺序核实：_unlock_fd+close → holder_pid() 读文件比对 → _safe_unlink。解锁后到接管者 B 把自身 PID 写进文件（acquire 204-205）之前，A 的 holder_pid() 仍读到自己的旧 PID 而 unlink 掉 B 刚锁住的新路径；随后 C 新建文件 flock 成功，B、C 同时认为持锁。_lock_still_maps_to_path 只在 acquire 侧校验，覆盖不到 release 后窗口。窗口窄但真实，P3 合理。",
    "merged_titles": [],
-   "id": "P3-1"
+   "id": "P3-1",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -1358,7 +1544,9 @@
    "confidence": "high",
    "verify_reason": "plugins.py:269 run_kind 有 `plugin.enabled and plugin.kind == kind` 过滤，280-283 run_named 只按名字匹配即 run_plugin，不看 enabled；server.py:1706-1717 /api/plugins/run 走 run_named。test_plugins.py 的 test_disabled_plugin_is_listed_but_not_run 只测 run_kind。端点需登录令牌，P3 合理。",
    "merged_titles": [],
-   "id": "P3-2"
+   "id": "P3-2",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -1374,7 +1562,9 @@
    "confidence": "medium",
    "verify_reason": "server.py:149-154 只判 parsed.scheme in ('http','https')，未判 netloc；紧随其后的 probe_url 155-160 行有 `not probe_parts.netloc`。'http:'、'http://'、'http:///x' 均能通过建号/改号。P3 合理。",
    "merged_titles": [],
-   "id": "P3-3"
+   "id": "P3-3",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -1390,7 +1580,9 @@
    "confidence": "medium",
    "verify_reason": "auth.py:41-68 属实：read_text 的任意 OSError/UnicodeError 或 len<32 都落到重新 secrets.token_urlsafe + temp.replace(self.token_file)，未区分 FileNotFoundError；cli/account.py:201-207 cmd_token 直接构造 ApiAuth() 不持实例锁，与首次 serve 并发会各自生成并 replace，后写者覆盖。P3 成立。",
    "merged_titles": [],
-   "id": "P3-4"
+   "id": "P3-4",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -1406,7 +1598,9 @@
    "confidence": "medium",
    "verify_reason": "credentials.py:161-194 属实：只查 name/portal_url/username 非空，login_mode 与 password_mode 无白名单，max_retries 仅 int() 无 1–20 夹取，portal_url/probe_url 不查 scheme/netloc；对比 _account_from_payload(138-164) 有全部校验。未知 login_mode 落 portal._login_by_mode 末尾 http_login(portal.py:1243)；未知 password_mode 在取 account.password_encoded(portal.py:603/782/923) 时由 encode_password 抛 ValueError。P3 成立。",
    "merged_titles": [],
-   "id": "P3-5"
+   "id": "P3-5",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -1422,7 +1616,9 @@
    "confidence": "high",
    "verify_reason": "credentials.py:91-96 属实：固定 `.{target.name}.tmp` + O_WRONLY|O_CREAT|O_TRUNC(0o600)，无 O_EXCL，会跟随已有符号链接并截断目标，并发导出互相覆盖；对比 auth.py:52-61 用随机名 + O_EXCL。需本地同目录可写前提，P3 合理。",
    "merged_titles": [],
-   "id": "P3-6"
+   "id": "P3-6",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -1438,7 +1634,9 @@
    "confidence": "medium",
    "verify_reason": "路由函数在 _dispatch 的 try 内直接 h._send，_send 287 行 wfile.write(body) 在客户端断开时抛 ConnectionResetError/BrokenPipeError，被 2001 行 `except Exception` 捕获并先写 error 事件，再第二次 _send 抛出由 _QuietServer.handle_error 吞掉。事件噪声路径可达，P3 合理。",
    "merged_titles": [],
-   "id": "P3-7"
+   "id": "P3-7",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -1454,7 +1652,9 @@
    "confidence": "high",
    "verify_reason": "capture.py:436-445 CaptureDraft.url=parsed.url（未模板化），as_dict():303-313 原样返回 url；实测 GET 登录样式抓包 build_capture(...) 返回 d.url='http://portal/login?user=abc&pass=pw123'，pass 值即明文密码；cli/net.py:1483 无 --apply 时 print(draft.url)，:1469-1481 --json 输出 info['url']；而写事件时特意 .split('?')[0] 截查询串（cli/net.py:1460），说明该 URL 确被视作敏感；模板化后的 capture['url']（capture.py:411-418）已把密码换为 [[PW]]，仅 draft.url 出口未处理。",
    "merged_titles": [],
-   "id": "P3-8"
+   "id": "P3-8",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -1470,7 +1670,9 @@
    "confidence": "high",
    "verify_reason": "ddns.py:1062-1071 status() 直接调用 _current_for_config(config, timeout=2.0)（ddns.py:878-889）；source=='command' 走 current_ip→_run_command 的 subprocess.run(command, shell=True)（ddns.py:298-314,438-445），source=='api' 走 _http_text 发 HTTP（ddns.py:274-291,430-437）；该函数挂在 GET /api/ddns（server.py:1322-1324），与 server.py:1982-1985 注释自己列出的「有副作用的 GET」威胁模型一致但未列入。每次刷新状态都会重跑命令/外部请求，属配置者自身输入，P3 合理。",
    "merged_titles": [],
-   "id": "P3-9"
+   "id": "P3-9",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -1486,7 +1688,9 @@
    "confidence": "high",
    "verify_reason": "capture.py:49-76 _OPTIONS_WITH_VALUE 含 -u/--user，但 :186-208 的分支无任何处理（:208 注释「读完就丢」）；:171-180 仅精确匹配 token 与 --opt= 形式，-XPOST 这类粘连写法落入 startswith('-') 的无值开关分支被跳过。实测 build_capture(\"curl ... -H 'Authorization: Bearer' -XPOST\") 的 method 落回 GET（见证粘连 -XPOST 失效），build_capture(\"curl -u user:pass -X POST ... -d ...\") 的 capture['headers'] 为空 {}、notes 无任何提示。属功能/健壮性缺陷，P3 恰当。",
    "merged_titles": [],
-   "id": "P3-10"
+   "id": "P3-10",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -1502,7 +1706,9 @@
    "confidence": "low",
    "verify_reason": "profiles/12-eportal.json match_url 含 wlanuserip；profiles.py:144-157 identify 按规则顺序与 URL 子串匹配，锐捷 URL（/eportal/index.jsp?wlanuserip=...）在正文无「锐捷」时先命中 12-eportal；portal.py:1180-1212 _auto_mode_candidates 先 add(profile.login_mode)=eportal、再 add(ruijie)，候选首项为 eportal，会先对锐捷门户发 ACSetting POST（含 801/803 端口探测）。成立，P3。",
    "merged_titles": [],
-   "id": "P3-11"
+   "id": "P3-11",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -1518,7 +1724,10 @@
    "confidence": "medium",
    "verify_reason": "pppoe.py:67 dial 确实以 ['rasdial', name, username, 密码] 列表参数调 subprocess，明文密码进子进程命令行；Windows 上同机进程可用 WMI/任务管理器读取命令行，属局部信息暴露。成立，P3。",
    "merged_titles": [],
-   "id": "P3-12"
+   "id": "P3-12",
+   "status": "partial",
+   "commit": "c9efd87",
+   "notes": "PPPoE 凭据先入系统凭据库（RasSetCredentialsW）再拨号，argv 不带口令；条目不存在/凭据写不进时仍回退带口令的 rasdial argv（pppoe.py dial）。"
   },
   {
    "severity": "P3",
@@ -1534,7 +1743,9 @@
    "confidence": "high",
    "verify_reason": "portal.py:1293-1314：循环中每次 last=result，全部失败后返回 last，早期候选（如 srun 的 sign_error/terminal 语义）被最后的 http 候选结果覆盖，state 与消息都只剩最后一个候选。成立，P3。",
    "merged_titles": [],
-   "id": "P3-13"
+   "id": "P3-13",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -1550,7 +1761,9 @@
    "confidence": "medium",
    "verify_reason": "portal.py:453-456 对 301/302/303/307/308 均解析 Location 为 final_url，但 568 只认 (200,302,401,403)、571 只认 (200,302,303)，307/308/301 到非门户成功页会落到 574 行返回 'error'（门户返回异常状态 30x）。成立，P3。",
    "merged_titles": [],
-   "id": "P3-14"
+   "id": "P3-14",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -1566,7 +1779,9 @@
    "confidence": "medium",
    "verify_reason": "portal.py:116-119 _INPUT_RE 只匹配 input/button/textarea，不含 select；167-173 行对无 type 的 <button> 设 kind='button' 并 continue，仅 kind=='submit' 才记 submit_field，而 HTML 规范 button 缺省 type 为 submit（其 name/value 应随提交发送）。带 select 或仅靠无 type button 提交的门户在 http 模式缺参被拒。成立，P3。",
    "merged_titles": [],
-   "id": "P3-15"
+   "id": "P3-15",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -1582,7 +1797,9 @@
    "confidence": "medium",
    "verify_reason": "discovery.analyze_portal（392-397 附近）把表单隐藏字段（含 user_ip/user_mac，test_discovery.py:328）原样写入 extra_fields，to_account_fields 不做改名；portal.py drcom_login 1511-1512 与 ruijie_login 1609-1610 只读 extra.get('ip')/('mac')，eportal_login 1560-1567 的 options 只有 user_ip/user_mac 而 eportal._option(152-154) 只认 wlanuserip/ip/mac，缺省全部回落 local_ip()/local_mac()(uuid.getnode())。仅 srun_config_for:1417 认 user_ip。成立，P3。",
    "merged_titles": [],
-   "id": "P3-16"
+   "id": "P3-16",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -1598,7 +1815,9 @@
    "confidence": "medium",
    "verify_reason": "capture.py:219-229 JSON 分支要求 dict 且所有值为标量，嵌套 JSON 不满足即落空；230 行 `if body and ('urlencoded' in content_type or '=' in body)` 对 content_type 为 application/json 但正文含 '='（base64 填充很常见）的请求执行 parse_qsl 得到垃圾 fields，build_capture:385-391 以这些字段生成 urlencoded 模板，回放改发 urlencoded 正文。成立，P3。",
    "merged_titles": [],
-   "id": "P3-17"
+   "id": "P3-17",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -1614,7 +1833,9 @@
    "confidence": "high",
    "verify_reason": "monitor.py:1337-1339 非阻塞 acquire 失败直接 return self.last_results（首次可为空列表）；server.py:654-657 原样 200 {\"ok\": True, \"results\": ...}；前端 probeNow（index.html:1433-1460）只靠本地 state.monitor.checking 防连点，该值来自轮询 status，后台监控轮在 UI 尚未刷新时抢到锁即触发，toast 按 r.results 汇总『全部在线/掉线』或『没有可检测账号』，无 stale/进行中提示。可达且无误判防线，P3 合适。",
    "merged_titles": [],
-   "id": "P3-18"
+   "id": "P3-18",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -1630,7 +1851,10 @@
    "confidence": "medium",
    "verify_reason": "failover.py:313-354 switch_to 与 357-374 restore 均无锁，server.py:1367-1410 两个 POST 路由在 ThreadingHTTPServer 线程中直调，前端只有各自按钮的 once 禁用（index.html:1969-1993）。需要修正一处细节：正常路径下 `saved.setdefault(str(item.index), item.metric)`（335）不会覆盖已存原值，因此『B 把当前值当原始值存库』仅在 A 的 set_setting 失败（339-341 吞异常）时成立；但互斥缺失本身成立——restore 读数→netsh→末尾清空 saved（369-373）与并发 switch 交错可导致：restore 清空后 switch 才应用 netsh 且其记录被清掉、或两次 switch 的 netsh（326/343-346）交错造成多网卡 metric=1 的中间/最终错误状态，最终默认路由度量被留在错误状态且无可恢复记录。P3 合适。",
    "merged_titles": [],
-   "id": "P3-19"
+   "id": "P3-19",
+   "status": "partial",
+   "commit": "c9efd87",
+   "notes": "已加进程内互斥；未加跨进程文件锁。"
   },
   {
    "severity": "P3",
@@ -1646,7 +1870,9 @@
    "confidence": "medium",
    "verify_reason": "monitor.py:562-583 for 循环只把 send_wol 包在 try 里；发送成功后 578 mark_wake_plan_run 与 579-583 add_event 裸调用，异常穿出 _dispatch_wake_plans 由 _loop 412-417 统一捕获。该轮后续计划被跳过；因 last_run 未更新，下一轮 wakeplan.should_fire（wakeplan.py:87-108，last_run 日期早于今天触发日即返回 True）会再次满足条件重复发 WOL 与重复事件。发送失败分支的 except 内 add_event（572）同样未隔离。属 DB 写入失败边界，P3 合适。",
    "merged_titles": [],
-   "id": "P3-20"
+   "id": "P3-20",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -1662,7 +1888,9 @@
    "confidence": "high",
    "verify_reason": "逐一核对：check_all 单账号 except 直接 self.store.add_event（monitor.py:1354-1360）、_prune_events except（1448-1451）、_dispatch_wake_plans except（571-576）、_notify except（781-788）、_check_network_identity except（631-637）均为裸调用；_safe_add_event（325-335）专为此场景准备却未被这些 except 使用。若 add_event 自身抛错（DB 被锁/磁盘满），check_all 的 except 内二次抛出会中断剩余账号检测并穿给 /api/check 与 _loop；_prune_events 的二次抛出在 1372 处带走同轮后续 usage 采样并令接口 500（结果已写入 last_results 但接口失败）。",
    "merged_titles": [],
-   "id": "P3-21"
+   "id": "P3-21",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -1678,7 +1906,9 @@
    "confidence": "high",
    "verify_reason": "monitor.py:384-392 `ok = (all(...) if results else False)`，无启用账号时 results=[] → ok=False；_all_unknown([]) 的 bool(results) 为 False 不触发升级；_next_delay 543-548 在热身窗口后（180s）对 not all_ok 返回 retry_interval=5（jitter 后 ~4.25-5.75s），而非 interval=15 或用户配置值。autostart 启动监控不校验是否有账号（server.py:2136-2138 仅看 settings），_maybe_sample_quality（monitor.py:450-461, 472-479）在无账号时仍会以空 portal_url + 默认 canary 每 60s 采样。测试未见对空账号延迟的覆盖。P3 合适。",
    "merged_titles": [],
-   "id": "P3-22"
+   "id": "P3-22",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -1694,7 +1924,9 @@
    "confidence": "high",
    "verify_reason": "server.py:1466-1470 minutes 上限 7*24*60=10080、limit 上限 2000，传入 store.list_quality_samples；storage.py:718-726 prune_quality_samples 全局保留最新 2000 行（monitor.py:44 DEFAULT_MAX_QUALITY_SAMPLES=2000，每小时在 _prune_aux_tables 执行）；quality.py 默认 DEFAULT_QUALITY_INTERVAL=60，monitor.py:454-457 按 max(5, quality_interval) 采样，2000 行≈33.3 小时。请求 minutes=10080 时超出部分已被裁剪，静默只返回约 33 小时样本，无截断标记。",
    "merged_titles": [],
-   "id": "P3-23"
+   "id": "P3-23",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -1710,7 +1942,9 @@
    "confidence": "high",
    "verify_reason": "storage.py:777 docstring『缺失字段保留 NULL，不伪造 0。』；storage.py:789-793 sum_bytes/sum_seconds/user_balance/wallet_balance 直接传 sample.get(...) 保持 None，而 devices 为 `int(sample.get(\"devices\") or 0)`，schema.sql 中 usage_samples.devices 列可 NULL。srun.session_info 目前总返回整型 devices（srun.py 中 _positive_int），但任何缺 devices 的直接调用都会落 0，与注释及「未知≠0」语义冲突。",
    "merged_titles": [],
-   "id": "P3-24"
+   "id": "P3-24",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -1726,7 +1960,9 @@
    "confidence": "high",
    "verify_reason": "paths.py:59-62 `override = os.environ.get(\"CAMPUSNET_DB\"); if override: return Path(override)`，无 strip/expanduser；对比 paths.py:22-24 data_home 对 CAMPUSNET_HOME 做 strip+expanduser，paths.py:68/74 对 CAMPUSNET_API_TOKEN_FILE/CAMPUSNET_INSTANCE_LOCK_FILE 做 expanduser。Store.__init__（storage.py:187-188）直接用该 Path 并 mkdir 父目录，设置 CAMPUSNET_DB=~/x.db 会在 cwd 下创建字面 `~` 目录，首尾空白同理。",
    "merged_titles": [],
-   "id": "P3-25"
+   "id": "P3-25",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -1742,7 +1978,9 @@
    "confidence": "medium",
    "verify_reason": "storage.py 只有 save/get/delete_portal_session（按 key 单行操作），无 prune/过期清理；monitor._prune_aux_tables（monitor.py:1453-1474）不涉及该表；全仓 session.clear 唯一调用点为 logout.py:503；server.py delete_account（439-449）只清冷却与 pause，update_account 也不清会话。session.py:22-28 使用固定盐 b'campusnet-session-key-v2' 的 PBKDF2，CHANGELOG 第 27 行确认由裸 SHA-256 改为 PBKDF2，旧行不再命中且无人清理。schema 为 updated_at 建了索引却无 TTL 清理。",
    "merged_titles": [],
-   "id": "P3-26"
+   "id": "P3-26",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -1758,7 +1996,10 @@
    "confidence": "high",
    "verify_reason": "monitor.py:1465-1472 读取 max_quality_samples / max_speed_tests / max_usage_samples / login_attempts_keep_days；server.py:745-771 _SETTING_KINDS 不含这四键，_coerce_setting（server.py:774-781）对非白名单键直接 400。grep set_setting 全部生产调用点（server.py 数组写入点、ddns、failover、logout、usage、monitor、menu、cli/net）均不写这四键，仅 tests/test_monitor.py:1194-1195 直接写 store。通过 API/控制台确实无法配置。",
    "merged_titles": [],
-   "id": "P3-27"
+   "id": "P3-27",
+   "status": "partial",
+   "commit": "c9efd87",
+   "notes": "server.py 可写白名单与 config.example.yml 已补 4 个裁剪阈值键（max_quality_samples / max_speed_tests / max_usage_samples / login_attempts_keep_days）；控制台/前端仍未暴露这 4 个键。"
   },
   {
    "severity": "P3",
@@ -1774,7 +2015,9 @@
    "confidence": "medium",
    "verify_reason": "storage.py:186-190 Store.__init__ 无条件调 init_db（storage.py:234-265）：遍历全部 CREATE TABLE/INDEX（IF NOT EXISTS 仍逐条执行），第 243 行无条件 BEGIN IMMEDIATE 取写锁，第 265 行无条件 `PRAGMA user_version = 9`（SQLite OP_SetCookie 会脏页写库头），即使版本已是 9；version>SCHEMA_VERSION 才跳过。doctor.py:79 `_storage_check` 以 Store(path) 打开做自检；bundle、account/net 等 CLI 也全部经 Store()（cli/account.py、cli/net.py:1579 等）。只读介质或 0400 权限库会因 BEGIN IMMEDIATE/写用户版本失败『attempt to write a readonly database』；多进程同时启动每次 Store() 都要抢写锁。",
    "merged_titles": [],
-   "id": "P3-28"
+   "id": "P3-28",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -1790,7 +2033,9 @@
    "confidence": "high",
    "verify_reason": "server.py:786-788 int 分支只判 isinstance 不判范围，max_events 在 _SETTING_KINDS（server.py:749），PUT /api/settings 经 838-846 直接落库。monitor.py:143-152 _int_setting 为 `int(store.get_setting(key, default) or default)`：-1 原样返回，0 被 or 吞成默认 2000。monitor.py:1411-1412 将结果交给 storage.py:438-450 prune_events，其 keep=max(1,int(keep))，故 max_events=-1 时每轮保留最新 1 条、清空历史事件（不可逆）。其它 int 键（interval/daily_login_limit 等）也仅靠各调用点 clamp，边界未兜。",
    "merged_titles": [],
-   "id": "P3-29"
+   "id": "P3-29",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -1806,7 +2051,9 @@
    "confidence": "high",
    "verify_reason": "逐条核对属实：cmd_speedtest 的 --clear-history/--history(832-838)、cmd_ddns --configure(545-576)、cmd_wifi --connect/--best(306-323) 均未判断 args.json 只打印文本；cmd_usage 无账号时 collect_all 返回 {\"ok\": False, \"items\": []} 无 error 键，文本路径 514-516 返回 0 而 --json 路径 510-512 返回 1；cmd_quality --history 空历史文本 760-762 返回 1 而 --json 757-759 返回 0；cmd_failover 无网卡文本 1214-1216 返回 1 而 --json 1201-1203 返回 0；_relaunch_elevated(1006-1017) 提权路径先打印中文提示再把日志原文输出，--json 被污染。以上均为输出/退出码一致性缺陷，维持 P3。",
    "merged_titles": [],
-   "id": "P3-30"
+   "id": "P3-30",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -1822,7 +2069,9 @@
    "confidence": "high",
    "verify_reason": "cli/account.py:28-42 cmd_add 只校验 name/username/password（非 pppoe/dot1x 时含 portal）非空，随后 88-104 直接构造 Account 入库，不校验 portal scheme、probe URL、interface 长度/控制字符、max_retries 1-20 范围、name 空白；server.py _account_from_payload 对 max_retries(113-119)、interface 长度与控制字符(134-137)、portal http(s)(149-154)、probe 绝对 http(s) URL(155-160) 全部 400 拒绝。cmd_add 的 --max-retries 仅 type=int 无 choices/range。证据成立，维持 P3。",
    "merged_titles": [],
-   "id": "P3-31"
+   "id": "P3-31",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -1838,7 +2087,9 @@
    "confidence": "high",
    "verify_reason": "对拍 server.py:1342-1343 (GET /api/ddns, POST /api/ddns/update) 与 1731-1734 (GET /api/usage, POST /api/usage/sample, GET /api/usage/history, GET /api/usage/summary) 与 openapi.py:22-83 _SUMMARIES，确无这 6 条；build()(openapi.py:106) 回落到 f\"{method} {path}\"。test_openapi 只断言 summary 非空故不会报红。证据成立，维持 P3（文档一致性）。",
    "merged_titles": [],
-   "id": "P3-32"
+   "id": "P3-32",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -1854,7 +2105,9 @@
    "confidence": "high",
    "verify_reason": "cli/net.py:697-698 `if args.replay: info = fixtures_mod.replay(args.replay)` 无 try；fixtures.py:178-183 replay 调 read_fixture，read_fixture(fixtures.py:146-147) 执行 Path(path).read_text，文件不存在/是目录抛 FileNotFoundError/IsADirectoryError；同函数 --from-file 分支 714-720 明确捕获 OSError 打印提示并返回 2，行为不一致。证据成立，维持 P3。",
    "merged_titles": [],
-   "id": "P3-33"
+   "id": "P3-33",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -1870,7 +2123,9 @@
    "confidence": "high",
    "verify_reason": "cli/__init__.py:163-164 两个选项挂在 p_wifi 上、帮助文本未限定仅 --scan/--best；cli/net.py:306-323 只有 --best 分支把 min_signal/prefer_5g 传给 wifi_mod.connect_best，--connect 分支调用 wifi_mod.connect_campus_wifi(patterns, connect_wait=...)；wifi.py:177-179 connect_campus_wifi 签名只有 (ssid_patterns, connect_wait)，内部 _best_saved_ssid(355-368) 调 rank_aps(scan(), wanted) 用默认 min_signal=0、prefer_5g=True。参数被静默忽略属实，维持 P3。",
    "merged_titles": [],
-   "id": "P3-34"
+   "id": "P3-34",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -1886,7 +2141,9 @@
    "confidence": "high",
    "verify_reason": "server.py:1947-1956 _install_dispatch 在 _match_route 未命中时用 `allowed = sorted({m for (m, p) in handler.routes if p == path})` 计算允许方法；路由表里模板路径是字面量（如 /api/accounts/{id}、/api/power/{action}），与具体 path(/api/accounts/1、/api/power/off) 永不相等 → allowed 为空 → 走 _serve_static 返回 404「找不到」，无 Allow 头；只有精确路由（如 POST /api/health）才返回 405。基础 ApiHandler._dispatch(295-304) 同样逻辑。证据成立，维持 P3。",
    "merged_titles": [],
-   "id": "P3-35"
+   "id": "P3-35",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -1902,7 +2159,9 @@
    "confidence": "high",
    "verify_reason": "属实：--txt-mute:#6b7686、--card:#1b212c、--bg:#0f1218（index.html:13-14），用于 12px .hint（131）、11.5px th（91）、11px .sub-time（132）、12px .card h3（48）。按 sRGB 相对亮度复算：#6b7686 对 #1b212c ≈ 3.51:1，对 #0f1218 ≈ 4.08:1，均低于 WCAG AA 普通文本 4.5:1（对照 --txt-dim #98a2b3 ≈ 6.3:1 合格）。P3 维持。",
    "merged_titles": [],
-   "id": "P3-36"
+   "id": "P3-36",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -1918,7 +2177,9 @@
    "confidence": "medium",
    "verify_reason": "属实：setInterval（index.html:2631-2641）每轮直接新发请求、不判在途；refresh()（1298-1334）没有 loadEvents 的 _eventsReq 序号守卫（1266-1271），慢响应晚于手动刷新返回可覆盖 state.accounts/state.monitor；pollProgress（916-932）也无并发守卫，900ms watcher 与 10s 轮询同 seq 并发时会重复 push。authPending 为真时轮询不停，refresh 收到 401 经 api() 820 行跳过 showAuth、823 行抛 'HTTP 401'，1323 行每 10s 重挂 '加载失败: HTTP 401'（去重窗口 4s < 10s），登录成功 hideAuth 后短时间内仍可能露出过期 toast。P3 维持。",
    "merged_titles": [],
-   "id": "P3-37"
+   "id": "P3-37",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -1934,7 +2195,9 @@
    "confidence": "medium",
    "verify_reason": "属实（按 CSS 算术）：.tabs gap 4/padding 0 18（index.html:54）、.tab padding 12px 14px/font-size 13.5px（55-58）。5 个标签共 12 个汉字约 162px + 内边距 5×28=140px + gap 16px ≈ 318px；375px 视口下 main 左右 14px、.panel 边框 2px、.tabs 左右 36px 后可用宽约 309px（360px 约 296px），媒体查询 193-215 未放宽 .tabs/.tab 也无 overflow-x:auto。flex 压缩使部分标签折行或触发裁切；390px 及以上才放得下。P3 维持。",
    "merged_titles": [],
-   "id": "P3-38"
+   "id": "P3-38",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -1950,7 +2213,9 @@
    "confidence": "high",
    "verify_reason": "属实：STAGE_TEXT（index.html:754-759）只有 start/probe/offline/retry/connect/logout/parse/submit/verify/done/fail/warn/abort/wait/browser/wifi；后端 monitor.py:910、941-943 emit_progress(account,'capport',…)，portal.py:1146 on_progress('login', '插件 … 接管登录…')（另 1898/1925/1936 emit('login',…)），renderProgress 902 行 `STAGE_TEXT[last?.stage] || '进行中'` 会把这些阶段退化显示为泛化的“进行中”，.pg-item 也无对应样式。P3 维持。",
    "merged_titles": [],
-   "id": "P3-39"
+   "id": "P3-39",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -1966,7 +2231,9 @@
    "confidence": "high",
    "verify_reason": "属实：service-worker.js:8 CACHE 恒定 'campusnet-shell-v1'，install 仅在 SW 脚本字节变化时执行 cache.addAll(ASSETS)（18-23），fetch 只做 network-first、仅失败时回退缓存（42-46）且成功后从不 cache.put，activate 只删异名缓存。git log 显示 service-worker.js 只有 24a05e1（2026-10-13）一次提交，此后 index.html 迭代到 2026-12-27（含 10-14 bcb0be7 的“连不上服务”失败态与 v2.9–v2.13 全部新面板）。已安装 PWA 离线打开时拿到的是 2026-10-13 的旧外壳，界面/逻辑与当前版本不一致；在线时靠 network-first 掩盖。P3 维持。",
    "merged_titles": [],
-   "id": "P3-40"
+   "id": "P3-40",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -1982,7 +2249,9 @@
    "confidence": "high",
    "verify_reason": "主结论属实：api() 的 clearTimeout 在 finally（index.html:817-819），120s 超时窗口覆盖 await res.json()；响应头已到、读正文期间被 abort 时，AbortError 被 793 行 `.catch` 吞成 {ok:false,error:'响应不是 JSON（HTTP …）'}，823 行抛出普通 Error（无 isNetwork/timeout），refresh() 1318 行 unreachable=false、顶栏保持在线，用户得到方向错误的提示。子论据需修正：initAuth 的 timer 在 871-873 的 finally 中早于 878 行 res.json() 已清除，“10 秒正文超时被当成 authenticated:true”不成立；但 200 非 JSON 仍会被 878 行兜成 {required:false,authenticated:true}。核心缺陷成立，P3 维持。",
    "merged_titles": [],
-   "id": "P3-41"
+   "id": "P3-41",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -1998,7 +2267,9 @@
    "confidence": "high",
    "verify_reason": "代码属实：connectWifi（index.html:2032-2038）无 try/catch，按钮绑定 2014-2016 不接 Promise，api() 对 500/超时/断网/非 JSON 抛错（823-828）会造成 unhandled rejection 且无任何 toast；同页 loadWifiScan/switchFailover 都有 try/catch。但正常业务失败路径 server.py:1437-1451 返回 HTTP 200 + ok:false + detail，2035 行 toast 会显示，仅传输层/服务异常时缺反馈，影响面小于原判 P2，降为 P3。",
    "merged_titles": [],
-   "id": "P3-42"
+   "id": "P3-42",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -2014,7 +2285,9 @@
    "confidence": "high",
    "verify_reason": "属实：setBootstart（index.html:1625-1641）先 btn.disabled=true，只有成功路径 renderBootstart 会按服务端状态解锁；catch 只 toast + await loadBootstart() + 改 bootHint，而 loadBootstart 的 catch（1618-1622）只改 badge/hint、不恢复按钮 disabled。服务不可达/超时导致 install/uninstall 失败时 loadBootstart 极可能同样失败，按钮会一直灰着，直到切走再切回设置页触发 2269 行 loadBootstart 成功或刷新整页；对照 registerBootTask 有 finally 解锁（1665-1668）。P3 维持。",
    "merged_titles": [],
-   "id": "P3-43"
+   "id": "P3-43",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -2030,7 +2303,9 @@
    "confidence": "high",
    "verify_reason": "属实：2538 行 `if (r.portal_url) $('fPortal').value = r.portal_url` 写入的是账号弹窗内的 #fPortal（626），但触发按钮 #btnDetectPortal 位于设置页（522），弹窗打开时 modal-bg 全屏覆盖、设置页按钮点不到；点“+ 添加账号”时 openModal(null)（1366-1368）执行 set('fPortal', acc?.portal_url) 将其重置为 ''，编辑已有账号也会覆盖为 acc.portal_url。全文件 fPortal 仅 1368/1392/2538 出现，无其它读取/传递，2538 的赋值为死代码，预填意图完全失效。P3 维持。",
    "merged_titles": [],
-   "id": "P3-44"
+   "id": "P3-44",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -2046,7 +2321,9 @@
    "confidence": "high",
    "verify_reason": "属实：#btnDetectPortal 内联 onclick（index.html:2531-2540，注释自述探测链能走几十秒）无 disabled/once；#btnPowerPrep 直接绑 runPowerPrep（2506，2479-2501 无锁，每次点击重写“体检中…”并可能弹两次 confirm，_prepLoaded 只在 loadPowerPrep 里用）；generatePair（2558-2589）无锁，连点会生成两个都有效的配对码且只显示后一个；#btnSpeedRefresh 直接绑 loadSpeed（2280，60s 超时）；#btnPowerInfo 直接绑 loadWakeHint（2336）。与同页 once() 约定（1010-1015）不一致，连点会并发重复请求并互相覆盖结果。P3 维持。",
    "merged_titles": [],
-   "id": "P3-45"
+   "id": "P3-45",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -2062,7 +2339,9 @@
    "confidence": "high",
    "verify_reason": "属实：loadSettings（index.html:1495）用 `settings.interval ?? 60`，state 初值（678）也是 60；后端 DEFAULT_INTERVAL=15（monitor.py:33），MonitorManager.ensure()（1512-1519）只读 _int_setting 不写回 settings，autostart 启动（server.py:2136-2139）同样不落库；仅 monitor/start 请求体带 interval（server.py:680-684）或 restart 带参（monitor.py:1546-1548）时才写入。全新库 /api/settings 无 interval 键 → 首次打开设置页显示 60 而实际按 15 跑，用户不改间隔直接点“保存设置”就把 15 静默写成 60（saveSettings 1532 行默认 60 并随 PUT 落库）。CHANGELOG:431 印证默认值已改为 15 秒。P3 维持。",
    "merged_titles": [],
-   "id": "P3-46"
+   "id": "P3-46",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -2078,7 +2357,9 @@
    "confidence": "high",
    "verify_reason": "属实：.tab 有 role=tab/aria-selected（index.html:290-296、2256-2270），但全文件无 aria-controls、无 role=tabpanel/aria-labelledby、无方向键处理；账号弹窗有 role=dialog aria-modal（618），但 openModal（1375-1376）只 focus #fName，无 Tab 焦点陷阱、背景无 inert/aria-hidden、关闭（btnCancel/modalBg/Escape 2273-2275、2542）不还原焦点；令牌遮罩是 div.auth-bg+form（238-246）无 role=dialog/aria-modal，showAuth（836-841）仅 focus 输入框。P3 维持。",
    "merged_titles": [],
-   "id": "P3-47"
+   "id": "P3-47",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -2094,7 +2375,9 @@
    "confidence": "high",
    "verify_reason": "background.js:538-581 的监听器把整个 switch 包在立即执行的 async IIFE 中，返回 true 却既无 .catch 也无统一 try/catch；任一等候（load() 的 chrome.storage.local.get、chrome.alarms.getAll、checkOnce 里 404-406 位于 try 之外的 await saveState()、setEnabled→applySchedule 的 chrome.alarms.create）拒绝时 sendResponse 永不被调用，port 保持打开。popup.js 的 send()（popup.html:91-93）只用 callback 包 Promise，永不 resolve，btnToggle 的 finally（188-190）不执行；options.html 的 send 同样挂起。属结构性缺陷，触发依赖存储/API 异常，概率低，P3 合理。",
    "merged_titles": [],
-   "id": "P3-48"
+   "id": "P3-48",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -2110,7 +2393,9 @@
    "confidence": "high",
    "verify_reason": "manifest.json:11-14 确实声明 http://*/* 与 https://*/*，permissions 只有 storage/alarms/notifications，无 optional_host_permissions、无 activeTab。background.js 实际请求目标仅为用户配置的 portalUrl/probeUrls（92-132、192-199）与固定 LOCAL_SERVICE_URL='http://127.0.0.1:2268'（40、359、380）。全量 host 权限对任意门户/探活地址都免二次授权，属过宽权限，P3 定位合适。",
    "merged_titles": [],
-   "id": "P3-49"
+   "id": "P3-49",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -2126,7 +2411,10 @@
    "confidence": "medium",
    "verify_reason": "background.js:192-199 确为 POST + application/x-www-form-urlencoded + redirect:'follow'，body 含 username 与 encodePassword(password, mode)（169-178）。Fetch 规范与 Chrome 实现对 307/308 保留方法与 body 重新发送到新 URL；manifest.json 的 host_permissions 覆盖全部 http/https，跨域重定向不被扩展 SW 拦。options.html:63 默认示例为明文 http://10.0.0.1/...，明文场景下密码本已可被在途窃听，具体新增风险集中在门户配置错误或 HTTPS 门户自身 3xx/308 跳另一主机；属于真实弱点但触发依赖门户行为，P3 合适。",
    "merged_titles": [],
-   "id": "P3-50"
+   "id": "P3-50",
+   "status": "partial",
+   "commit": "c9efd87",
+   "notes": "取 origin 校验替代 redirect:'manual'。"
   },
   {
    "severity": "P3",
@@ -2142,7 +2430,9 @@
    "confidence": "medium",
    "verify_reason": "background.js:448 `const allOnline = results.every(item => item.online);` 只读 online，忽略 CheckOutcome.as_dict 的 state/skipped（monitor.py:121-132）。server.py:654-657 `/api/check` 直接返回 monitor.check_all()，而 check_all（monitor.py:1337-1391）对 enabled 账号逐一调用 check_account：手动下线暂停返回 STATE_PAUSED/online=False（monitor.py:750-757），match_ssid/match_gateway 跳过返回 STATE_UNKNOWN/online=False/skipped=True（monitor.py:853-873），异常记 STATE_UNKNOWN（monitor.py:1358 附近）。这些非故障结果会让 allOnline=false，导致徽标变红、写 warning 日志并在 onAlarm 路径触发 notifyOnTransition 掉线通知。注意该分支只在探活本身失败后才进入（409-418 已提前返回），所以主要是语义误判与误报通知，非 P0/P1；P3 恰当。",
    "merged_titles": [],
-   "id": "P3-51"
+   "id": "P3-51",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -2158,7 +2448,9 @@
    "confidence": "high",
    "verify_reason": "api.dart:33 `final response = await request.close().timeout(timeout);` 有超时，但 34 行 `await response.drain<void>();` 无 .timeout；对比同文件 _call 在 160 行对响应体 `.join().timeout(timeout)`。connectionTimeout 与前面两个 .timeout 只覆盖建连与响应头，不覆盖 body 读取；服务端/半开连接在响应头后卡住时 ping 永不返回，setup_page 的 _checking、console_page 的 _probing、wake_view 的等待循环都会卡在 await ping 上（drain 期间不抛出，故与发现 2 的异常路径不同）。证据属实，触发条件窄，P3。",
    "merged_titles": [],
-   "id": "P3-52"
+   "id": "P3-52",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -2174,7 +2466,9 @@
    "confidence": "high",
    "verify_reason": "options.html:261-264 refreshState 直接 `await chrome.runtime.sendMessage({ type: 'getState' })`，无 try/catch；322-324 行 loadSettings()、refreshState()、setInterval(refreshState, 4000) 均无兜底（对比同文件 applyScheduleRefresh 232-240 与 sendEnabledRefresh 242-249 都 catch 了）。扩展在 chrome://extensions 重载/更新后旧页面上下文失效，sendMessage 会同步抛错或返回拒绝的 Promise，导致每 4 秒一条 unhandled rejection 且 #currentState 停在「读取中…」。证据属实，P3。",
    "merged_titles": [],
-   "id": "P3-53"
+   "id": "P3-53",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -2190,7 +2484,9 @@
    "confidence": "medium",
    "verify_reason": "check_distribution.py:75-77 正则强制 `[a-z]:[\\\\/]+Users[\\\\/]+`，`/Users/alice`、`/home/alice` 完全不命中；test_distribution_check.py:55 的占位样例 `\"/Users/campusnet\"` 确实只因没有盘符才不报。项目明确支持 macOS/Linux（install.sh 默认落 `$HOME/Library/Application Support/campusnet` 或 `$HOME/.local/share/campusnet`、发布 macos-arm64 二进制），Unix 家目录绝对路径写进随包文件时不会报「疑似本机用户路径」。",
    "merged_titles": [],
-   "id": "P3-54"
+   "id": "P3-54",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -2206,7 +2502,10 @@
    "confidence": "medium",
    "verify_reason": "docker-compose.tailscale.yml:21 `image: tailscale/tailscale:latest`，L36-39 `cap_add: [NET_ADMIN, SYS_MODULE]`，L35 挂载 `/dev/net/tun`，全部属实。.github/dependabot.yml 只有 docker directory `/`（Dockerfile），且依赖的也是浮动 tag，无法触发有效 pin；仓库其他 action 全部钉 SHA 而此高权限 sidecar 用 `:latest`，部署不可复现。",
    "merged_titles": [],
-   "id": "P3-55"
+   "id": "P3-55",
+   "status": "fixed",
+   "commit": "99f5246",
+   "notes": "单独提交 99f5246（docker-compose.tailscale.yml 首版漏提）。"
   },
   {
    "severity": "P3",
@@ -2222,7 +2521,9 @@
    "confidence": "high",
    "verify_reason": "check_distribution.py:217 直接 `root.rglob(\"*\")`，L224 打印「已检查 0 个拟分发文件，未命中已配置规则」并 `return 0`。本机 Python 3.13 实测：对不存在路径与空目录 `Path.rglob(\"*\")` 都返回空迭代器不抛异常（pathlib 内部吞掉 OSError）。因此 release.yml:143 若 `dist/${NAME}` 拼错、为空(此时 `utils/local_sensitive.txt` 被删 L109)，探索性扫描静默绿灯。",
    "merged_titles": [],
-   "id": "P3-56"
+   "id": "P3-56",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -2238,7 +2539,9 @@
    "confidence": "high",
    "verify_reason": "release.yml:403-404 的注释明确写「故意留在 v4……下次发版时再升」，紧接 L405/L412/L418 实际是 `actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8`。git show a666d8b（dependabot PR #26）证实它把三处 `@v4` 改成 `@v8` 且完整保留这段注释。注释与代码相反属实。",
    "merged_titles": [],
-   "id": "P3-57"
+   "id": "P3-57",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -2254,7 +2557,9 @@
    "confidence": "medium",
    "verify_reason": "install.sh:49-55 只要 `command -v python3` 成立就固定 `PY=python3`，L63-65 版本 <3.10 直接 `die`，不会再去试 `python`；install.bat:13-18 确实逐个候选做 `>= (3,10)` 版本校验。核心行为与核心证据属实（注：证据说 install.ps1:39-42「选第一个满足 >=3.10 的候选」不准确——ps1 同样是循环里取第一个存在的候选后即 break，然后在 L46-52 因版本过低 Die，并未换下一个候选；但这条不改变 install.sh 的缺陷成立）。在 python3 为旧版而 python 为新版的机器上 Linux/macOS 一键安装会直接失败。",
    "merged_titles": [],
-   "id": "P3-58"
+   "id": "P3-58",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -2273,7 +2578,9 @@
    "merged_titles": [
     "install.sh 升级分支 git pull 失败无兜底直接退出；透传参数用字符串拼接会按空格拆词"
    ],
-   "id": "P3-59"
+   "id": "P3-59",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -2289,7 +2596,9 @@
    "confidence": "medium",
    "verify_reason": "utils/requirements-dev.txt 仅 pytest>=9.2.0、pytest-cov>=7.1.0、pyyaml>=6.0.5；README.md:789 与 934 都只让 `pip install -r utils/requirements-dev.txt`；.pre-commit-config.yaml:11-15 的 campusnet-ruff 钩子 `language: system` 执行 `python -m ruff check ...`；CONTRIBUTING.md 明确写 `pre-commit install` 后同样会跑 ruff；ruff 版本只硬编码在 ci.yml:35。照 README 装依赖后启用 pre-commit 会因 No module named ruff 被拦，本地版本也与 CI 的 0.17.8 漂移。",
    "merged_titles": [],
-   "id": "P3-60"
+   "id": "P3-60",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -2305,7 +2614,9 @@
    "confidence": "medium",
    "verify_reason": "ci.yml:189 当前文件检查含 `*.db *.db-wal *.db-shm .env *.key config.json`；ci.yml:208 历史检查仅 `'database/.*\\.db$' '\\.campusnet_obf\\.key$' '\\.api-token$' '^config\\.json$'`，确实漏了 `.env`、通用 `*.key`、`*.db-shm`，且 `.db` 只匹配 `database/` 下路径（`_tmp/`、根目录等其他路径的历史库文件不命中）。（小瑕疵：`database/.*\\.db$` 实际也能匹配 `database/backup/*.db`，所以「漏 database/backup/」不准确；`database/backup/` 下非 .db 文件才漏。）历史中若曾提交过根目录 `.env` 或任意 `*.key`，该门禁不会报警。",
    "merged_titles": [],
-   "id": "P3-61"
+   "id": "P3-61",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -2321,7 +2632,9 @@
    "confidence": "high",
    "verify_reason": "check_distribution.py:106 `DISTRIBUTION_DOC = frozenset({\"doc/自测指南.md\"})`，is_distribution_source(131-136) 只认 DISTRIBUTION_TOP/DISTRIBUTION_DOC/doc/images；而 release.yml:82 明确 `cp \"doc/深度研究-隐身反检测与门户协议.md\" \"dist/${NAME}/doc/\"`（git show b174525 证实），文件确实存在且 README.md:497 有链接；test_distribution_check.py:126-150 的覆盖面测试也未列它。CI 的 `--repo` 扫描（ci.yml:220）与 pre-commit 扫描因此看不到这份公开分发的文档，只在打 tag 时的 `--root` 扫描才覆盖。",
    "merged_titles": [],
-   "id": "P3-62"
+   "id": "P3-62",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -2337,7 +2650,9 @@
    "confidence": "high",
    "verify_reason": "release.yml:58-63 要求 tag 去掉 v 后与 campusnet.__version__ 逐字相等；而 __version__ 被 test_version_consistency.py:20,34 的正则 `^## \\[(\\d+\\.\\d+\\.\\d+)\\]` 钉成纯 semver，且 manifest.json:4 的 version 必须等于 __version__（Chrome 清单只接受点分整数）。因此 `v2.13.0-rc1` 无论改哪处都会红。矛盾证据属实：release.yml:374-377 专门用 `*-*` 分支处理带连字符的预发布 tag，CHANGELOG.md:975 也把它记为特性，而 release.yml:442-448 的 `gh release create` 没有 `--prerelease`。",
    "merged_titles": [],
-   "id": "P3-63"
+   "id": "P3-63",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -2353,7 +2668,10 @@
    "confidence": "high",
    "verify_reason": "ci.yml:38 与 .pre-commit-config.yaml:13 的 ruff 命令为 `ruff check project/backend/campusnet utils detection audit`，不含 project/backend/tests；pyproject.toml [tool.ruff] extend-exclude 仅排除 _tmp/build/dist/交付文件/协作记忆，无 tests 排除，说明 tests 确实漏检。ci.yml:80 注释写「门禁卡 90%：当前约 92%」，而 _tmp/full_round5_d.log 实测 TOTAL 14980/1385 = 90.75%（距 --cov-fail-under=90 仅 0.75pt），且命令无 --cov-branch。",
    "merged_titles": [],
-   "id": "P3-64"
+   "id": "P3-64",
+   "status": "partial",
+   "commit": "c9efd87",
+   "notes": "tests 目录 ruff 接入未做。"
   },
   {
    "severity": "P3",
@@ -2372,7 +2690,9 @@
    "merged_titles": [
     "CONTRIBUTING 把不带 detection/audit 的 pytest 命令写成「CI 同款」，与 ci.yml 实际命令不符"
    ],
-   "id": "P3-65"
+   "id": "P3-65",
+   "status": "fixed",
+   "commit": "c996179"
   },
   {
    "severity": "P3",
@@ -2388,7 +2708,9 @@
    "confidence": "high",
    "verify_reason": "coverage 日志 shortcuts.py missing 67-82（_windows_desktop 整个注册表读取/expandvars/is_dir 校验）、91-92、96、103、110-119（desktop_dir 在 platform=None 时的实况解析分支）、178（_run_powershell 成功返回）与 297。test_shortcuts.py:104-123 全部显式传 platform=\"windows\"，:59 打桩 _run_powershell，无任何测试调用 desktop_dir() 不带参数或直接测 _windows_desktop。",
    "merged_titles": [],
-   "id": "P3-66"
+   "id": "P3-66",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -2404,7 +2726,9 @@
    "confidence": "high",
    "verify_reason": "detection/test_detection.py:65-68 test_http_signatures_pass_fixtures 第 67、68 行逐字相同：assert net.evaluate_http(signatures, net.load_jsonl(net.HTTP_FIXTURES)) == [] 出现两次；同文件 :36-44 的 task name 测试有负控对照，HTTP 端仅有正例，evaluate_http 退化为恒空列表也不会失败。",
    "merged_titles": [],
-   "id": "P3-67"
+   "id": "P3-67",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -2420,7 +2744,9 @@
    "confidence": "high",
    "verify_reason": "coverage 日志 monitor.py missing 414-415、422-423、428-432、441-442（_loop 中 wake/quality/next_delay/整体兜底 except 写 error 事件）、528-534（_send_quality_notify 异常吞掉）、565、571-577（_dispatch_wake_plans send_wol 失败与非法 schedule）、623-638（_check_network_identity 中 wifi_auto_connect 连回失败/异常兜底）。test_netmatch.py:284-307 只桩 ensure 成功路径；test_monitor.py 未见触发上述失败路径（coverage 亦证实未执行）。证据中 441-444 实际为 441-442 起始，属行号范围小偏差，不影响结论。",
    "merged_titles": [],
-   "id": "P3-68"
+   "id": "P3-68",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -2436,7 +2762,9 @@
    "confidence": "medium",
    "verify_reason": "coverage 日志 setup_flow.py missing 56-75（install_browser_deps 整个函数体，含 pip/playwright 两条 subprocess 与非零返回/异常分支）；test_setup_flow.py:73-88 直接 monkeypatch setup_flow.install_browser_deps 本身。usage.py missing 177-186（save_samples 函数体），全仓库 grep save_samples 仅命中定义行 usage.py:175，无调用方也无不测。",
    "merged_titles": [],
-   "id": "P3-69"
+   "id": "P3-69",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -2452,7 +2780,9 @@
    "confidence": "high",
    "verify_reason": "coverage 日志 speedup.py missing 371-382（_reg_get_text）、387-394（_physical_up_guids）、402-428（active_ipv4_interfaces）。test_speedup.py:802、:813 monkeypatch.setattr(sp, \"active_ipv4_interfaces\", ...)，整个仓库没有对这三个函数的直接断言。",
    "merged_titles": [],
-   "id": "P3-70"
+   "id": "P3-70",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -2468,7 +2798,9 @@
    "confidence": "high",
    "verify_reason": "test_dot1x_pppoe.py:814 `assert pppoe.list_entries() == [] or pppoe.list_entries() is not None`；pppoe.py:404-408 list_entries 返回类型为 list[str]，永不返回 None，故该布尔式恒真。同文件 :837 已有 `assert pppoe.list_entries() == []`。另注意该用例只 monkeypatch 了 _windows_only（:811），未改 os.name，在 Windows 上 list_entries 会进入 _ras_list 真实 Win32 路径，恒真断言还掩盖了这一调用。",
    "merged_titles": [],
-   "id": "P3-71"
+   "id": "P3-71",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -2484,7 +2816,9 @@
    "confidence": "high",
    "verify_reason": "drcom.py:227-235 在 fetch_rcn 为空时继续以 JSONP POST {root}/portal/login（不带 rcn），detail 记 rcn=no（267 行）；drcom.login 只返回 success/already_online/failed/error（interpret 见 drcom.py），portal.py:1521 的 `if \"rcn\" in message` 分支（退回 http_login）在 drcom.login 正常路径不可达——只有 state==\"error\" 才进，而 drcom.login 仅「未配置门户地址」时返回 error。README:431 与 723-724 的表述才是正确的；README:701 表格过期，P3。",
    "merged_titles": [],
-   "id": "P3-72"
+   "id": "P3-72",
+   "status": "fixed",
+   "commit": "c996179"
   },
   {
    "severity": "P3",
@@ -2500,7 +2834,9 @@
    "confidence": "high",
    "verify_reason": "grep wipe_file|wipe_files 仅命中 stealth.py:317/336 定义与 tests/test_stealth.py:141-150；detection/README.md:109 与 doc/威胁情报-隐身层技术拆解与检测特征.md:33/263 均明确写「无生产调用点」；credentials.py 无擦除调用。README:488 的「用于一次性凭据/导出文件」属过度声明，P3。",
    "merged_titles": [],
-   "id": "P3-73"
+   "id": "P3-73",
+   "status": "fixed",
+   "commit": "c996179"
   },
   {
    "severity": "P3",
@@ -2516,7 +2852,9 @@
    "confidence": "high",
    "verify_reason": "crypto.py:1-3 注释与 59-63 行 obfuscate 在 os.name == \"nt\" 时先走 _dpapi_protect，成功返回 v3.dpapi.*，只有非 Windows 或 DPAPI 不可用才回退 ~/.campusnet_obf.key 的 v2 HMAC 流密码；README:843 与 SECURITY.md:33 也写 Windows 走 DPAPI。README:914 单平台化表述与代码不符且自相矛盾，P3。",
    "merged_titles": [],
-   "id": "P3-74"
+   "id": "P3-74",
+   "status": "fixed",
+   "commit": "c996179"
   },
   {
    "severity": "P3",
@@ -2532,7 +2870,9 @@
    "confidence": "high",
    "verify_reason": "README:926「发现安全问题请开 issue 或直接联系作者。」；SECURITY.md:10-12 要求走 GitHub Security 的 Report a vulnerability 或已有私密联系方式，并明确「不要在公开 Issue 中提交真实账号、密码、令牌、密钥、数据库、Cookie 或含敏感内容的抓包」。引导方向相反，P3。",
    "merged_titles": [],
-   "id": "P3-75"
+   "id": "P3-75",
+   "status": "fixed",
+   "commit": "c996179"
   },
   {
    "severity": "P3",
@@ -2548,7 +2888,9 @@
    "confidence": "high",
    "verify_reason": "README:988 表格确写默认 `random`；stealth.py:60 DEFAULT_PROFILE = \"chrome\"，95 行 env 默认取 DEFAULT_PROFILE；同一 README:483 也写 stealth_profile 默认 chrome。属实，P3。",
    "merged_titles": [],
-   "id": "P3-76"
+   "id": "P3-76",
+   "status": "fixed",
+   "commit": "c996179"
   },
   {
    "severity": "P3",
@@ -2564,7 +2906,9 @@
    "confidence": "high",
    "verify_reason": "shortcuts.py:31-39 DEFAULT_SHORTCUTS 只有一项 Shortcut(\"校园网自连\", (\"menu\",), ...)，注释明写「桌面只留一个入口：打开菜单」；README:349 仍写「每种用法一个」，cli/__init__.py 约 471 行 shortcut 子命令 help 仍是「在桌面生成每种用法的快捷方式」；README:810 写「一个入口」。P3。",
    "merged_titles": [],
-   "id": "P3-77"
+   "id": "P3-77",
+   "status": "fixed",
+   "commit": "c996179"
   },
   {
    "severity": "P3",
@@ -2580,7 +2924,9 @@
    "confidence": "high",
    "verify_reason": "README:422 只列丢包/延迟/抖动/DNS/门户五项；quality.py:230-241 文档与实现还有外网 HTTP 往返超 100ms 每 ms 扣 0.15、最多 15，且 quality.py:296/305/329/345 确实采集并传入 canary_ms（非死代码）。按 README 手算会与输出偏差最多 15 分，P3。",
    "merged_titles": [],
-   "id": "P3-78"
+   "id": "P3-78",
+   "status": "fixed",
+   "commit": "c996179"
   },
   {
    "severity": "P3",
@@ -2596,7 +2942,9 @@
    "confidence": "high",
    "verify_reason": "stealth.py:259 _MASK = \"[REDACTED]\"（全仓 grep 不到「已隐藏」字样）；IPv4/MAC 打码为 [IP]/[MAC]（299-300）；路径脱敏仅把 str(Path.home()) 替换为 ~（302-306），不是 README:486 所称的盘符路径 C:\\Users\\xxx 统一替换；_PORTAL_QUERY_RE 只匹配 /eportal/ 与 /cgi-bin/ 路径（273-275）。文档与实现不符，P3。",
    "merged_titles": [],
-   "id": "P3-79"
+   "id": "P3-79",
+   "status": "fixed",
+   "commit": "c996179"
   },
   {
    "severity": "P3",
@@ -2615,7 +2963,9 @@
    "merged_titles": [
     "detection 文档计数与基线说明过期，JA3 基线复现脚本未入库"
    ],
-   "id": "P3-80"
+   "id": "P3-80",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -2631,7 +2981,9 @@
    "confidence": "high",
    "verify_reason": "doc/深度研究-隐身反检测与门户协议.md 第 40-42 行写「本次仍保留探针判定；文档中记录为后续方向」，第 152-154 行「未做与边界」把 CAPPORT API（RFC 8908/8952）与 DHCP option 114 一并列为未做；实际已有 capport.py（CLI 子命令 cli/__init__.py:574-581）、monitor.py:14/903-963 的 captive_api 判定与 user-portal-url 采用，README:434 与 CHANGELOG 也记录该功能。仍缺的只是 option 114 地址发现。属过期表述，P3。",
    "merged_titles": [],
-   "id": "P3-81"
+   "id": "P3-81",
+   "status": "fixed",
+   "commit": "c996179"
   },
   {
    "severity": "P3",
@@ -2647,7 +2999,9 @@
    "confidence": "high",
    "verify_reason": "doc/自测指南.md:188 写「等 60 秒（默认间隔）」；monitor.py:34 DEFAULT_INTERVAL = 15，35 行注释明确对比早先 60 秒；README:27 也写 15 秒。P3。",
    "merged_titles": [],
-   "id": "P3-82"
+   "id": "P3-82",
+   "status": "fixed",
+   "commit": "c996179"
   },
   {
    "severity": "P3",
@@ -2663,7 +3017,9 @@
    "confidence": "high",
    "verify_reason": "doc/自测指南.md:15 `cd %USERPROFILE%\\Desktop\\校园网自连`，223 行加载扩展目录同样硬编码；README:127-128 要求 clone 后 cd campusnet。按 README 克隆的贡献者按指南执行会找不到目录，P3。",
    "merged_titles": [],
-   "id": "P3-83"
+   "id": "P3-83",
+   "status": "fixed",
+   "commit": "c996179"
   },
   {
    "severity": "P3",
@@ -2679,7 +3035,9 @@
    "confidence": "high",
    "verify_reason": "doc/自测指南.md:99 示例写「retry 第 1/2 次尝试登录」；指南 add 命令未传 --max-retries，cli/__init__.py:144 默认 3，storage.py:49 Account.max_retries=3，monitor.py:1208 total = max_retries 输出「第 {attempt}/{total} 次」。实际会显示 1/3，P3。",
    "merged_titles": [],
-   "id": "P3-84"
+   "id": "P3-84",
+   "status": "fixed",
+   "commit": "c996179"
   },
   {
    "severity": "P3",
@@ -2695,7 +3053,9 @@
    "confidence": "high",
    "verify_reason": "doc/自测指南.md:235 写 0.25 分钟（15 秒）并让等 15 秒看 badge；background.js:46 ALARM_MIN_MINUTES = 0.5，517 行 Math.max 夹取；options.html:87 input min=\"0.5\"、88 行 hint「最小 0.5 分钟（30 秒）」、204 行 Math.max(0.5, ...)。照做必然等不到 15 秒变化，P3。",
    "merged_titles": [],
-   "id": "P3-85"
+   "id": "P3-85",
+   "status": "fixed",
+   "commit": "c996179"
   },
   {
    "severity": "P3",
@@ -2711,7 +3071,9 @@
    "confidence": "medium",
    "verify_reason": "bootstart.py:680-691：先 _write_entry 写单元，随后 systemctl --user daemon-reload/enable 失败即返回 BootStatus(installed=False)，单元文件已落盘；748-755：unit_existed 时先 systemctl --user disable，非 0 直接 return，不到 757-764 的 unlink。systemctl --user 在无 XDG_RUNTIME_DIR/user bus 的 root/SSH 会话会报 Failed to connect to bus，属可达环境。P3 合理。",
    "merged_titles": [],
-   "id": "P3-86"
+   "id": "P3-86",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -2727,7 +3089,9 @@
    "confidence": "high",
    "verify_reason": "bootstart.py:401-403 log_path()=ROOT/database/autostart.log；windows_launcher_text 474-475 `>> \"{log_path()}\" 2>&1`；macos_plist_text 576-579 StandardOutPath/StandardErrorPath 同一文件。cli/service.py:16 调 setup_logging()，logging_setup.py:218-235/253-262 安装 _TeeStream 把 stdout/stderr 同时写入 database/logs/campusnet-YYYY-MM-DD.log（46-53），prune 仅 glob campusnet-*.log（89-101）。全仓 grep LOG_NAME/autostart.log 仅 bootstart 定义与使用，无截断/轮转。双写与无上限增长成立。P3 合理。",
    "merged_titles": [],
-   "id": "P3-87"
+   "id": "P3-87",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -2743,7 +3107,9 @@
    "confidence": "high",
    "verify_reason": "utils/boot-acceptance.py:11 docstring 写「或直接 --wait 等它自己好」，但 main() 93-98 argparse 只定义 --timeout/--interval/--json，传 --wait 会被 argparse 以退出码 2 拒绝。P3/info 级文档不一致，P3 合理。",
    "merged_titles": [],
-   "id": "P3-88"
+   "id": "P3-88",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -2759,7 +3125,9 @@
    "confidence": "high",
    "verify_reason": "doctor.py:79 `store = Store(path)`；storage.py:186-190 __init__ 直接调用 init_db()(234-265)，执行 PRAGMA journal_mode=WAL、建表、_migrate_v2/v8/v9 并写 `PRAGMA user_version = SCHEMA_VERSION`；因此 doctor.py:84-89 重读的 version 必然等于 SCHEMA_VERSION，「下次启动会执行迁移」WARN 不可达。doctor.py:3 自称「只做只读检查…不会改配置」，setup_flow.py:120 也把 doctor.run 当第 4 步自检。P3 合理。",
    "merged_titles": [],
-   "id": "P3-89"
+   "id": "P3-89",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -2775,7 +3143,9 @@
    "confidence": "high",
    "verify_reason": "bootstart.py:653-672 mode=='task' 注册成功后直接 return，无 _windows_launcher_path().unlink()；674-676 auto 分支写启动项前不检查 task_registered()；status() 785-793 命中计划任务即 early-return，残留 .cmd 不可见；只有 uninstall() 737-746 两边都清。两份载体在登录时各拉起一次，靠 SingleInstance 锁第二份退出，属实。P3 合理。",
    "merged_titles": [],
-   "id": "P3-90"
+   "id": "P3-90",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -2791,7 +3161,9 @@
    "confidence": "high",
    "verify_reason": "power.py:52-75 shutdown_command/reboot_command 开头 delay = max(0,int(delay)) 后仅 win32 分支使用 /t delay，darwin/linux 分支返回 osascript、shutdown -h now、systemctl poweroff/reboot 均不含 delay（delay 变量未被使用）。CLI cli/__init__.py:396-397 暴露 --delay，cli/power.py:83/86 传入 args.delay。Linux/macOS 上 power off --delay 60 立即关机成立。P3 合理。",
    "merged_titles": [],
-   "id": "P3-91"
+   "id": "P3-91",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -2807,7 +3179,9 @@
    "confidence": "medium",
    "verify_reason": "已核实字面量位置：powerprep.py:162、225、438，speedup.py:169、308、338；bootstart.py:171-202 有 _child_env_with_modules（补 C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\Modules）与 which(powershell) or which(pwsh) 回退，ipv6.py:46-47/122 与 speedup.py:431-434 有自己的 _powershell_exe() 却未覆盖上述调用点，也都没有 PSModulePath 修复。仅 pwsh 环境与 PSModulePath 被覆盖环境会失败，属环境相关。P3 合理。",
    "merged_titles": [],
-   "id": "P3-92"
+   "id": "P3-92",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -2823,7 +3197,9 @@
    "confidence": "high",
    "verify_reason": "speedup.py:209 `ssid = _find_value(pairs, \"SSID\")`；_find_value 142-148 做 key 子串匹配，'ssid' in 'bssid' 为真；_kv 137 行丢弃 value 为空的行，故 SSID 为空时 pairs 里只剩 BSSID。已用模拟 netsh 输出验证返回 'aa:bb:cc:dd:ee:ff'。wifi.py:93-112 current_ssid 已专门跳过 BSSID 行并注明原因。P3 合理。",
    "merged_titles": [],
-   "id": "P3-93"
+   "id": "P3-93",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -2839,7 +3215,9 @@
    "confidence": "medium",
    "verify_reason": "ja3.py:96-98 `_decimal` 在过滤 GREASE 后为空时返回 `\"-\"` 而非标准 JA3 的空字符串，导致缺 curves/point_formats 的 ClientHello 输出如 `771,4865,-,-,-`，而 JA3 规范/Salesforce 参考实现与 tshark 对空列表输出空字段（`771,4865,,,`），hash 随之不同。README:4-6 与 ja3.py docstring:5-6 又建议用 tshark `-e tls.handshake.ja3` 生成基线，两套格式混用会使这类指纹分类失败。常见浏览器/Python 握手字段齐全时不受影响，属局部规范偏差，维持 P3。",
    "merged_titles": [],
-   "id": "P3-94"
+   "id": "P3-94",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -2855,7 +3233,9 @@
    "confidence": "high",
    "verify_reason": "portal.rules 第 5 行 NET-S2-01 的 host pcre 仅列 www.msftconnecttest.com|connectivitycheck.gstatic.com|captive.apple.com|detectportal.firefox.com，缺 signatures.json NET-S2-01 match.host 已含的 connect.rom.miui.com（http_fixtures 第 37 行即该正例）；该规则 UA 只 `content:\"Chrome/\"`，而 signatures.json NET-S2-01 user_agent_contains 为 Chrome//Firefox//Edg/。grep 全仓库（除 README 两处说明外）无任何脚本/测试读取 portal.rules，只有手工 suricata -T。漂移与无覆盖均属实。",
    "merged_titles": [],
-   "id": "P3-95"
+   "id": "P3-95",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -2871,7 +3251,9 @@
    "confidence": "medium",
    "verify_reason": "audit/README.md:4-6 与 audit_verify.py:4-8 宣称“换一个被测产品 / 换一台机器，只换 --target 指向的档案，不改引擎、不改模板”。但 checks.spec.json:104 的 C3-01 内联 SQL 查 `accounts` 表并以 `_obf` 列后缀筛选；:79-83 的 C2-02 固定执行 probes/srun_params.py 解析 {{SRUN_PY}}；:142-147 的 C4-01 执行 cooldown_probe.py --backend {{REPO_ROOT}}/project/backend，而 cooldown_probe.py:41-44 直接 `from campusnet import monitor/portal/storage` 并按 campusnet 的 Store/Monitor API 断言；target.json 也写死 SRUN_PY。换产品后这三项必然 ERROR/FAIL，“不改模板”的承诺不成立。",
    "merged_titles": [],
-   "id": "P3-96"
+   "id": "P3-96",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -2887,7 +3269,9 @@
    "confidence": "high",
    "verify_reason": "audit_verify.py:385-394 无条件把 evidence.json 中所有非 `_` 键合并进 results；render（:266-272）只遍历当前 spec 的 checks，但结论统计（:439-442）对全部 results 计算 bad/passed 与 len(results)。因此 spec 删除/改名检查项或换 target 复用 out_dir 时，陈旧 FAIL 仍让 --run 返回 1，且汇总表看不到该项。当前 committed evidence 的 9 个 id 与 spec 一致，属边界/演进缺陷，严重度调整为 P3。",
    "merged_titles": [],
-   "id": "P3-97"
+   "id": "P3-97",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -2903,7 +3287,9 @@
    "confidence": "high",
    "verify_reason": "sigma_lite.py:338 `key = tuple(_fold(fields.get(name, \"\")) for name in group_fields)` 按原始字段名直取，不走 _field_values（:113-121）的大小写不敏感查找；实测用 Host/Src_Ip 字段事件 + `count() by host, src_ip > 20` 会把所有事件归入空字符串桶并命中整组（30 条全入 hits）。_match_one 的 re 分支（:142）`re.search(str(expected), str(actual))` 未加 re.I，与模块 docstring:12“字符串比较大小写不敏感”矛盾（Sigma 的 re 是否默认忽略大小写另说，模块自身语义已不一致）。现有规则仅 DET-S2-03/DET-S4-01 使用聚合且夹具字段名一致、无规则用 |re，属未暴露缺陷。",
    "merged_titles": [],
-   "id": "P3-98"
+   "id": "P3-98",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "P3",
@@ -2919,7 +3305,9 @@
    "confidence": "high",
    "verify_reason": "verify_signatures.py:108-119 只捕获 RuleError；sigma_lite.load_events 在坏 JSON 行抛普通 ValueError（:377），文件缺失抛 OSError，均不属 RuleError（尽管 RuleError 是 ValueError 子类，except RuleError 不反向捕获父类），会 traceback 并以退出码 1 结束，与 docstring:9“2 输入有问题”不符。verify_network.py:213 的 json.loads、:224 的 load_jsonl 亦无 try，docstring:9 同样承诺 2。",
    "merged_titles": [],
-   "id": "P3-99"
+   "id": "P3-99",
+   "status": "fixed",
+   "commit": "c9efd87"
   },
   {
    "severity": "info",
@@ -2935,7 +3323,10 @@
    "confidence": "medium",
    "verify_reason": "storage.py:214 每个连接执行 `PRAGMA foreign_keys = ON`；database/schema.sql 全部 12 张表无任何 REFERENCES/FOREIGN KEY 声明（grep 无命中），该 PRAGMA 不产生任何约束。server.py delete_account（433-449）只删 accounts 行并清冷却/pause，events/login_attempts/usage_samples 的 account_id 旧行保留；id 为 INTEGER PRIMARY KEY AUTOINCREMENT（schema.sql:5）不会复用，暂无错配风险，但语义未定义。",
    "merged_titles": [],
-   "id": "INFO-1"
+   "id": "INFO-1",
+   "status": "partial",
+   "commit": "c9efd87",
+   "notes": "仅删号时顺手清了 portal_sessions（P3-26，c9efd87）；schema 仍无 FOREIGN KEY 声明、PRAGMA foreign_keys = ON 仍在，其余按 account_id 关联的表删号后仍留孤儿行。"
   },
   {
    "severity": "info",
@@ -2951,7 +3342,10 @@
    "confidence": "medium",
    "verify_reason": "backend grep integrity_check/quick_check/VACUUM/.backup(/DatabaseError/malformed/corrupt 在 campusnet/ 下仅命中 crypto.py 的密钥文件损坏处理；init_db 遇损坏库直接抛出 sqlite3.DatabaseError 无捕获无修复入口；CLI 只有 credentials export/import（cli/account.py:244-278，credentials.py 导出 _FIELDS 仅账号字段，不含 settings/events/usage/quality）。credentials.py:1-5 明确说明备份 db 文件不能跨机恢复密码。属缺功能类风险。",
    "merged_titles": [],
-   "id": "INFO-2"
+   "id": "INFO-2",
+   "status": "not_done",
+   "commit": "",
+   "notes": "观察项：db-backup / db-restore 与 doctor 的 quick_check 未做代码改动。"
   }
  ],
  "refuted": [

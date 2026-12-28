@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
+import re
 import threading
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -191,10 +193,21 @@ def test_login_without_rcn_still_reports_portal_rejection(drcom_server) -> None:
 
 
 def test_local_ip_and_mac_helpers() -> None:
-    assert len(drcom.local_mac()) in (0, 12)
-    ip = drcom.local_ip("http://127.0.0.1:9/eportal/portal/login")
-    assert ip == "" or ip.count(".") == 3
+    """tests-quality-3：取不到就显式 skip，取到了就用 ipaddress/正则严格校验。
+
+    原来写成 `len(mac) in (0, 12)` 与 `ip == "" or ip.count(".") == 3`：取不到时
+    断言退化成空断言，任意 12 位字符串或 "999.999.999.999" 都能通过。
+    """
     assert drcom.local_ip("") == ""
+    mac = drcom.local_mac()
+    if not mac:
+        pytest.skip("当前环境取不到本机 MAC")
+    assert re.fullmatch(r"[0-9A-Fa-f]{12}", mac)
+
+    ip = drcom.local_ip("http://127.0.0.1:9/eportal/portal/login")
+    if not ip:
+        pytest.skip("当前环境取不到到门户的出口 IPv4")
+    assert ipaddress.ip_address(ip).version == 4
 
 
 # ---------- portal 包装层 ----------

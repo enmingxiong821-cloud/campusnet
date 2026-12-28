@@ -681,3 +681,97 @@ def test_cli_merge_discards_evidence_when_target_changes(tmp_path):
     assert av.main(base + ["--target", str(t2), "--only", "A-01"]) == 0
     ev = json.loads((tmp_path / "evidence.json").read_text(encoding="utf-8"))
     assert set(ev) - {"_meta"} == {"A-01", "A-02"}
+
+
+
+# ---------------------------------------------------------------- E 组审查（detection-audit / docs-consistency）
+
+
+def test_real_spec_c1_01_logon_type_whitelist():
+    """detection-audit-9：C1-01 只接受非交互 LogonType，InteractiveTokenOrPassword 不得 PASS。"""
+    ck = _real_checks()["C1-01"]
+
+    def xml(logon: str, trigger: str = "BootTrigger") -> str:
+        return (
+            f"<Task><Triggers><{trigger}><Enabled>true</Enabled></{trigger}></Triggers>"
+            f"<Principals><Principal><LogonType>{logon}</LogonType></Principal></Principals></Task>"
+        )
+
+    for logon in ("S4U", "Password", "ServiceAccount"):
+        assert av.judge(ck, xml(logon), 0)[0] == "PASS", logon
+    for logon in ("InteractiveToken", "InteractiveTokenOrPassword"):
+        assert av.judge(ck, xml(logon), 0)[0] == "FAIL", logon
+    assert av.judge(ck, xml("S4U", trigger="CalendarTrigger"), 0)[0] == "FAIL"
+
+
+def test_cli_dry_run_reports_engagement_placeholders(tmp_path, capsys):
+    """detection-audit-5：默认 target 的合同/产品占位符必须出现在结尾 [占位符] 行。"""
+    rc = av.main(["--out-dir", str(tmp_path)])
+    assert rc == 0
+    out = capsys.readouterr().out
+    line = next((ln for ln in out.splitlines() if ln.startswith("[占位符]")), "")
+    assert line, out[-500:]
+    for name in ("CONTRACT_ID", "NDA_ID", "VENDOR_PRODUCT", "BUILD_ID", "AUDIT_DATE"):
+        assert name in line
+
+
+def test_cli_merge_discards_evidence_when_var_changes(tmp_path):
+    """detection-audit-6：--var 覆盖值纳入证据指纹，变了就丢弃旧 evidence。"""
+    spec_path = _write(tmp_path, "s.json", _spec(_check(id="A-01"), _check(id="A-02")))
+    base = ["--spec", str(spec_path), "--target", str(tmp_path / "none.json"),
+            "--out-dir", str(tmp_path), "--run"]
+    assert av.main(base + ["--only", "A-01", "--var", "TOKEN=hello"]) == 0
+    ev = json.loads((tmp_path / "evidence.json").read_text(encoding="utf-8"))
+    assert set(ev) - {"_meta"} == {"A-01"}
+    assert ev["_meta"]["vars"] == {"TOKEN": "hello"}
+
+    assert av.main(base + ["--only", "A-02", "--var", "TOKEN=HELLO2"]) == 0
+    ev = json.loads((tmp_path / "evidence.json").read_text(encoding="utf-8"))
+    assert set(ev) - {"_meta"} == {"A-02"}
+    assert ev["_meta"]["vars"] == {"TOKEN": "HELLO2"}
+
+    # 同一 --var 继续 --only：按 check id 合并
+    assert av.main(base + ["--only", "A-01", "--var", "TOKEN=HELLO2"]) == 0
+    ev = json.loads((tmp_path / "evidence.json").read_text(encoding="utf-8"))
+    assert set(ev) - {"_meta"} == {"A-01", "A-02"}
+
+
+def test_cli_out_dir_is_file_is_config_error(tmp_path, capsys):
+    """detection-audit-7：--out-dir 指向已存在文件时退出 2，不抛 FileExistsError。"""
+    spec_path = _write(tmp_path, "s.json", _spec(_check()))
+    blocker = tmp_path / "s.json"
+    with pytest.raises(SystemExit) as exc:
+        av.main([
+            "--spec", str(spec_path), "--target", str(tmp_path / "none.json"),
+            "--out-dir", str(blocker),
+        ])
+    assert exc.value.code == 2
+    assert "输出目录" in capsys.readouterr().err
+
+
+def test_cli_target_not_file_is_config_error(tmp_path, capsys):
+    """detection-audit-7：--target 指向目录时按配置错误退出 2。"""
+    spec_path = _write(tmp_path, "s.json", _spec(_check()))
+    target_dir = tmp_path / "targets_dir"
+    target_dir.mkdir()
+    with pytest.raises(SystemExit) as exc:
+        av.main([
+            "--spec", str(spec_path), "--target", str(target_dir),
+            "--out-dir", str(tmp_path),
+        ])
+    assert exc.value.code == 2
+    assert "目标档案" in capsys.readouterr().err
+
+
+def test_cli_only_unmatched_prefix_is_config_error(tmp_path, capsys):
+    """detection-audit-8：--only 前缀一个都匹配不到时退出 2，不写 evidence。"""
+    spec_path = _write(tmp_path, "s.json", _spec(_check(id="A-01")))
+    with pytest.raises(SystemExit) as exc:
+        av.main([
+            "--spec", str(spec_path), "--target", str(tmp_path / "none.json"),
+            "--out-dir", str(tmp_path), "--run", "--only", "Z-99",
+        ])
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert "--only" in err and "Z-99" in err
+    assert not (tmp_path / "evidence.json").exists()

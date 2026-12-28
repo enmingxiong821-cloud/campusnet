@@ -414,8 +414,18 @@ async function checkViaLocalService(
       cache: 'no-store',
       signal: checkController.signal,
     });
+    // 审查 extension-mobile-4：409 是「监控正在检测中」（server.py 的 /api/check
+    // 抢不到 check 锁时回 {ok:false, error:…, checking:true}），不是「服务不可用」。
+    // 401（令牌无效）与连接失败才该回落扩展自己的 loginByFetch；409 说明本地服务
+    // 已经在跑这一轮，再登录一次就是向同一门户并发双登录。
+    if (resp.status === 409) {
+      return { busy: true, results: null };
+    }
     if (!resp.ok) return null;
     const data = await resp.json();
+    if (data && data.checking === true && !Array.isArray(data.results)) {
+      return { busy: true, results: null };
+    }
     return data && Array.isArray(data.results) ? data : null;
   } catch (e) {
     // 审查 extension-mobile-3：超时（AbortError）意味着 POST 已送达、服务端的
@@ -485,6 +495,16 @@ async function checkOnce(opts) {
         await logEvent('warning', 'service', '本地服务检测超时，本轮不再由扩展重复登录');
         await saveState();
         return { online: false, probe, via: 'local-service', reason: 'timeout' };
+      }
+      if (served && served.busy) {
+        // 审查 extension-mobile-4：本地服务正检测中，本轮由它负责、没有新结论。
+        // 沿用上一轮状态（含 null），不回落扩展自己的 loginByFetch。
+        state.online = prevOnline;
+        state.lastMessage = `本地服务正在检测中，本轮暂无新结论：${probe.detail}`;
+        setBadge(prevOnline === true ? 'online' : prevOnline === false ? 'offline' : 'idle');
+        await logEvent('info', 'service', '本地服务正在检测中，本轮不回落扩展登录');
+        await saveState();
+        return { online: prevOnline, via: 'local-service', reason: 'busy' };
       }
       if (served) {
         const results = served.results;

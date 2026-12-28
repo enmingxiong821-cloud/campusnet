@@ -6,7 +6,8 @@
   python detection/verify_signatures.py --list     # 只列规则
   python detection/verify_signatures.py --json     # 机器可读输出
 
-退出码: 0 全部通过；1 有规则校验/夹具比对/覆盖失败；2 输入有问题。
+退出码: 0 全部通过；1 有夹具比对/覆盖失败；
+        2 输入或规则有问题（规则目录/夹具缺失、坏 JSON、规则结构校验失败）。
 """
 
 from __future__ import annotations

@@ -8,22 +8,40 @@ import 'dart:convert';
 
 import 'package:shared_preferences/shared_preferences.dart';
 
+/// 从控制台地址里取 host（小写）：唤醒目标按它归属到具体哪台电脑。
+/// 地址不合法时返回空串。
+String hostOfBaseUrl(String baseUrl) {
+  final uri = Uri.tryParse(baseUrl.trim());
+  return (uri?.host ?? '').toLowerCase();
+}
+
 /// 一台可唤醒的设备。字段与后端 `/api/power/info`、`/api/devices` 的返回对齐。
 class WakeTarget {
   const WakeTarget({
     required this.name,
     required this.mac,
     this.broadcast = '',
+    this.host = '',
+    this.manual = false,
   });
 
   final String name;
   final String mac;
   final String broadcast;
 
+  /// 这条网卡属于哪台控制台（控制台地址的 host，小写）。旧版本存的数据没有
+  /// 这个字段，读出时为空串（归属未记录，仅在控制台地址没换过时沿用）。
+  final String host;
+
+  /// 用户手动填写 / 改过的 MAC：自动同步不再覆盖它（审查 extension-mobile-9）。
+  final bool manual;
+
   Map<String, dynamic> toJson() => {
         'name': name,
         'mac': mac,
         'broadcast': broadcast,
+        'host': host,
+        'manual': manual,
       };
 
   static WakeTarget? fromJson(Object? raw) {
@@ -34,6 +52,8 @@ class WakeTarget {
       name: '${raw['name'] ?? ''}'.trim(),
       mac: mac,
       broadcast: '${raw['broadcast'] ?? ''}'.trim(),
+      host: '${raw['host'] ?? ''}'.trim().toLowerCase(),
+      manual: raw['manual'] == true,
     );
   }
 }
@@ -93,8 +113,16 @@ class AppStore {
   }
 
   Future<void> saveBaseUrl(String value) async {
+    final previousHost = hostOfBaseUrl(baseUrl);
+    final nextHost = hostOfBaseUrl(value);
     baseUrl = value;
     await _prefs.setString(_keyBaseUrl, value);
+    // 审查 extension-mobile-9：唤醒目标按控制台 host 归属。换了控制台地址
+    // （host 变了）之后旧电脑的 MAC 不再适用，继续拿它发 WOL 会打到别的
+    // 设备上——清掉，让控制台页重新从新电脑的 /api/power/info 抓取。
+    if (previousHost != nextHost) {
+      await saveTargets(const []);
+    }
   }
 
   Future<void> saveTargets(List<WakeTarget> value) async {

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import sys
+import urllib.parse
 from pathlib import Path
 
 import pytest
@@ -22,7 +23,7 @@ import verify_signatures as sig  # noqa: E402
 def test_all_sigma_rules_pass_fixture_replay() -> None:
     result = sig.run(sig.DEFAULT_RULES, sig.DEFAULT_FIXTURES)
     assert result["ok"], result["event_failures"]
-    assert result["rules"] == 17
+    assert result["rules"] == 18
     assert all(item["ok"] for item in result["coverage"])
 
 
@@ -295,10 +296,10 @@ def test_portal_rules_stay_in_sync_with_signatures() -> None:
     families = {re.sub(r"[A-Z]$", "", sid) for sid in by_id}
     msg_ids = set(re.findall(r"msg:\"DET (NET-S\d-\d+)", rules_text))
     assert families <= msg_ids, sorted(families - msg_ids)
-    # sid 唯一且连续覆盖 9002001–9003007
+    # sid 唯一且连续覆盖 9002001、9003001–9003008
     sids = re.findall(r"\bsid:(\d+);", rules_text)
-    assert len(sids) == len(set(sids)) == 8
-    assert set(sids) == {"9002001", *(str(n) for n in range(9003001, 9003008))}
+    assert len(sids) == len(set(sids)) == 9
+    assert set(sids) == {"9002001", *(str(n) for n in range(9003001, 9003009))}
     # NET-S2-01 的主机与 UA 集合必须完整出现在规则文本
     s2 = by_id["NET-S2-01"]["match"]
     for host in s2["host"]:
@@ -390,3 +391,331 @@ def test_cli_input_errors_exit_2(tmp_path, monkeypatch, capsys) -> None:
     monkeypatch.setattr(net, "SIGNATURES", bad_sig)
     assert net.main([]) == 2
     assert "输入错误" in capsys.readouterr().err
+
+
+# ---------------------------------------------------------------- E 组审查（detection-audit）
+
+
+def test_det_s6_02_covers_node_driver_parent() -> None:
+    """detection-audit-2：Playwright 由 driver/node.exe 拉起浏览器，父进程不能只认 python。"""
+    rule = next(r for r in sigma_lite.load_rules(sig.DEFAULT_RULES) if r["id"] == "DET-S6-02")
+    base = {"logsource": {"product": "windows", "category": "process_creation"}}
+
+    def ev(parent: str) -> dict:
+        return dict(base, fields={
+            "Image": r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            "ParentImage": parent,
+            "CommandLine": "chrome.exe --remote-debugging-pipe --headless=new",
+        })
+
+    node = r"C:\Python313\Lib\site-packages\playwright\driver\node.exe"
+    assert sigma_lite.evaluate_rule(rule, [ev(node)]) == {0}
+    assert sigma_lite.evaluate_rule(rule, [ev(r"C:\Python313\python.exe")]) == {0}
+    assert sigma_lite.evaluate_rule(rule, [ev(r"C:\Windows\explorer.exe")]) == set()
+
+
+def test_det_s1_02_and_s1_03_cover_pwsh() -> None:
+    """detection-audit-14：bootstart.powershell_exe() 会回退 pwsh，规则必须同时覆盖 pwsh.exe。"""
+    rules = {r["id"]: r for r in sigma_lite.load_rules(sig.DEFAULT_RULES)}
+    pwsh = r"C:\Program Files\PowerShell\7\pwsh.exe"
+    proc = {"logsource": {"product": "windows", "category": "process_creation"}, "fields": {
+        "Image": pwsh,
+        "CommandLine": "pwsh -Command New-ScheduledTaskTrigger -AtStartup; Register-ScheduledTask -TaskName x",
+    }}
+    assert sigma_lite.evaluate_rule(rules["DET-S1-02"], [proc]) == {0}
+    file_ev = {"logsource": {"product": "windows", "category": "file_event"}, "fields": {
+        "Image": pwsh,
+        "TargetFilename": r"C:\Users\bob\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\x.cmd",
+    }}
+    assert sigma_lite.evaluate_rule(rules["DET-S1-03"], [file_ev]) == {0}
+
+
+def test_det_s3_05_covers_plaintext_ruijie_branch() -> None:
+    """detection-audit-16：pageInfo 无 RSA 公钥时 ruijie 以 passwordEncrypt=false 明文提交。"""
+    rules = {r["id"]: r for r in sigma_lite.load_rules(sig.DEFAULT_RULES)}
+    base = {"logsource": {"category": "web", "product": "proxy"}}
+
+    def ev(body: str) -> dict:
+        return dict(base, fields={
+            "method": "POST", "path": "/eportal/InterFace.do", "query": "method=login",
+            "user_agent": "Mozilla/5.0 Chrome/131.0.0.0", "accept_encoding": "gzip, deflate",
+            "body": body,
+        })
+
+    plain = ev("userId=bob&passwd=x&queryString=wlanuserip%3D10.0.0.5&passwordEncrypt=false")
+    rsa = ev("userId=bob&passwd=x&queryString=wlanuserip%3D10.0.0.5&passwordEncrypt=true")
+    assert sigma_lite.evaluate_rule(rules["DET-S3-05"], [plain]) == {0}
+    assert sigma_lite.evaluate_rule(rules["DET-S3-05"], [rsa]) == set()
+    assert sigma_lite.evaluate_rule(rules["DET-S3-03"], [plain]) == set()
+    assert sigma_lite.evaluate_rule(rules["DET-S3-03"], [rsa]) == {0}
+
+
+def test_validate_rule_rejects_bad_aggregation_and_modifiers() -> None:
+    """detection-audit-15：坏聚合子句与未知字段修饰符在 validate_rule 就报错。"""
+    base = {
+        "id": "T-BAD", "title": "bad", "description": "d",
+        "logsource": {"category": "web", "product": "proxy"},
+        "level": "low", "tags": ["attack.t1071.001"], "falsepositives": ["none"],
+    }
+    bad_agg = dict(base, detection={
+        "selection": {"host": "a.example"},
+        "condition": "selection | count() ny host > 20",
+    })
+    assert any("聚合条件" in m for m in sigma_lite.validate_rule(bad_agg))
+    bad_mod = dict(base, detection={
+        "selection": {"method|contians": "GET"},
+        "condition": "selection",
+    })
+    issues = sigma_lite.validate_rule(bad_mod)
+    assert any("contians" in m and "修饰符" in m for m in issues)
+    too_many = dict(base, detection={
+        "selection": {"method|contains|endswith": "GET"},
+        "condition": "selection",
+    })
+    assert any("修饰符过多" in m for m in sigma_lite.validate_rule(too_many))
+    ok = dict(base, detection={
+        "selection": {
+            "method|contains|all": ["GET", "POST"],
+            "host|re": r"^a\.example$",
+            "path|endswith": "/x",
+        },
+        "condition": "selection",
+    })
+    assert sigma_lite.validate_rule(ok) == []
+
+
+def test_verify_signatures_rule_and_input_errors_exit_2(tmp_path, capsys) -> None:
+    """detection-audit-10/11/15：坏规则/缺失规则目录/空目录按输入或规则问题返回 2。"""
+    bad_dir = tmp_path / "bad_rules"
+    bad_dir.mkdir()
+    (bad_dir / "bad.yml").write_text("id: T-1\ntitle: t\n", encoding="utf-8")
+    assert sig.main(["--rules", str(bad_dir)]) == 2
+    err = capsys.readouterr().err
+    assert "规则错误" in err and "缺少" in err
+
+    bad_mod = tmp_path / "bad_mod"
+    bad_mod.mkdir()
+    (bad_mod / "bad.yml").write_text(
+        "id: T-2\ntitle: t\ndescription: d\nlogsource:\n  category: web\n"
+        "detection:\n  selection:\n    method|contians: GET\n  condition: selection\n"
+        "level: low\ntags: [attack.t1071.001]\nfalsepositives: [none]\n",
+        encoding="utf-8",
+    )
+    assert sig.main(["--rules", str(bad_mod)]) == 2
+    assert "修饰符" in capsys.readouterr().err
+
+    missing = tmp_path / "no_such_rules"
+    for argv in (
+        ["--rules", str(missing)],
+        ["--rules", str(missing), "--list"],
+        ["--rules", str(missing), "--json"],
+    ):
+        assert sig.main(argv) == 2
+        assert "输入错误" in capsys.readouterr().err
+    empty = tmp_path / "empty_rules"
+    empty.mkdir()
+    assert sig.main(["--rules", str(empty), "--list"]) == 2
+    assert "输入错误" in capsys.readouterr().err
+
+
+def test_fixture_lines_must_be_json_objects(tmp_path, monkeypatch, capsys) -> None:
+    """detection-audit-12：夹具行是合法 JSON 但不是对象时返回 2，不抛 AttributeError。"""
+    bad = tmp_path / "bad_struct.jsonl"
+    bad.write_text("[1, 2]\n", encoding="utf-8")
+    assert sig.main(["--fixtures", str(bad)]) == 2
+    assert "JSON 对象" in capsys.readouterr().err
+    monkeypatch.setattr(net, "HTTP_FIXTURES", bad)
+    assert net.main([]) == 2
+    assert "JSON 对象" in capsys.readouterr().err
+
+
+def test_browser_baseline_fixture_only_is_rejected(tmp_path, monkeypatch, capsys) -> None:
+    """detection-audit-13：browser_baseline 的 _fixture_only=true 不能静默当真基线。"""
+    data = json.loads((net.HERE / "browser_baseline.json").read_text(encoding="utf-8"))
+    assert data.get("_fixture_only") is False
+    bad = tmp_path / "baseline.json"
+    bad.write_text(json.dumps({**data, "_fixture_only": True}), encoding="utf-8")
+    with pytest.raises(ValueError, match="_fixture_only"):
+        ja3_mod.load_baseline(bad)
+    orig = ja3_mod.load_baseline
+    monkeypatch.setattr(ja3_mod, "load_baseline", lambda *a, **k: orig(bad))
+    assert net.main(["--json"]) == 2
+    assert "输入错误" in capsys.readouterr().err
+
+
+def test_portal_rules_content_matches_signatures() -> None:
+    """detection-audit-13：portal.rules 协议规则内容与 signatures.json 双向对齐。"""
+    rules_text = (net.HERE / "portal.rules").read_text(encoding="utf-8")
+    lines = [ln for ln in rules_text.splitlines() if ln.startswith("alert ")]
+    signatures = json.loads(net.SIGNATURES.read_text(encoding="utf-8"))["signatures"]
+    by_family: dict[str, list[dict]] = {}
+    for item in signatures:
+        fam = re.sub(r"[A-Z]$", "", item["id"])
+        by_family.setdefault(fam, []).append(item)
+    rule_lines: dict[str, list[str]] = {}
+    for ln in lines:
+        m = re.search(r'msg:"DET (NET-S\d-\d+)', ln)
+        assert m, ln
+        rule_lines.setdefault(m.group(1), []).append(ln)
+    assert set(by_family) == set(rule_lines), (sorted(by_family), sorted(rule_lines))
+
+    for fam in ("NET-S3-01", "NET-S3-02", "NET-S3-03", "NET-S3-05"):
+        sigs = by_family[fam]
+        text = "\n".join(rule_lines[fam])
+        sig_methods = {m for s in sigs for m in (s["match"].get("method") or [])}
+        rule_methods = set(re.findall(r'http\.method;\s*content:"([A-Z]+)"', text))
+        assert rule_methods == sig_methods, (fam, rule_methods, sig_methods)
+        constraint_values: list[str] = []
+        for s in sigs:
+            for key in (
+                "path_suffix", "query_contains_all", "query_contains_any",
+                "body_contains_all", "body_contains_any",
+            ):
+                constraint_values.extend(str(v) for v in (s["match"].get(key) or []))
+        for value in constraint_values:
+            assert value.casefold() in text.casefold(), (fam, value)
+        # 反向：规则里每个 content（除 method）都必须由签名约束覆盖，防规则偷偷多要字段
+        for content in re.findall(r'content:"([^"]+)"', text):
+            if content in ("GET", "POST"):
+                continue
+            assert any(
+                content.casefold() == v.casefold()
+                or content.casefold() in v.casefold()
+                or v.casefold() in content.casefold()
+                for v in constraint_values
+            ), (fam, content)
+
+    # 编码条件：S2-01 与 S3-04 的 Accept-Encoding 约束必须两边一致
+    for fam in ("NET-S2-01", "NET-S3-04"):
+        item = by_family[fam][0]
+        text = "\n".join(rule_lines[fam])
+        assert item["match"]["accept_encoding"] == ["gzip, deflate"]
+        assert "http.accept_enc;" in text
+        assert r'pcre:"/^\s*gzip,\s*deflate\s*$/i"' in text
+
+
+class _FakeResponse:
+    def __init__(self, status: int = 200, body: bytes = b"", headers=None, url: str = ""):
+        self.status = status
+        self._body = body
+        self.headers = headers if headers is not None else {}
+        self._url = url
+
+    def read(self, n: int = -1) -> bytes:
+        return self._body if n is None or n < 0 else self._body[:n]
+
+    def geturl(self) -> str:
+        return self._url
+
+    def __enter__(self) -> "_FakeResponse":
+        return self
+
+    def __exit__(self, *exc) -> bool:
+        return False
+
+
+class _FakeOpener:
+    def __init__(self, responses: list[_FakeResponse]):
+        self._responses = list(responses)
+        self.requests: list = []
+
+    def open(self, request, timeout=None):
+        self.requests.append(request)
+        if not self._responses:
+            raise AssertionError(f"unexpected request: {request.full_url}")
+        return self._responses.pop(0)
+
+
+def _capture_request(request) -> dict:
+    parts = urllib.parse.urlsplit(request.full_url)
+    headers = {str(k).lower(): str(v) for k, v in request.header_items()}
+    data = request.data or b""
+    return {
+        "method": request.get_method(),
+        "host": parts.hostname or "",
+        "path": parts.path,
+        "query": parts.query,
+        "body": data.decode("utf-8") if isinstance(data, bytes) else str(data),
+        "user_agent": headers.get("user-agent", ""),
+        "accept_encoding": headers.get("accept-encoding", ""),
+        "src_ip": "10.0.0.5",
+    }
+
+
+def test_real_request_constructors_hit_rules_and_signatures(monkeypatch) -> None:
+    """detection-audit-13：用真实 drcom/srun/ruijie/probe 请求构造器捕获实际发出
+    的 method/url/headers，回放到 Sigma 规则与 HTTP 签名，防再次漂移。"""
+    sys.path.insert(0, str(HERE.parent / "project" / "backend"))
+    from campusnet import drcom, probe, ruijie, srun
+
+    rules = {r["id"]: r for r in sigma_lite.load_rules(sig.DEFAULT_RULES)}
+    signatures = json.loads(net.SIGNATURES.read_text(encoding="utf-8"))["signatures"]
+    by_id = {s["id"]: s for s in signatures}
+    logsource = {"category": "web", "product": "proxy"}
+
+    def replay(request, expect_rules: list[str], expect_sigs: list[str]) -> None:
+        norm = _capture_request(request)
+        event = {"logsource": logsource, "fields": norm}
+        hit_rules = {
+            rid for rid in (
+                "DET-S2-02", "DET-S3-01", "DET-S3-02", "DET-S3-03", "DET-S3-04", "DET-S3-05",
+            )
+            if sigma_lite.evaluate_rule(rules[rid], [event])
+        }
+        hit_sigs = {sid for sid, s in by_id.items() if net.match_request(s["match"], norm)}
+        assert hit_rules == set(expect_rules), (norm, hit_rules)
+        assert hit_sigs == set(expect_sigs), (norm, hit_sigs)
+
+    # 1) probe：真实 stealth.headers() 经 urllib Request 发出
+    fake = _FakeOpener([
+        _FakeResponse(status=204, url="http://connectivitycheck.gstatic.com/generate_204"),
+    ])
+    probe.probe("http://connectivitycheck.gstatic.com/generate_204", timeout=1.0, _opener=fake)
+    replay(fake.requests[0], ["DET-S2-02"], ["NET-S2-01"])
+
+    # 2) Dr.COM：loadConfig -> portal/login
+    fake = _FakeOpener([
+        _FakeResponse(body=b'dr1003({"result":1,"data":{"rcn":"tok123"}})'),
+        _FakeResponse(body=b'dr1003({"result":1,"msg":"ok"})'),
+    ])
+    monkeypatch.setattr(drcom, "_opener", lambda *a, **k: fake)
+    state, _msg, _detail = drcom.login(
+        "http://10.0.0.1/eportal/index.jsp?wlanuserip=10.0.0.5",
+        "bob", "secret", ip="10.0.0.5", mac="aabbccddeeff", timeout=1.0,
+    )
+    assert state == "success"
+    assert len(fake.requests) == 2
+    replay(fake.requests[0], ["DET-S3-01"], ["NET-S3-01A"])
+    replay(fake.requests[1], ["DET-S3-01", "DET-S3-04"], ["NET-S3-01B", "NET-S3-04"])
+
+    # 3) 锐捷：pageInfo -> RSA login
+    fake = _FakeOpener([
+        _FakeResponse(body=b'{"publicKeyExponent":"10001","publicKeyModulus":"' + b"c" * 256 + b'"}'),
+        _FakeResponse(body=b'{"result":"success","message":"ok"}'),
+    ])
+    monkeypatch.setattr(ruijie, "_opener", lambda *a, **k: fake)
+    state, _msg, _detail = ruijie.login(
+        "http://10.0.0.1/eportal/index.jsp?wlanuserip=10.0.0.5",
+        "bob", "secret", ip="10.0.0.5", mac="aabbccddeeff",
+        query_string="wlanuserip%3D10.0.0.5&mac%3Daabbccddeeff", timeout=1.0,
+    )
+    assert state == "success"
+    assert len(fake.requests) == 2
+    replay(fake.requests[0], ["DET-S3-03", "DET-S3-04"], ["NET-S3-03A", "NET-S3-04"])
+    replay(fake.requests[1], ["DET-S3-03", "DET-S3-04"], ["NET-S3-03B", "NET-S3-04"])
+
+    # 4) SRUN：get_challenge -> srun_portal
+    fake = _FakeOpener([
+        _FakeResponse(body=b'callback({"challenge":"cafebabe01234567","error":"ok"})'),
+        _FakeResponse(body=b'callback({"error":"ok","res":"ok"})'),
+    ])
+    monkeypatch.setattr(srun, "_opener", lambda *a, **k: fake)
+    config = srun.SrunConfig(
+        "http://10.0.0.1/srun_portal_pc?ac_id=1&theme=pro",
+        "bob", "secret", "10.0.0.5", timeout=1.0,
+    )
+    ok, _reason = srun.srun_login(config)
+    assert ok
+    assert len(fake.requests) == 2
+    replay(fake.requests[0], ["DET-S3-02"], ["NET-S3-02A"])
+    replay(fake.requests[1], ["DET-S3-02", "DET-S3-04"], ["NET-S3-02B", "NET-S3-04"])

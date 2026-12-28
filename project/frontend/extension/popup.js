@@ -1,7 +1,21 @@
 const $ = id => document.getElementById(id);
 
+// 审查 extension-mobile-7：扩展重载/更新后旧弹窗的 chrome.runtime 可能失效，
+// sendMessage 同步抛错会让 Promise 直接 reject；这里兜成 {ok:false,error}，
+// 让 refresh() 的 4 秒轮询与各按钮都走正常的「后台未响应」提示而不是未捕获拒绝。
 function send(msg) {
-  return new Promise(resolve => chrome.runtime.sendMessage(msg, resolve));
+  return new Promise(resolve => {
+    try {
+      chrome.runtime.sendMessage(msg, resp => {
+        // 读一下 lastError 免得控制台刷 "Unchecked runtime.lastError"；值本身
+        // 仍按 undefined 交给调用方判「后台未响应」。
+        void chrome.runtime.lastError;
+        resolve(resp);
+      });
+    } catch (e) {
+      resolve({ ok: false, error: String((e && e.message) || e) });
+    }
+  });
 }
 
 function fmtTime(iso) {
@@ -47,36 +61,42 @@ function why(resp, fallback) {
 }
 
 async function refresh() {
-  const resp = await send({ type: 'getState' });
-  if (!resp || !resp.ok) {
+  try {
+    const resp = await send({ type: 'getState' });
+    if (!resp || !resp.ok) {
+      say('后台未响应', 'err');
+      return;
+    }
+    const { state, settings } = resp;
+    const { events = [] } = await chrome.storage.local.get(['events']);
+
+    const dot = $('dot');
+    if (state.checking) {
+      dot.className = 'dot busy';
+      say('检测中…');
+    } else if (state.online === true) {
+      dot.className = 'dot on';
+      say(state.lastMessage || '网络已放行', 'ok');
+    } else if (state.online === false) {
+      dot.className = 'dot off';
+      say(state.lastMessage || '网络已断', 'err');
+    } else {
+      dot.className = 'dot';
+      say('监控未开启');
+    }
+
+    const on = !!settings.enabled;
+    const btn = $('btnToggle');
+    btn.textContent = on ? '停止监控' : '开启监控';
+    btn.className = on ? 'danger grow' : 'on grow';
+    $('btnPortal').disabled = !settings.portalUrl;
+
+    renderEvents(events);
+  } catch (e) {
+    // 审查 extension-mobile-7：扩展上下文失效时 storage 读取也可能抛错，
+    // 4 秒轮询不能因此产生未捕获拒绝（与 options.js 的 P3-53 修复对齐）。
     say('后台未响应', 'err');
-    return;
   }
-  const { state, settings } = resp;
-  const { events = [] } = await chrome.storage.local.get(['events']);
-
-  const dot = $('dot');
-  if (state.checking) {
-    dot.className = 'dot busy';
-    say('检测中…');
-  } else if (state.online === true) {
-    dot.className = 'dot on';
-    say(state.lastMessage || '网络已放行', 'ok');
-  } else if (state.online === false) {
-    dot.className = 'dot off';
-    say(state.lastMessage || '网络已断', 'err');
-  } else {
-    dot.className = 'dot';
-    say('监控未开启');
-  }
-
-  const on = !!settings.enabled;
-  const btn = $('btnToggle');
-  btn.textContent = on ? '停止监控' : '开启监控';
-  btn.className = on ? 'danger grow' : 'on grow';
-  $('btnPortal').disabled = !settings.portalUrl;
-
-  renderEvents(events);
 }
 
 $('btnToggle').onclick = async () => {
@@ -97,6 +117,8 @@ $('btnToggle').onclick = async () => {
     }
     await refresh();
     say(r.enabled ? '监控已开启' : '监控已关闭', r.enabled ? 'ok' : '', 5000);
+  } catch (e) {
+    say('切换失败：' + ((e && e.message) || e), 'err', 5000);
   } finally {
     btn.disabled = false;
   }
@@ -118,33 +140,47 @@ $('btnCheck').onclick = async () => {
       say('已有检测正在进行，请稍候', '', 5000);
     }
     await refresh();
+  } catch (e) {
+    say('检测失败：' + ((e && e.message) || e), 'err', 5000);
   } finally {
     btn.disabled = false;
   }
 };
 
 $('btnPortal').onclick = async () => {
-  const r = await send({ type: 'openPortal' });
-  if (!r || !r.ok) {
-    say(why(r, '打不开门户页'), 'err', 5000);
-    return;
+  try {
+    const r = await send({ type: 'openPortal' });
+    if (!r || !r.ok) {
+      say(why(r, '打不开门户页'), 'err', 5000);
+      return;
+    }
+    await refresh();
+  } catch (e) {
+    say('打不开门户页：' + ((e && e.message) || e), 'err', 5000);
   }
-  await refresh();
 };
 
 $('btnClear').onclick = async () => {
-  const r = await send({ type: 'clearEvents' });
-  if (!r || !r.ok) {
-    say(why(r, '清空失败'), 'err', 5000);
-    return;
+  try {
+    const r = await send({ type: 'clearEvents' });
+    if (!r || !r.ok) {
+      say(why(r, '清空失败'), 'err', 5000);
+      return;
+    }
+    await refresh();
+    say('日志已清空', '', 3000);
+  } catch (e) {
+    say('清空失败：' + ((e && e.message) || e), 'err', 5000);
   }
-  await refresh();
-  say('日志已清空', '', 3000);
 };
 
 $('linkOptions').onclick = e => {
   e.preventDefault();
-  chrome.runtime.openOptionsPage();
+  try {
+    chrome.runtime.openOptionsPage();
+  } catch (err) {
+    say('打不开设置页', 'err', 5000);
+  }
 };
 
 refresh();

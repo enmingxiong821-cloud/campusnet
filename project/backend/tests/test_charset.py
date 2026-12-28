@@ -83,6 +83,24 @@ def test_sniff_header_latin1_does_not_shadow_meta_gbk() -> None:
     assert "认证系统" in text
 
 
+def test_sniff_header_latin1_without_meta_falls_back_to_gbk() -> None:
+    """响应头 ISO-8859-1 且页面无 meta 时不能被 latin-1 吞掉（审查 login-protocols-14）。"""
+    assert charset.sniff(GBK_NO_DECL, content_type="text/html; charset=ISO-8859-1") in (
+        "gbk",
+        "gb18030",
+    )
+    text = charset.decode(GBK_NO_DECL, content_type="text/html; charset=ISO-8859-1")
+    assert "密码错误" in text
+
+
+def test_sniff_header_latin1_without_meta_prefers_utf8_for_utf8_page() -> None:
+    assert charset.sniff(UTF8_PAGE, content_type="text/html; charset=ISO-8859-1") == "utf-8"
+
+
+def test_sniff_explicit_declared_latin1_still_wins() -> None:
+    assert charset.sniff(GBK_NO_DECL, declared="latin-1") == "latin-1"
+
+
 def test_decode_gbk_page_keeps_chinese() -> None:
     text = charset.decode(GBK_PAGE)
     assert "密码错误" in text or "用户名或密码错误" in text

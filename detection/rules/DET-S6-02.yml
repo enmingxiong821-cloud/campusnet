@@ -1,10 +1,11 @@
 id: DET-S6-02
-title: python 拉起 Chrome 且带 Playwright 调试管道
+title: Playwright（python/node driver）拉起 Chrome 且带 --remote-debugging-pipe 调试管道
 status: experimental
 author: campusnet detection engineering
 date: 2026/12/22
-description: 浏览器登录模式 sync_playwright().chromium.launch(channel='chrome', headless=...) 会以 --remote-debugging-pipe
-  启动 chrome.exe，父进程为 python。headless 时另有 --headless。
+description: 浏览器登录模式 sync_playwright().chromium.launch(channel=..., headless=...) 会以 --remote-debugging-pipe
+  启动 chrome.exe；Playwright 的 Python 包由 playwright/driver/node.exe 拉起浏览器，真实进程树通常是
+  python.exe -> node.exe（driver）-> chrome.exe，因此父进程按 python/pythonw/node 匹配。headless 时另有 --headless。
 references:
 - https://playwright.dev/python/docs/api/class-browsertype
 - https://attack.mitre.org/techniques/T1071/001/
@@ -20,6 +21,7 @@ detection:
     ParentImage|endswith:
     - \python.exe
     - \pythonw.exe
+    - \node.exe
     CommandLine|contains: --remote-debugging-pipe
   condition: selection
 falsepositives:

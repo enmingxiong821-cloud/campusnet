@@ -479,6 +479,12 @@ def test_wifi_scan_and_connect_routes(api: _Api, monkeypatch: pytest.MonkeyPatch
     assert seen == [["CAMPUS"]]
     status, data = call(f"{api}/api/wifi/connect", "POST", {})
     assert status == 400
+    # 审查 cli-api-10：全空白 patterns 不能返回 200 ok:true「跳过无线连接」
+    status, data = call(
+        f"{api}/api/wifi/connect", "POST", {"patterns": ["", "  "]}
+    )
+    assert status == 400 and data["ok"] is False
+    assert seen == [["CAMPUS"]]
 
 
 def test_failover_switch_and_restore_routes(api: _Api, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -541,6 +547,148 @@ def test_usage_route(api: _Api, monkeypatch: pytest.MonkeyPatch) -> None:
     status, data = call(f"{api}/api/usage?account=1")
     assert status == 200 and data["ok"] is True
     assert data["usage"][0]["used_human"] == "1.00 GB"
+
+
+def test_usage_account_filter_rejects_invalid_and_negative(
+    api: _Api, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """审查 cli-api-9：usage 的 account 非法/负数返回 400，不再静默折成 0=全部。"""
+    calls: list[tuple[str, object]] = []
+
+    def fake_collect(store, account_id=0, timeout=6.0):  # noqa: ANN001, ANN201
+        calls.append(("collect", account_id))
+        return {"ok": True, "items": []}
+
+    def fake_sample(store, account_id=0, timeout=6.0):  # noqa: ANN001, ANN201
+        calls.append(("sample", account_id))
+        return {"ok": True, "items": [], "saved": 0}
+
+    def fake_history(store, account_id=0, limit=20):  # noqa: ANN001, ANN201
+        calls.append(("history", account_id))
+        return {"ok": True, "items": []}
+
+    def fake_daily(store, account_id=0):  # noqa: ANN001, ANN201
+        calls.append(("summary", account_id))
+        return {"ok": True, "items": []}
+
+    monkeypatch.setattr(server_mod.usage_mod, "collect_all", fake_collect)
+    monkeypatch.setattr(server_mod.usage_mod, "sample", fake_sample)
+    monkeypatch.setattr(server_mod.usage_mod, "history", fake_history)
+    monkeypatch.setattr(server_mod.usage_mod, "daily_usage", fake_daily)
+
+    for url in (
+        "/api/usage?account=abc",
+        "/api/usage?account=-1",
+        "/api/usage/history?account=abc",
+        "/api/usage/history?account=-1",
+        "/api/usage/summary?account=abc",
+        "/api/usage/summary?account=-1",
+    ):
+        status, data = call(f"{api}{url}")
+        assert status == 400 and data["ok"] is False, (url, status, data)
+        assert "account" in data["error"], (url, data)
+    for bad in ("abc", -1, 1.5, True, ["x"], 10**400):
+        status, data = call(f"{api}/api/usage/sample", "POST", {"account": bad})
+        assert status == 400 and data["ok"] is False, (bad, data)
+    assert calls == []
+
+    # 缺省 / 0 仍是「全部账号」，正整数按账号过滤
+    for url, expected in (
+        ("/api/usage", 0),
+        ("/api/usage?account=0", 0),
+        ("/api/usage?account=2", 2),
+        ("/api/usage/history", 0),
+        ("/api/usage/summary?account=3", 3),
+    ):
+        status, data = call(f"{api}{url}")
+        assert status == 200, (url, data)
+    status, data = call(f"{api}/api/usage/sample", "POST", {"account": 4})
+    assert status == 200
+    assert calls == [
+        ("collect", 0),
+        ("collect", 0),
+        ("collect", 2),
+        ("history", 0),
+        ("summary", 3),
+        ("sample", 4),
+    ]
+
+
+def test_infinity_and_overflowing_json_numbers_return_400(
+    api: _Api, store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """审查 security-core-6：Infinity / NaN / 1e999 / 超大整数不能落成 500。"""
+    base = {
+        "name": "数值",
+        "portal_url": "http://10.0.0.1/login",
+        "username": "u",
+        "password": "p",
+    }
+    store.clear_events()
+    # 非标准常量 Infinity / NaN：入口 parse_constant 直接 400
+    for value in (float("inf"), float("nan"), float("-inf")):
+        status, data = call(f"{api}/api/accounts", "POST", {**base, "max_retries": value})
+        assert status == 400 and data["ok"] is False, (value, data)
+
+    def raw_post(url: str, payload_text: str) -> tuple[int, dict]:
+        req = urllib.request.Request(
+            url, data=payload_text.encode("utf-8"), method="POST"
+        )
+        req.add_header("Content-Type", "application/json")
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.loads(exc.read().decode("utf-8"))
+
+    # 1e999 不是 Infinity 常量，json.loads 会解析成 inf；int(inf) 必须按 400 接住
+    status, data = raw_post(
+        f"{api}/api/accounts",
+        '{"name": "x", "portal_url": "http://10.0.0.1/login", "max_retries": 1e999}',
+    )
+    assert status == 400 and data["ok"] is False
+    status, data = raw_post(f"{api}/api/monitor/start", '{"interval": 1e999}')
+    assert status == 400 and data["ok"] is False
+    status, data = raw_post(
+        f"{api}/api/wake-plans",
+        '{"name": "p", "mac": "AA:BB:CC:DD:EE:FF", "schedule": "07:30", "port": 1e999}',
+    )
+    assert status == 400 and data["ok"] is False
+
+    created = call(f"{api}/api/accounts", "POST", base)[1]
+    status, data = raw_post(
+        f"{api}/api/accounts/{created['id']}/logout", '{"pause_seconds": 1e999}'
+    )
+    assert status == 400 and data["ok"] is False
+
+    # 超大整数：int() 本身可以处理，越界由范围校验拒绝；_clamped_float 不能抛 OverflowError
+    big = 10**400
+    status, data = call(f"{api}/api/accounts", "POST", {**base, "max_retries": big})
+    assert status == 400
+    status, data = call(
+        f"{api}/api/wake-plans",
+        "POST",
+        {"name": "p", "mac": "AA:BB:CC:DD:EE:FF", "schedule": "07:30", "port": big},
+    )
+    assert status == 400
+    monkeypatch.setattr(
+        server_mod.speedup,
+        "speedtest_auto",
+        lambda **kw: {
+            "ok": True,
+            "mbps": 1.0,
+            "streams": 4,
+            "seconds": 2.0,
+            "url": "auto",
+            "errors": [],
+        },
+    )
+    status, data = call(
+        f"{api}/api/speed/test", "POST", {"seconds": 2, "streams": big}
+    )
+    assert status == 200 and data["ok"] is True, data
+    assert server_mod._clamped_float(big, 5.0, 0.5, 30.0) == 5.0
+    assert not any(e["stage"] == "api" for e in store.list_events(limit=100))
 
 
 def test_html_response_has_csp(api: _Api) -> None:
@@ -1520,7 +1668,7 @@ def test_settings_get_and_put(api: _Api) -> None:
     assert status == 200 and data["settings"]["headless"] is False
 
 
-def test_settings_usage_keys_and_float_validation(api: _Api) -> None:
+def test_settings_usage_keys_and_float_validation(api: _Api, store: Store) -> None:
     status, data = call(
         f"{api}/api/settings",
         "PUT",
@@ -1538,6 +1686,51 @@ def test_settings_usage_keys_and_float_validation(api: _Api) -> None:
     assert status == 400 and "数字" in data["error"]
     status, data = call(f"{api}/api/settings", "PUT", {"usage_alert_used_gb": True})
     assert status == 400
+
+    # 审查 storage-config-4：非有限 / 超大 / 负数一律 400，不能落库
+    store.clear_events()
+    for bad in (
+        float("inf"),
+        float("-inf"),
+        float("nan"),
+        1e308,
+        -0.5,
+        1_000_001,
+        10**400,
+    ):
+        status, data = call(
+            f"{api}/api/settings", "PUT", {"usage_alert_used_gb": bad}
+        )
+        assert status == 400 and data["ok"] is False, (bad, data)
+    # 原始 JSON 里的 1e999 会解析成 inf，同样拒绝（不依赖 parse_constant）
+    req = urllib.request.Request(
+        f"{api}/api/settings",
+        data=b'{"usage_alert_used_gb": 1e999}',
+        method="PUT",
+    )
+    req.add_header("Content-Type", "application/json")
+    with pytest.raises(urllib.error.HTTPError) as error:
+        urllib.request.urlopen(req, timeout=10)
+    assert error.value.code == 400
+    error.value.close()
+    # 边界值仍可写
+    status, data = call(f"{api}/api/settings", "PUT", {"usage_alert_used_gb": 1_000_000})
+    assert status == 200 and data["settings"]["usage_alert_used_gb"] == 1_000_000.0
+    assert not any(e["stage"] == "api" for e in store.list_events(limit=50))
+
+
+def test_settings_get_sanitizes_legacy_non_finite_float(api: _Api, store: Store) -> None:
+    """审查 storage-config-4：存量脏库里的 NaN 不能让响应输出非法 JSON。"""
+    store.set_setting("usage_alert_used_gb", float("nan"))
+    with urllib.request.urlopen(f"{api}/api/settings", timeout=10) as resp:
+        raw = resp.read().decode("utf-8")
+        assert resp.status == 200
+    assert "NaN" not in raw and "Infinity" not in raw
+    data = json.loads(
+        raw,
+        parse_constant=lambda name: (_ for _ in ()).throw(ValueError(name)),
+    )
+    assert data["settings"]["usage_alert_used_gb"] is None
 
 
 def test_settings_quiet_hours_validation_and_roundtrip(api: _Api) -> None:
@@ -2921,7 +3114,7 @@ def test_speed_test_upload_and_both_routes(api: _Api, monkeypatch: pytest.Monkey
     calls: list[dict] = []
 
     def fake_upload(urls=None, streams=4, seconds=6.0, timeout=15.0, source_ip=""):  # noqa: ANN001, ANN201
-        calls.append({"kind": "upload", "streams": streams, "seconds": seconds})
+        calls.append({"kind": "upload", "urls": urls, "streams": streams, "seconds": seconds})
         return {"ok": True, "mbps": 66.0, "bytes": 10, "seconds": seconds, "streams": streams,
                 "url": "u", "urls": ["u"], "errors": [], "upload": True}
 
@@ -2935,7 +3128,21 @@ def test_speed_test_upload_and_both_routes(api: _Api, monkeypatch: pytest.Monkey
 
     status, data = call(f"{api}/api/speed/test", "POST", {"upload": True, "streams": 2, "seconds": 2})
     assert status == 200 and data["ok"] is True and data["upload"] is True and data["mbps"] == 66.0
-    assert calls[-1] == {"kind": "upload", "streams": 2, "seconds": 2.0}
+    assert calls[-1] == {"kind": "upload", "urls": None, "streams": 2, "seconds": 2.0}
+
+    # 审查 cli-api-8：API 的上传分支也要尊重显式 url（与 CLI --upload --url 对齐）
+    status, data = call(
+        f"{api}/api/speed/test",
+        "POST",
+        {"upload": True, "url": "  https://up.example/endpoint  ", "seconds": 2},
+    )
+    assert status == 200 and data["upload"] is True
+    assert calls[-1] == {
+        "kind": "upload",
+        "urls": ["https://up.example/endpoint"],
+        "streams": 4,
+        "seconds": 2.0,
+    }
 
     status, data = call(f"{api}/api/speed/test", "POST", {"both": True, "seconds": 2})
     assert status == 200 and data["ok"] is True and data["both"] is True

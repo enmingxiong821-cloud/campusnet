@@ -1,0 +1,29 @@
+id: DET-S3-05
+title: 锐捷 ePortal 明文登录提交（pageInfo 无 RSA 公钥，passwordEncrypt=false）
+status: experimental
+author: campusnet detection engineering
+date: 2026/12/28
+description: ruijie.login() 只在 pageInfo 返回 publicKeyExponent/publicKeyModulus 时走 RSA 分支（passwordEncrypt=true，DET-S3-03）；
+  门户未给公钥时回退明文分支，仍 POST /eportal/InterFace.do?method=login，表单带 queryString= 与 passwordEncrypt=false。
+  本规则低级别单独覆盖这一分支（浏览器侧或旧门户也可能出现明文提交）。
+references:
+- https://attack.mitre.org/techniques/T1071/001/
+tags:
+- attack.command_and_control
+- attack.t1071.001
+logsource:
+  category: web
+  product: proxy
+detection:
+  selection_login:
+    method: POST
+    path|endswith: /eportal/InterFace.do
+    query|contains: method=login
+    body|contains|all:
+    - passwordEncrypt=false
+    - queryString=
+  condition: selection_login
+falsepositives:
+- 浏览器正常使用锐捷门户
+- 门户 pageInfo 未返回 RSA 公钥时的明文回退
+level: low

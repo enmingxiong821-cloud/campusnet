@@ -1761,3 +1761,187 @@ def test_pause_written_mid_check_aborts_before_login(
     assert result.state == STATE_PAUSED
     assert "手动下线暂停" in result.message
     assert login_calls == []
+
+
+# ---------- 审查 S3 组：monitor-concurrency-5/6/10 ----------
+
+
+def test_loop_ignores_stale_results_when_lock_busy(store, monkeypatch) -> None:  # noqa: ANN001
+    """锁被占用时拿到的是旧 last_results，不能推进 UNKNOWN 升级（monitor-concurrency-5）。"""
+    mon = Monitor(store, interval=300, retry_interval=5, warmup_seconds=0)
+    stale = CheckOutcome(
+        1,
+        "宿舍",
+        False,
+        STATE_UNKNOWN,
+        "门户会话存在，但网络连通未确认",
+        reason=monitor_mod.UNKNOWN_REASON_PORTAL_SESSION,
+    ).as_dict()
+    mon.last_results = [stale]
+    mon.last_results_at = 1.0
+    side: list[str] = []
+    monkeypatch.setattr(mon, "_dispatch_wake_plans", lambda: side.append("wake"))
+    monkeypatch.setattr(mon, "_maybe_sample_quality", lambda: side.append("quality"))
+    delays: list[float] = []
+
+    def wait(delay: float) -> None:
+        delays.append(delay)
+        if len(delays) >= 3:
+            mon._stop.set()
+
+    monkeypatch.setattr(mon._wake, "wait", wait)
+    mon._lock.acquire()
+    try:
+        mon._loop()
+    finally:
+        mon._lock.release()
+
+    assert len(delays) == 3
+    assert all(delay < 5.0 for delay in delays), "陈旧轮次应短等重试，不该按 interval 干等"
+    assert mon._unknown_rounds == 0
+    assert side == [], "陈旧轮次不应触发唤醒计划或质量采样"
+    assert mon.last_results_at == 1.0
+    assert not any("连通未确认" in e["message"] for e in store.list_events(limit=50))
+
+
+def test_session_keepalive_event_failure_keeps_online_result(
+    store, account, online_probe, monkeypatch
+) -> None:  # noqa: ANN001
+    """会话保活写事件失败时，在线结果不能被改判成 check_error（monitor-concurrency-6）。"""
+    acc_id = store.add_account(account)
+    mon = Monitor(store, interval=10)
+    mon.running_loop = True
+    monkeypatch.setattr(mon, "_portal_recheck", lambda *_a, **_k: (False, "无会话"))
+    real_add = mon.store.add_event
+
+    def flaky_add_event(message, **kwargs):  # noqa: ANN001, ANN003
+        if kwargs.get("stage") == "session":
+            raise RuntimeError("database is locked")
+        return real_add(message, **kwargs)
+
+    monkeypatch.setattr(mon.store, "add_event", flaky_add_event)
+    result = mon.check_account(store.get_account(acc_id))
+
+    assert result.online is True and result.state == STATE_ONLINE
+    assert result.reason == ""
+    assert store.get_account(acc_id).last_state == STATE_ONLINE
+
+
+def test_quiet_hours_event_failure_keeps_unknown_outcome(
+    store, account, offline_probe, monkeypatch
+) -> None:  # noqa: ANN001
+    """静默时段写事件失败时，仍返回 quiet_hours 的 UNKNOWN（monitor-concurrency-6）。"""
+    acc_id = store.add_account(account)
+    offline_probe["online"] = False
+    store.set_setting("quiet_hours", "23:30-07:00")
+    monkeypatch.setattr(monitor_mod.quiet_mod, "in_window", lambda spec, now=None: True)
+    monkeypatch.setattr(monitor_mod.quiet_mod, "remaining_seconds", lambda spec, now=None: 600)
+    mon = Monitor(store, interval=10)
+    real_add = mon.store.add_event
+
+    def flaky_add_event(message, **kwargs):  # noqa: ANN001, ANN003
+        if kwargs.get("stage") == "quiet_hours":
+            raise RuntimeError("database is locked")
+        return real_add(message, **kwargs)
+
+    monkeypatch.setattr(mon.store, "add_event", flaky_add_event)
+    result = mon.check_account(store.get_account(acc_id))
+
+    assert result.state == STATE_UNKNOWN
+    assert result.reason == monitor_mod.UNKNOWN_REASON_QUIET_HOURS
+
+
+def test_abort_event_failure_keeps_interrupted_outcome(
+    store, srun_account, monkeypatch
+) -> None:  # noqa: ANN001
+    """停止中断写事件失败时，仍返回已中断而非异常（monitor-concurrency-6）。"""
+    acc_id = store.add_account(srun_account)
+    _patch_probe_offline(monkeypatch)
+    _patch_auth_state(monkeypatch, (False, "门户在线表中无本机会话"))
+    mon = Monitor(store, interval=10)
+    mon.running_loop = True
+    real_add = mon.store.add_event
+
+    def flaky_add_event(message, **kwargs):  # noqa: ANN001, ANN003
+        if kwargs.get("stage") == "login" and "中断" in message:
+            raise RuntimeError("database is locked")
+        return real_add(message, **kwargs)
+
+    monkeypatch.setattr(mon.store, "add_event", flaky_add_event)
+
+    def fake_login(*_a, **_k):  # noqa: ANN002, ANN003
+        mon._stop.set()
+        return LoginResult("failed", "密码错误")
+
+    monkeypatch.setattr(monitor_mod.portal, "login", fake_login)
+    result = mon.check_account(store.get_account(acc_id))
+
+    assert result.skipped is True and result.state == STATE_OFFLINE
+    assert "中断" in result.message
+
+
+def test_portal_recheck_swallows_srun_config_error(
+    store, srun_account, monkeypatch
+) -> None:  # noqa: ANN001
+    """srun_config_for 抛错也要降级成 None，不能穿出检测（monitor-concurrency-6）。"""
+    def boom(*_a, **_k):  # noqa: ANN002, ANN003
+        raise RuntimeError("bad portal url")
+
+    monkeypatch.setattr(monitor_mod.portal, "srun_config_for", boom)
+    got, detail = Monitor(store, interval=10)._portal_recheck(srun_account)
+    assert got is None and "RuntimeError" in detail
+
+
+def test_wifi_mismatch_warning_deduped_until_state_changes(
+    store, account, online_probe, monkeypatch
+) -> None:  # noqa: ANN001
+    """同一 Wi-Fi 失配状态只写一条 warning，回到校园网再失配才重新写（monitor-concurrency-10）。"""
+    from campusnet import wifi as wifi_mod
+
+    state = {"ok": False}
+
+    def fake_ensure(wanted):  # noqa: ANN001
+        if state["ok"]:
+            return wifi_mod.WifiCheck(True, "已连接校园网（CAMPUS）", "CAMPUS")
+        return wifi_mod.WifiCheck(False, "当前连接的是「MyPhone」", "MyPhone")
+
+    monkeypatch.setattr(wifi_mod, "ensure_campus_wifi", fake_ensure)
+    account.extra_fields = {"wifi_ssid": "CAMPUS"}
+    acc_id = store.add_account(account)
+    mon = Monitor(store, interval=10)
+    for _ in range(3):
+        mon.check_account(store.get_account(acc_id))
+    warnings = [e for e in store.list_events(limit=100) if "MyPhone" in e["message"]]
+    assert len(warnings) == 1
+
+    state["ok"] = True
+    mon.check_account(store.get_account(acc_id))
+    state["ok"] = False
+    mon.check_account(store.get_account(acc_id))
+    warnings = [e for e in store.list_events(limit=100) if "MyPhone" in e["message"]]
+    assert len(warnings) == 2
+
+
+def test_wifi_auto_connect_failure_warning_deduped(
+    store, account, online_probe, monkeypatch
+) -> None:  # noqa: ANN001
+    """无线自动连回失败的 warning 同样按状态去重（monitor-concurrency-10）。"""
+    from campusnet import wifi as wifi_mod
+
+    monkeypatch.setattr(
+        wifi_mod,
+        "ensure_campus_wifi",
+        lambda wanted: wifi_mod.WifiCheck(False, "当前连接的是「MyPhone」", "MyPhone"),
+    )
+    monkeypatch.setattr(
+        wifi_mod,
+        "connect_campus_wifi",
+        lambda wanted, connect_wait=30.0: wifi_mod.WifiCheck(False, "连接失败", ""),
+    )
+    account.extra_fields = {"wifi_ssid": "CAMPUS", "wifi_auto_connect": "1"}
+    acc_id = store.add_account(account)
+    mon = Monitor(store, interval=10)
+    mon.check_account(store.get_account(acc_id))
+    mon.check_account(store.get_account(acc_id))
+    warnings = [e for e in store.list_events(limit=100) if "无线自动连回失败" in e["message"]]
+    assert len(warnings) == 1

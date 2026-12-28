@@ -13,13 +13,14 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urljoin
 
 from . import charset as charset_mod
 from . import probe as probe_mod
 from . import profiles as profiles_mod
 from . import stealth
 from . import tls as tls_mod
+from .urlsafe import safe_urlsplit
 
 # 高频门户路径候选：Dr.COM / 深菱 / H3C / 新网 / 华为 / 深澜 SRUN 等常见形态
 PORTAL_PATHS: tuple[str, ...] = (
@@ -282,7 +283,7 @@ def detect_dns_hijack(hostname: str) -> str | None:
     从而把用户「拦」在认证页。这个 IP 就是最直接的门户线索。
     """
     try:
-        host = (urlsplit("http://" + hostname).hostname or "").strip()
+        host = (safe_urlsplit("http://" + hostname).hostname or "").strip()
     except ValueError:
         # 审查 P2-10：畸形主机名（如带半截方括号）当作无法解析
         return None
@@ -557,7 +558,7 @@ def _tcp_reachable(url: str, timeout: float) -> bool:
     TCP 连接结果，连都连不上时逐条去试只是把同一个失败重复 20 多遍。
     """
     try:
-        parts = urlsplit(url)
+        parts = safe_urlsplit(url)
         if not parts.hostname:
             return False
         port = parts.port or (443 if parts.scheme == "https" else 80)
@@ -684,7 +685,7 @@ def discover(
 
     # DNS 劫持判定：域名被解析到内网地址，多半被门户劫持，内网 IP 即门户线索。
     try:
-        seed_host = urlsplit(seed).hostname
+        seed_host = safe_urlsplit(seed).hostname
     except ValueError:  # 审查 P2-10：畸形 URL 不拦发现流程
         seed_host = None
     if seed_host:
@@ -759,7 +760,7 @@ def dump(report: dict[str, Any]) -> str:
 
 def is_url(value: str) -> bool:
     try:
-        parts = urlsplit(value)
+        parts = safe_urlsplit(value)
     except ValueError:
         # 审查 P2-10：http://[::1 这类畸形 URL 抛 ValueError，不能让它冒到 API/CLI
         return False

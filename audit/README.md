@@ -19,7 +19,7 @@
 | `evidence.json` | 实测证据（运行产物，**不入库**：默认写系统临时目录 `audit-verify`，`audit/.gitignore` 已忽略） |
 | `workpaper.md` | 渲染出的审计工作底稿（运行产物，同上不入库） |
 
-## 三条命令
+## 常用命令
 
 ```bash
 python audit/audit_verify.py --dry-run              # 只渲染底稿，不执行任何命令
@@ -28,6 +28,11 @@ python audit/audit_verify.py --run --only C2-01     # 显式点名执行带 side
 python audit/audit_verify.py --list                 # 列出检查项与本机适用性
 ```
 
+常用参数：`--spec <file>` 换一份技术类别模板（默认 `audit/checks.spec.json`）；`--target <file>`
+换目标档案（默认 `audit/target.json` 或 `AUDIT_TARGET`）；`--out-dir <dir>` 指定底稿/证据输出目录；
+`--skip <前缀,...>` 按检查项 ID 前缀跳过；`--only <前缀,...>` 只跑前缀匹配项（任一前缀匹配不到任何
+检查项时按配置错误退出 2）。`--only` 与 `--skip` 均逗号分隔、可写前缀 `C1` 或完整 ID `C1-01`。
+
 **安全默认**（审查 P2-66 / 复核 8）：
 
 - 模板里带 `side_effects` 的检查（如 C2-01 会向真实门户发登录、C3-01/C5-01 会读生产库）
@@ -35,13 +40,15 @@ python audit/audit_verify.py --list                 # 列出检查项与本机�
 - 默认输出目录是系统临时目录下的 `audit-verify`（不写仓库），要存档用 `--out-dir <仓库外目录>`；
 - 写 `evidence.json` / `workpaper.md` 前对 SID、主机名、`Users`/`home` 路径脱敏（目标档案写
   `"redact": false` 关闭，`"redact": {"extra": [["regex", "repl"]]}` 追加规则）；
-- `_meta` 记录 `generated_at` / `commit` / `version`（git describe）/ `spec_sha256` / `target_sha256` / `workdir`（已脱敏）。
+- `_meta` 记录 `generated_at` / `commit` / `version`（git describe）/ `platform` / `spec_sha256` /
+  `target_sha256` / `workdir`（已脱敏）/ `vars`（`--var` 覆盖，值已脱敏）。
 
 `--run` 全量执行会**整份重生成** `evidence.json`（不混入旧 commit 的条目）；只有 `--only`
 局部执行才合并已有 `evidence.json`（保留未执行项的 `run_at` 时间戳），合并前校验
-`_meta.spec_sha256` 与 `_meta.target_sha256`，模板或目标档案换了就自动丢弃旧证据，
-并且只保留当前模板仍存在的检查项 ID；`--fresh` 强制清空。
-`--only C1,C2` 只跑前缀匹配项，`--timeout` 调单条命令超时。
+`_meta.spec_sha256` / `_meta.target_sha256` / `platform` / `workdir` / `vars`（`--var` 覆盖），
+模板、目标档案、平台、工作目录或 `--var` 任意一项变了就自动丢弃旧证据，并且只保留当前模板仍
+存在的检查项 ID；`--fresh` 强制清空。`--only C1,C2` 只跑前缀匹配项，`--skip C4` 按前缀跳过，
+`--timeout` 调单条命令超时。
 
 ## 换一台机器 / 换目标档案（同一产品）
 
@@ -73,7 +80,8 @@ python audit/audit_verify.py --target audit/targets/<产品>.json --dry-run
 
 内置占位符（不用写进档案）：`{{PYTHON}}`（当前解释器）、`{{AUDIT_DIR}}`、`{{REPO_ROOT}}`、`{{PLATFORM}}`。
 命令行临时覆盖：`--var TASK_NAME=myservice --var DB_PATH=...`。
-模板里留下的、没人填的占位符（如 `{{CONTRACT_ID}}`）原样保留，并在结尾 `[占位符]` 一行列出。
+模板里留下的、没人填的占位符（如 `{{CONTRACT_ID}}`）原样保留，并在结尾 `[占位符]` 一行列出；
+扫描范围同时覆盖模板与合并后的 engagement（目标档案里的合同号 / NDA / 产品 / 版本 / 基线日期占位符都会列出）。
 
 ## 平台过滤
 
@@ -115,7 +123,7 @@ python audit/audit_verify.py --target audit/targets/<产品>.json --dry-run
 |---|---|
 | 0 | 全部 PASS（或 `--dry-run` / `--list`） |
 | 1 | 有 FAIL / INCONCLUSIVE / ERROR |
-| 2 | 配置错误（参数、模板校验失败、缺必填字段、空判据、坏 JSON） |
+| 2 | 配置错误（参数、模板校验失败、缺必填字段、空判据、坏 JSON、`--target` 存在但不是文件、`--out-dir` 不可用或写入失败、`--only` 前缀未匹配任何检查项） |
 
 ## 自测
 

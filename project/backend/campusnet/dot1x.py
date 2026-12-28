@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -130,6 +131,7 @@ def wlan_profile_xml(
     connection_mode: str = "auto",
     auth_mode: str = "user",
     trust_any: bool = True,
+    profile_name: str = "",
 ) -> str:
     """无线 WPA2-Enterprise 配置文件（WLANProfile v1，PEAP + MSCHAPv2）。
 
@@ -138,16 +140,22 @@ def wlan_profile_xml(
     <useOneX>true</useOneX> 标志。SSID 同时写 hex 与 name 两份，中文 /
     特殊字符的 SSID 在部分无线网卡上只认 hex。凭据不在这里——无线 EAP
     用户数据由系统在首次连接时提示，或已由系统凭据管理器保存。
+
+    profile_name 是 WLANProfile 的 <name>（系统里的配置名），缺省用 SSID；
+    connect_wlan 后续拿它调 set_wlan_userdata / netsh wlan connect，必须与
+    这里写的一致，否则报 Win32 1168 / 找不到配置（审查 login-protocols-10）。
     """
     clean = ssid.strip()
     if not clean:
         raise ValueError("SSID 不能为空")
+    profile = (profile_name or "").strip() or clean
     name = escape(clean)
+    profile_xml_name = escape(profile)
     hex_name = clean.encode("utf-8").hex().upper()
     return (
         '<?xml version="1.0" encoding="UTF-8"?>'
         '<WLANProfile xmlns="http://www.microsoft.com/networking/WLAN/profile/v1">'
-        f"<name>{name}</name>"
+        f"<name>{profile_xml_name}</name>"
         "<SSIDConfig>"
         f"<SSID><hex>{hex_name}</hex><name>{name}</name></SSID>"
         "</SSIDConfig>"
@@ -214,6 +222,22 @@ def _windows_only() -> tuple[bool, str]:
     return True, ""
 
 
+_UNSAFE_FILENAME_CHARS_RE = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+
+
+def _safe_profile_filename(name: str, default: str = "campusnet") -> str:
+    """把配置名清洗成可作 Windows 文件名的安全串（审查 login-protocols-11）。
+
+    无线配置的临时文件已改用固定名；有线 LANProfile 没有 <name> 元素，
+    netsh lan 用文件名当配置名，不能换成固定名，只能把 / \\ : 等 Windows
+    文件名非法字符与 .. 替换掉，避免 SSID/配置名含这些字符时写文件失败或
+    写进临时目录之外。
+    """
+    cleaned = _UNSAFE_FILENAME_CHARS_RE.sub("_", (name or "").strip())
+    cleaned = cleaned.replace("..", "_").strip(" .")
+    return cleaned or default
+
+
 def _run_with_temp_xml(
     xml_text: str,
     filename: str,
@@ -243,7 +267,7 @@ def add_lan_profile(interface: str, profile_name: str = "campusnet") -> tuple[bo
     xml_text = lan_profile_xml()
     return _run_with_temp_xml(
         xml_text,
-        f"{name}.xml",
+        f"{_safe_profile_filename(name)}.xml",
         lambda path: ["netsh", "lan", "add", "profile", f"filename={path}", f"interface={interface}"],
     )
 
@@ -479,7 +503,7 @@ def connect_wlan(
     domain: str = "",
     all_users: bool = False,
 ) -> tuple[bool, str]:
-    """无线 WPA2-Enterprise：装配置（按 SSID 命名）→（给了账号就）写凭据 → 发起连接。
+    """无线 WPA2-Enterprise：装配置（配置名取 profile_name，缺省 SSID）→（给了账号就）写凭据 → 发起连接。
 
     无线 EAP 凭据 netsh 没有入口，走 wlanapi 的 WlanSetProfileEapXmlUserData；
     不写的话 Windows 会在首次连接时弹窗要账号密码。
@@ -490,23 +514,25 @@ def connect_wlan(
     clean = (ssid or "").strip()
     if not clean:
         return False, "缺少无线 SSID"
+    name = (profile_name or "").strip() or clean
     try:
         xml_text = wlan_profile_xml(
             clean,
             connection_mode=connection_mode,
             auth_mode=auth_mode,
             trust_any=trust_any,
+            profile_name=name,
         )
     except ValueError as exc:
         return False, str(exc)
+    # 审查 login-protocols-11：临时文件用固定安全名，配置名只写进 XML <name>
     ok, out = _run_with_temp_xml(
         xml_text,
-        f"{profile_name or clean}.xml",
+        "wlanprofile.xml",
         lambda path: ["netsh", "wlan", "add", "profile", f"filename={path}", "user=current"],
     )
     if not ok:
         return False, f"添加配置失败: {out}"
-    name = profile_name or clean
     steps = ["配置已添加"]
     if username:
         ok, out = set_wlan_userdata(name, username, password, domain, all_users)

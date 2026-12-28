@@ -30,6 +30,7 @@ from . import bind as bind_mod
 from . import charset as charset_mod
 from . import stealth
 from . import tls as tls_mod
+from .urlsafe import safe_urlsplit
 
 ProgressCallback = Callable[[str, str], None]
 
@@ -63,7 +64,10 @@ class _NoProxy(urllib.request.ProxyHandler):
 
 def eportal_root(portal_url: str) -> str:
     """从门户地址推出 `/eportal` 根路径（保留非标准端口）。"""
-    parts = urllib.parse.urlsplit((portal_url or "").strip())
+    try:
+        parts = safe_urlsplit((portal_url or "").strip())
+    except ValueError:
+        return ""
     if not parts.scheme or not parts.netloc:
         return ""
     path = parts.path or ""
@@ -115,7 +119,10 @@ def _request(
 
 
 def _origin_of(url: str) -> str:
-    parts = urllib.parse.urlsplit((url or "").strip())
+    try:
+        parts = safe_urlsplit((url or "").strip())
+    except ValueError:
+        return ""
     if parts.scheme and parts.netloc:
         return f"{parts.scheme}://{parts.netloc}"
     return ""
@@ -148,9 +155,12 @@ def local_mac() -> str:
 
 def local_ip(portal_url: str) -> str:
     """本机走到门户的源 IPv4；不实际发包。"""
-    parts = urllib.parse.urlsplit((portal_url or "").strip())
-    host = parts.hostname or ""
-    port = parts.port or (443 if parts.scheme == "https" else 80)
+    try:
+        parts = safe_urlsplit((portal_url or "").strip())
+        host = parts.hostname or ""
+        port = parts.port or (443 if parts.scheme == "https" else 80)
+    except ValueError:
+        return ""
     if not host:
         return ""
     try:

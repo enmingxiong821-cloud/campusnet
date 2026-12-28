@@ -12,7 +12,6 @@ from __future__ import annotations
 import json
 import os
 import secrets
-import urllib.parse
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -20,6 +19,7 @@ from typing import Any
 
 from . import crypto
 from .storage import Account
+from .urlsafe import safe_urlsplit
 
 KIND = "campusnet-credentials"
 
@@ -52,14 +52,14 @@ def validate_account(account: Account) -> str | None:
         return "门户地址不能为空"
     if account.portal_url:
         try:
-            parsed = urllib.parse.urlsplit(account.portal_url)
+            parsed = safe_urlsplit(account.portal_url)
         except ValueError:
             return "门户地址格式不合法"
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
             return "门户地址必须是 http:// 或 https:// 开头的绝对地址"
     if account.probe_url:
         try:
-            probe_parts = urllib.parse.urlsplit(account.probe_url)
+            probe_parts = safe_urlsplit(account.probe_url)
         except ValueError:
             return "探活地址格式不合法"
         if probe_parts.scheme not in ("http", "https") or not probe_parts.netloc:
@@ -247,7 +247,9 @@ def _account_from_record(item: object) -> tuple[Account | None, str]:
         else:
             try:
                 max_retries = int(raw_retries)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
+                # 审查 security-core-6 收尾：JSON 的 Infinity/超大浮点（int(inf) 抛
+                # OverflowError）按单条跳过，不能让整批 import_accounts 崩掉。
                 return None, "max_retries 必须是整数"
         max_retries = max(MIN_RETRIES, min(MAX_RETRIES, max_retries))
         account = Account(

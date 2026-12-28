@@ -290,8 +290,8 @@ def test_cli_update_download_and_failures(
     monkeypatch.setattr(updater, "platform_key", lambda *a: "windows-x64")
     seen: dict = {}
 
-    def fake_download(asset, dest, timeout=60.0):  # noqa: ANN001
-        seen.update(asset=asset, dest=dest)
+    def fake_download(asset, dest, timeout=60.0, **kwargs):  # noqa: ANN001, ANN003
+        seen.update(asset=asset, dest=dest, kwargs=kwargs)
         return {"path": str(tmp_path / asset["name"]), "size": 10, "sha256": "a" * 64, "verified": True}
 
     monkeypatch.setattr(updater, "download_asset", fake_download)
@@ -299,6 +299,11 @@ def test_cli_update_download_and_failures(
     out = capsys.readouterr().out
     assert "已下载" in out and "已校验" in out
     assert seen["asset"]["name"].endswith("windows-x64.exe")
+    # security-surface-6：CLI 必须把 Release 的完整资产列表传给 download_asset，
+    # *.sha256 旁路回退才会生效
+    passed = seen["kwargs"].get("assets")
+    assert isinstance(passed, list)
+    assert any(item["name"].endswith(".zip.sha256") for item in passed)
 
     assert cli.main(["update", "--asset", "zip", "--download", str(tmp_path)]) == 0
     assert seen["asset"]["name"].endswith(".zip")
@@ -317,9 +322,52 @@ def test_cli_update_download_and_failures(
         updater, "fetch_latest", lambda api=updater.UPDATE_API, timeout=15.0: RELEASE
     )
 
-    def fail_download(asset, dest, timeout=60.0):  # noqa: ANN001, ARG002
+    def fail_download(asset, dest, timeout=60.0, **kwargs):  # noqa: ANN001, ARG002, ANN003
         raise updater.UpdateError("下载失败")
 
     monkeypatch.setattr(updater, "download_asset", fail_download)
     assert cli.main(["update", "--download", str(tmp_path)]) == 1
     assert "下载失败" in capsys.readouterr().err
+
+
+def test_cli_update_download_uses_sidecar_assets(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture, tmp_path
+) -> None:
+    """security-surface-6：CLI 下载没有 digest 的资产时能走 *.sha256 旁路校验。"""
+    payload = b"zip-payload"
+    digest = hashlib.sha256(payload).hexdigest()
+    release = {
+        "tag_name": "v9.9.9",
+        "name": "x",
+        "html_url": "https://github.com/enmingxiong821-cloud/campusnet/releases/tag/v9.9.9",
+        "published_at": "",
+        "assets": [
+            {
+                "name": "campusnet-9.9.9.zip",
+                "size": len(payload),
+                "browser_download_url": GH_URL + "campusnet-9.9.9.zip",
+                "digest": "",
+            },
+            {
+                "name": "campusnet-9.9.9.zip.sha256",
+                "size": 87,
+                "browser_download_url": GH_URL + "campusnet-9.9.9.zip.sha256",
+                "digest": "",
+            },
+        ],
+    }
+    monkeypatch.setattr(
+        updater, "fetch_latest", lambda api=updater.UPDATE_API, timeout=15.0: release
+    )
+    monkeypatch.setattr(updater, "platform_key", lambda *a: "windows-x64")
+
+    def opener(request, timeout=60.0):  # noqa: ANN001, ARG001
+        if request.full_url.endswith(".sha256"):
+            return _Resp(f"{digest}  campusnet-9.9.9.zip\n".encode())
+        return _Resp(payload)
+
+    _patch_download(monkeypatch, opener)
+    assert cli.main(["update", "--asset", "zip", "--download", str(tmp_path)]) == 0
+    out = capsys.readouterr().out
+    assert "已下载" in out and "已校验" in out
+    assert (tmp_path / "campusnet-9.9.9.zip").read_bytes() == payload

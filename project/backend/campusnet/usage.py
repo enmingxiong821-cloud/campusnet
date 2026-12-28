@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import math
 import time
 from typing import Any
 
@@ -120,17 +121,36 @@ def _float_setting(store: Store, key: str, default: float) -> float:
         return default
     try:
         return float(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
 def thresholds(store: Store) -> dict[str, float]:
     """告警阈值：余额原始值、已用字节。0 表示关闭。"""
-    used_gb = max(0.0, _float_setting(store, "usage_alert_used_gb", 0.0))
+    # 审查 storage-config-4 收尾：存量脏值（Infinity/NaN/超大数）也要能安全换算——
+    # 非有限按 0（关闭）处理，超过 1e6 GB 夹到上限，避免 int(inf) 抛 OverflowError。
+    raw_gb = _float_setting(store, "usage_alert_used_gb", 0.0)
+    if not math.isfinite(raw_gb):
+        raw_gb = 0.0
+    used_gb = min(max(0.0, raw_gb), 1_000_000.0)
     return {
         "balance": max(0, _int_setting(store, "usage_alert_balance", 0)),
         "used_bytes": int(used_gb * 1024**3),
     }
+
+
+def _previous_int(previous: dict[str, Any] | None, key: str) -> int | None:
+    """上一条采样里某字段的整数值；字段缺失或为 NULL（离线样本）时返回 None。
+
+    审查 storage-config-3：上一条离线样本的 user_balance/sum_bytes 是 NULL，
+    不能当成「首次」重新触发一次告警，也不能参与越界比较——直接跳过本次触发。
+    """
+    if not isinstance(previous, dict):
+        return None
+    value = previous.get(key)
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
 
 
 def evaluate_alerts(
@@ -139,7 +159,8 @@ def evaluate_alerts(
     """阈值告警只在「跨过阈值」时触发一次：上次高于、这次不高于。
 
     没有上一条采样时视为首次，照样触发一次；否则第一次采样永远不告警，
-    用户可能一直不知道余额见底。
+    用户可能一直不知道余额见底。上一条存在但对应字段为 NULL（例如离线样本）
+    时不触发，等下一次有值的采样再判断（审查 storage-config-3）。
     """
     if not item.get("ok") or not item.get("online"):
         return []
@@ -147,28 +168,30 @@ def evaluate_alerts(
     alerts: list[dict[str, Any]] = []
     balance = item.get("user_balance")
     if limits["balance"] > 0 and isinstance(balance, int):
-        prev = previous.get("user_balance") if previous else None
-        if balance <= limits["balance"] and (prev is None or prev > limits["balance"]):
-            alerts.append(
-                {
-                    "kind": "balance",
-                    "value": balance,
-                    "threshold": limits["balance"],
-                    "message": f"余额 {balance} 已低于阈值 {limits['balance']}",
-                }
-            )
+        if balance <= limits["balance"]:
+            prev = _previous_int(previous, "user_balance")
+            if previous is None or (prev is not None and prev > limits["balance"]):
+                alerts.append(
+                    {
+                        "kind": "balance",
+                        "value": balance,
+                        "threshold": limits["balance"],
+                        "message": f"余额 {balance} 已低于阈值 {limits['balance']}",
+                    }
+                )
     used = item.get("sum_bytes")
     if limits["used_bytes"] > 0 and isinstance(used, int):
-        prev = previous.get("sum_bytes") if previous else None
-        if used >= limits["used_bytes"] and (prev is None or prev < limits["used_bytes"]):
-            alerts.append(
-                {
-                    "kind": "used",
-                    "value": used,
-                    "threshold": limits["used_bytes"],
-                    "message": f"已用 {human_bytes(used)} 超过阈值 {human_bytes(limits['used_bytes'])}",
-                }
-            )
+        if used >= limits["used_bytes"]:
+            prev = _previous_int(previous, "sum_bytes")
+            if previous is None or (prev is not None and prev < limits["used_bytes"]):
+                alerts.append(
+                    {
+                        "kind": "used",
+                        "value": used,
+                        "threshold": limits["used_bytes"],
+                        "message": f"已用 {human_bytes(used)} 超过阈值 {human_bytes(limits['used_bytes'])}",
+                    }
+                )
     return alerts
 
 
@@ -210,6 +233,17 @@ def _finish_sample(store: Store, items: list[dict[str, Any]]) -> dict[str, Any]:
                 pass
     result["alerts"] = alerts
     result["saved"] = saved
+    if items and not result["ok"]:
+        # 审查 storage-config-2：所有账号都查询失败时补上 error 汇总，让
+        # maybe_sample 的「定时用量采样失败」事件分支真正可达（此前结果里
+        # 从不出现 error 键，失败事件永不触发）。
+        errors = [
+            str(item.get("error") or item.get("message") or "").strip()
+            for item in items
+            if not item.get("ok")
+        ]
+        first = next((text for text in errors if text), "")
+        result["error"] = first or f"{len(items)} 个账号查询失败"
     return result
 
 
@@ -252,7 +286,9 @@ def maybe_sample(store: Store, timeout: float = 6.0) -> dict[str, Any]:
         last = float(store.get_setting(SAMPLE_LAST_KEY, 0) or 0)
     except (TypeError, ValueError):
         last = 0.0
-    if last and now - last < interval:
+    # 审查 monitor-concurrency-9：墙钟被 NTP/手动回拨后 now - last 为负，旧写法
+    # `< interval` 恒成立，采样会静默停摆到时钟追上。负差值视为已过期立即放行。
+    if last and 0 <= now - last < interval:
         return {"ok": True, "skipped": "throttled", "items": []}
     try:
         store.set_setting(SAMPLE_LAST_KEY, now)

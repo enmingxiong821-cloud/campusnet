@@ -283,7 +283,9 @@ def test_monitor_prunes_events_after_real_run(mock_net, store) -> None:  # noqa:
 
     Monitor(store, interval=10).check_all()
 
-    assert store.event_count() <= 6
+    # 裁剪保留 5 条 + 裁剪公告 1 条 + 本轮用量采样失败 warning 1 条
+    # （storage-config-2：http 登录没有用量接口，这条事件此前不可达）
+    assert store.event_count() <= 7
 
 
 # ---------- 模拟器自身行为 ----------

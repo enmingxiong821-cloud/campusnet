@@ -45,12 +45,20 @@ class _ConsolePageState extends State<ConsolePage> {
   WebViewController? _controller;
   bool _probing = true;
   bool _reachable = false;
+  bool _tlsFailure = false;
 
   @override
   void initState() {
     super.initState();
     _probe();
   }
+
+  String get _host => hostOfBaseUrl(widget.baseUrl);
+
+  /// 审查 extension-mobile-9：当前控制台有一条用户手动填/改过的 MAC 时，
+  /// 自动同步不得覆盖它；自动抓取的目标可以按当前控制台重新同步。
+  bool get _hasManualTarget =>
+      widget.store.targets.any((t) => t.manual && (t.host.isEmpty || t.host == _host));
 
   String get _initialUrl {
     final code = widget.pairCode;
@@ -59,11 +67,13 @@ class _ConsolePageState extends State<ConsolePage> {
 
   Future<void> _probe() async {
     setState(() => _probing = true);
-    final reachable = await ping(widget.baseUrl);
+    final result = await pingDetailed(widget.baseUrl);
+    final reachable = result.ok;
     if (!mounted) return;
     setState(() {
       _probing = false;
       _reachable = reachable;
+      _tlsFailure = !reachable && result.tlsFailure;
     });
     if (reachable && _controller == null) {
       _controller = WebViewController()
@@ -97,7 +107,9 @@ class _ConsolePageState extends State<ConsolePage> {
   /// WebView 里带着控制台自己的会话 Cookie——同源 fetch 自动就带上了，
   /// APP 不必去碰令牌那一套。没登录时它返回非 2xx，脚本什么都不做。
   void _syncWakeInfo() {
-    if (widget.store.targets.isNotEmpty) return;
+    // 审查 extension-mobile-9：以前 targets 非空就 return，换了控制台地址后
+    // 永远不再同步。现在只有「用户手动填/改过的 MAC」才挡住自动同步。
+    if (_hasManualTarget) return;
     _controller?.runJavaScript('''
       (function () {
         var ask = function () {
@@ -122,7 +134,7 @@ class _ConsolePageState extends State<ConsolePage> {
   }
 
   Future<void> _onWakeInfo(JavaScriptMessage message) async {
-    if (widget.store.targets.isNotEmpty) return;
+    if (_hasManualTarget) return;
     final Object? decoded;
     try {
       decoded = jsonDecode(message.message);
@@ -133,7 +145,7 @@ class _ConsolePageState extends State<ConsolePage> {
     final macs = decoded['macs'];
     if (macs is! List || macs.isEmpty) return;
 
-    final host = Uri.parse(widget.baseUrl).host;
+    final host = _host;
     final broadcast = '${decoded['broadcast'] ?? ''}'.trim();
     // 只记第一个。后端取的是 getmac 的输出、把「已连接」的排在前面，但虚拟网卡
     // （Hyper-V / VMware）也自称已连接，所以这里可能记错——离线页上把 MAC 原样
@@ -142,7 +154,12 @@ class _ConsolePageState extends State<ConsolePage> {
     if (first.isEmpty) return;
     try {
       await widget.store.saveTargets([
-        WakeTarget(name: host, mac: normalizeMac(first), broadcast: broadcast),
+        WakeTarget(
+          name: host,
+          mac: normalizeMac(first),
+          broadcast: broadcast,
+          host: host,
+        ),
       ]);
     } on WolError {
       return;
@@ -160,15 +177,18 @@ class _ConsolePageState extends State<ConsolePage> {
     // 用户看到的是控制台自己的「会话已失效」，而不是「电脑关着」。
     // 探一次才作数，代价是一个免鉴权的 /api/health。
     setState(() => _probing = true);
-    final reachable = await ping(widget.baseUrl);
+    final result = await pingDetailed(widget.baseUrl);
+    final reachable = result.ok;
     if (!mounted) return;
     if (!reachable) {
       setState(() {
         _probing = false;
         _reachable = false;
+        _tlsFailure = result.tlsFailure;
       });
       return;
     }
+    _tlsFailure = false;
     if (_controller == null) {
       await _probe();
       return;
@@ -241,6 +261,7 @@ class _ConsolePageState extends State<ConsolePage> {
       onAwoke: _probe,
       // 离线态下 WebView 本来就没在用，绕回配置页不损失什么，还省掉第二套校验。
       onEditRelay: widget.onEditSettings,
+      tlsFailure: _tlsFailure,
     );
   }
 }

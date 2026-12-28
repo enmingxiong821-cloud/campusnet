@@ -90,3 +90,9 @@ _tmp/
 
 # 自签 TLS 证书（serve --tls 首次启动时生成，含私钥，不入库）
 database/tls/
+
+# 本机网络快照（doc/网络详情-YYYY-MM-DD.md）：由本机排查生成，含真实 MAC、校园内网
+# 地址/网关、门户地址与学校 SSID，属只留本地的敏感快照（仓库是 public，公开 clone
+# 里本不该有这份文件）。不删除，只是不让 git 看见——否则一次 git add -A / git add doc
+# 就会把它带进公开仓库。提交前用 git status --porcelain 勾一遍未跟踪文件。
+/doc/网络详情-*.md

@@ -956,15 +956,23 @@ async function initAuth() {
 
 // 审查 P2-35：加 gen（reset 代数）与 synced（是否已对齐服务端基线），
 // 配合 _progressReq 在途锁，避免把历史进度拉回面板或并发 poll 重复 push。
-const progress = { seq: 0, items: [], active: false, gen: 0, synced: false };
+// hold：审查 frontend-web-8，手动登录不走 monitor.running，请求在途期间由调用方
+// 置位，避免 pollProgress 因 data.checking=false 把进度面板提前藏掉。
+const progress = { seq: 0, items: [], active: false, gen: 0, synced: false, hold: false };
 let _progressReq = null;
 
 // 审查 P2-35：以服务端当前 seq 作为基线。页面刚打开或刚 reset 时先走这一步，
 // 不把环形缓冲里上一轮/后台监控的历史条目当新消息渲染。
+// 审查 frontend-web-5：seq 是服务端 Monitor 实例的内存状态，服务重启后从 0 重排；
+// 原来只用 Math.max 会让旧的高基线永远压住新序号（新条目全被过滤），这里发现
+// 服务端 seq 倒退就重置基线并丢弃旧会话残留的条目。
 async function syncProgressBase() {
   try {
     const base = await api('/api/progress?latest=1&limit=1', { timeout: 5000 });
-    if (base && typeof base.seq === 'number') progress.seq = Math.max(progress.seq, base.seq);
+    if (base && typeof base.seq === 'number') {
+      if (base.seq < progress.seq) progress.items = [];
+      progress.seq = base.seq;
+    }
     progress.synced = true;
   } catch {
     // 拿不到基线就保持未同步，下一轮 pollProgress 再试
@@ -1012,6 +1020,16 @@ async function pollProgress() {
       }
       const data = await api(`/api/progress?seq=${progress.seq}`);
       if (gen !== progress.gen) return; // 期间被 reset，丢弃过期响应
+      if (typeof data.seq === 'number' && data.seq < progress.seq) {
+        // 审查 frontend-web-5：服务端重启后 seq 回退（内存态从 0 重排）。旧的
+        // progress.seq 会把重启后的新条目全部过滤掉；重置基线、清掉旧会话条目，
+        // 下一轮按新 seq 继续拉。
+        progress.seq = data.seq;
+        progress.items = [];
+        if (!data.checking && progress.active && !progress.hold) progress.active = false;
+        renderProgress();
+        return;
+      }
       const fresh = (data.items || []).filter(it => it.seq > progress.seq);
       if (typeof data.seq === 'number') progress.seq = Math.max(progress.seq, data.seq);
       if (fresh.length) {
@@ -1019,7 +1037,7 @@ async function pollProgress() {
         if (progress.items.length > 120) progress.items.splice(0, progress.items.length - 120);
         progress.active = true;
         renderProgress();
-      } else if (!data.checking && progress.active) {
+      } else if (!data.checking && progress.active && !progress.hold) {
         progress.active = false;
         renderProgress();
       }
@@ -1148,15 +1166,35 @@ function timeOf(ms) {
   return `${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}`;
 }
 
-const NET_TEXT = { online:'在线', offline:'掉线', unknown:'在线未确认', none:'未配置账号' };
+const NET_TEXT = { online:'在线', offline:'掉线', unknown:'在线未确认', none:'未配置账号', disabled:'账号全部停用' };
+
+// 审查 frontend-web-11：按网络规则跳过的结果（skipped 与 reason）只在检测结果里
+// 下发，账号行本身没有原因字段；用最近一轮结果建映射，让徽标/卡片能区分
+// 「按规则跳过」和「在线未确认」。
+function lastResultMap() {
+  const map = {};
+  for (const r of (state.monitor.last_results || [])) {
+    if (r && typeof r.account_id === 'number') map[r.account_id] = r;
+  }
+  return map;
+}
+
+function accountSkipText(a, map) {
+  const r = (map || lastResultMap())[a.id];
+  if (!r || !r.skipped) return '';
+  return r.reason === 'match_skip' ? '按规则跳过' : '已跳过';
+}
 
 /**
  * 网络状态取所有账号里最坏的一档。这里问的是「现在能不能上网」，不是
  * 「N 个账号里有几个正常」，所以只要有一个掉线，整体就报掉线。
+ * 审查 frontend-web-10：只统计启用账号——停用账号不参与检测，last_state 停在
+ * 停用前的旧值，算进来会长期把顶栏打红。
  */
 function netState() {
-  const list = state.accounts;
-  if (!list.length) return 'none';
+  const all = state.accounts;
+  const list = all.filter(a => a.enabled);
+  if (!list.length) return all.length ? 'disabled' : 'none';
   if (list.some(a => ['offline', 'failed'].includes(a.last_state))) return 'offline';
   if (list.some(a => ['online', 'logged_in'].includes(a.last_state))) return 'online';
   return 'unknown';
@@ -1164,9 +1202,16 @@ function netState() {
 
 function lastCheckedAt() {
   let best = 0;
-  for (const a of state.accounts) best = Math.max(best, tsToMs(a.last_checked_at));
+  // 审查 frontend-web-10：停用账号的 last_checked_at 是停用前的旧时间，不参与。
+  for (const a of state.accounts) {
+    if (a.enabled) best = Math.max(best, tsToMs(a.last_checked_at));
+  }
   return best;
 }
+
+// 审查 frontend-web-4：/api/monitor/stop 返回 stopped:false（线程仍在收尾）时，
+// 按钮先显示「正在停止…」，直到后续轮询看到 monitor.alive 变成 false 再复位。
+let _monitorStopping = false;
 
 function renderStatus() {
   const dot = $('statusDot'), m = state.monitor, link = state.link;
@@ -1191,24 +1236,36 @@ function renderStatus() {
       : m.alive ? `监控中 · 每 ${m.interval}s` : '监控未启动';
   }
 
-  $('btnToggleMonitor').textContent = m.alive ? '停止监控' : '启动监控';
+  // 审查 frontend-web-4：收尾期间（alive 仍为 true 且已请求停止）显示「正在停止…」
+  const stopping = _monitorStopping && m.alive;
+  $('btnToggleMonitor').textContent = stopping ? '正在停止…' : m.alive ? '停止监控' : '启动监控';
   $('btnToggleMonitor').className = m.alive ? 'danger' : 'ok';
   $('cInterval').textContent = m.interval + ' 秒';
 }
 
 function renderCards() {
   const list = state.accounts;
+  // 审查 frontend-web-10：卡片计数与可用率只基于启用账号——停用账号不参与检测，
+  // 它的 last_state 是停用前的旧值，计入会把在线/掉线/可用率长期算错。
   const enabled = list.filter(a => a.enabled);
-  const online = list.filter(a => ['online','logged_in'].includes(a.last_state));
-  const offline = list.filter(a => ['offline','failed'].includes(a.last_state));
+  const results = lastResultMap();
+  // 审查 frontend-web-11：按规则跳过的账号不计入「在线未确认」/「未检测」。
+  const skippedIds = new Set(enabled.filter(a => accountSkipText(a, results)).map(a => a.id));
+  const online = enabled.filter(a => ['online','logged_in'].includes(a.last_state));
+  const offline = enabled.filter(a => ['offline','failed'].includes(a.last_state));
   $('cTotal').textContent = list.length;
   $('cEnabled').textContent = '启用 ' + enabled.length;
   $('cOnline').textContent = online.length;
-  $('cOnlineSub').textContent = list.length ? Math.round(online.length / list.length * 100) + '% 可用' : '—';
+  $('cOnlineSub').textContent = enabled.length ? Math.round(online.length / enabled.length * 100) + '% 可用' : '—';
   $('cOffline').textContent = offline.length;
-  const unknown = list.filter(a => a.last_state === 'unknown' && a.last_checked_at).length;
-  const unchecked = list.filter(a => a.last_state === 'unknown' && !a.last_checked_at).length;
-  $('cOfflineSub').textContent = offline.length ? '需要关注' : unknown ? `${unknown} 个在线未确认` : unchecked ? `${unchecked} 个未检测` : '一切正常';
+  const unknown = enabled.filter(a => a.last_state === 'unknown' && a.last_checked_at && !skippedIds.has(a.id)).length;
+  const unchecked = enabled.filter(a => a.last_state === 'unknown' && !a.last_checked_at && !skippedIds.has(a.id)).length;
+  const skippedN = enabled.filter(a => a.last_state === 'unknown' && skippedIds.has(a.id)).length;
+  const parts = [];
+  if (unknown) parts.push(`${unknown} 个在线未确认`);
+  if (skippedN) parts.push(`${skippedN} 个按规则跳过`);
+  if (unchecked) parts.push(`${unchecked} 个未检测`);
+  $('cOfflineSub').textContent = offline.length ? '需要关注' : parts.length ? parts.join('，') : '一切正常';
   // 相对时间比原来那句「上次检测 0.8s」有用：用户要知道的是「多久没检测了」。
   // 耗时仍然留着——它能看出探活是不是开始变慢。
   const checked = lastCheckedAt();
@@ -1242,10 +1299,15 @@ function pauseLeftSec(a) {
  * 放进签名等于永远命中不了，下面那层原地更新就是白写。
  */
 function accountSig() {
+  const results = lastResultMap();
   return state.accounts.map(a => [
     a.id, a.name, a.username, a.last_state,
     a.last_checked_at, a.last_ok_at,
     a.login_mode, a.password_mode, a.portal_url, a.interface,
+    // 审查 frontend-web-10/11：启停切换与跳过状态变化也要触发重建，否则原地更新
+    // 路径会继续显示旧的「已停用 / 按规则跳过」徽标。
+    a.enabled ? 1 : 0,
+    accountSkipText(a, results),
     // 只把「当前是否暂停」放进签名：剩余秒数每轮都在变不能放；
     // 过期时布尔值翻转，下一次轮询才会重建 DOM、把「恢复」按钮换回「下线」。
     pauseLeftSec(a) > 0 ? 1 : 0,
@@ -1279,9 +1341,16 @@ function renderAccounts() {
     }
   }
   _acctSig = sig;
+  const results = lastResultMap();
   const rows = state.accounts.map(a => {
     const left = pauseLeftSec(a);
     const paused = left > 0;
+    // 审查 frontend-web-10/11：停用账号显示「已停用」，按规则跳过的账号显示
+    // 「按规则跳过」，不再把停用前的旧状态或 unknown 当现状展示。
+    const skipText = a.enabled ? accountSkipText(a, results) : '';
+    const badgeCls = !a.enabled ? 's-unknown' : paused ? 's-paused' : skipText ? 's-unknown' : 's-' + esc(a.last_state);
+    const badgeText = !a.enabled ? '已停用' : paused ? '已下线' : skipText ? skipText
+      : (a.last_state === 'unknown' && !a.last_checked_at ? '未检测' : STATE_TEXT[a.last_state] || esc(a.last_state));
     // 审查 P2-37：暂停时刻按本机当前时间 + 服务端剩余秒数推算，不直接换算服务端 epoch
     const pauseTip = paused
       ? `<div class="sub-time pause-tip">自动重连暂停至 ${new Date(Date.now() + left * 1000).toLocaleTimeString()}</div>`
@@ -1290,7 +1359,7 @@ function renderAccounts() {
     <tr>
       <td><strong>${esc(a.name)}</strong><div class="hint mono">${esc(a.username)}</div></td>
       <td>
-        <span class="badge ${paused ? 's-paused' : 's-' + esc(a.last_state)}">${paused ? '已下线' : (a.last_state === 'unknown' && !a.last_checked_at ? '未检测' : STATE_TEXT[a.last_state] || esc(a.last_state))}</span>
+        <span class="badge ${badgeCls}">${badgeText}</span>
         ${pauseTip || (acctTime(a) ? `<div class="sub-time">${esc(acctTime(a))}</div>` : '')}
       </td>
       <td class="mono" style="color:var(--txt-dim)">${esc(a.login_mode)} / ${esc(a.password_mode)}
@@ -1323,6 +1392,10 @@ async function rowAction(act, id, btn) {
   if (act === 'login') {
     // 手动登录也可能跑十几秒（浏览器模式），期间持续拉进度
     await resetProgress(); // 审查 P2-35：先对齐服务端 seq 基线再开始拉
+    // 审查 frontend-web-8：手动登录不走 monitor.try_check_all，/api/progress 的
+    // checking 在整个登录期间都是 false。用 hold 撑住进度面板，避免 900ms 轮询
+    // 在两条进度之间把它隐藏；失败时也在 finally 里显式收尾。
+    progress.hold = true;
     pollProgress();
     const watcher = setInterval(pollProgress, 900);
     try {
@@ -1334,7 +1407,14 @@ async function rowAction(act, id, btn) {
         refresh();
       });
     } catch (e) { toast('登录失败: ' + e.message, 'err'); }
-    finally { clearInterval(watcher); await pollProgress(); }
+    finally {
+      clearInterval(watcher);
+      progress.hold = false;
+      await pollProgress();
+      // 请求失败（如 409/断网）时轮询可能也失败，面板会停在「等待检测…」；
+      // 请求结束时显式收尾（后台监控在跑时交给它自己的 checking 状态）。
+      if (!state.monitor.checking) { progress.active = false; renderProgress(); }
+    }
   } else if (act === 'logout') {
     if (!confirm(`确定让「${acc.name}」下线，并暂停自动重连 10 分钟？`)) return;
     try {
@@ -1421,6 +1501,8 @@ async function refresh() {
     if (req !== _refreshReq) return;
     state.accounts = a.accounts;
     state.monitor = s.status;
+    // 审查 frontend-web-4：线程真正退出后复位「正在停止」状态
+    if (!state.monitor.alive) _monitorStopping = false;
     state.link.ok = true;
     state.link.fails = 0;
     state.link.lastOk = Date.now();
@@ -1588,12 +1670,23 @@ async function toggleMonitor() {
   await once($('btnToggleMonitor'), async () => {
     try {
       if (on) {
-        await api('/api/monitor/stop', { method:'POST', body:{} });
-        toast('监控已停止', 'ok');
+        const r = await api('/api/monitor/stop', { method:'POST', body:{} });
+        // 审查 frontend-web-4：stopped:false 表示监控线程卡在不可中断步骤、join
+        // 超时仍在收尾，不能谎报「监控已停止」；按钮置「正在停止…」，由轮询
+        // 看到 alive=false 后复位。
+        _monitorStopping = !!(r && r.stopped === false);
+        if (_monitorStopping) {
+          toast('正在停止监控，后台线程仍在收尾…', '');
+        } else {
+          state.monitor.alive = false;
+          toast('监控已停止', 'ok');
+        }
       } else {
         const s = await api('/api/monitor/start', { method:'POST', body:{} });
+        _monitorStopping = false;
         toast(s.started ? '监控已启动' : '监控已在运行中', 'ok');
       }
+      renderStatus();
       refresh();
     } catch (e) { toast('操作失败: ' + e.message, 'err'); }
   });
@@ -1612,12 +1705,20 @@ async function probeNow() {
   try {
     // 关掉默认超时：这里顺序跑完所有账号，浏览器模式下按账号数可能耗上几分钟
     const r = await api('/api/check', { method:'POST', body:{}, timeout:0 });
-    const bad = r.results.filter(x => ['offline', 'failed'].includes(x.state));
-    const unconfirmed = r.results.filter(x => !x.online && !['offline', 'failed'].includes(x.state));
-    const summary = [`${r.results.length} 个账号`];
+    const results = r.results || [];
+    const bad = results.filter(x => ['offline', 'failed'].includes(x.state));
+    // 审查 frontend-web-11：按网络规则跳过（skipped）的账号不是「在线未确认」，
+    // 不能算进异常汇总。
+    const unconfirmed = results.filter(x => !x.online && !x.skipped && !['offline', 'failed'].includes(x.state));
+    const skipped = results.filter(x => x.skipped);
+    const summary = [`${results.length} 个账号`];
     if (bad.length) summary.push(`${bad.length} 个掉线`);
     if (unconfirmed.length) summary.push(`${unconfirmed.length} 个在线未确认`);
-    toast(bad.length || unconfirmed.length ? summary.join('，') : r.results.length ? '全部在线' : '没有可检测账号', bad.length ? 'err' : unconfirmed.length ? '' : 'ok');
+    if (skipped.length) summary.push(`${skipped.length} 个按规则跳过`);
+    const allClear = !results.length ? '没有可检测账号'
+      : !bad.length && !unconfirmed.length && !skipped.length ? '全部在线'
+      : summary.join('，');
+    toast(allClear, bad.length ? 'err' : unconfirmed.length ? '' : 'ok');
     await pollProgress();        // 收尾再拉一次，拿到最后几条
     refresh();
     if (!$('tab-events').hidden) loadEvents(true);
@@ -1727,6 +1828,12 @@ async function saveSettings() {
     toast('保存失败：「用量自动采样间隔」与「轮询抖动」不能留空，请填写数字', 'err');
     return;
   }
+  // 审查 frontend-web-9：质量告警分数线 0 是后端允许的合法值（低于 0 才告警），
+  // 原来的 `+value || 50` 会把 0 当假值静默改成 50；用 Number.isFinite 显式判定，
+  // 只有留空或非数字才回退默认 50。
+  const qualityScoreText = $('setQualityScore').value.trim();
+  const qs = qualityScoreText === '' ? 50 : Number(qualityScoreText);
+  const qualityAlertScore = Number.isFinite(qs) ? Math.min(100, Math.max(0, qs)) : 50;
   const body = {
     interval: +$('setInterval').value || 15,
     headless: $('setHeadless').value === '1',
@@ -1752,7 +1859,7 @@ async function saveSettings() {
         ])],
         quality_enabled: $('setQualityEnabled').value === '1',
         quality_interval: Math.max(5, +$('setQualityInterval').value || 60),
-        quality_alert_score: Math.min(100, Math.max(0, +$('setQualityScore').value || 50)),
+        quality_alert_score: qualityAlertScore,
         quality_alert_after: Math.max(1, +$('setQualityAfter').value || 3),
         usage_sample_interval: Math.max(0, +usageIntervalText),
         usage_alert_balance: Math.max(0, +$('setUsageAlertBalance').value || 0),
@@ -2846,11 +2953,22 @@ async function claimPairFromHash() {
     hideAuth();
     await refresh();
     toast('配对成功', 'ok');
+    return true;
   } catch (e) {
-    location.hash = '';
-    showAuth('配对失败：' + e.message);
+    // 审查 frontend-web-7：只有服务端明确判定码无效/过期/已用（400/401）才清掉
+    // hash；网络错误或 5xx 保留 hash，交给常态轮询重试（服务刚启动的窗口）。
+    const dead = !!(e && (e.status === 400 || e.status === 401));
+    if (dead) location.hash = '';
+    // 审查 frontend-web-6：免令牌模式（回环访问）下没有令牌可输，不能调用 showAuth
+    // 弹出令牌框并置 authPending 把轮询锁死；只提示失败即可（已认证用户同理）。
+    if (authRequired && !authAuthenticated) {
+      if ($('authBg').classList.contains('open')) $('authHint').textContent = '配对失败：' + e.message;
+      else showAuth('配对失败：' + e.message);
+    } else {
+      toast('配对失败：' + e.message, 'err');
+    }
+    return false;
   }
-  return true;
 }
 $('btnGenPair').onclick = generatePair;
 
@@ -2888,6 +3006,9 @@ state.timer = setInterval(async () => {
     if (!authReady) {
       try { await initAuth(); } catch { return; /* 还没起来，下一轮再说 */ }
     }
+    // 审查 frontend-web-7：启动瞬间服务未就绪时 initAuth 失败，启动路径不会走到
+    // #pair= 配对；服务恢复后在这里补试（失效码已清 hash，可重试失败保留 hash）。
+    if (location.hash.includes('pair=') && await claimPairFromHash()) return;
     if (authPending || (authRequired && !authAuthenticated)) return;
     const jobs = [refresh(), pollProgress()];
     if (!$('tab-events').hidden) jobs.push(loadEvents());

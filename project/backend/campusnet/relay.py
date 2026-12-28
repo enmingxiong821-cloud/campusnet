@@ -24,13 +24,13 @@ import os
 import threading
 import time
 import urllib.error
-import urllib.parse
 import urllib.request
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 from . import power
+from .urlsafe import safe_urlsplit
 
 DEFAULT_RELAY_HOST = "0.0.0.0"
 DEFAULT_RELAY_PORT = 8787
@@ -81,7 +81,10 @@ def wake_via_relay(
 ) -> dict[str, Any]:
     """调用远端中继发 WOL；返回中继的 JSON 响应。"""
     target = (url or "").strip().rstrip("/")
-    parsed = urllib.parse.urlsplit(target)
+    try:
+        parsed = safe_urlsplit(target)
+    except ValueError as exc:
+        raise RelayError("中继地址必须是 http(s):// 开头的完整地址") from exc
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
         raise RelayError("中继地址必须是 http(s):// 开头的完整地址")
     if not token:
@@ -225,14 +228,21 @@ def make_server(
                 failures[source] = hits
                 return False
 
+        def _path_of(self) -> str:
+            try:
+                return safe_urlsplit(self.path).path
+            except ValueError:
+                # 畸形请求目标（如非法 IPv6 字面量）按找不到路径处理
+                return ""
+
         def do_GET(self) -> None:  # noqa: N802
-            if urllib.parse.urlsplit(self.path).path == "/healthz":
+            if self._path_of() == "/healthz":
                 self._send(HTTPStatus.OK, {"ok": True, "service": "campusnet-wol-relay"})
                 return
             self._send(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not found"})
 
         def do_POST(self) -> None:  # noqa: N802
-            if urllib.parse.urlsplit(self.path).path != "/wake":
+            if self._path_of() != "/wake":
                 self._reject(HTTPStatus.NOT_FOUND, "not found")
                 return
             # 先限速再验令牌：否则拿着错误令牌可以无限次猜（虽然 32 字节随机

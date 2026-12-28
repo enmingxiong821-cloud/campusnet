@@ -25,6 +25,7 @@ from . import charset as charset_mod
 from . import stealth
 from . import tls as tls_mod
 from .drcom import local_ip, local_mac
+from .urlsafe import safe_urlsplit
 
 ProgressCallback = Callable[[str, str], None]
 TIMEOUT = 10.0
@@ -51,7 +52,10 @@ def _opener(insecure: bool, cookies: CookieJar | None = None) -> urllib.request.
 
 def _origins(portal_url: str) -> list[str]:
     """候选 origin：门户地址带端口就只试它；不带端口按 80 → 801 → 803 依次试。"""
-    parts = urllib.parse.urlsplit((portal_url or "").strip())
+    try:
+        parts = safe_urlsplit((portal_url or "").strip())
+    except ValueError:
+        return []
     if parts.scheme not in ("http", "https") or not parts.hostname:
         return []
     host = parts.hostname
@@ -172,7 +176,7 @@ def login(
     errors: list[str] = []
     got_response = False
     for origin in origins:
-        host = urllib.parse.urlsplit(origin).hostname or ""
+        host = safe_urlsplit(origin).hostname or ""
         query = urllib.parse.urlencode(
             {
                 "c": "ACSetting",

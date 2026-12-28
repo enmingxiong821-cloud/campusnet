@@ -158,6 +158,16 @@ def test_usage_json_without_accounts_returns_zero(
     assert rc == 0 and "没有已配置账号" in out
 
 
+def test_usage_rejects_negative_account(
+    tmp_path: Path, monkeypatch, capsys: pytest.CaptureFixture
+) -> None:
+    """cli-api-9 收尾：--account 负数与 API 同口径拒绝（退出 2），不按负 ID 过滤。"""
+    _isolated(tmp_path, monkeypatch)
+    rc = cli.main(["usage", "--account", "-1"])
+    err = capsys.readouterr().err
+    assert rc == 2 and "--account" in err
+
+
 def test_quality_history_json_empty_returns_one(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
 ) -> None:
@@ -236,6 +246,9 @@ def _add_argv(extra: list[str]) -> list[str]:
     "extra,needle",
     [
         (["--portal", "example.com"], "http://"),
+        # 审查 cli-api-7：只查 scheme 不查 netloc 会放行无主机的门户地址
+        (["--portal", "http:"], "http://"),
+        (["--portal", "http://"], "http://"),
         (["--probe", "ftp://x/probe"], "探活地址"),
         (["--probe", "http://"], "探活地址"),
         (["--iface", "a" * 65], "网卡名"),
@@ -260,6 +273,50 @@ def test_add_rejects_invalid_fields_like_api(
     assert re.search(needle, captured.err), captured.err
     # 参数不合法时不该先落库（甚至连库文件都不该建）
     assert Store().list_accounts() == []
+
+
+def test_cred_import_infinity_max_retries_reports_error_without_traceback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    """审查 security-core-6：导出记录里 max_retries=Infinity 不能甩 CLI traceback。
+
+    credentials._account_from_record 的 int(float('inf')) 抛 OverflowError，
+    cmd_cred 此前只接 ExportError/OSError；这里按导入失败退 2。
+    """
+    from campusnet import credentials as cred_mod
+
+    _isolated(tmp_path, monkeypatch)
+    blob = json.dumps(
+        {
+            "accounts": [
+                {
+                    "name": "坏数值",
+                    "portal_url": "http://10.0.0.1/x",
+                    "username": "u",
+                    "password": "p",
+                    "max_retries": float("inf"),
+                }
+            ]
+        },
+        ensure_ascii=False,
+    ).encode("utf-8")
+    # json.dumps 默认把 inf 写成非标准常量 Infinity；read_export 的 json.loads 会读回 inf
+    assert b"Infinity" in blob
+    envelope = cred_mod.crypto.encrypt_blob(blob, "pw", iterations=1000)
+    envelope["kind"] = cred_mod.KIND
+    path = cred_mod.write_export(envelope, tmp_path / "creds.json")
+    passfile = tmp_path / "pass.txt"
+    passfile.write_text("pw\n", encoding="utf-8")
+
+    rc = cli.main(
+        ["cred", "import", "--file", str(path), "--passphrase-file", str(passfile)]
+    )
+    captured = capsys.readouterr()
+    # security-core-6 收尾：credentials 现在跳过 max_retries=Infinity 的单条记录
+    # （不再抛 OverflowError）——整批不失败，那一条按 skipped 计数。
+    assert rc == 0
+    assert "跳过 1 个" in captured.out
+    assert "Traceback" not in captured.err + captured.out
 
 
 def test_add_rejects_whitespace_only_name_and_strips_valid_fields(

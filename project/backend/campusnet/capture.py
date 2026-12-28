@@ -26,7 +26,9 @@ import re
 import shlex
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import parse_qsl, quote, quote_plus, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, quote_plus, unquote, urlencode, urlunsplit
+
+from .urlsafe import safe_urlsplit
 
 PH_USER = "[[USER]]"
 PH_PW = "[[PW]]"
@@ -429,7 +431,7 @@ def _match_by_name(fields: dict[str, str], hints: tuple[str, ...]) -> str:
 def _query_fields(url: str) -> dict[str, str]:
     """URL 查询串解成字段字典（GET 登录的账号/密码就放在这里）。"""
     try:
-        return {key: value for key, value in parse_qsl(urlsplit(url).query, keep_blank_values=True)}
+        return {key: value for key, value in parse_qsl(safe_urlsplit(url).query, keep_blank_values=True)}
     except ValueError:
         return {}
 
@@ -445,7 +447,7 @@ def _templated_url(url: str, username: str, password: str, pass_placeholder: str
     if not password and not username:
         return url
     try:
-        parts = urlsplit(url)
+        parts = safe_urlsplit(url)
         pairs = parse_qsl(parts.query, keep_blank_values=True)
     except ValueError:
         return url
@@ -483,14 +485,77 @@ def _templated_url(url: str, username: str, password: str, pass_placeholder: str
     return urlunsplit(parts._replace(query=query))
 
 
+def _templated_userinfo(
+    url: str, username: str, password: str, pass_placeholder: str
+) -> tuple[str, bool]:
+    """把 URL userinfo（``http://user:pass@host/``）里的凭据换成占位符或打码。
+
+    security-surface-8：userinfo 里的密码常被百分号编码（``p%40ss``），_scrub_text
+    只认明文/base64/md5 形态，编码后的密码会原样落进模板。返回 (新 URL, 是否对
+    未知密码打码)。
+    """
+    try:
+        parts = safe_urlsplit(url)
+    except ValueError:
+        return url, False
+    if "@" not in parts.netloc:
+        return url, False
+    userinfo, _, hostpart = parts.netloc.rpartition("@")
+    if not hostpart:
+        return url, False
+    user_raw, sep, pass_raw = userinfo.partition(":")
+    user_out = user_raw
+    if username and user_raw:
+        if user_raw == quote(username, safe="") or unquote(user_raw) == username:
+            user_out = PH_USER
+    pass_out = pass_raw
+    masked = False
+    if sep and pass_raw:
+        if password:
+            plain = pass_placeholder or PH_PW
+            forms = {
+                password: plain,
+                quote(password, safe=""): plain,
+                quote_plus(password): plain,
+                _b64(password): PH_PW_B64,
+                quote(_b64(password), safe=""): PH_PW_B64,
+                _md5(password): PH_PW_MD5,
+                _md5(password).upper(): PH_PW_MD5,
+                _b64(_md5(password)): PH_PW_MD5_B64,
+            }
+            decoded = unquote(pass_raw)
+            if pass_raw in forms:
+                pass_out = forms[pass_raw]
+            elif decoded == password:
+                pass_out = plain
+            elif decoded in forms:
+                pass_out = forms[decoded]
+            else:
+                pass_out = "***"
+                masked = True
+        else:
+            pass_out = "***"
+            masked = True
+    if sep:
+        netloc = f"{user_out}:{pass_out}@{hostpart}"
+    else:
+        netloc = f"{user_out}@{hostpart}"
+    if netloc == parts.netloc:
+        return url, False
+    return urlunsplit(parts._replace(netloc=netloc)), masked
+
+
 def _landing_from(parsed: ParsedCurl) -> str:
     """回放前先 GET 一次的门户页：优先 Referer，其次提交地址的上一级目录。"""
     referer = _header_lookup(parsed.headers, "Referer").strip()
     if referer.lower().startswith(("http://", "https://")):
-        parts = urlsplit(referer)
+        try:
+            parts = safe_urlsplit(referer)
+        except ValueError:
+            return ""
         return urlunsplit((parts.scheme, parts.netloc, parts.path or "/", parts.query, ""))
     try:
-        parts = urlsplit(parsed.url)
+        parts = safe_urlsplit(parsed.url)
     except ValueError:
         return ""
     if parts.scheme not in ("http", "https") or not parts.netloc:
@@ -687,6 +752,9 @@ def build_capture(
                 )
 
     url_template = _templated_url(parsed.url, username, password, pass_placeholder)
+    url_template, userinfo_masked = _templated_userinfo(
+        url_template, username, password, pass_placeholder
+    )
     url_template = _scrub_text(url_template, secret_forms)
     if username and PH_USER not in url_template:
         # 账号放在查询串里（GET 登录）也能回放
@@ -696,6 +764,8 @@ def build_capture(
     url_template, hit = _scrub_kv(url_template)
     if hit:
         masked.append("URL")
+    if userinfo_masked:
+        masked.append("URL 用户信息")
     if dropped_headers:
         notes.append(
             "已丢弃可能含凭据的敏感请求头（不写进模板，回放时不会携带）："

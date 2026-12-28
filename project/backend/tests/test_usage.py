@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import pytest
-
 from campusnet import portal, srun, usage
 from campusnet.storage import Account, Store
 
@@ -144,6 +143,18 @@ def test_thresholds_defaults_and_bad_values(store: Store) -> None:
     }
 
 
+def test_thresholds_clamps_non_finite_and_huge_values(store: Store) -> None:
+    """storage-config-4 收尾：存量脏值 Infinity/NaN/超大数不能让 int(inf) 抛 OverflowError。"""
+    store.set_setting("usage_alert_used_gb", "inf")
+    assert usage.thresholds(store) == {"balance": 0, "used_bytes": 0}
+    store.set_setting("usage_alert_used_gb", "nan")
+    assert usage.thresholds(store) == {"balance": 0, "used_bytes": 0}
+    store.set_setting("usage_alert_used_gb", "1e308")
+    assert usage.thresholds(store) == {"balance": 0, "used_bytes": 1_000_000 * 1024**3}
+    store.set_setting("usage_alert_used_gb", "1e400")
+    assert usage.thresholds(store) == {"balance": 0, "used_bytes": 0}
+
+
 def test_sample_saves_and_writes_alert(store: Store, monkeypatch: pytest.MonkeyPatch) -> None:
     aid = store.add_account(_account(name="A"))
     store.set_setting("usage_alert_balance", 10)
@@ -279,3 +290,109 @@ def test_daily_usage_empty_and_filtered(store: Store) -> None:
     store.add_usage_sample(second, {"online": True, "sum_bytes": 20, "sum_seconds": 2})
     data = usage.daily_usage(store, account_id=second)
     assert [item["account_id"] for item in data["items"]] == [second]
+
+
+def test_maybe_sample_all_failed_writes_event_from_real_path(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:  # noqa: ANN001
+    """所有启用账号查询失败时 maybe_sample 要落 warning 事件（storage-config-2）。"""
+    store.add_account(_account(name="A"))
+    store.set_setting("usage_sample_interval", 900)
+
+    def fake_collect(account: Account, timeout: float = 6.0) -> dict:
+        return {
+            "account_id": account.id,
+            "account_name": account.name,
+            "ok": False,
+            "supported": True,
+            "error": "门户超时",
+        }
+
+    monkeypatch.setattr(usage, "collect", fake_collect)
+    result = usage.maybe_sample(store)
+
+    assert result["ok"] is False
+    assert "门户超时" in result["error"]
+    events = store.list_events(limit=10)
+    assert any("定时用量采样失败" in e["message"] for e in events)
+
+
+def test_maybe_sample_without_enabled_accounts_silent(
+    store: Store
+) -> None:
+    """没有启用账号不算采样失败，不写失败事件（storage-config-2）。"""
+    store.set_setting("usage_sample_interval", 900)
+    result = usage.maybe_sample(store)
+    assert "error" not in result
+    assert store.list_events(limit=10) == []
+
+
+def test_maybe_sample_not_throttled_after_clock_rollback(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:  # noqa: ANN001
+    """墙钟回拨后上次时间戳落在未来，应视为已过期立即采样（monitor-concurrency-9）。"""
+    import time
+
+    store.add_account(_account(name="A"))
+    store.set_setting("usage_sample_interval", 900)
+    store.set_setting(usage.SAMPLE_LAST_KEY, time.time() + 3600)
+    calls: list[int] = []
+
+    def fake_collect(account: Account, timeout: float = 6.0) -> dict:
+        calls.append(account.id)
+        return {
+            "account_id": account.id,
+            "account_name": account.name,
+            "ok": True,
+            "supported": True,
+            "online": True,
+            "sum_bytes": 100,
+            "sum_seconds": 10,
+        }
+
+    monkeypatch.setattr(usage, "collect", fake_collect)
+    result = usage.maybe_sample(store)
+
+    assert calls, "时钟回拨后不能被节流"
+    assert result["saved"] == 1 and "skipped" not in result
+
+
+def test_evaluate_alerts_null_previous_field_is_not_first(store: Store) -> None:
+    """上一条采样该字段为 NULL（离线样本）时不当成首次再触发（storage-config-3）。"""
+    store.set_setting("usage_alert_balance", 10)
+    store.set_setting("usage_alert_used_gb", 1)
+    item = {"ok": True, "online": True, "user_balance": 5, "sum_bytes": int(1.5 * 1024**3)}
+    assert usage.evaluate_alerts(store, item, {"user_balance": None, "sum_bytes": None}) == []
+    assert usage.evaluate_alerts(store, item, {"user_balance": None}) == []
+
+
+def test_offline_sample_does_not_retrigger_balance_alert(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:  # noqa: ANN001
+    """在线低余额 → 离线空样本 → 在线低余额，不应重复告警（storage-config-3）。"""
+    aid = store.add_account(_account(name="A"))
+    store.set_setting("usage_alert_balance", 10)
+    state = {"online": True}
+
+    def fake_collect(account: Account, timeout: float = 6.0) -> dict:
+        base = {
+            "account_id": account.id,
+            "account_name": account.name,
+            "ok": True,
+            "supported": True,
+        }
+        if state["online"]:
+            return {**base, "online": True, "user_balance": 5, "sum_bytes": 100}
+        return {**base, "online": False}
+
+    monkeypatch.setattr(usage, "collect", fake_collect)
+    first = usage.sample(store)
+    assert [a["kind"] for a in first["alerts"]] == ["balance"]
+    state["online"] = False
+    usage.sample(store)
+    state["online"] = True
+    third = usage.sample(store)
+    assert third["alerts"] == []
+    assert store.latest_usage_sample(aid)["user_balance"] == 5
+    events = store.list_events(limit=50)
+    assert sum("用量告警" in e["message"] for e in events) == 1

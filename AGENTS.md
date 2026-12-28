@@ -21,8 +21,9 @@
 ## 测试
 
 ```
-python -m pytest project/backend/tests -q
+python -m pytest project/backend/tests detection audit -q
 ```
 
-必须带上路径：本机 `_tmp/` 下放有参考项目源码，裸 `python -m pytest -q` 会把它们的
-测试一并收集进来直接报错（与 `CONTRIBUTING.md` 的说明一致）。
+必须带上路径：请显式列出测试目录，避免把临时目录/子模块里的测试也收集进来。
+`detection` 与 `audit` 是仓库里的另外两个测试目录，漏掉它们会少跑工装用例；
+这条命令与 `CONTRIBUTING.md`、`.github/workflows/ci.yml` 一致。

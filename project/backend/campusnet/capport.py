@@ -20,9 +20,9 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urlsplit
 
 from . import probe as probe_mod
+from .urlsafe import safe_urlsplit
 
 ACCEPT = "application/captive+json"
 MAX_BODY = 64 * 1024
@@ -62,7 +62,7 @@ def _safe_url(value: object) -> str:
     if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in text):
         return ""
     try:
-        parts = urlsplit(text)
+        parts = safe_urlsplit(text)
     except ValueError:
         return ""
     if parts.scheme.lower() not in ("http", "https") or not parts.netloc:
@@ -98,7 +98,7 @@ def fetch(api_url: str, timeout: float = 6.0, insecure: bool = False) -> Capport
     """GET captive portal API；任何网络/格式错误都折成 ok=False，绝不抛异常。"""
     url = (api_url or "").strip()
     try:
-        parts = urlsplit(url)
+        parts = safe_urlsplit(url)
     except ValueError:
         return CapportResult(False, detail="captive API 地址格式非法")
     if parts.scheme.lower() not in ("http", "https") or not parts.netloc:

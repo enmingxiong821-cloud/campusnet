@@ -55,7 +55,7 @@ quiet_hours: ""                 # 暂停时段 HH:MM-HH:MM（如 "23:30-07:00"�
 # ---------- 会话用量采样与告警（SRUN 门户） ----------
 usage_sample_interval: 1800     # 自动采样间隔（秒）；0 = 关闭，正数下限 60
 usage_alert_balance: 0          # 余额低于该值告警（原始单位），0 = 关闭
-usage_alert_used_gb: 0          # 今日已用超过该 GB 数告警，0 = 关闭
+usage_alert_used_gb: 0          # 当前会话累计已用超过该 GB 数告警（门户会话累计值，重连后归零），0 = 关闭
 
 # ---------- 测速 ----------
 speedtest_url: ""               # 下载测速地址；留空用内置地址

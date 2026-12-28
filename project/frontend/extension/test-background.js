@@ -144,6 +144,7 @@ function loadBackground(storage, fetchImpl) {
     clearTimeout,
     Date,
     Math,
+    URL,
     URLSearchParams,
     Error,
     JSON,
@@ -1244,6 +1245,124 @@ function probeWith(fetchImpl) {
       check('/api/health 超时仍静默回落扩展登录', () => {
         eq(posted, 1, '扩展发起登录');
       });
+    }
+
+    describe('⑨ 审查 extension-mobile-4：/api/check 409（监控检测中）不算服务不可用');
+    {
+      const storage = {
+        data: {
+          enabled: true,
+          portalUrl: 'http://portal/login',
+          username: 'u',
+          password: 'p',
+          probeUrls: ['http://probe.test/x'],
+          __state: { online: true, lastCheckedAt: 0, lastMessage: '网络已放行' },
+        },
+      };
+      let posted = 0;
+      const { api } = loadBackground(storage, async (url) => {
+        if (url.endsWith('/api/health')) {
+          return { ok: true, status: 200, json: async () => ({ ok: true }) };
+        }
+        if (url.endsWith('/api/check')) {
+          return {
+            ok: false,
+            status: 409,
+            json: async () => ({ ok: false, error: '监控正在检测中，请等待本轮完成后再试', checking: true }),
+          };
+        }
+        if (url === 'http://portal/login') {
+          posted += 1;
+          return { ok: true, status: 200, text: async () => '{"result":1}' };
+        }
+        return { status: 302, headers: { get: () => 'http://portal/login' } };
+      });
+      const result = await api.checkOnce();
+      check('409 时不回落扩展自己的登录', () => eq(posted, 0, '扩展登录请求次数'));
+      check('409 返回 busy 并沿用上一轮状态', () => {
+        eq(result.via, 'local-service', 'via');
+        eq(result.reason, 'busy', 'reason');
+        eq(result.online, true, 'online 沿用 prevOnline');
+        eq(storage.data.__state.online, true, '持久化状态沿用 prevOnline');
+      });
+      check('409 不写「登录结果」日志', () => {
+        const messages = (storage.data.events || []).map(e => e.message).join('\n');
+        eq(messages.includes('登录结果'), false, messages);
+        truthy(messages.includes('检测中'), messages);
+      });
+    }
+    {
+      // 对照：/api/check 返回 401（令牌无效）仍应回落扩展自己的登录
+      const storage = {
+        data: {
+          enabled: true,
+          portalUrl: 'http://portal/login',
+          username: 'u',
+          password: 'p',
+          probeUrls: ['http://probe.test/x'],
+        },
+      };
+      let posted = 0;
+      const { api } = loadBackground(storage, async (url) => {
+        if (url.endsWith('/api/health')) {
+          return { ok: true, status: 200, json: async () => ({ ok: true }) };
+        }
+        if (url.endsWith('/api/check')) {
+          return { ok: false, status: 401, json: async () => ({ ok: false, error: '令牌无效' }) };
+        }
+        if (url === 'http://portal/login') {
+          posted += 1;
+          return { ok: true, status: 200, text: async () => '{"result":1}' };
+        }
+        return { status: 302, headers: { get: () => 'http://portal/login' } };
+      });
+      await api.checkOnce();
+      check('401 仍回落扩展自己的登录', () => eq(posted, 1, '扩展登录请求次数'));
+    }
+
+    describe('⑨ 审查 extension-mobile-5：登录重定向判定在测试沙箱里真的会执行');
+    {
+      const loginWith = (portal, responseFields) => {
+        const { api } = loadBackground({ data: {} }, async () => ({
+          ok: true,
+          status: 200,
+          text: async () => '{"result":1}',
+          ...responseFields,
+        }));
+        return api.loginByFetch(portal, 'u', 'p', {}, 'plain');
+      };
+
+      check('沙箱注入了 URL，typeof 守卫不再整体跳过', () => {
+        const { api } = loadBackground({ data: {} }, async () => ({}));
+        eq(typeof api.URL, 'function', 'sandbox.URL');
+      });
+
+      const cross = await loginWith('http://portal.test/login', {
+        url: 'http://other.test/login',
+        redirected: true,
+      });
+      check('跨源重定向判失败', () => {
+        eq(cross.state, 'error', 'state');
+        truthy(cross.message.includes('其他源'), cross.message);
+      });
+
+      const noUrl = await loginWith('http://portal.test/login', {
+        url: '',
+        redirected: true,
+      });
+      check('被重定向但读不到最终地址判失败', () => {
+        eq(noUrl.state, 'error', 'state');
+        truthy(noUrl.message.includes('重定向'), noUrl.message);
+      });
+
+      const same = await loginWith('http://portal.test/login', {
+        url: 'http://portal.test/ok',
+        redirected: true,
+      });
+      check('同源重定向仍按 classify 判定', () => eq(same.state, 'success', 'state'));
+
+      const noRedirect = await loginWith('http://portal.test/login', {});
+      check('无 url / redirected 字段时照常 classify', () => eq(noRedirect.state, 'success', 'state'));
     }
 
     console.log(`\n=== 结果：${passed} 通过，${failures.length} 失败 ===\n`);

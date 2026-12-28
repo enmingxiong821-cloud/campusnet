@@ -408,3 +408,173 @@ def test_p3_11_auto_login_acsetting_with_0mkkey_does_not_use_base64(
     result = portal.auto_login(acc)
     assert calls == [("eportal", "plain")]
     assert result.ok
+
+
+# ---------- 审查 login-protocols-12：parse_forms 嵌套 / script / 二次 unescape ----------
+
+
+def test_lp12_unclosed_form_stops_at_next_form() -> None:
+    page = (
+        '<form action="/a"><input name="user">'
+        '<form action="/b"><input name="q"></form>'
+    )
+    forms = portal.parse_forms(page)
+    assert len(forms) == 2
+    assert forms[0].action == "/a" and set(forms[0].fields) == {"user"}
+    assert forms[1].action == "/b" and set(forms[1].fields) == {"q"}
+
+
+def test_lp12_parse_forms_ignores_forms_in_script_style_and_comments() -> None:
+    page = (
+        "<script>var t = '<form action=\"/evil\"><input name=\"username\">"
+        '<input name="password"></form>\';</script>'
+        '<style>/* <form action="/style"><input name="username"></form> */</style>'
+        '<!-- <form action="/comment"><input name="username"></form> -->'
+        '<form action="/login" method="post">'
+        '<input name="username" type="text">'
+        '<input name="password" type="password"></form>'
+    )
+    forms = portal.parse_forms(page)
+    assert [f.action for f in forms] == ["/login"]
+    chosen = portal.pick_login_form(forms)
+    assert chosen is not None and chosen.action == "/login"
+
+
+def test_lp12_parse_forms_does_not_double_unescape_values() -> None:
+    page = (
+        '<form action="/l">'
+        '<input type="hidden" name="token" value="&amp;lt;x&amp;gt;">'
+        '<select name="svc"><option value="&amp;lt;y&amp;gt;" selected>z</option></select>'
+        '<textarea name="note">&amp;lt;n&amp;gt;</textarea>'
+        "</form>"
+    )
+    form = portal.parse_forms(page)[0]
+    assert form.fields["token"] == "&lt;x&gt;"
+    assert form.fields["svc"] == "&lt;y&gt;"
+    assert form.fields["note"] == "&lt;n&gt;"
+
+
+# ---------- 审查 login-protocols-13：提交按钮 name/value 进 http_login 负载 ----------
+
+SUBMIT_BUTTON_PAGE = (
+    '<form action="/do" method="post">'
+    '<input name="username" type="text">'
+    '<input name="password" type="password">'
+    '<button type="submit" name="go" value="1">登录</button>'
+    "</form>"
+)
+
+
+def _login_with_submit_page(monkeypatch, account):  # noqa: ANN001, ANN202
+    monkeypatch.setattr(
+        portal,
+        "_fetch_follow",
+        lambda *a, **k: (200, SUBMIT_BUTTON_PAGE, "http://10.0.0.1/", {}),
+    )
+    posted: dict[str, str] = {}
+
+    def fake_fetch(opener, url, data=None, referer="", timeout=10.0, extra_headers=None):  # noqa: ANN001
+        body = (data or b"").decode("utf-8")
+        posted.update(
+            {k: v[0] for k, v in urllib.parse.parse_qs(body, keep_blank_values=True).items()}
+        )
+        return 200, '{"result":1}', "http://10.0.0.1/ok", {}
+
+    monkeypatch.setattr(portal, "_fetch", fake_fetch)
+    monkeypatch.setattr(
+        portal.probe_mod,
+        "probe_configured",
+        lambda *a, **k: ProbeResult(True, "online", "ok", ""),
+    )
+    result = portal.http_login(account, timeout=3.0)
+    return result, posted
+
+
+def test_lp13_http_login_sends_submit_button_name_and_value(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    result, posted = _login_with_submit_page(monkeypatch, _acc(login_mode="http"))
+    assert result.ok, result
+    assert posted["go"] == "1"
+    assert posted["username"] == "u"
+
+
+def test_lp13_account_submit_button_overrides_value(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    result, posted = _login_with_submit_page(
+        monkeypatch, _acc(login_mode="http", submit_button="login")
+    )
+    assert result.ok, result
+    assert posted["go"] == "login"
+
+
+# ---------- 审查 login-protocols-16：capture_login 保留模板 method ----------
+
+
+def test_lp16_capture_login_preserves_put_method(monkeypatch: pytest.MonkeyPatch) -> None:
+    acc = _acc(login_mode="http")
+    capture = {
+        "url": "http://10.0.0.1/api/login",
+        "method": "put",
+        "fields": {"user": "[[USER]]"},
+    }
+    monkeypatch.setattr(portal, "_fetch_follow", lambda *a, **k: (200, "ok", acc.portal_url, {}))
+    seen: dict[str, object] = {}
+
+    def fake_fetch(
+        opener, url, data=None, referer="", timeout=10.0, extra_headers=None, method=None
+    ):  # noqa: ANN001
+        seen.update(method=method, data=data, url=url)
+        return 200, '{"result":1}', "http://10.0.0.1/ok", {}
+
+    monkeypatch.setattr(portal, "_fetch", fake_fetch)
+    monkeypatch.setattr(
+        portal.probe_mod,
+        "probe_configured",
+        lambda *a, **k: ProbeResult(True, "online", "ok", ""),
+    )
+    result = portal.capture_login(acc, capture, timeout=2.0)
+    assert result.ok, result
+    assert seen["method"] == "PUT"
+    assert seen["data"] == b"user=u"
+
+
+@pytest.mark.parametrize(
+    "method,expected_data",
+    [("POST", b""), ("GET", None), ("DELETE", b""), ("PATCH", b"")],
+)
+def test_lp16_capture_login_keeps_explicit_method_without_body(
+    monkeypatch: pytest.MonkeyPatch, method: str, expected_data: bytes | None
+) -> None:
+    acc = _acc(login_mode="http")
+    capture = {"url": "http://10.0.0.1/api/login", "method": method}
+    monkeypatch.setattr(portal, "_fetch_follow", lambda *a, **k: (200, "ok", acc.portal_url, {}))
+    seen: dict[str, object] = {}
+
+    def fake_fetch(
+        opener, url, data=None, referer="", timeout=10.0, extra_headers=None, method=None
+    ):  # noqa: ANN001
+        seen.update(method=method, data=data)
+        return 200, '{"result":1}', "http://10.0.0.1/ok", {}
+
+    monkeypatch.setattr(portal, "_fetch", fake_fetch)
+    monkeypatch.setattr(
+        portal.probe_mod,
+        "probe_configured",
+        lambda *a, **k: ProbeResult(True, "online", "ok", ""),
+    )
+    result = portal.capture_login(acc, capture, timeout=2.0)
+    assert result.ok, result
+    assert seen["method"] == method
+    assert seen["data"] == expected_data
+
+
+def test_lp16_capture_login_rejects_unknown_method(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    acc = _acc(login_mode="http")
+    result = portal.capture_login(
+        acc, {"url": "http://10.0.0.1/api/login", "method": "TRACE"}, timeout=1.0
+    )
+    assert result.state == "error" and "方法" in result.message

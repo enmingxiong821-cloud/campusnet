@@ -234,7 +234,7 @@ python utils/run.py bind                 # 列出账号绑定与当前解析到�
 python utils/run.py bind 2 WLAN          # 给 2 号账号绑定 WLAN（支持名字子串或本机 IPv4）
 python utils/run.py bind 2 --clear       # 解绑，恢复默认路由
 
-# 自动识别门户类型（依次尝试 srun / drcom / ruijie / http，最多 3 个）
+# 自动识别门户类型（先按规则与页面特征给候选，依次尝试 srun / eportal / drcom / ruijie / http，最多 3 个）
 python utils/run.py add --name 自动识别 --portal http://10.0.0.1/eportal/portal/login \
   --username 20240003 --password 你的密码 --login-mode auto
 # 逃生舱：任意附加字段直接注入（可重复，优先于 --extra），如旧版 Dr.COM 的 R1/R3/para
@@ -293,7 +293,7 @@ python utils/run.py egress --json
 python utils/run.py usage
 python utils/run.py usage --account 1
 python utils/run.py usage --json
-python utils/run.py usage --save      # 采样入库；跨阈值时写 warning 事件并走通知
+python utils/run.py usage --save      # 采样入库；跨阈值时只写 warning 事件（不推送通知）
 python utils/run.py usage --history  # 最近采样（--limit 50 调整条数）
 python utils/run.py usage --summary  # 今日增量（当天采样正差值累加，重连归零不算负）
 
@@ -418,7 +418,7 @@ python utils/run.py serve
 
 | 能力 | 入口 | 做什么 |
 |---|---|---|
-| 质量采样 | 后台默认每 60 秒；`quality`；`POST /api/quality/sample` | 对默认网关 ICMP（无网关退回门户 TCP，再退回外网探针耗时）测延迟 / 抖动 / 丢包，另测 DNS 解析、门户 TCP 建连、外网探针 |
+| 质量采样 | 后台默认每 60 秒；`quality`；`POST /api/quality/sample` | 对门户主机 ICMP（没配门户时退回默认网关）测延迟 / 抖动 / 丢包；ping 不到时用门户 TCP 往返顶上延迟与丢包（不设抖动），再不行在外网探针在线时改用其 HTTP 往返耗时计分；另测 DNS 解析、门户 TCP 建连、外网探针 |
 | 质量评分 | `score_of()` | 满分 100：丢包每 1% 扣 0.6（上限 60，100% 判「断」）、延迟超 10 ms 每 ms 扣 1.5（上限 30）、抖动超 3 ms 每 ms 扣 3（上限 15）、DNS 超 20 ms 扣 0.2/ms（上限 10）、门户超 30 ms 扣 0.25/ms（上限 10）、外网探针 HTTP 往返（含建连）超 100 ms 每 ms 扣 0.15（上限 15）；≥85 优 / ≥70 良 / ≥50 一般 / 其余 差 |
 | 低分告警 | 设置项 `quality_alert_score`（默认 50）、`quality_alert_after`（默认 3 次） | 连续 N 次低于分数线写 warning 事件并可按通知渠道推送（`notify_events` 含 `quality`）；恢复后写 info 事件 |
 | 网速体检 | `tune`；`GET /api/speed` | 物理链路协商速率、无线信号 / 协商速率、TCP 全局参数（自动调谐 / RSS / ECN / 时间戳 / 启发式 / RSC / 节奏整形 pacing / SYN 重试次数）、TCP 拥塞控制算法（cubic）、`NetworkThrottlingIndex`、`SystemResponsiveness`、`NonBestEffortLimit`、无线网卡节能模式、当前 DNS 与候选 DNS 实测延迟 |
@@ -438,9 +438,9 @@ python utils/run.py serve
 | 接口变化即时叫醒 | 监控循环内建（Windows） | `netwatch.py` 用 `iphlpapi.NotifyIpInterfaceChange(AF_INET)` 注册回调，接口 up/down 时 set 叫醒事件，等待阶段立刻返回、下一轮检测提前（不用干等 15 秒轮询）；非 Windows 或注册失败退回纯定时轮询；`stop()` 同样 set 叫醒事件立即退出；回调只 set Event，不阻塞 |
 | 故障排查包 | CLI `bundle --out campusnet-bundle.zip [--events N] [--lines N] [--json]` | 打一个 zip：`info.json`、`doctor.json`、最近事件、脱敏 `settings.json`（key/url/token/密码类打码）、脱敏 `accounts.json`（用户名打码、附加字段里的 capture/header/token 类整项打码）、最近 3 个日志文件尾部（`--lines` 行）；不带数据库与真实凭据 |
 | cURL 抓包回放 | CLI `curl --text/--file ... [--account ID --apply]` | 浏览器 F12 手动登录一次，复制登录请求为 cURL（bash `\` 续行与 cmd `^"` 风格都认）：解析提交地址 / 方法 / 请求头 / 字段（urlencoded、扁平 JSON、原始正文），按值或字段名认出账号 / 密码字段并替换成 `[[USER]]` / `[[PW]]` / `[[PW_B64]]` / `[[PW_MD5]]` 占位符，模板里不留明文；`--account ID --apply` 写入账号（`portal_url` 取 Referer 或提交地址上一级目录，写 `username_field` / `password_field` / `extra_fields.capture`，`login_mode=http`）。`http_login` 见到 capture 就走 `capture_login` 回放：先 GET 门户落地页建 Cookie，再按抓包头与字段提交，JS 渲染、没有 `<form>` 的门户也能登；`auto` 模式直接只跑 `http` 回放 |
-| 版本更新 | CLI `update [--check] [--download [DIR]] [--asset 名字]` | 读 GitHub 最新 Release 与 `__version__` 对比提示有无更新；`--download [DIR]` 按平台挑资产（windows-x64.exe / linux-x64 / linux-arm64 / macos-arm64），先写 `.part` 再按 Release API 的 `digest`（sha256）校验、失败删除；`--asset 子串` 可指定 `.zip` / `.apk` 等；不自动替换正在运行的程序 |
+| 版本更新 | CLI `update [--check] [--download [DIR]] [--asset 名字]` | 读 GitHub 最新 Release 与 `__version__` 对比提示有无更新；`--download [DIR]` 按平台挑资产（windows-x64.exe / linux-x64 / linux-arm64 / macos-arm64），先写 `.part` 再按 Release API 的 `digest`（sha256）校验、失败删除；Release 未给 digest 时先找同名 `*.sha256` 旁路资产，仍没有则直接拒绝保存（退出码 1、不落盘未校验文件）；`--asset 子串` 可指定 `.zip` / `.apk` 等；不自动替换正在运行的程序 |
 | 主动注销 | `logout`；`POST /api/accounts/{id}/logout` | 按 `login_mode` 调门户注销：SRUN `action=logout` + `rad_user_info` 复核、Dr.COM `/portal/logout`、锐捷 `InterFace.do?method=logout`、通用 HTTP 门户自动找「注销 / 下线 / logout」链接或表单、PPPoE `rasdial /disconnect`、无线 802.1X `netsh wlan disconnect`；注销后用探活确认是否真离线。默认暂停自动重连 600 秒（API 传 `pause_seconds`），`--resume` / `POST /api/accounts/{id}/resume` 立即恢复；`GET /api/accounts` 返回 `paused_until` / `pause_remaining` |
-| 会话用量 | `usage`；`GET /api/usage`；`POST /api/usage/sample`；`GET /api/usage/history`；`GET /api/usage/summary` | SRUN 门户 `rad_user_info` 免凭据读取本机会话：已用流量（`sum_bytes`）、在线时长（`sum_seconds`）、在线设备数、余额原始值（`user_balance` / `wallet_balance`，各校单位不同不换算）；`--account` 指定账号、`--json` 结构化输出；`--save` 采样入库，`usage_alert_balance`（余额原始值）/ `usage_alert_used_gb`（已用 GB）只在跨阈值时写 warning 事件并走通知；监控按 `usage_sample_interval`（默认 1800 秒，0=关闭）自动只采启用账号；`--history` 看最近采样（`max_usage_samples` 控制保留条数），`--summary` / `GET /api/usage/summary` 看今日增量（当天相邻采样正差值累加，重连归零不计负）；其他登录方式明确返回「没有通用用量接口」 |
+| 会话用量 | `usage`；`GET /api/usage`；`POST /api/usage/sample`；`GET /api/usage/history`；`GET /api/usage/summary` | SRUN 门户 `rad_user_info` 免凭据读取本机会话：已用流量（`sum_bytes`）、在线时长（`sum_seconds`）、在线设备数、余额原始值（`user_balance` / `wallet_balance`，各校单位不同不换算）；`--account` 指定账号、`--json` 结构化输出；`--save` 采样入库，`usage_alert_balance`（余额原始值）/ `usage_alert_used_gb`（已用 GB）只在跨阈值时写 warning 事件到事件表（不推送通知渠道）；监控按 `usage_sample_interval`（默认 1800 秒，0=关闭）自动只采启用账号；`--history` 看最近采样（`max_usage_samples` 控制保留条数），`--summary` / `GET /api/usage/summary` 看今日增量（当天相邻采样正差值累加，重连归零不计负）；其他登录方式明确返回「没有通用用量接口」 |
 | 动态域名 DDNS | `ddns`；`GET /api/ddns`；`POST /api/ddns/update` | 取本机默认路由 IPv4（`--source local`）或 HTTP 出口公网 IP（`--source public`），新建/更新 A 记录；`--record-type AAAA` 改走 IPv6 默认出口源地址、写 AAAA 记录；**`--domain a.example.com,b.example.com` 支持多域名**，共用服务商 / Zone / TTL / 记录类型，逐域更新，单域失败不阻塞其余（CLI 退出码 1、`results` 逐域结果）；**`--source local|public|interface|api|command`**：`interface --source-arg 以太网` 取指定网卡（名字子串或本机地址），`api --source-arg https://...` 从自定义接口响应（纯文本 / JSON / `ip=x`）里挑地址，`command --source-arg "命令"` 执行命令并从 stdout 挑地址（超时 1–10 秒，失败报退出码、不回显命令）；更新成功可按 `notify_events` 的 `ddns` 分类走通知；支持 Cloudflare（`--zone` 填 Zone ID + `--token`）、阿里云 DNS（`--zone` 主域名 + `--key-id` AccessKeyId + `--token` AccessKeySecret，RPC HMAC-SHA1 签名）、DNSPod（`--zone` 主域名 + `--key-id` SecretId + `--token` SecretKey，TC3-HMAC-SHA256 签名）；密钥经 `crypto.obfuscate` 加密存 settings（也可用 `CAMPUSNET_DDNS_TOKEN` / `CAMPUSNET_DDNS_KEY_ID`），状态接口只回是否已保存；IP 未变跳过，`--force` 强制，`--dry-run` 只预览；监控按 `--interval`（默认 300 秒，最小 30）自动更新，失败写 warning 事件 |
 | 双网卡主备 | `failover`；`GET /api/failover`；`POST /api/failover/switch`；`POST /api/failover/restore` | 列出有 IPv4 默认网关的物理出口（VPN/TUN 默认排除）；`--probe` 绑到各网卡源地址做 TCP 探测；`--switch 网卡|IP` 把目标接口度量压到 1、其它网关网卡抬到 50；`--auto --primary/--backup` 按探测结果自动选主/备；切换前保存原度量，`--restore` 写回。改度量需管理员；只影响新连接 |
 | 无线 AP | `wifi --scan`；`wifi --best/--connect`；`GET /api/wifi/scan`；`POST /api/wifi/connect` | 解析 `netsh wlan show networks mode=bssid`（中英文标签），列出 SSID / BSSID / 信号 / 频段 / 信道 / 认证；同一 SSID 多 BSSID 逐个列；`--best` 按信号 + 5GHz 加权挑最佳**已保存** AP 连接；`--min-signal` 过滤弱信号，`--no-prefer-5g` 关闭 5G 加权 |
@@ -482,7 +482,7 @@ POST /api/plugins/run       {"name": "notify_echo", "payload": {}}
 |---|---|---|
 | 浏览器指纹 | `stealth_profile` 取 `chrome` / `edge` / `firefox` / `random`；同一组 UA、`Accept-Language`、`Accept-Encoding`（`gzip, deflate`）、`sec-ch-ua`、`Sec-Fetch-*` 保持一致；`random` 在进程内固定一个档位，不会每个请求换脸 | `stealth_profile`（默认 `chrome`） |
 | 浏览器自动化 | Playwright 上下文注入 `locale=zh-CN`、`timezoneId=Asia/Shanghai`、随机视口、`navigator.webdriver` 抹除脚本 | 自动 |
-| 请求节奏 | 监控循环等待时间加 ±15% 抖动，避免固定节拍 | `stealth_jitter_pct`（0–50，默认 15） |
+| 请求节奏 | 监控循环等待时间加 ±15% 抖动，避免固定节拍 | `stealth_jitter_pct`（生效范围 0–50，默认 15；API 校验放行 0–100，超过 50 按 50 生效，控制台保存时已夹到 0–50） |
 | 日志脱敏 | 事件、日志、异常里的密码、`{MD5}`/`{SRBX1}` 密文、`passwd=`/`token=` 等键值、`Authorization`/`Cookie` 头、门户 URL（`/eportal/`、`/cgi-bin/`）的查询串与敏感查询参数（`passwd`/`token`/`rcn` 等）统一替换为 `[REDACTED]`；本机家目录路径（`Path.home()`）替换为 `~` | `stealth_redact`（默认开） |
 | 网络地址 | 可选把日志里的 IPv4 与 MAC 一并打码（分别替换为 `[IP]` / `[MAC]`） | `stealth_mask_network`（默认关） |
 | 临时文件 | `stealth.wipe_file()` 先覆写再删除（函数已实现，当前无生产调用点，未接入凭据导出/截图等路径） | — |
@@ -692,23 +692,29 @@ python utils/run.py portal-report --url http://<门户地址>/eportal/portal/log
 学号、手机号、内网地址与长令牌），并当场打印识别结果。把这份文件贴到 issue / PR 里，
 就能帮你补一条规则。已有 fixture 用 `portal-report --replay <文件>` 可以离线查看
 识别结果（不联网）；`--from-file` 则用于处理你手工保存下来的 HTML。
-投稿的 fixture 可以直接放进 `project/backend/tests/fixtures/`（里面已有一个示例），
-回放测试会自动跑它，识别退化时立刻报红。
+投稿的 fixture 可以放进 `project/backend/tests/fixtures/`（里面已有示例 `drcom-sample.html`，
+由 `tests/test_fixtures.py` 的 `test_replay_bundled_fixture` 固定回放）；新增 fixture 目前不会被
+测试自动发现，请在 `tests/test_fixtures.py` 里补一条 `fixtures.replay()` 回放断言，识别退化时才会报红。
 
-| 厂商 | 登录方式 | 密码编码 | 备注 |
+下表与 `python utils/run.py profiles` 列出的 13 条内置规则一一对应（文件名数字前缀即优先级）：
+
+| 厂商（规则 id） | 登录方式 | 密码编码 | 备注 |
 |---|---|---|---|
-| 深澜 SRUN | srun | plain | 页面里没有表单，走 challenge + HMAC-MD5 + xxtea。**不需要装 Playwright**，纯 HTTP 即可；`info_prefix` / `enc` / `os` / `name` / `double_stack` / `n` / `type` 可在附加字段里按学校覆盖 |
-| Dr.COM 新版 ePortal | drcom | plain | 先 `loadConfig` 取一次性 `rcn`，再 `POST /eportal/portal/login`（JSONP）；`ret_code=2`/「已经在线」算在线；取不到 `rcn` 按旧版 ePortal JSONP 登录 |
-| Dr.COM 旧式表单 | http | base64 | 隐藏域 `0MKKey` `user_ip` `user_mac` 必须带 |
-| 深菱 spl | http | plain | 路径含 `/sportal/` |
-| H3C / 新网 | http | plain | |
-| 华为 | browser | base64 | 多有验证码 |
-| 锐捷 ePortal | ruijie | plain | 从拦截页取 `index.jsp?` 的 `queryString` → `InterFace.do?method=pageInfo` 换 RSA 公钥 → 无填充 RSA(`明文>MAC`) 提交 `method=login`；也可在附加字段直接填 `queryString`；取不到时退回 `http` |
-| 斐讯 Pholus | browser | base64 | 多有验证码 |
-| CAS 单点登录 | browser | plain | 需真浏览器执行 JS |
-| 深信服 | http | plain | AC/SSL 上网认证，登录页多在 `/ac/portal`、`/ssl/portal` 下 |
-| 城市热点 | http | plain | 登录页多在 `/hotspot` 下 |
-| 通用 WLAN 认证 | http | plain | 认不出厂商但页面是标准登录表单时的兜底 |
+| 深澜 SRUN（`srun`） | srun | plain | 页面里没有表单，走 challenge + HMAC-MD5 + xxtea。**不需要装 Playwright**，纯 HTTP 即可；`info_prefix` / `enc` / `os` / `name` / `double_stack` / `n` / `type` 可在附加字段里按学校覆盖 |
+| Dr.COM（`drcom`） | drcom | base64 | 先 `loadConfig` 取一次性 `rcn`，再 `POST /eportal/portal/login`（JSONP）；`ret_code=2`/「已经在线」算在线；取不到 `rcn` 按旧版 ePortal JSONP 登录。规则里的密码编码是 `base64`（自动模式据此把 plain 账号改成 `base64` 供 `http` 回退用），`drcom` 协议本身按明文提交 |
+| 深菱 spl（`spl`） | http | plain | 路径含 `/sportal/` |
+| H3C / 新网（`h3c-newstart`） | http | plain | 优先级排在 SRUN 之后：有些学校用 H3C 页面 + SRUN 后端 |
+| 华为（`huawei`） | browser | base64 | 多有验证码 |
+| 锐捷（`ruijie`） | ruijie | plain | 从拦截页取 `index.jsp?` 的 `queryString` → `InterFace.do?method=pageInfo` 换 RSA 公钥 → 无填充 RSA(`明文>MAC`) 提交 `method=login`；也可在附加字段直接填 `queryString`；取不到时退回 `http` |
+| 斐讯 Pholus（`pholus`） | browser | base64 | 多有验证码 |
+| 水木 / 自建 CAS（`cas`） | browser | plain | 需真浏览器执行 JS |
+| 深信服（`sangfor`） | http | plain | AC/SSL 上网认证，登录页多在 `/ac/portal`、`/ssl/portal` 下 |
+| 城市热点（`cityhotspot`） | http | plain | 登录页多在 `/hotspot` 下 |
+| 通用 WLAN 认证（`wlanportal`） | http | plain | 认不出厂商但页面是标准登录表单时的兜底 |
+| 通用 ePortal / 华为 AC（`eportal-acsetting`） | eportal | plain | 经典 ACSetting 接口：`POST /eportal/?c=ACSetting&a=Login`，`Msg=00` 成功；`auto`/`discover` 命中 `acsetting`/`DDDDD` 时建议 `eportal` |
+| Web 认证通用（`webauth`） | browser | plain | 兜底规则：认不出厂商时的通用 Web 认证形态，最后才匹配 |
+
+> 旧式 Dr.COM 表单门户没有同名规则：手工选 `http`、密码编码填 `base64`，隐藏域 `0MKKey` `user_ip` `user_mac` 必须带（可用 `--option` 注入）。
 
 > 没命中任何规则的门户，只要页面上能解析出登录表单（无验证码），发现流程也会建议
 > **HTTP 表单登录**直接提交；只有出现验证码才升级到浏览器登录。外壳页（frameset /
@@ -789,7 +795,7 @@ python -m playwright install chromium
 python -m pip install -r utils/requirements-dev.txt
 ```
 
-插件基于 Manifest V3，用 `chrome.alarms` 周期探活。掉线与恢复两个时刻会弹通知。
+插件基于 Manifest V3，用 `chrome.alarms` 周期探活。只在掉线那一刻弹一次通知（持续掉线不重复），恢复在线时不弹。
 
 ---
 
@@ -819,7 +825,8 @@ macOS/Linux 生成的是 `.command` / `.desktop`。
 `python utils/run.py doctor` 在联网时会顺带对比 GitHub 上的最新 Release：有新版本会
 提示去 Releases 下载；连不上就静默跳过，不会因此把自检搞成失败。
 `python utils/run.py update --download .` 直接下载匹配当前平台的资产并校验 sha256
-（GitHub 未给 digest 时如实标注未校验）。`doctor` 还会检查默认路由里有没有
+（Release 未给 digest 时先找同名 `.sha256` 旁路资产，仍没有就拒绝保存、退出码 1，不落盘未校验文件）。
+`doctor` 还会检查默认路由里有没有
 Clash/Mihomo 等 TUN 的 `198.18.0.0/15` 虚拟网关：有就提示把校园网网段和门户 IP
 设为 DIRECT 或关掉 TUN。
 

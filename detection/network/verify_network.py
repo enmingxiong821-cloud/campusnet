@@ -40,9 +40,13 @@ def load_jsonl(path: Path) -> list[dict[str, Any]]:
         if not line.strip() or line.lstrip().startswith("#"):
             continue
         try:
-            rows.append(json.loads(line))
+            row = json.loads(line)
         except json.JSONDecodeError as exc:
             raise ValueError(f"{path.name}:{lineno}: {exc}") from exc
+        # 审查 detection-audit-12：合法 JSON 但不是对象（如 [1,2]）也是坏夹具
+        if not isinstance(row, dict):
+            raise ValueError(f"{path.name}:{lineno}: 每行必须是 JSON 对象")
+        rows.append(row)
     return rows
 
 

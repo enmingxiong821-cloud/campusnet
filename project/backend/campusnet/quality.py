@@ -19,9 +19,9 @@ import threading
 import time
 from dataclasses import asdict, dataclass
 from typing import Any
-from urllib.parse import urlsplit
 
 from . import probe as probe_mod
+from .urlsafe import safe_urlsplit
 
 CREATE_NO_WINDOW = 0x08000000
 
@@ -249,7 +249,10 @@ def default_gateway() -> str:
 
 
 def portal_port(portal_url: str) -> int:
-    parts = urlsplit((portal_url or "").strip())
+    try:
+        parts = safe_urlsplit((portal_url or "").strip())
+    except ValueError:
+        return DEFAULT_PORT
     if parts.port:
         return parts.port
     return 443 if parts.scheme.lower() == "https" else DEFAULT_PORT
@@ -325,8 +328,11 @@ def sample(
     portal_ms: float | None = None
     portal_loss: float | None = None
     if portal_url and not stopped():
-        parts = urlsplit(portal_url.strip())
-        if parts.hostname:
+        try:
+            parts = safe_urlsplit(portal_url.strip())
+        except ValueError:
+            parts = None
+        if parts is not None and parts.hostname:
             portal_host = parts.hostname
             if stop is not None:
                 tcp = tcp_connect_ms(

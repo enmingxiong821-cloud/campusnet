@@ -4,7 +4,7 @@ status: experimental
 author: campusnet detection engineering
 date: 2026/12/22
 description: ruijie.login() 先 POST /eportal/InterFace.do?method=pageInfo 用 queryString 换 RSA 公钥，再 POST ?method=login，表单固定含
-  passwordEncrypt=true、queryString、userId、passwd。
+  passwordEncrypt=true、queryString、userId、passwd。仅覆盖 pageInfo 返回 RSA 公钥的加密分支；门户未给公钥时的明文分支（passwordEncrypt=false）见 DET-S3-05。
 references:
 - https://attack.mitre.org/techniques/T1071/001/
 tags:

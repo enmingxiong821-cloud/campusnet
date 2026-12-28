@@ -283,6 +283,30 @@ def test_drcom_interpret_logout_states() -> None:
     assert drcom.interpret_logout({}, "注销成功")[0] == "success"
 
 
+def test_logout_drcom_reads_user_ip_user_mac_alias(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """审查 login-protocols-9：discovery 写回的 user_ip/user_mac 注销时也要用上。"""
+    account = _make_account(
+        store,
+        login_mode="drcom",
+        portal_url="http://10.0.0.1/eportal/portal/login",
+        extra_fields={"user_ip": "10.8.8.8", "user_mac": "aa:bb:cc:dd:ee:ff"},
+    )
+    seen: dict[str, object] = {}
+
+    def fake_drcom(base, username, **kwargs):  # noqa: ANN001, ANN201
+        seen.update(kwargs)
+        return "success", "注销成功", "detail"
+
+    monkeypatch.setattr(drcom, "logout", fake_drcom)
+    monkeypatch.setattr(probe, "probe_configured", lambda url: _probe(False))
+    result = logout.logout_account(account, store=store, pause_seconds=0)
+    assert result["ok"] is True
+    assert seen["ip"] == "10.8.8.8"
+    assert seen["mac"] == "aa:bb:cc:dd:ee:ff"
+
+
 def test_drcom_logout_posts_expected_params(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[tuple[str, str]] = []
 

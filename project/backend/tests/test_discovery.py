@@ -155,11 +155,45 @@ def test_gateway_of_rejects_garbage() -> None:
     assert discovery.gateway_of("") is None
 
 
-def test_guess_gateways_starts_with_local_gateway() -> None:
-    gateways = discovery.guess_gateways()
-    assert gateways
-    assert gateways[0] == discovery.gateway_of() or "10.0.0.1" in gateways
+def test_guess_gateways_starts_with_local_gateway(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """本机网关排最前、经典候选垫后且去重。
+
+    原来写成 `assert gateways[0] == discovery.gateway_of() or "10.0.0.1" in gateways`：
+    guess_gateways 末尾无条件补 "10.0.0.1"，or 右侧恒真，顺序断言被整体短路。
+    """
+    # 真机上：首位必须等于物理网卡列表首项推导出的网关。
+    # 注意不能拿 gateway_of()（默认路由出口）比：默认出口落在虚拟网卡时它是虚拟网段，
+    # 而 guess_gateways 只按 local_ipv4_all() 的物理网卡顺序排。
+    local = discovery.local_ipv4_all()
+    if local:
+        assert discovery.guess_gateways()[0] == discovery.gateway_candidates(local[0])[0]
+
+    # 固定网卡地址，不依赖跑测试的机器：候选按网卡顺序排最前，经典候选垫后
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            discovery,
+            "local_ipv4_all",
+            lambda: ["10.110.168.53", "192.168.5.7"],
+        )
+        gateways = discovery.guess_gateways()
+
+    assert gateways[:4] == ["10.110.0.1", "10.110.168.1", "192.168.0.1", "192.168.5.1"]
+    assert gateways[4:] == ["10.0.0.1", "192.168.1.1", "172.16.0.1", "10.1.1.1"]
     assert len(set(gateways)) == len(gateways)  # 去重
+
+    # 本机推导出的候选与经典候选重名时，不重复追加
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            discovery, "local_ipv4_all", lambda: ["10.0.0.5", "192.168.1.20"]
+        )
+        deduped = discovery.guess_gateways()
+
+    assert deduped[:3] == ["10.0.0.1", "192.168.0.1", "192.168.1.1"]
+    assert deduped.count("10.0.0.1") == 1
+    assert deduped.count("192.168.1.1") == 1
+    assert len(set(deduped)) == len(deduped)
 
 
 def test_local_ipv4_all_covers_wired_and_wireless(

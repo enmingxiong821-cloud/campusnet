@@ -251,3 +251,67 @@ def test_cli_failover_dry_run_and_auto_requires_pattern(
 
     rc = cli.main(["failover", "--auto", "--dry-run"])
     assert rc == 2
+
+
+def test_restore_keeps_missing_adapter_records(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:  # noqa: ANN001
+    """真实 restore 只清掉恢复成功的网卡，缺失网卡的原始度量继续保留（monitor-concurrency-7）。"""
+    monkeypatch.setattr(failover, "_is_windows", lambda: True)
+    store.set_setting(failover.METRICS_KEY, {"1": 25, "99": 10})
+    present = _adapter("以太网", index=1, metric=50)
+    monkeypatch.setattr(failover, "adapters", lambda include_virtual=True: [present])
+    applied: list[tuple[int, int]] = []
+    monkeypatch.setattr(
+        failover,
+        "_apply_metric",
+        lambda adapter, metric, dry_run=False: applied.append((adapter.index, metric))
+        or f"cmd {adapter.index} {metric}",
+    )
+
+    result = failover.restore(store, dry_run=False)
+
+    assert result["ok"] is True
+    assert result["restored"] == ["cmd 1 25"]
+    assert result["missing"] == ["99"]
+    assert applied == [(1, 25)]
+    assert store.get_setting(failover.METRICS_KEY) == {"99": 10}
+
+
+def test_restore_clears_records_only_when_all_restored(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:  # noqa: ANN001
+    monkeypatch.setattr(failover, "_is_windows", lambda: True)
+    store.set_setting(failover.METRICS_KEY, {"1": 25})
+    present = _adapter("以太网", index=1, metric=50)
+    monkeypatch.setattr(failover, "adapters", lambda include_virtual=True: [present])
+    monkeypatch.setattr(
+        failover, "_apply_metric", lambda adapter, metric, dry_run=False: f"cmd {adapter.index} {metric}"
+    )
+
+    result = failover.restore(store, dry_run=False)
+
+    assert result["restored"] == ["cmd 1 25"]
+    assert result["missing"] == []
+    assert store.get_setting(failover.METRICS_KEY) == {}
+
+
+def test_failover_waits_for_cross_process_lock(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:  # noqa: ANN001
+    """跨进程文件锁被别的进程占着时，等待超时后拒绝执行而不是交错 netsh（monitor-concurrency-8）。"""
+    from campusnet.lockfile import SingleInstance
+
+    monkeypatch.setattr(failover, "CROSS_PROCESS_LOCK_TIMEOUT", 0.2)
+    path = failover._process_lock_path(store)
+    assert path is not None
+    holder = SingleInstance(path)
+    assert holder.acquire() is True
+    try:
+        with pytest.raises(failover.FailoverError) as exc:
+            failover.restore(store, dry_run=True)
+        assert "另一个进程" in str(exc.value)
+    finally:
+        holder.release()
+    # 锁释放后恢复正常
+    assert failover.restore(store, dry_run=True)["ok"] is True

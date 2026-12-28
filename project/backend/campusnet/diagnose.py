@@ -1,8 +1,12 @@
 """离线原因分层与路径 MTU 探测。
 
 把「探活失败」拆成可操作的几类：没有地址、没有默认网关、网关不通、
-DNS 失败、被门户拦截、会话失效、探测地址不可达。分类只做本机只读探测，
+DNS 失败、被门户拦截、探测地址不可达。分类只做本机只读探测，
 不修改任何系统设置。
+
+审查 ops-platform-13：原文档/常量里还有「会话失效（auth_session_expired）」一档，
+但 diagnose() 的调用方（CLI / HTTP API）从不提供会话状态，classify 的 session
+参数只有单测传入——永远走不到，已整档移除，行为与文档保持一致。
 
 MTU 探测走 RFC 1191 的 DF 位思路：Windows `ping -f -l <payload>`，
 Linux `ping -M do -s <payload>`，macOS `ping -D -s <payload>`；
@@ -28,7 +32,6 @@ CAUSE_NO_IP = "no_ip"
 CAUSE_GATEWAY_UNREACHABLE = "gateway_unreachable"
 CAUSE_DNS_FAILURE = "dns_failure"
 CAUSE_PORTAL_REQUIRED = "portal_required"
-CAUSE_SESSION_EXPIRED = "auth_session_expired"
 CAUSE_CAPTIVE_UNKNOWN = "captive_unknown"
 CAUSE_PROBE_UNREACHABLE = "probe_unreachable"
 CAUSE_UNKNOWN = "unknown"
@@ -40,7 +43,6 @@ CAUSES = (
     CAUSE_GATEWAY_UNREACHABLE,
     CAUSE_DNS_FAILURE,
     CAUSE_PORTAL_REQUIRED,
-    CAUSE_SESSION_EXPIRED,
     CAUSE_CAPTIVE_UNKNOWN,
     CAUSE_PROBE_UNREACHABLE,
     CAUSE_UNKNOWN,
@@ -53,7 +55,6 @@ _SUMMARY = {
     CAUSE_GATEWAY_UNREACHABLE: "默认网关不可达",
     CAUSE_DNS_FAILURE: "DNS 解析失败",
     CAUSE_PORTAL_REQUIRED: "被认证门户拦截，需要登录",
-    CAUSE_SESSION_EXPIRED: "认证会话已失效，需要重新登录",
     CAUSE_CAPTIVE_UNKNOWN: "响应不是探针预期内容（疑似劫持页）",
     CAUSE_PROBE_UNREACHABLE: "探测地址不可达",
     CAUSE_UNKNOWN: "原因不明",
@@ -96,7 +97,6 @@ def classify(
     gateway: str = "",
     gateway_ok: bool | None = None,
     dns_ok: bool | None = None,
-    session: str = "",
 ) -> Diagnosis:
     """纯函数分类：输入探测结果与几个环境布尔值，输出原因。"""
     evidence: dict[str, Any] = {
@@ -116,7 +116,7 @@ def classify(
     elif gateway_ok is False:
         cause = CAUSE_GATEWAY_UNREACHABLE
     elif status in ("portal_page", "redirected"):
-        cause = CAUSE_SESSION_EXPIRED if session == "expired" else CAUSE_PORTAL_REQUIRED
+        cause = CAUSE_PORTAL_REQUIRED
     elif status == "captive_unknown":
         cause = CAUSE_CAPTIVE_UNKNOWN
     elif status == "unreachable":

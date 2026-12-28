@@ -687,6 +687,11 @@ def test_source_config_validation_and_args(store: Store) -> None:
         _configure(store, source="api", source_arg="ftp://x")
     with pytest.raises(ddns.DdnsError, match="source"):
         _configure(store, source="vpn")
+    # security-surface-7：urlsplit 会对畸形方括号地址抛 ValueError，必须折成 DdnsError
+    with pytest.raises(ddns.DdnsError, match="source_arg"):
+        _configure(store, source="api", source_arg="http://[::1")
+    with pytest.raises(ddns.DdnsError, match="source_arg"):
+        ddns._http_text("http://[::1", 1.0)
 
     cfg = _configure(store, source="interface", source_arg=" 以太网 ")
     assert cfg["source"] == "interface" and cfg["source_arg"] == "以太网"

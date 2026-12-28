@@ -15,6 +15,23 @@ import 'dart:io';
 
 import 'wol.dart' show macKey;
 
+/// 探活失败的原因归类（审查 extension-mobile-12）。
+///
+/// 只把「TLS 证书不被信任」单拎出来：README 建议绑局域网时用
+/// `serve --host 0.0.0.0 --tls`，没证书会自动生成自签证书，而 APP 默认不信任
+/// 自签证书；这时界面必须明确说是证书问题，而不是笼统说「连不上那台电脑」。
+enum PingFailure { none, tls, other }
+
+/// 带失败原因的探活结果。
+class PingResult {
+  const PingResult({required this.ok, this.failure = PingFailure.none});
+
+  final bool ok;
+  final PingFailure failure;
+
+  bool get tlsFailure => failure == PingFailure.tls;
+}
+
 /// 后端探活。
 ///
 /// `/api/health` 在免鉴权白名单里（`server.py:1230`），所以电脑刚开机、还没配对、
@@ -25,46 +42,121 @@ Future<bool> ping(
   String baseUrl, {
   Duration timeout = const Duration(seconds: 4),
 }) async {
+  return (await pingDetailed(baseUrl, timeout: timeout)).ok;
+}
+
+/// 带失败原因细分的探活：配置页/控制台页用它在自签证书场景给出明确提示，
+/// 只关心「通不通」的调用方继续用 [ping]。
+Future<PingResult> pingDetailed(
+  String baseUrl, {
+  Duration timeout = const Duration(seconds: 4),
+}) async {
   final client = HttpClient()..connectionTimeout = timeout;
   try {
     final request = await client
         .getUrl(_healthUri(baseUrl))
         .timeout(timeout);
+    // 审查 extension-mobile-11：不跟随重定向。未认证的校园网会把任意 http 请求
+    // 302 到门户登录页，跟随之后拿到 200 HTML 会被误判成「控制台可达」，
+    // 跳过离线唤醒页（扩展探活用 redirect:'manual' 是同一个道理）。
+    request.followRedirects = false;
     final response = await request.close().timeout(timeout);
-    // 审查 P3-52：drain 也要受同一个超时约束——半开连接下服务端发完响应头就卡住
-    // body 时，原来这里会永久挂起；超时后由 finally 的 client.close(force:true) 断开。
-    await response.drain<void>().timeout(timeout);
-    return response.statusCode == 200;
+    if (response.statusCode != 200) {
+      // 3xx（被门户拦截的重定向）/4xx/5xx 一律按不可达。正文也要排空，
+      // 审查 P3-52：response.drain<void>().timeout(timeout) 仍在同一个超时窗口内。
+      await response.drain<void>().timeout(timeout);
+      return const PingResult(ok: false, failure: PingFailure.other);
+    }
+    // 审查 extension-mobile-11：200 也要确认是控制台的 JSON 健康应答，而不是
+    // 门户劫持回来的 HTML 登录页。非 JSON 排空正文即可（同样受超时约束）。
+    final contentType = (response.headers.value('content-type') ?? '').toLowerCase();
+    if (!contentType.contains('json')) {
+      await response.drain<void>().timeout(timeout);
+      return const PingResult(ok: false, failure: PingFailure.other);
+    }
+    // 审查 P3-52：读正文同样套在同一个超时窗口内，半开连接不会永久挂起；
+    // 超时后由 finally 的 client.close(force:true) 断开。
+    final text = await response.transform(utf8.decoder).join().timeout(timeout);
+    Object? body;
+    try {
+      body = jsonDecode(text);
+    } on FormatException {
+      return const PingResult(ok: false, failure: PingFailure.other);
+    }
+    final healthy = body is Map && body['ok'] == true;
+    return PingResult(
+      ok: healthy,
+      failure: healthy ? PingFailure.none : PingFailure.other,
+    );
+  } on TlsException {
+    // 审查 extension-mobile-12：自签证书 / 证书链不受信任，与普通断连分开报。
+    return const PingResult(ok: false, failure: PingFailure.tls);
   } on IOException {
     // 审查 P2-41：TlsException / HandshakeException / CertificateException 都是
     // IOException（不是 SocketException/HttpException）。https 证书不被信任时
     // 原来会漏出去，调用方 UI 永久卡在加载态；这里一律按「连不上」处理。
     // 同时覆盖关机、不在同一网段、地址写错等连接失败。
-    return false;
+    return const PingResult(ok: false, failure: PingFailure.other);
   } on TimeoutException {
-    return false; // 丢包挂起——校园网常见，按「不通」处理
+    return const PingResult(ok: false, failure: PingFailure.other); // 丢包挂起——校园网常见，按「不通」处理
   } on FormatException {
-    return false; // 地址本身不合法
+    return const PingResult(ok: false, failure: PingFailure.other); // 地址本身不合法
   } catch (_) {
-    return false; // 其它意外（如不支持的 scheme）也不能把异常抛给 UI
+    return const PingResult(ok: false, failure: PingFailure.other); // 其它意外（如不支持的 scheme）也不能把异常抛给 UI
   } finally {
     client.close(force: true);
   }
 }
 
-/// 探活目标：只用 baseUrl 的 origin 拼 `/api/health`。（审查 P2-42）
-///
-/// normalizeBaseUrl 会保留路径（用户从地址栏复制的 `/index.html`、或反代前缀），
-/// 直接 `$baseUrl/api/health` 会打到 `/index.html/api/health` 吃 404，把可达的
-/// 服务判成不可达。后端只在根路径注册了 `/api/health`。
-Uri _healthUri(String baseUrl) {
+/// baseUrl 里的「接口前缀」：保留反代前缀（如 `/campusnet`），去掉末尾斜杠
+/// 与页面文件名（用户从地址栏复制的 `/index.html`）。没有前缀时返回空串。
+String _basePathPrefix(Uri base) {
+  var prefix = base.path;
+  final lower = prefix.toLowerCase();
+  for (final page in const ['/index.html', '/index.htm']) {
+    if (lower.endsWith(page)) {
+      prefix = prefix.substring(0, prefix.length - page.length);
+      break;
+    }
+  }
+  while (prefix.endsWith('/')) {
+    prefix = prefix.substring(0, prefix.length - 1);
+  }
+  return prefix;
+}
+
+/// 在 baseUrl 的接口前缀后拼接口路径，统一 ping 与 relayWake 的路径策略
+/// （审查 extension-mobile-8）。
+Uri _apiUri(String baseUrl, String apiPath) {
   final base = Uri.parse(baseUrl);
+  final prefix = _basePathPrefix(base);
   return Uri(
     scheme: base.scheme,
     host: base.host,
     port: base.hasPort ? base.port : null,
-    path: '/api/health',
+    path: '$prefix$apiPath',
   );
+}
+
+/// 探活目标：在 baseUrl 的「接口前缀」后接 `/api/health`。（审查 P2-42 / extension-mobile-8）
+///
+/// P2-42 曾把路径整个丢掉只留 origin；但 normalizeBaseUrl 明确保留路径：
+/// 反代前缀部署（如 `https://host/campusnet`）的接口都在前缀下，而地址栏
+/// 复制来的 `/index.html` 又不是接口前缀，必须去掉。两种情形统一由
+/// [_basePathPrefix] 归一，且与 relayWake 共用同一套策略。
+Uri _healthUri(String baseUrl) {
+  final base = Uri.parse(baseUrl);
+  final prefix = _basePathPrefix(base);
+  if (prefix.isEmpty) {
+    // 无路径 / 只有 /index.html：仍是 P2-42 锁定的根路径写法。
+    return Uri(
+      scheme: base.scheme,
+      host: base.host,
+      port: base.hasPort ? base.port : null,
+      path: '/api/health',
+    );
+  }
+  return _apiUri(baseUrl, '/api/health');
 }
 
 /// 请中转设备代发唤醒包的结果。
@@ -102,9 +194,18 @@ Future<RelayOutcome> relayWake(
 }) async {
   final target = relayUrl.trim();
   if (target.isEmpty) return RelayOutcome.unreachable;
+  // 审查 extension-mobile-8：与 ping 同一套路径策略——在接口前缀后追加 api
+  // 路径，不再整串拼接（带 `/index.html` 的中转地址会拼出
+  // `/index.html/api/devices` 吃 404；带反代前缀的地址则要保留前缀）。
+  final Uri devicesUri;
+  try {
+    devicesUri = _apiUri(target, '/api/devices');
+  } on FormatException {
+    return RelayOutcome.unreachable;
+  }
   final client = HttpClient()..connectionTimeout = timeout;
   try {
-    final listed = await _call(client, 'GET', '$target/api/devices', token, timeout);
+    final listed = await _call(client, 'GET', devicesUri.toString(), token, timeout);
     if (listed == null) return RelayOutcome.unreachable;
     if (listed.status == HttpStatus.unauthorized ||
         listed.status == HttpStatus.forbidden) {
@@ -112,16 +213,23 @@ Future<RelayOutcome> relayWake(
     }
     if (listed.status != HttpStatus.ok) return RelayOutcome.failed;
 
-    final id = pickDeviceId(listed.json, mac);
+    // 审查 extension-mobile-10：200 不等于「这是设备表」。门户劫持 / 反代错误页
+    // 也会回 200 HTML 或别的 JSON；只有 {ok:true, devices:[...]} 才是合法设备表，
+    // 形状不对归成 failed，别误导用户去那台机器改设备表。
+    final payload = listed.json;
+    if (payload is! Map || payload['ok'] != true || payload['devices'] is! List) {
+      return RelayOutcome.failed;
+    }
+    final id = pickDeviceId(payload, mac);
     if (id == null) return RelayOutcome.notFound;
 
-    final woken = await _call(
-      client,
-      'POST',
-      '$target/api/devices/$id/wake',
-      token,
-      timeout,
-    );
+    final Uri wakeUri;
+    try {
+      wakeUri = _apiUri(target, '/api/devices/$id/wake');
+    } on FormatException {
+      return RelayOutcome.unreachable;
+    }
+    final woken = await _call(client, 'POST', wakeUri.toString(), token, timeout);
     if (woken == null) return RelayOutcome.unreachable;
     if (woken.status == HttpStatus.unauthorized ||
         woken.status == HttpStatus.forbidden) {
@@ -178,7 +286,14 @@ Future<({int status, Object? json})?> _call(
     // data」，长得像「中转设备连不上」，排查时方向全错。
     request.contentLength = 0;
     final response = await request.close().timeout(timeout);
-    final text = await response.transform(utf8.decoder).join().timeout(timeout);
+    // 审查 extension-mobile-10：非 UTF-8 的错误页（如门户/反代给的 GBK HTML）
+    // 不能抛 FormatException——那会被下面的 catch 当成「连不上中转设备」。
+    // allowMalformed 让解码不抛错；解析不成 JSON 时交给调用方按
+    // 「连上了但回包看不懂」处理。
+    final text = await response
+        .transform(const Utf8Decoder(allowMalformed: true))
+        .join()
+        .timeout(timeout);
     Object? json;
     try {
       json = jsonDecode(text);

@@ -22,14 +22,19 @@ def test_classify_online_and_env_failures() -> None:
 def test_classify_portal_and_dns() -> None:
     base = {"has_ip": True, "gateway": "10.0.0.1", "gateway_ok": True}
     assert diag_mod.classify("portal_page", **base).cause == diag_mod.CAUSE_PORTAL_REQUIRED
-    assert (
-        diag_mod.classify("redirected", session="expired", **base).cause
-        == diag_mod.CAUSE_SESSION_EXPIRED
-    )
+    # 审查 ops-platform-13：会话失效分类没有任何调用方能提供 session，已移除；
+    # 门户页与重定向一律归 portal_required。
+    assert diag_mod.classify("redirected", **base).cause == diag_mod.CAUSE_PORTAL_REQUIRED
     assert diag_mod.classify("captive_unknown", **base).cause == diag_mod.CAUSE_CAPTIVE_UNKNOWN
     assert diag_mod.classify("unreachable", dns_ok=False, **base).cause == diag_mod.CAUSE_DNS_FAILURE
     assert diag_mod.classify("unreachable", dns_ok=True, **base).cause == diag_mod.CAUSE_PROBE_UNREACHABLE
     assert diag_mod.classify("weird", **base).cause == diag_mod.CAUSE_UNKNOWN
+
+
+def test_session_expired_dead_branch_removed() -> None:
+    """审查 ops-platform-13：未接线的 auth_session_expired 不再对外宣称。"""
+    assert not hasattr(diag_mod, "CAUSE_SESSION_EXPIRED")
+    assert "auth_session_expired" not in diag_mod.CAUSES
 
 
 def test_mtu_probe_rejects_bad_target() -> None:

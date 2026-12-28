@@ -67,3 +67,42 @@ def test_ddns_and_usage_routes_have_chinese_summaries(store) -> None:  # noqa: A
         summary = spec["paths"][openapi.versioned(path)][method.lower()]["summary"]
         assert summary != f"{method} {path}", f"{method} {path} 仍是 fallback 文案"
         assert any("\u4e00" <= ch <= "\u9fff" for ch in summary), summary
+
+
+def test_responses_reflect_real_status_codes(store) -> None:  # noqa: ANN001
+    """审查 cli-api-11：契约状态码要与实现一致，不能只有一套手写常量。"""
+    spec = openapi.build(_routes(store))
+
+    def responses(method: str, path: str) -> dict:
+        return spec["paths"][openapi.versioned(path)][method.lower()]["responses"]
+
+    # 创建类返回 201 而不是 200
+    for path in ("/api/accounts", "/api/wake-plans", "/api/devices"):
+        codes = responses("POST", path)
+        assert "201" in codes and "200" not in codes, (path, codes)
+    # 模板路由与资源查询会 404
+    for method, path in (
+        ("PUT", "/api/accounts/{id}"),
+        ("DELETE", "/api/accounts/{id}"),
+        ("POST", "/api/accounts/{id}/login"),
+        ("DELETE", "/api/wake-plans/{id}"),
+        ("DELETE", "/api/devices/{id}"),
+        ("POST", "/api/devices/{id}/wake"),
+        ("POST", "/api/power/{action}"),
+        ("POST", "/api/plugins/run"),
+    ):
+        assert "404" in responses(method, path), (method, path)
+    # 冲突、过大、媒体类型、上游失败、限速
+    assert "409" in responses("POST", "/api/check")
+    assert "413" in responses("GET", "/api/settings")
+    assert "415" in responses("POST", "/api/bootstart/install")
+    assert "415" in responses("POST", "/api/bootstart/uninstall")
+    assert "502" in responses("POST", "/api/notify/test")
+    assert "429" in responses("POST", "/api/pair/claim")
+    # 每个操作都有成功码与通用错误码
+    for path, methods in spec["paths"].items():
+        for method, operation in methods.items():
+            codes = operation["responses"]
+            assert ("200" in codes) or ("201" in codes), (method, path, codes)
+            for code in ("400", "401", "403", "413", "500"):
+                assert code in codes, (method, path, code)
