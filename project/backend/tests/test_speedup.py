@@ -1502,3 +1502,226 @@ def test_run_passes_create_no_window_flags(monkeypatch: pytest.MonkeyPatch) -> N
     rc, out = sp._run(["netsh", "interface", "show", "interfaces"])
     assert rc == 0 and out == "ok"
     assert seen.get("creationflags") == 0x08000000
+
+
+# ---------------------------------------------------------------- 审查 P3-93：SSID 不能被 BSSID 行命中
+
+
+def test_wifi_status_ignores_bssid_when_ssid_empty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sp.platform, "system", lambda: "Windows")
+    out = (
+        "    状态                  : 已连接\n"
+        "    SSID                  : \n"
+        "    BSSID                 : aa:bb:cc:dd:ee:ff\n"
+        "    信号                  : 60%\n"
+    )
+    monkeypatch.setattr(sp, "_run", lambda args, timeout=20.0: (0, out))
+
+    st = sp.wifi_status()
+
+    assert st is not None and st["ssid"] == ""
+    assert st["signal_pct"] == 60
+
+
+def test_wifi_status_reads_ssid_not_bssid(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sp.platform, "system", lambda: "Windows")
+    out = (
+        "    状态                  : 已连接\n"
+        "    BSSID                 : aa:bb:cc:dd:ee:ff\n"
+        "    SSID                  : CampusWiFi\n"
+        "    信号                  : 60%\n"
+    )
+    monkeypatch.setattr(sp, "_run", lambda args, timeout=20.0: (0, out))
+
+    st = sp.wifi_status()
+
+    assert st is not None and st["ssid"] == "CampusWiFi"
+
+
+# ---------------------------------------------------------------- 审查 P3-70：注册表网卡筛选
+
+
+def _install_iface_winreg(monkeypatch, subkeys: dict, fail_open: bool = False):  # noqa: ANN001, ANN202
+    """模拟 Tcpip\\Parameters\\Interfaces 下的枚举与取值。"""
+
+    class _Key:
+        def __init__(self, names=None, values=None):  # noqa: ANN001, ANN202
+            self.names = names or []
+            self.values = values or {}
+
+        def __enter__(self):  # noqa: ANN204
+            return self
+
+        def __exit__(self, *args):  # noqa: ANN002, ANN204
+            return False
+
+    def open_key(root, path, *args):  # noqa: ANN001, ANN002, ANN202
+        if path == sp.TCPIP_IFACE_KEY:
+            if fail_open:
+                raise OSError("denied")
+            return _Key(names=list(subkeys))
+        prefix = sp.TCPIP_IFACE_KEY + "\\"
+        if path.startswith(prefix):
+            sub = path[len(prefix):]
+            if sub not in subkeys:
+                raise FileNotFoundError(path)
+            return _Key(values=subkeys[sub])
+        raise FileNotFoundError(path)
+
+    def query(key, name):  # noqa: ANN001, ANN202
+        if name not in key.values:
+            raise FileNotFoundError(name)
+        return key.values[name], 7
+
+    def enum_key(key, index):  # noqa: ANN001, ANN202
+        if index >= len(key.names):
+            raise OSError("no more data")
+        return key.names[index]
+
+    fake = types.SimpleNamespace(
+        HKEY_LOCAL_MACHINE=object(),
+        KEY_SET_VALUE=2,
+        REG_DWORD=4,
+        OpenKey=open_key,
+        QueryValueEx=query,
+        EnumKey=enum_key,
+        CreateKeyEx=lambda root, path, *a: _Key(values={}),
+        SetValueEx=lambda *a, **k: None,
+        DeleteValue=lambda *a, **k: None,
+    )
+    monkeypatch.setitem(sys.modules, "winreg", fake)
+    monkeypatch.setattr(sp.platform, "system", lambda: "Windows")
+
+
+def test_active_ipv4_interfaces_filters_apipa_virtual_and_empty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_iface_winreg(monkeypatch, {
+        "{GUID-OK}": {"DhcpIPAddress": "10.10.0.5"},
+        "{GUID-STATIC}": {"IPAddress": ["192.168.56.9", "fe80::1"]},
+        "{GUID-APIPA}": {"DhcpIPAddress": "169.254.3.4"},
+        "{GUID-ZERO}": {"IPAddress": ["0.0.0.0"]},
+        "{GUID-EMPTY}": {},
+        "{GUID-VIRTUAL}": {"DhcpIPAddress": "192.168.56.1"},
+    })
+    # PowerShell 只报物理 Up 的两块；大小写/花括号归一化也要认得出
+    monkeypatch.setattr(sp, "_run", lambda *a, **k: (0, "guid-ok\n{GUID-STATIC}\n"))
+
+    assert set(sp.active_ipv4_interfaces()) == {"{GUID-OK}", "{GUID-STATIC}"}
+
+
+def test_active_ipv4_interfaces_falls_back_when_physical_unknown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_iface_winreg(monkeypatch, {
+        "{GUID-OK}": {"DhcpIPAddress": "10.10.0.5"},
+        "{GUID-APIPA}": {"IPAddress": ["169.254.1.1"]},
+        "{GUID-EMPTY}": {},
+    })
+    monkeypatch.setattr(sp, "_run", lambda *a, **k: (1, "powershell failed"))
+
+    assert sp.active_ipv4_interfaces() == ["{GUID-OK}"]
+
+
+def test_active_ipv4_interfaces_open_failure_and_non_windows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_iface_winreg(monkeypatch, {}, fail_open=True)
+    assert sp.active_ipv4_interfaces() == []
+
+    monkeypatch.setattr(sp.platform, "system", lambda: "Linux")
+    assert sp.active_ipv4_interfaces() == []
+
+
+def test_physical_up_guids_normalizes_and_empty_on_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sp, "_run", lambda *a, **k: (0, " {aaa-1} \n\n{BBB-2}\n"))
+    assert sp._physical_up_guids() == {"AAA-1", "BBB-2"}
+
+    monkeypatch.setattr(sp, "_run", lambda *a, **k: (1, "err"))
+    assert sp._physical_up_guids() == set()
+
+
+def test_reg_get_text_handles_list_str_missing_and_platform(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_iface_winreg(monkeypatch, {
+        "X": {"Multi": ["1.1.1.1", "2.2.2.2"], "Plain": "hello"},
+    })
+    path = sp.TCPIP_IFACE_KEY + "\\X"
+    assert sp._reg_get_text(path, "Plain") == "hello"
+    assert sp._reg_get_text(path, "Multi") == "1.1.1.1,2.2.2.2"
+    assert sp._reg_get_text(path, "Miss") == ""
+
+    monkeypatch.setattr(sp.platform, "system", lambda: "Linux")
+    assert sp._reg_get_text(path, "Plain") == ""
+
+
+# ---------------------------------------------------------------- 审查 P3-92：PowerShell 回退与 PSModulePath
+
+
+def test_powershell_exe_uses_pwsh_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    from campusnet import bootstart as boot_mod
+
+    monkeypatch.setattr(boot_mod, "powershell_exe", lambda: "/opt/pwsh")
+    assert sp._powershell_exe() == "/opt/pwsh"
+
+    monkeypatch.setattr(boot_mod, "powershell_exe", lambda: None)
+    assert sp._powershell_exe() == "powershell"
+
+
+def test_run_injects_psmodulepath_for_powershell(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from campusnet import bootstart as boot_mod
+
+    seen: dict = {}
+
+    class _Done:
+        returncode = 0
+        stdout = b""
+        stderr = b""
+
+    def fake_run(args, **kwargs):  # noqa: ANN001, ANN002, ANN003
+        seen["args"] = list(args)
+        seen["env"] = kwargs.get("env")
+        return _Done()
+
+    monkeypatch.setattr(sp.subprocess, "run", fake_run)
+
+    sp._run(["C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", "-Command", "x"])
+    assert boot_mod.WINDOWS_PS_MODULES in seen["env"]["PSModulePath"]
+
+    sp._run(["netsh", "int", "tcp", "show", "global"])
+    assert seen["env"] is None
+
+
+def test_speedup_powershell_calls_use_shared_exe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from campusnet import bootstart as boot_mod
+
+    monkeypatch.setattr(sp.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(boot_mod, "powershell_exe", lambda: "/opt/pwsh")
+    calls: list[list[str]] = []
+
+    def fake_run(args, timeout=20.0):  # noqa: ANN001, ANN002, ANN202
+        calls.append(list(args))
+        script = args[-1]
+        if "Get-NetAdapter" in script:
+            return 0, "以太网|Realtek|1 Gbps|802.3"
+        if "Get-DnsClientServerAddress" in script:
+            return 0, "以太网|223.5.5.5"
+        if "Get-NetIPConfiguration" in script:
+            return 0, "以太网|Realtek PCIe"
+        return 0, ""
+
+    monkeypatch.setattr(sp, "_run", fake_run)
+
+    assert sp.net_adapters()[0]["name"] == "以太网"
+    assert sp.dns_servers()[0]["servers"] == ["223.5.5.5"]
+    assert sp.dns_target_interface() == "以太网"
+    assert [call[0] for call in calls] == ["/opt/pwsh", "/opt/pwsh", "/opt/pwsh"]

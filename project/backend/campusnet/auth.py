@@ -15,6 +15,8 @@ from .paths import api_token_path
 SESSION_COOKIE = "campusnet_session"
 SESSION_TTL = 12 * 60 * 60
 TOKEN_SIZE = 32
+# _write_new_token 的哨兵：目标文件在「已存在」与「又消失」之间闪烁，需要重试。
+_RETRY_CREATE = object()
 
 
 class ApiAuth:
@@ -38,17 +40,54 @@ class ApiAuth:
     def token(self) -> str:
         return self._token
 
-    def _load_or_create(self) -> str:
+    def _read_existing_token(self) -> str:
+        """读取已有令牌文件；不存在返回空串。
+
+        审查 P3-4：只有 FileNotFoundError 才算「还没生成」；其他读错误或内容
+        过短都拒绝覆盖（与 crypto._read_key_file 同一口径）——旧实现把一次
+        瞬时读取失败当成「不存在」，静默生成新令牌覆盖旧文件，已登录客户端
+        和用户抄下的令牌全部当场失效。
+        """
         try:
             value = self.token_file.read_text(encoding="utf-8").strip()
-            if len(value) >= 32:
-                self._restrict_permissions()
-                return value
-        except (OSError, UnicodeError):
-            pass
+        except FileNotFoundError:
+            return ""
+        except (OSError, UnicodeError) as exc:
+            raise RuntimeError(
+                f"API 令牌文件 {self.token_file} 读取失败（{type(exc).__name__}: {exc}）。"
+                "已保留原文件不覆盖；请确认文件可读后重新启动。"
+            ) from exc
+        if len(value) < 32:
+            raise RuntimeError(
+                f"API 令牌文件 {self.token_file} 内容过短（{len(value)} 字符，至少 32）。"
+                "已保留原文件不覆盖；请修正该文件后重新启动，"
+                "或在确认旧令牌不再需要后手动删除它。"
+            )
+        self._restrict_permissions()
+        return value
+
+    def _load_or_create(self) -> str:
+        existing = self._read_existing_token()
+        if existing:
+            return existing
 
         value = secrets.token_urlsafe(TOKEN_SIZE)
         self.token_file.parent.mkdir(parents=True, exist_ok=True)
+        # 极窄竞态（别人刚建又删）下允许重试一次写文件。
+        for _attempt in range(2):
+            result = self._write_new_token(value)
+            if result is not _RETRY_CREATE:
+                return result
+        raise RuntimeError(
+            f"无法创建 API 令牌文件 {self.token_file}：文件被并发创建/删除，请重试。"
+        )
+
+    def _write_new_token(self, value: str) -> str:
+        """落位一个新令牌；文件已存在时返回读到的旧令牌。
+
+        审查 P3-4：先写完整到随机名临时文件，再以 os.link 原子落位（目标已存在
+        则失败），绝不 replace 覆盖并发进程刚写好的令牌。
+        """
         temp = self.token_file.with_name(
             f".{self.token_file.name}.{secrets.token_hex(6)}.tmp"
         )
@@ -58,14 +97,35 @@ class ApiAuth:
                 os.open(temp, flags, 0o600), "w", encoding="utf-8"
             ) as stream:
                 stream.write(value + "\n")
-            temp.replace(self.token_file)
+                stream.flush()
+                try:
+                    os.fsync(stream.fileno())
+                except OSError:
+                    pass
+            try:
+                os.link(temp, self.token_file)
+            except FileExistsError:
+                return self._read_existing_token() or _RETRY_CREATE
+            except OSError:
+                # 少数文件系统不支持硬链接：退回 O_EXCL 直写（只用 O_EXCL，不用
+                # replace，避免盖掉另一个进程刚写好的令牌）。
+                try:
+                    fd = os.open(
+                        self.token_file,
+                        os.O_WRONLY | os.O_CREAT | os.O_EXCL,
+                        0o600,
+                    )
+                except FileExistsError:
+                    return self._read_existing_token() or _RETRY_CREATE
+                with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                    stream.write(value + "\n")
             self._restrict_permissions()
+            return value
         finally:
             try:
                 temp.unlink()
             except OSError:
                 pass
-        return value
 
     def _restrict_permissions(self) -> None:
         """POSIX 上必须收紧已有令牌；Windows 文件权限由 ACL 管理。"""

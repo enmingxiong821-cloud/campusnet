@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
+
 import pytest
 
 from campusnet import cli as cli_mod
@@ -86,6 +89,114 @@ def test_browser_install_only_when_requested(monkeypatch) -> None:  # noqa: ANN0
 
     setup_flow.run_setup(with_browser=True)
     assert called == ["x"]
+
+
+class _FakeProc:
+    def __init__(self, returncode: int = 0, stderr: bytes | None = b"") -> None:
+        self.returncode = returncode
+        self.stderr = stderr
+        self.stdout = b""
+
+
+def test_install_browser_deps_runs_pip_then_chromium(monkeypatch) -> None:  # noqa: ANN001
+    """审查 P3-69：真实安装子进程两条命令、超时与参数此前整段被 mock 掉。"""
+    calls: list[tuple[list[str], dict]] = []
+
+    def fake_run(args, **kwargs):  # noqa: ANN001, ANN003, ANN202
+        calls.append((list(args), kwargs))
+        return _FakeProc()
+
+    monkeypatch.setattr(setup_flow.subprocess, "run", fake_run)
+
+    ok, message = setup_flow.install_browser_deps()
+
+    assert ok is True
+    assert "Playwright" in message and "Chromium" in message
+    assert [args for args, _ in calls] == [
+        [sys.executable, "-m", "pip", "install", "playwright"],
+        [sys.executable, "-m", "playwright", "install", "chromium"],
+    ]
+    assert all(kw.get("capture_output") is True for _, kw in calls)
+    assert [kw.get("timeout") for _, kw in calls] == [600, 900]
+
+
+def test_install_browser_deps_pip_failure_keeps_stderr_tail(monkeypatch) -> None:  # noqa: ANN001
+    stderr = b"X" * 300 + b"END: no matching distribution"
+    monkeypatch.setattr(
+        setup_flow.subprocess,
+        "run",
+        lambda *a, **k: _FakeProc(returncode=1, stderr=stderr),
+    )
+
+    ok, message = setup_flow.install_browser_deps()
+
+    assert ok is False
+    assert message.startswith("pip 安装 playwright 失败：")
+    assert message.endswith("no matching distribution")
+    assert "X" * 201 not in message  # 只保留最后 200 字节
+
+
+def test_install_browser_deps_failure_without_stderr(monkeypatch) -> None:  # noqa: ANN001
+    monkeypatch.setattr(
+        setup_flow.subprocess,
+        "run",
+        lambda *a, **k: _FakeProc(returncode=1, stderr=None),
+    )
+
+    ok, message = setup_flow.install_browser_deps()
+
+    assert ok is False
+    assert message == "pip 安装 playwright 失败："
+
+
+def test_install_browser_deps_chromium_failure(monkeypatch) -> None:  # noqa: ANN001
+    results = iter(
+        [_FakeProc(), _FakeProc(returncode=2, stderr=b"SSL certificate problem")]
+    )
+    monkeypatch.setattr(setup_flow.subprocess, "run", lambda *a, **k: next(results))
+
+    ok, message = setup_flow.install_browser_deps()
+
+    assert ok is False
+    assert message.startswith("下载 chromium 失败：")
+    assert "SSL certificate problem" in message
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        subprocess.TimeoutExpired(cmd="pip", timeout=600),
+        OSError("找不到 python"),
+    ],
+    ids=["timeout", "oserror"],
+)
+def test_install_browser_deps_exception_paths(monkeypatch, exc) -> None:  # noqa: ANN001
+    def boom(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+        raise exc
+
+    monkeypatch.setattr(setup_flow.subprocess, "run", boom)
+
+    ok, message = setup_flow.install_browser_deps()
+
+    assert ok is False
+    assert message.startswith(f"{type(exc).__name__}: ")
+
+
+def test_browser_install_failure_blocks_setup(monkeypatch) -> None:  # noqa: ANN001
+    """审查 P3-69：--with-browser 安装失败要进 blockers，而不是只打一行提示。"""
+    monkeypatch.setattr(setup_flow, "browser_ready", lambda: False)
+    monkeypatch.setattr(
+        setup_flow,
+        "install_browser_deps",
+        lambda: (False, "pip 安装 playwright 失败：boom"),
+    )
+    monkeypatch.setattr(setup_flow.shortcuts_mod, "create", lambda *a, **k: (True, "ok"))
+    monkeypatch.setattr(setup_flow.doctor_mod, "run", _fake_doctor)
+
+    report = setup_flow.run_setup(with_browser=True)
+
+    assert report.ok is False
+    assert any("pip 安装 playwright 失败" in item for item in report.blockers)
 
 
 def test_cli_setup_prints_report(monkeypatch, capsys) -> None:  # noqa: ANN001

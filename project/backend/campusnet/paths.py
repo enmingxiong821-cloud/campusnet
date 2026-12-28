@@ -56,21 +56,24 @@ def db_path() -> Path:
     必须在调用时读环境变量：如果在模块导入时求值成常量，
     之后设置的 CAMPUSNET_DB 就完全失效，测试与多实例隔离都做不到。
     """
-    override = os.environ.get("CAMPUSNET_DB")
+    # 审查 P3-25：与 data_home 一致做 strip + expanduser。否则
+    # CAMPUSNET_DB=~/campusnet.db 会在当前工作目录下建出字面名为 `~` 的目录，
+    # 计划任务/开机脚本的 cwd 与交互 shell 不同时就「配置丢失」了。
+    override = os.environ.get("CAMPUSNET_DB", "").strip()
     if override:
-        return Path(override)
+        return Path(override).expanduser()
     return DATABASE_DIR / "campusnet.db"
 
 
 def api_token_path() -> Path:
     """局域网控制台令牌路径；与数据库同目录，便于备份与权限管理。"""
-    override = os.environ.get("CAMPUSNET_API_TOKEN_FILE")
+    override = os.environ.get("CAMPUSNET_API_TOKEN_FILE", "").strip()
     return Path(override).expanduser() if override else db_path().with_suffix(".api-token")
 
 
 def instance_lock_path() -> Path:
     """服务单实例锁路径；默认与当前数据库放在同一目录。"""
-    override = os.environ.get("CAMPUSNET_INSTANCE_LOCK_FILE")
+    override = os.environ.get("CAMPUSNET_INSTANCE_LOCK_FILE", "").strip()
     return Path(override).expanduser() if override else db_path().with_suffix(".lock")
 
 

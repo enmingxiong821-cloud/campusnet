@@ -220,6 +220,16 @@ class SingleInstance:
         was_acquired = self.acquired
         self.acquired = False
         fd, self._fd = self._fd, None
+        posix = os.name != "nt"
+        # 审查 P3-1：POSIX 上必须在**仍持锁**时先 unlink，再解锁关闭。
+        # 旧顺序（先解锁关闭、再按 PID 删文件）留了一个窗口：解锁后新进程 B 可以
+        # 完成 acquire（flock 成功、写入自己的 PID、inode 复核通过），A 随后才
+        # unlink 掉 B 正锁着的路径，C 再新建锁文件并 acquire 成功 → B、C 同时持锁。
+        # 持锁时 unlink 则没人能在这中间接管；B 若在我们 unlink 前打开旧 inode，
+        # 解锁后 flock 成功也会被 _lock_still_maps_to_path 拦下（路径已换/消失）。
+        if fd is not None and posix and was_acquired:
+            if self.holder_pid() == os.getpid():
+                self._safe_unlink()
         if fd is not None:
             _unlock_fd(fd)
             try:
@@ -228,8 +238,10 @@ class SingleInstance:
                 pass
         if not was_acquired:
             return
-        # 只有文件里还是我们自己的 PID 才删。接管者会在同一个位置写下它自己的 PID，
-        # 所以这一步不会把别人的锁文件删掉——旧实现正是无条件 unlink 才留下竞态。
+        if posix and fd is not None:
+            return
+        # Windows 上占用中的文件删不掉，解锁关闭后再按 PID 删；
+        # 只有文件里还是我们自己的 PID 才删，接管者会写下它自己的 PID。
         if self.holder_pid() == os.getpid():
             self._safe_unlink()
 

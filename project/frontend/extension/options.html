@@ -6,7 +6,8 @@
 <style>
   :root{
     --bg:#0f1218; --card:#1b212c; --line:#252c39;
-    --txt:#e6eaf2; --dim:#98a2b3; --mute:#6b7686;
+    /* 审查 P3-36：与 index.html 同步提高辅助文字对比度（#6b7686 仅 3.5:1） */
+    --txt:#e6eaf2; --dim:#98a2b3; --mute:#8a94a6;
     --accent:#4f8cff; --ok:#2fbf71;
   }
   *{box-sizing:border-box;margin:0;padding:0}
@@ -153,18 +154,23 @@ function toast(msg, kind = '') {
 }
 
 async function loadSettings() {
-  const stored = await chrome.storage.local.get(Object.keys(DEFAULTS));
-  const s = { ...DEFAULTS, ...stored };
-  $('portalUrl').value = s.portalUrl || '';
-  $('username').value = s.username || '';
-  $('password').value = s.password || '';
-  $('usernameField').value = (s.fields && s.fields.usernameField) || '';
-  $('passwordField').value = (s.fields && s.fields.passwordField) || '';
-  $('passwordMode').value = s.passwordMode || 'plain';
-  $('extraFields').value = s.extraFieldsRaw || '';
-  $('intervalMinutes').value = s.intervalMinutes || 1;
-  $('probeUrls').value = (s.probeUrls || []).join('\n');
-  $('apiToken').value = s.apiToken || '';
+  // 审查 P3-53：设置页在扩展重载后读存储也可能失败，不能让页面脚本抛未捕获异常
+  try {
+    const stored = await chrome.storage.local.get(Object.keys(DEFAULTS));
+    const s = { ...DEFAULTS, ...stored };
+    $('portalUrl').value = s.portalUrl || '';
+    $('username').value = s.username || '';
+    $('password').value = s.password || '';
+    $('usernameField').value = (s.fields && s.fields.usernameField) || '';
+    $('passwordField').value = (s.fields && s.fields.passwordField) || '';
+    $('passwordMode').value = s.passwordMode || 'plain';
+    $('extraFields').value = s.extraFieldsRaw || '';
+    $('intervalMinutes').value = s.intervalMinutes || 1;
+    $('probeUrls').value = (s.probeUrls || []).join('\n');
+    $('apiToken').value = s.apiToken || '';
+  } catch (e) {
+    toast('读取设置失败: ' + ((e && e.message) || e), 'err');
+  }
 }
 
 function parseExtra() {
@@ -203,6 +209,20 @@ async function saveSettings() {
   // min 只参与表单校验，这里走的是手动 onclick 保存，拦不住手输的 0.3）。
   const interval = Math.max(0.5, parseFloat($('intervalMinutes').value) || 1);
   $('intervalMinutes').value = interval;
+
+  // 审查 P3-49：按用户配置的门户/探活地址申请对应源的主机权限（用户手势内发起）
+  const origins = originPatterns([portalUrl, ...probeUrls]);
+  if (origins.length && chrome.permissions && chrome.permissions.request) {
+    try {
+      const granted = await chrome.permissions.request({ origins });
+      if (granted === false) {
+        toast('未授予访问门户/探活地址的权限，设置未保存', 'err');
+        return;
+      }
+    } catch {
+      // 无法弹出授权框时继续保存；后台请求会因缺权限失败并如实记入事件日志
+    }
+  }
 
   await chrome.storage.local.set({
     portalUrl,
@@ -258,9 +278,37 @@ function showState(resp) {
     (s.lastMessage ? ` · ${s.lastMessage}` : '');
 }
 
+/**
+ * 审查 P3-49：门户/探活地址按源申请可选主机权限。
+ * manifest 只固定声明本地服务回环 127.0.0.1:2268，其余 http/https 源放在
+ * optional_host_permissions 里，由用户点「保存设置」时按需授权——
+ * 安装时不再出现「读取和更改所有网站上的数据」的警告。
+ */
+function originPatterns(urls) {
+  const out = new Set();
+  for (const raw of urls) {
+    try {
+      const u = new URL(raw);
+      if (u.protocol === 'http:' || u.protocol === 'https:') out.add(`${u.protocol}//${u.host}/*`);
+    } catch {
+      /* 非法地址由保存前的校验拦下 */
+    }
+  }
+  return [...out];
+}
+
+/**
+ * 审查 P3-53：4 秒轮询无 try/catch，扩展重载/后台不可用时 sendMessage 会 reject，
+ * 每轮产生 Uncaught (in promise) 且顶部状态永远停在「读取中…」。
+ */
 async function refreshState() {
-  const resp = await chrome.runtime.sendMessage({ type: 'getState' });
-  if (resp && resp.ok) showState(resp);
+  try {
+    const resp = await chrome.runtime.sendMessage({ type: 'getState' });
+    if (resp && resp.ok) showState(resp);
+    else if (resp && resp.ok === false) $('currentState').textContent = '后台未响应';
+  } catch (e) {
+    $('currentState').textContent = '后台未响应';
+  }
 }
 
 $('btnSave').onclick = saveSettings;

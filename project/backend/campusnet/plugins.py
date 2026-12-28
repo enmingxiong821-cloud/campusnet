@@ -309,5 +309,11 @@ def run_named(
 ) -> PluginResult | None:
     for plugin in discover(directory):
         if plugin.name == name:
+            # 审查 P3-2：enabled=false 的插件和 run_kind 一样不执行；返回明确的
+            # 失败结果（而不是 None），让 API/CLI 能看出是「已禁用」而非「找不到」。
+            if not plugin.enabled:
+                return PluginResult(
+                    plugin.name, plugin.kind, False, {}, "插件已禁用（enabled=false）"
+                )
             return run_plugin(plugin, payload)
     return None

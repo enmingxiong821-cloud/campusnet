@@ -21,13 +21,20 @@ fi
 # 只认 --dry-run 这一个开关，其余参数原样透传给 setup（例如 --with-browser）。
 # DRY_RUN 必须先给个默认值：只在 --dry-run 分支里赋值的话，普通安装时它是空的，
 # 下面那些 `[ "$DRY_RUN" -eq 1 ]` 会往 stderr 吐 `[: : integer expected`。
+# 审查 P3-59：透传参数改用位置参数累积（逐个 shift 后 set -- "$@" 追加），
+# 不再用空格拼字符串——那样会丢掉原始引用，之后不加引号展开还会被再次分词和
+# 通配符展开，带空格或 * 的参数会送错。
 DRY_RUN=0
-SETUP_ARGS=""
-for arg in "$@"; do
-  case "$arg" in
+_arg_total=$#
+_arg_index=0
+while [ "$_arg_index" -lt "$_arg_total" ]; do
+  _arg=$1
+  shift
+  case "$_arg" in
     --dry-run) DRY_RUN=1 ;;
-    *) SETUP_ARGS="$SETUP_ARGS $arg" ;;
+    *) set -- "$@" "$_arg" ;;
   esac
+  _arg_index=$((_arg_index + 1))
 done
 
 if [ -z "$INSTALL_DIR" ]; then
@@ -46,22 +53,38 @@ die() {
 }
 
 # ---- 1. 找 Python ----
-if command -v python3 >/dev/null 2>&1; then
-  PY=python3
-elif command -v python >/dev/null 2>&1; then
-  PY=python
-else
-  die "没找到 python3。请先安装 Python 3.10+：https://www.python.org/downloads/"
-fi
-VER_OUT=$("$PY" --version 2>&1 || true)
-case "$VER_OUT" in
-  "Python 3."*) ;;
-  *) die "python --version 异常：$VER_OUT" ;;
-esac
-MAJOR=$(printf '%s' "$VER_OUT" | sed -E 's/^Python ([0-9]+)\.([0-9]+).*/\1/')
-MINOR=$(printf '%s' "$VER_OUT" | sed -E 's/^Python ([0-9]+)\.([0-9]+).*/\2/')
-if [ "$MAJOR" -lt 3 ] || { [ "$MAJOR" -eq 3 ] && [ "$MINOR" -lt 10 ]; }; then
-  die "Python 版本 $VER_OUT 过低，需要 3.10 或更高"
+# 审查 P3-58：依次探测 python3 / python / py，对每个候选都做同一段版本校验，
+# 取第一个 >= 3.10 的。原来只要 python3 存在就定死它：macOS 自带 3.9 而用户另装
+# 3.12（命令名 python）时，Linux/macOS 直接 die，Windows（install.ps1 会遍历
+# 候选）同场景却能过。
+PY=""
+VER_OUT=""
+NOT_FOUND=0
+for candidate in python3 python py; do
+  if ! command -v "$candidate" >/dev/null 2>&1; then
+    continue
+  fi
+  NOT_FOUND=1
+  ver=$("$candidate" --version 2>&1 || true)
+  case "$ver" in
+    "Python 3."*) ;;
+    *) VER_OUT="$ver"; continue ;;
+  esac
+  MAJOR=$(printf '%s' "$ver" | sed -E 's/^Python ([0-9]+)\.([0-9]+).*/\1/')
+  MINOR=$(printf '%s' "$ver" | sed -E 's/^Python ([0-9]+)\.([0-9]+).*/\2/')
+  if [ "$MAJOR" -lt 3 ] || { [ "$MAJOR" -eq 3 ] && [ "$MINOR" -lt 10 ]; }; then
+    VER_OUT="$ver"
+    continue
+  fi
+  PY=$candidate
+  VER_OUT=$ver
+  break
+done
+if [ -z "$PY" ]; then
+  if [ "$NOT_FOUND" -eq 0 ]; then
+    die "没找到 python3 / python / py。请先安装 Python 3.10+：https://www.python.org/downloads/"
+  fi
+  die "没找到 Python 3.10+（已探测 python3 / python / py，最后一个输出：${VER_OUT:-无}）"
 fi
 say "[OK]  Python：$VER_OUT"
 
@@ -119,9 +142,8 @@ fi
 
 # ---- 3. 委托给 setup ----
 if [ "$DRY_RUN" -eq 1 ]; then
-  say "[预演] 会执行：$PY $RUN_PY setup$SETUP_ARGS"
+  say "[预演] 会执行：$PY $RUN_PY setup $*"
 else
   say "[信息] 正在运行一键配置……"
-  # shellcheck disable=SC2086
-  exec "$PY" "$RUN_PY" setup $SETUP_ARGS
+  exec "$PY" "$RUN_PY" setup "$@"
 fi

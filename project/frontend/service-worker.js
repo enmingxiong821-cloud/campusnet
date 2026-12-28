@@ -5,7 +5,8 @@
  * 打开并显示「服务不可达」，而不是白屏；业务数据一律走 /api/ 实时请求，
  * 不缓存、不兜底——失败就让前端的 api() 正常报错。
  */
-const CACHE = 'campusnet-shell-v1';
+// 审查 P3-40：缓存名带版本，升级本文件时抬一位，activate 会清掉旧外壳缓存。
+const CACHE = 'campusnet-shell-v2';
 const ASSETS = [
   '/',
   '/index.html',
@@ -39,9 +40,23 @@ self.addEventListener('fetch', (event) => {
     event.respondWith(fetch(event.request));
     return;
   }
+  // 审查 P3-40：network-first 成功时回写外壳缓存——原来只在 install 时 cache.addAll
+  // 一次，而 SW 字节不变就不会重装，index.html 迭代后离线外壳永远停在首次安装的旧版。
   event.respondWith(
-    fetch(event.request).catch(() =>
-      caches.match(event.request).then((hit) => hit || caches.match('/index.html'))
-    )
+    fetch(event.request)
+      .then((resp) => {
+        if (resp && resp.ok && url.origin === self.location.origin && !resp.redirected) {
+          const copy = resp.clone();
+          event.waitUntil(
+            caches.open(CACHE)
+              .then((cache) => cache.put(event.request, copy))
+              .catch(() => {})
+          );
+        }
+        return resp;
+      })
+      .catch(() =>
+        caches.match(event.request).then((hit) => hit || caches.match('/index.html'))
+      )
   );
 });

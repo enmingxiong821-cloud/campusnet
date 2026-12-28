@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import urllib.parse
 
 from ..paths import stdout_ready
 from ..storage import Account, Store
@@ -40,6 +41,56 @@ def cmd_add(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         raise SystemExit(2)
+
+    # 审查 P3-31：字段约束与 server._account_from_payload 对齐。CLI 以前只查非空，
+    # 会把 API 直接 400 拒绝的坏账号写进库（非 http 门户、非法探活地址、超长网卡名、
+    # max_retries 越界），用户以为配好了，监控每轮探活/登录时才失败。
+    name = str(args.name or "").strip()
+    portal = str(args.portal or "").strip()
+    probe = str(args.probe or "").strip()
+    username = str(args.username or "").strip()
+    interface = str(getattr(args, "interface", "") or "").strip()
+    username_field = str(args.username_field or "").strip()
+    pw_field = str(args.password_field or "").strip()
+    if not name:
+        print("campusnet add: error: 账号名称不能为空", file=sys.stderr)
+        return 2
+    if not username:
+        print("campusnet add: error: 认证账号不能为空", file=sys.stderr)
+        return 2
+    if portal:
+        try:
+            portal_parts = urllib.parse.urlsplit(portal)
+        except ValueError:
+            print("campusnet add: error: 门户地址格式不合法", file=sys.stderr)
+            return 2
+        if portal_parts.scheme not in ("http", "https"):
+            print(
+                "campusnet add: error: 门户地址必须以 http:// 或 https:// 开头",
+                file=sys.stderr,
+            )
+            return 2
+    if probe:
+        try:
+            probe_parts = urllib.parse.urlsplit(probe)
+        except ValueError:
+            print("campusnet add: error: 探活地址格式不合法", file=sys.stderr)
+            return 2
+        if probe_parts.scheme not in ("http", "https") or not probe_parts.netloc:
+            print(
+                "campusnet add: error: 探活地址必须是 http(s):// 开头的绝对地址",
+                file=sys.stderr,
+            )
+            return 2
+    if len(interface) > 64 or any(ch in interface for ch in "\r\n\t"):
+        print(
+            "campusnet add: error: 网卡名不合法（最多 64 字符，不含控制字符）",
+            file=sys.stderr,
+        )
+        return 2
+    if not 1 <= int(args.max_retries) <= 20:
+        print("campusnet add: error: --max-retries 应在 1–20 之间", file=sys.stderr)
+        return 2
 
     extra: dict[str, str] = {}
     if args.extra:
@@ -87,16 +138,17 @@ def cmd_add(args: argparse.Namespace) -> int:
     # Store() 放在所有参数校验之后：--extra 写错不该先在磁盘上落一个空库。
     store = Store()
     account = Account(
-        name=args.name,
-        portal_url=args.portal,
-        probe_url=args.probe,
-        username=args.username,
+        name=name,
+        portal_url=portal,
+        # 空探活地址与 API 一致回落到默认探活地址，不落空串。
+        probe_url=probe or "http://www.msftconnecttest.com/connecttest.txt",
+        username=username,
         password=args.password,
-        username_field=args.username_field,
-        password_field=args.password_field,
+        username_field=username_field,
+        password_field=pw_field,
         password_mode=args.password_mode,
         login_mode=args.login_mode,
-        interface=getattr(args, "interface", "") or "",
+        interface=interface,
         extra_fields=extra,
         max_retries=args.max_retries,
         enabled=not args.disabled,

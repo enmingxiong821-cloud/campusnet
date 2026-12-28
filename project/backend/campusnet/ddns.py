@@ -1059,18 +1059,35 @@ def maybe_update(store: Store, timeout: float = 6.0) -> dict[str, Any] | None:
         return {"ok": False, "error": str(exc)}
 
 
-def status(store: Store) -> dict[str, Any]:
-    """状态接口：令牌/Zone 只报是否配置，不回值。"""
+def status(store: Store, *, probe: bool = False) -> dict[str, Any]:
+    """状态接口：令牌/Zone 只报是否配置，不回值。
+
+    审查 P3-9：GET /api/ddns 与 `campusnet ddns` 都走这里，属只读查询；
+    source=command 会跑 shell、source=api 会对外发 HTTP，两者默认不现取
+    （current 改报 LAST_KEY 缓存的最近 IP，detail=cache）。确需现取时传
+    probe=True，或走 POST /api/ddns/update dry_run=true。
+    """
     config = load_config(store)
     last = _last_ip(store)
     current: dict[str, Any] | None = None
     error = ""
     record_type = str(config.get("record_type") or "A").upper()
     source = str(config.get("source") or "local")
-    try:
-        current = _current_for_config(config, timeout=2.0)
-    except DdnsError as exc:
-        error = str(exc)
+    if source in ("command", "api") and not probe:
+        # 审查 P3-9：只读状态不触发命令/外部请求，回缓存 IP
+        cached_ip = str(last.get("ip") or "")
+        if cached_ip:
+            current = {
+                "ip": cached_ip,
+                "source": source,
+                "detail": "cache",
+                "type": str(last.get("type") or record_type).upper(),
+            }
+    else:
+        try:
+            current = _current_for_config(config, timeout=2.0)
+        except DdnsError as exc:
+            error = str(exc)
     return {
         "ok": configured(config),
         "enabled": bool(config.get("enabled")),

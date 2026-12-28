@@ -100,8 +100,9 @@ def parse_client_hello(data: bytes) -> dict[str, Any]:
 
 
 def _decimal(values: Iterable[int]) -> str:
+    # 审查 P3-94：空列表按 JA3 规范/tshark 编码为空字符串（旧实现返回 "-"）
     kept = [str(v) for v in values if v not in GREASE]
-    return "-".join(kept) if kept else "-"
+    return "-".join(kept)
 
 
 def ja3_string(hello: dict[str, Any]) -> str:

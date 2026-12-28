@@ -10,6 +10,7 @@
   ``[[PW_B64]]``     密码 base64
   ``[[PW_MD5]]``     密码 md5 十六进制
   ``[[PW_MD5_B64]]`` 密码 md5 的 base64
+  ``[[BASIC]]``      -u/--user 的 Basic 凭据 base64(user:password)，回放时现算
 
 模板存进账号附加字段 ``capture``（JSON 字符串），``portal.http_login`` 看到
 capture 就走 ``capture_login`` 回放，不依赖页面表单。支持 bash / cmd 两种
@@ -32,6 +33,8 @@ PH_PW = "[[PW]]"
 PH_PW_B64 = "[[PW_B64]]"
 PH_PW_MD5 = "[[PW_MD5]]"
 PH_PW_MD5_B64 = "[[PW_MD5_B64]]"
+# 审查 P3-10：-u/--user 抓包生成的 Basic 认证占位符，回放时按当前账号现算。
+PH_BASIC = "[[BASIC]]"
 
 # 抓包里不该原样回放的请求头：长度/编码由客户端自己算，cookie 交给 CookieJar。
 _DROP_HEADERS = {
@@ -85,7 +88,14 @@ _SENSITIVE_KV_RE = re.compile(
     r"(?P<val>\[\[[A-Za-z0-9_]+\]\]|[^\s&;,#\"']+)"
 )
 
-_PLACEHOLDERS = ("[[USER]]", "[[PW]]", "[[PW_B64]]", "[[PW_MD5]]", "[[PW_MD5_B64]]")
+_PLACEHOLDERS = (
+    "[[USER]]",
+    "[[PW]]",
+    "[[PW_B64]]",
+    "[[PW_MD5]]",
+    "[[PW_MD5_B64]]",
+    "[[BASIC]]",
+)
 
 
 def _has_placeholder(text: str) -> bool:
@@ -271,6 +281,8 @@ class ParsedCurl:
     fields: dict[str, str] = field(default_factory=dict)
     json_body: dict[str, Any] | None = None
     content_type: str = ""
+    # 审查 P3-10：-u/--user 的原始 user:pass，由 build_capture 转成 Basic 占位头。
+    basic_auth: str = ""
 
 
 def _header_lookup(headers: dict[str, str], name: str) -> str:
@@ -306,6 +318,15 @@ def parse_curl(text: str) -> ParsedCurl:
             option = token
             value = args[index + 1] if index + 1 < len(args) else ""
             index += 2
+        elif (
+            token.startswith("-")
+            and not token.startswith("--")
+            and len(token) > 2
+            and token[:2] in _OPTIONS_WITH_VALUE
+        ):
+            # 审查 P3-10：-XPOST / -H'a: b' 这类短选项与值粘连的写法
+            option, value = token[:2], token[2:]
+            index += 1
         elif token.startswith("-"):
             index += 1  # --compressed / -k / -s 等无值开关
             continue
@@ -330,13 +351,16 @@ def parse_curl(text: str) -> ParsedCurl:
             parsed.cookies = (parsed.cookies + "; " + value).strip("; ") if parsed.cookies else value
         elif option in ("-X", "--request"):
             parsed.method = value.strip().upper()
+        elif option in ("-u", "--user"):
+            # 审查 P3-10：不再静默丢弃 Basic 凭据，交给 build_capture 转占位头
+            parsed.basic_auth = value
         elif option == "--url":
             parsed.url = value.strip()
         elif option in ("-A", "--user-agent"):
             parsed.headers.setdefault("User-Agent", value)
         elif option in ("-e", "--referer"):
             parsed.headers.setdefault("Referer", value)
-        # 其它带值选项（-u/-o/-m/--proxy...）读完就丢
+        # 其它带值选项（-o/-m/--proxy...）读完就丢
 
     if not parsed.url and positional:
         parsed.url = positional[0].strip()
@@ -348,18 +372,18 @@ def parse_curl(text: str) -> ParsedCurl:
     body = parsed.body.strip()
     content_type = parsed.content_type.lower()
     if body and ("json" in content_type or body.startswith(("{", "["))):
+        # 审查 P3-17：Content-Type 含 json 或正文以 { / [ 开头时只走 JSON / 原始
+        # 正文分支。嵌套对象、null 值或顶层数组里常带 '='（base64 等），不能再
+        # 落进 urlencoded 分支被 parse_qsl 拆成垃圾字段。
         try:
             loaded = json.loads(body)
         except ValueError:
             loaded = None
-        if isinstance(loaded, dict) and loaded and all(
-            isinstance(value, (str, int, float, bool, dict, list))
-            for value in loaded.values()
-        ):
+        if isinstance(loaded, dict):
             # 嵌套 JSON 也认（审查 P2-8）：交给 build_capture 递归替换占位符
             parsed.json_body = loaded
             parsed.fields = {}
-            return parsed
+        return parsed
     if body and ("urlencoded" in content_type or "=" in body):
         pairs = parse_qsl(body, keep_blank_values=True)
         if pairs:
@@ -641,6 +665,27 @@ def build_capture(
             masked.append(key)
         headers_out[key] = text_value
 
+    # 审查 P3-10：-u/--user 转成 Basic 占位头；无法安全映射就明确提示，不再静默丢。
+    if parsed.basic_auth:
+        basic_user, sep, basic_pass = parsed.basic_auth.partition(":")
+        if not sep or not basic_user:
+            notes.append("已忽略 -u，需手动补 Authorization（无法解析 user:pass）")
+        elif username and basic_user != username:
+            notes.append(
+                "已忽略 -u，需手动补 Authorization（"
+                f"-u 用户名 {basic_user} 与当前账号不一致）"
+            )
+        else:
+            headers_out["Authorization"] = f"Basic {PH_BASIC}"
+            notes.append(
+                "已将 -u/--user 转为 Authorization: Basic [[BASIC]]"
+                "（回放时按当前账号重新计算 base64）"
+            )
+            if password and basic_pass and basic_pass != password:
+                notes.append(
+                    "抓包里 -u 的密码与当前密码不一致，回放会用当前账号密码重新生成"
+                )
+
     url_template = _templated_url(parsed.url, username, password, pass_placeholder)
     url_template = _scrub_text(url_template, secret_forms)
     if username and PH_USER not in url_template:
@@ -680,7 +725,8 @@ def build_capture(
 
     return CaptureDraft(
         capture=capture,
-        url=parsed.url,
+        # 审查 P3-8：回显 / --json 的 url 用模板化并打码后的地址，明文密码不外泄
+        url=url_template,
         method=capture["method"],
         username_field=user_field,
         password_field=pass_field,
@@ -721,7 +767,10 @@ def render_value(
 ) -> str:
     """把模板里的占位符换成当前账号的值。"""
     text = str(value)
+    # 审查 P3-10：Basic 凭据按当前账号用户名 + 原始密码现算 base64
+    basic = _b64(username + ":" + password_raw)
     replacements = (
+        (PH_BASIC, basic),
         (PH_PW_MD5_B64, _b64(_md5(password_raw))),
         (PH_PW_MD5, _md5(password_raw)),
         (PH_PW_B64, _b64(password_raw)),

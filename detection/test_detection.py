@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -94,9 +95,17 @@ def test_validate_rule_accepts_quantifier_wildcard() -> None:
 
 
 def test_http_signatures_pass_fixtures() -> None:
-    signatures = __import__("json").loads(net.SIGNATURES.read_text(encoding="utf-8"))["signatures"]
-    assert net.evaluate_http(signatures, net.load_jsonl(net.HTTP_FIXTURES)) == []
-    assert net.evaluate_http(signatures, net.load_jsonl(net.HTTP_FIXTURES)) == []
+    """审查 P3-67：正例夹具全过，且篡改请求后必须报失败（防 evaluate_http 恒返回空）。"""
+    signatures = json.loads(net.SIGNATURES.read_text(encoding="utf-8"))["signatures"]
+    fixtures = net.load_jsonl(net.HTTP_FIXTURES)
+    assert net.evaluate_http(signatures, fixtures) == []
+    tampered = json.loads(json.dumps(fixtures))
+    victim = next(row for row in tampered if "NET-S2-01" in (row.get("expect") or []))
+    victim["request"]["accept_encoding"] = "gzip, deflate, br, zstd"
+    failures = net.evaluate_http(signatures, tampered)
+    assert failures
+    hit = next(f for f in failures if f["case"] == victim["_case"])
+    assert "NET-S2-01" in hit["expected"] and hit["actual"] == []
 
 
 def test_http_match_requires_all_conditions() -> None:
@@ -244,3 +253,109 @@ def test_current_stealth_headers_hit_http_rules() -> None:
         assert sigma_lite.evaluate_rule(
             rules["DET-S3-04"], [{"logsource": logsource, "fields": browser}]
         ) == set(), profile
+
+
+def test_ja3_empty_fields_encode_as_empty_string() -> None:
+    """审查 P3-94：空 curves/point_formats 按标准 JA3 编码为空串（与 tshark 一致）。"""
+    hello = {
+        "version": 771,
+        "ciphers": [4865],
+        "extensions": [],
+        "curves": [],
+        "point_formats": [],
+    }
+    assert ja3_mod.ja3_string(hello) == "771,4865,,,"
+    assert len(ja3_mod.ja3_hash(hello)) == 32
+    assert ja3_mod._decimal([0x0A0A, 0x1A1A]) == ""
+    assert ja3_mod._decimal([0x0A0A, 0x1301]) == "4865"
+
+
+def test_portal_rules_stay_in_sync_with_signatures() -> None:
+    """审查 P3-95：Suricata portal.rules 与 signatures.json 的 id/域名/UA 不漂移。"""
+    rules_text = (net.HERE / "portal.rules").read_text(encoding="utf-8")
+    signatures = json.loads(net.SIGNATURES.read_text(encoding="utf-8"))["signatures"]
+    by_id = {s["id"]: s for s in signatures}
+    # msg 里的 NET-* 家族集合必须覆盖签名家族（NET-S3-01A/B 等同属 NET-S3-01）
+    families = {re.sub(r"[A-Z]$", "", sid) for sid in by_id}
+    msg_ids = set(re.findall(r"msg:\"DET (NET-S\d-\d+)", rules_text))
+    assert families <= msg_ids, sorted(families - msg_ids)
+    # sid 唯一且连续覆盖 9002001–9003007
+    sids = re.findall(r"\bsid:(\d+);", rules_text)
+    assert len(sids) == len(set(sids)) == 8
+    assert set(sids) == {"9002001", *(str(n) for n in range(9003001, 9003008))}
+    # NET-S2-01 的主机与 UA 集合必须完整出现在规则文本
+    s2 = by_id["NET-S2-01"]["match"]
+    for host in s2["host"]:
+        assert host.replace(".", r"\.") in rules_text, host
+    for ua in s2["user_agent_contains"]:
+        assert ua.rstrip("/") in rules_text, ua
+    # 夹具里 NET-S2-01 正例命中的主机也必须被规则覆盖
+    fixtures = net.load_jsonl(net.HTTP_FIXTURES)
+    fixture_hosts = {
+        row["request"]["host"]
+        for row in fixtures
+        if "NET-S2-01" in (row.get("expect") or [])
+    }
+    assert fixture_hosts <= set(s2["host"])
+    for host in fixture_hosts:
+        assert host.replace(".", r"\.") in rules_text, host
+
+
+def test_aggregation_group_fields_are_case_insensitive() -> None:
+    """审查 P3-98：规则 `by host` 遇到事件字段 `Host` 仍按原值分组，不合并不同主机。"""
+    rule = next(r for r in sigma_lite.load_rules(sig.DEFAULT_RULES) if r["id"] == "DET-S2-03")
+    base = {"logsource": {"category": "web", "product": "proxy"}}
+
+    def ev(host: str, ip: str = "10.0.0.5") -> dict:
+        return dict(base, fields={"Host": host, "Src_Ip": ip, "Method": "GET"})
+
+    split = (
+        [ev("www.msftconnecttest.com") for _ in range(11)]
+        + [ev("connectivitycheck.gstatic.com") for _ in range(11)]
+    )
+    assert sigma_lite.evaluate_rule(rule, split) == set()
+    merged = [ev("www.msftconnecttest.com") for _ in range(21)]
+    assert sigma_lite.evaluate_rule(rule, merged) == set(range(21))
+
+
+def test_re_modifier_is_case_insensitive() -> None:
+    """审查 P3-98：|re 与其余字符串修饰符一致，大小写不敏感。"""
+    rule = {
+        "id": "T-RE",
+        "title": "re case",
+        "description": "d",
+        "logsource": {"category": "web", "product": "proxy"},
+        "detection": {"selection": {"Host|re": r"^www\.example\.com$"}, "condition": "selection"},
+        "level": "low",
+        "tags": ["attack.t1071.001"],
+        "falsepositives": ["none"],
+    }
+    assert sigma_lite.validate_rule(rule) == []
+    events = [
+        {"logsource": {"category": "web", "product": "proxy"},
+         "fields": {"Host": "WWW.Example.COM"}},
+    ]
+    assert sigma_lite.evaluate_rule(rule, events) == {0}
+
+
+def test_cli_input_errors_exit_2(tmp_path, monkeypatch, capsys) -> None:
+    """审查 P3-99：坏夹具/缺失文件/坏 signatures.json 返回 2 且给出可读错误。"""
+    bad = tmp_path / "bad.jsonl"
+    bad.write_text("{not json\n", encoding="utf-8")
+    missing = tmp_path / "missing.jsonl"
+    assert sig.main(["--fixtures", str(bad)]) == 2
+    assert "输入错误" in capsys.readouterr().err
+    assert sig.main(["--fixtures", str(missing)]) == 2
+    assert "输入错误" in capsys.readouterr().err
+
+    monkeypatch.setattr(net, "HTTP_FIXTURES", bad)
+    assert net.main([]) == 2
+    assert "输入错误" in capsys.readouterr().err
+    monkeypatch.setattr(net, "HTTP_FIXTURES", missing)
+    assert net.main([]) == 2
+    assert "输入错误" in capsys.readouterr().err
+    bad_sig = tmp_path / "signatures.json"
+    bad_sig.write_text("{bad", encoding="utf-8")
+    monkeypatch.setattr(net, "SIGNATURES", bad_sig)
+    assert net.main([]) == 2
+    assert "输入错误" in capsys.readouterr().err

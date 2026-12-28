@@ -906,3 +906,49 @@ def test_status_command_source_does_not_leak_command(
     assert status["source_arg_set"] is True
     assert "secret-token" not in str(status)
     assert "curl" not in str(status)
+
+
+def test_status_does_not_execute_command_or_api_source(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """审查 P3-9：status() 只读，command/api 来源不跑 shell / 发 HTTP，回缓存 IP。"""
+    calls: list[str] = []
+
+    def boom(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+        calls.append("current_ip")
+        raise AssertionError("status() 不应现取 command/api 来源")
+
+    monkeypatch.setattr(ddns, "current_ip", boom)
+    _configure(store, source="command", source_arg="curl -s https://x.example.com/ip")
+    store.set_setting(
+        ddns.LAST_KEY,
+        {"ip": "203.0.113.7", "type": "A", "domain": "home.example.com"},
+    )
+    status = ddns.status(store)
+    assert calls == []
+    assert status["current"]["ip"] == "203.0.113.7"
+    assert status["current"]["detail"] == "cache"
+    assert status["error"] == ""
+
+    _configure(store, source="api", source_arg="https://ip.example.com/get")
+    status2 = ddns.status(store)
+    assert calls == [] and status2["current"]["ip"] == "203.0.113.7"
+
+    # 没有缓存时 current 为 None，同样不触发执行
+    store.set_setting(ddns.LAST_KEY, {})
+    status3 = ddns.status(store)
+    assert calls == [] and status3["current"] is None and status3["error"] == ""
+
+    # 显式 probe=True 才现取
+    monkeypatch.setattr(
+        ddns,
+        "current_ip",
+        lambda source="local", timeout=3.0, record_type="A", source_arg="": {
+            "ip": "198.51.100.1",
+            "source": source,
+            "detail": "command" if source == "command" else "custom-api",
+            "type": record_type,
+        },
+    )
+    status4 = ddns.status(store, probe=True)
+    assert status4["current"]["ip"] == "198.51.100.1"

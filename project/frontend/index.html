@@ -11,7 +11,9 @@
 <style>
   :root{
     --bg:#0f1218; --bg-soft:#161b24; --card:#1b212c; --line:#252c39;
-    --txt:#e6eaf2; --txt-dim:#98a2b3; --txt-mute:#6b7686;
+    /* 审查 P3-36：#6b7686 在卡片底 #1b212c 上仅 3.5:1，低于 WCAG AA 4.5:1；
+       提到 #8a94a6（on card ≈5.3:1，on --bg ≈6.1:1）保证辅助文字可读。 */
+    --txt:#e6eaf2; --txt-dim:#98a2b3; --txt-mute:#8a94a6;
     --accent:#4f8cff; --accent-soft:rgba(79,140,255,.14);
     --ok:#2fbf71; --warn:#e2a336; --err:#e5534b;
     --radius:12px; --radius-sm:8px;
@@ -186,6 +188,9 @@
   .pg-item.done .msg{color:var(--ok)}
   .pg-item.fail .msg,.pg-item.warn .msg{color:var(--warn)}
   .pg-item.offline .msg{color:var(--err)}
+  /* 审查 P3-39：后端 capport / login 两个阶段原先没有映射，补上阶段标签后给对应样式 */
+  .pg-item.capport .msg{color:var(--txt-dim)}
+  .pg-item.login .msg{color:var(--txt-dim)}
   /* 身份检查是确认性辅助步骤：成功不该占用绿色（那是登录成功的语义），
      灰色表示「已确认无异常」，与真正的进展区分开。 */
   .pg-item.wifi .msg{color:var(--txt-mute)}
@@ -221,6 +226,10 @@
     /* 唤醒命令与 MAC 很长，窄屏要能断行，否则整页被撑出横向滚动 */
     #wakeHint{overflow-wrap:anywhere}
     .row button{flex:1 1 auto}
+    /* 审查 P3-38：375/360px 下 5 个页签自然宽度超出 panel，标签折行或被裁；
+       收窄内边距/字号、禁止换行，放不下时让页签栏自身横向滚动。 */
+    .tabs{overflow-x:auto;padding:0 10px}
+    .tab{padding:10px 10px;font-size:13px;white-space:nowrap}
   }
   /* 首屏三大按钮：拇指可达，大字号大热区 */
   .quick-actions{display:grid;grid-template-columns:repeat(3,1fr);gap:10px;margin:14px 18px 0}
@@ -244,9 +253,9 @@
 </style>
 </head>
 <body>
-<div class="auth-bg" id="authBg">
+<div class="auth-bg" id="authBg" role="dialog" aria-modal="true" aria-labelledby="authTitle">
   <form class="auth-card" id="authForm">
-    <h2>控制台需要令牌</h2>
+    <h2 id="authTitle">控制台需要令牌</h2>
     <p>首次使用局域网访问时，在电脑上执行 <code>python utils/run.py token</code> 获取令牌。</p>
     <label><span class="lbl">访问令牌</span><input id="authToken" type="password" autocomplete="off" spellcheck="false" required></label>
     <div class="row flex-end"><button type="submit" class="ok">登录控制台</button></div>
@@ -296,15 +305,15 @@
   </div>
 
   <div class="panel">
-    <div class="tabs" role="tablist">
-      <button class="tab active" role="tab" aria-selected="true" data-tab="accounts">账号</button>
-      <button class="tab" role="tab" aria-selected="false" data-tab="events">事件日志</button>
-      <button class="tab" role="tab" aria-selected="false" data-tab="net">网络</button>
-      <button class="tab" role="tab" aria-selected="false" data-tab="power">电源</button>
-      <button class="tab" role="tab" aria-selected="false" data-tab="settings">设置</button>
+    <div class="tabs" role="tablist" aria-label="控制台分区">
+      <button class="tab active" id="tab-btn-accounts" role="tab" aria-selected="true" aria-controls="tab-accounts" tabindex="0" data-tab="accounts">账号</button>
+      <button class="tab" id="tab-btn-events" role="tab" aria-selected="false" aria-controls="tab-events" tabindex="-1" data-tab="events">事件日志</button>
+      <button class="tab" id="tab-btn-net" role="tab" aria-selected="false" aria-controls="tab-net" tabindex="-1" data-tab="net">网络</button>
+      <button class="tab" id="tab-btn-power" role="tab" aria-selected="false" aria-controls="tab-power" tabindex="-1" data-tab="power">电源</button>
+      <button class="tab" id="tab-btn-settings" role="tab" aria-selected="false" aria-controls="tab-settings" tabindex="-1" data-tab="settings">设置</button>
     </div>
 
-    <section id="tab-accounts">
+    <section id="tab-accounts" role="tabpanel" aria-labelledby="tab-btn-accounts">
       <div class="panel-body">
         <div class="row">
           <button id="btnAdd">+ 添加账号</button>
@@ -314,7 +323,7 @@
       <div id="accountTable"></div>
     </section>
 
-    <section id="tab-events" hidden>
+    <section id="tab-events" role="tabpanel" aria-labelledby="tab-btn-events" hidden>
       <div class="panel-body row">
         <select id="evtAccount" style="max-width:220px"><option value="">全部账号</option></select>
         <select id="evtLevel" style="max-width:130px">
@@ -329,7 +338,7 @@
       <div id="eventList"></div>
     </section>
 
-    <section id="tab-net" hidden>
+    <section id="tab-net" role="tabpanel" aria-labelledby="tab-btn-net" hidden>
       <div class="panel-body">
         <div class="row" style="align-items:center">
           <strong>网络质量</strong>
@@ -459,7 +468,7 @@
       </div>
     </section>
 
-    <section id="tab-settings" hidden>
+    <section id="tab-settings" role="tabpanel" aria-labelledby="tab-btn-settings" hidden>
       <div class="panel-body">
         <div class="form-grid">
           <label><span class="lbl">监控间隔（秒）</span><input type="number" id="setInterval" min="10" max="3600"></label>
@@ -573,7 +582,7 @@
       </div>
     </section>
 
-    <section id="tab-power" hidden>
+    <section id="tab-power" role="tabpanel" aria-labelledby="tab-btn-power" hidden>
       <div class="panel-body">
         <div class="row">
           <span class="lbl" style="min-width:96px">电源控制</span>
@@ -686,7 +695,8 @@
 const $ = id => document.getElementById(id);
 const state = {
   accounts: [],
-  monitor: { alive:false, interval:60, checking:false },
+  // 审查 P3-46：与后端 monitor.DEFAULT_INTERVAL=15 对齐（原 60 会把 15 秒静默改成 60）
+  monitor: { alive:false, interval:15, checking:false },
   editingId: null,
   timer: null,
   // 控制台到本地服务的连通性。手机打开控制台时电脑往往关着，那一整屏 /api 全失败，
@@ -766,7 +776,9 @@ const STAGE_TEXT = {
   start:'开始', probe:'探活', offline:'掉线', retry:'重试', connect:'连接门户', logout:'注销',
   parse:'识别表单', submit:'提交登录', verify:'复检网络', done:'完成',
   fail:'失败', warn:'注意', abort:'已中断', wait:'等待', browser:'启动浏览器',
-  wifi:'网络身份'
+  wifi:'网络身份',
+  // 审查 P3-39：后端 monitor.py 的 capport 与插件登录 on_progress("login") 实际会发这两个阶段
+  capport:'门户 API', login:'插件登录'
 };
 
 /**
@@ -801,7 +813,16 @@ async function api(path, opts = {}) {
     // 读响应体也要留在超时窗口之内。半开连接下「响应头到了、正文卡住」是常见的，
     // 而 finally 里的 clearTimeout 早就跑完了——那之后这个 await 没有任何保护，
     // refresh() 永远不 settle，10 秒一次的轮询还在一轮轮往上叠。
-    data = await res.json().catch(() => {
+    data = await res.json().catch((err) => {
+      // 审查 P3-41：响应头已到、读正文期间被超时 abort 时，res.json() 也会抛
+      // AbortError；原来会被吞成「响应不是 JSON」，导致 Request 判不出超时、
+      // 顶栏保持在线。这里还原成与外层一致的超时错误。
+      if (controller && ((err && err.name === 'AbortError') || controller.signal.aborted)) {
+        const te = new Error(`请求超时（${Math.round(timeout / 1000)} 秒无响应）`);
+        te.isNetwork = true;
+        te.timeout = true;
+        throw te;
+      }
       const ct = (res.headers.get('content-type') || '').toLowerCase();
       return {
         ok: false,
@@ -843,9 +864,15 @@ async function api(path, opts = {}) {
 let authRequired = false;
 let authReady = false;
 let authPending = false;
+// 审查 P3-37：记录是否已通过令牌校验，未通过时暂停业务轮询
+let authAuthenticated = false;
+// 审查 P3-47：弹层打开前的焦点，关闭后还原
+let _authReturnFocus = null;
 
 function showAuth(message = '') {
   authPending = true;
+  if (!_authReturnFocus) _authReturnFocus = document.activeElement;
+  setBackgroundInert(true);
   $('authHint').textContent = message;
   $('authBg').classList.add('open');
   $('authToken').focus();
@@ -856,6 +883,10 @@ function hideAuth() {
   $('authBg').classList.remove('open');
   $('authToken').value = '';
   $('authHint').textContent = '';
+  setBackgroundInert(false);
+  const back = _authReturnFocus;
+  _authReturnFocus = null;
+  if (back && typeof back.focus === 'function') back.focus();
 }
 
 async function initAuth() {
@@ -865,29 +896,46 @@ async function initAuth() {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 10000);
   let res;
+  let data;
   try {
-    res = await fetch('/api/auth/status', {
-      credentials: 'same-origin',
-      signal: controller.signal,
-    });
-  } catch (e) {
-    if (e && e.name === 'AbortError') {
-      const err = new Error('请求超时（10 秒无响应）');
-      err.isNetwork = true;
-      err.timeout = true;
-      throw err;
+    try {
+      res = await fetch('/api/auth/status', {
+        credentials: 'same-origin',
+        signal: controller.signal,
+      });
+    } catch (e) {
+      if (e && e.name === 'AbortError') {
+        const err = new Error('请求超时（10 秒无响应）');
+        err.isNetwork = true;
+        err.timeout = true;
+        throw err;
+      }
+      e.isNetwork = true;   // 同上：请求没到达，不是服务给了否定答案
+      throw e;
     }
-    e.isNetwork = true;   // 同上：请求没到达，不是服务给了否定答案
-    throw e;
+    // 不检查 res.ok 就把失败读成成功：服务还在启动、或返回了非 JSON 的 500 时，
+    // 下面那句 catch 会兜出一个「不需要令牌且已认证」，于是令牌框不弹、直接进
+    // 主界面，接着每次轮询都 401 反复触发 showAuth。宁可这里就抛，落到外层去。
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    // 审查 P3-41：读正文同样要留在 10 秒超时窗口内（原来 finally 在 res.json()
+    // 之前就清掉了定时器）；读正文被 abort 按超时处理，非 JSON 直接抛错，
+    // 不再伪造 { required:false, authenticated:true } 跳过令牌弹窗。
+    try {
+      data = await res.json();
+    } catch (e) {
+      if (e && e.name === 'AbortError') {
+        const err = new Error('请求超时（10 秒无响应）');
+        err.isNetwork = true;
+        err.timeout = true;
+        throw err;
+      }
+      throw new Error('认证状态响应不是 JSON（HTTP ' + res.status + '）');
+    }
   } finally {
     clearTimeout(timer);
   }
-  // 不检查 res.ok 就把失败读成成功：服务还在启动、或返回了非 JSON 的 500 时，
-  // 下面那句 catch 会兜出一个「不需要令牌且已认证」，于是令牌框不弹、直接进
-  // 主界面，接着每次轮询都 401 反复触发 showAuth。宁可这里就抛，落到外层去。
-  if (!res.ok) throw new Error('HTTP ' + res.status);
-  const data = await res.json().catch(() => ({ required:false, authenticated:true }));
   authRequired = Boolean(data.required);
+  authAuthenticated = !authRequired || Boolean(data.authenticated);
   authReady = true;
   if (authRequired && !data.authenticated) showAuth();
   return data;
@@ -1351,9 +1399,15 @@ async function loadEvents(force = false) {
   }
 }
 
+let _refreshReq = 0;
+
 async function refresh() {
+  // 审查 P3-37：与 loadEvents 的 _eventsReq 一样加请求序号，慢响应晚于
+  // 手动刷新返回时直接丢弃，避免用旧数据覆盖 state.accounts / state.monitor。
+  const req = ++_refreshReq;
   try {
     const [a, s] = await Promise.all([api('/api/accounts'), api('/api/monitor')]);
+    if (req !== _refreshReq) return;
     state.accounts = a.accounts;
     state.monitor = s.status;
     state.link.ok = true;
@@ -1366,7 +1420,11 @@ async function refresh() {
       state.accounts.map(x => `<option value="${x.id}">${esc(x.name)}</option>`).join('');
     sel.value = cur;
   } catch (e) {
+    if (req !== _refreshReq) return;
     const wasOk = state.link.ok;
+    // 令牌框开着时的 401 是登录流程的一部分：不改判可达性，也不挂过期错误 toast，
+    // 否则登录成功关掉遮罩后会露出上一轮轮询留下的“加载失败: HTTP 401”。
+    if (authPending) return;
     state.link.fails += 1;
     // 只有「请求根本没到达」才算连不上服务。服务回了 500 说明它是活的，顶栏不该
     // 改判。令牌框开着的时候也不改判——用户正在输令牌，此时报「连不上服务」会把人
@@ -1402,9 +1460,50 @@ async function loadInterfaces() {
   }
 }
 
+/* ---------- 审查 P3-47：弹层焦点陷阱与关闭后焦点还原 ---------- */
+let _modalReturnFocus = null;
+// 审查 P3-44：「检测门户地址」的结果存这里，供「+ 添加账号」弹窗预填
+let detectedPortal = '';
+
+function setBackgroundInert(on) {
+  ['header', 'main'].forEach(sel => {
+    const el = document.querySelector(sel);
+    if (el) el.inert = on;
+  });
+}
+
+function focusables(root) {
+  return Array.from(root.querySelectorAll(
+    'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])'
+  )).filter(el => !el.disabled && !el.hidden && el.offsetParent !== null);
+}
+
+function trapTab(e, root) {
+  if (e.key !== 'Tab') return;
+  const list = focusables(root);
+  if (!list.length) return;
+  const first = list[0], last = list[list.length - 1];
+  if (e.shiftKey && document.activeElement === first) {
+    e.preventDefault();
+    last.focus();
+  } else if (!e.shiftKey && document.activeElement === last) {
+    e.preventDefault();
+    first.focus();
+  }
+}
+
+function closeModal() {
+  $('modalBg').classList.remove('open');
+  setBackgroundInert(false);
+  const back = _modalReturnFocus;
+  _modalReturnFocus = null;
+  if (back && typeof back.focus === 'function') back.focus();
+}
+
 function openModal(acc) {
   loadInterfaces();
   state.editingId = acc ? acc.id : null;
+  _modalReturnFocus = document.activeElement;
   $('modalTitle').textContent = acc ? '编辑账号' : '添加账号';
   // 后端只给「有没有密码」（has_password），明文从不回显，所以编辑框一定是空的。
   // 空框本身没说清任何事：密码还在、还是被清空了，看上去一模一样。用 label、
@@ -1421,7 +1520,9 @@ function openModal(acc) {
     : '门户地址与表单字段名不确定也没关系：字段名留空会自动识别，必要时改用浏览器登录。';
   const set = (id, v) => { $(id).value = v ?? ''; };
   set('fName', acc?.name); set('fUsername', acc?.username); set('fPassword', '');
-  set('fPortal', acc?.portal_url); set('fProbe', acc?.probe_url || 'http://www.msftconnecttest.com/connecttest.txt');
+  // 审查 P3-44：新增账号时用「检测门户地址」的结果预填，而不是每次重置为空
+  set('fPortal', acc ? acc.portal_url : detectedPortal);
+  set('fProbe', acc?.probe_url || 'http://www.msftconnecttest.com/connecttest.txt');
   set('fLoginMode', acc?.login_mode || 'http'); set('fPasswordMode', acc?.password_mode || 'plain');
   set('fInterface', acc?.interface);
   set('fMaxRetries', acc?.max_retries ?? 3);
@@ -1429,6 +1530,7 @@ function openModal(acc) {
   set('fExtra', Object.keys(acc?.extra_fields || {}).length ? JSON.stringify(acc.extra_fields) : '');
   set('fEnabled', acc ? (acc.enabled ? '1' : '0') : '1');
   $('modalBg').classList.add('open');
+  setBackgroundInert(true);
   $('fName').focus();
 }
 
@@ -1460,7 +1562,7 @@ async function saveAccount() {
     try {
       if (editing) await api(`/api/accounts/${editing}`, { method:'PUT', body });
       else await api('/api/accounts', { method:'POST', body });
-      $('modalBg').classList.remove('open');
+      closeModal();
       // 保存结果明说是「密码动了」还是「没动」：编辑框本来就是空的，只回一句
       // 「已保存」的话，用户没法判断刚填进去的新密码到底生效没有。
       toast(!editing ? '已添加'
@@ -1548,7 +1650,9 @@ async function loadSettings() {
   }
   try {
     const { settings } = await api('/api/settings');
-    $('setInterval').value = settings.interval ?? 60;
+    // 审查 P3-46：后端 DEFAULT_INTERVAL=15；回退 60 会让新库首次打开显示 60，
+    // 用户不改直接保存就把实际 15 秒静默改成 60 秒。
+    $('setInterval').value = settings.interval ?? 15;
     $('setHeadless').value = (settings.headless === false) ? '0' : '1';
     $('setAutostart').value = (settings.autostart === false) ? '0' : '1';
     $('setNotifyChannel').value = settings.notify_channel ?? 'generic';
@@ -1585,7 +1689,7 @@ function toggleNotifyFields() {
 
 async function saveSettings() {
   const body = {
-    interval: +$('setInterval').value || 60,
+    interval: +$('setInterval').value || 15,
     headless: $('setHeadless').value === '1',
     autostart: $('setAutostart').value === '1',
   };
@@ -1671,10 +1775,12 @@ async function loadBootstart() {
     const data = await api('/api/bootstart');
     renderBootstart(data);
     $('bootHint').textContent = [data.detail, data.path].filter(Boolean).join(' · ');
+    return true;
   } catch (e) {
     $('bootBadge').textContent = '读取失败';
     $('bootBadge').className = 'badge s-failed';
     $('bootHint').textContent = e.message;
+    return false;
   }
 }
 
@@ -1691,7 +1797,10 @@ async function setBootstart(action) {
       : '开机自启动已关闭', data.installed === false && action === 'install' ? 'err' : 'ok');
   } catch (e) {
     toast('操作失败: ' + e.message, 'err');
-    await loadBootstart();
+    // 审查 P3-43：loadBootstart 失败时不会调用 renderBootstart，按钮会永久灰着；
+    // 读取成功则按服务端状态解锁，读取也失败时至少把被锁的按钮放回可点。
+    const restored = await loadBootstart();
+    if (!restored) btn.disabled = false;
     $('bootHint').textContent = '操作失败: ' + e.message;
   }
 }
@@ -2087,9 +2196,13 @@ async function loadWifiScan() {
 
 async function connectWifi(ssid, btn) {
   await once(btn, async () => {
-    const r = await api('/api/wifi/connect', { method:'POST', body:{ ssid }, timeout:0 });
-    toast(`无线：${r.detail}`, r.ok ? 'ok' : 'err');
-    if (r.ok) { await loadWifiScan(); await refresh(); }
+    // 审查 P3-42：接口 500/超时/非 JSON 时 api() 会 throw；不接住就成 unhandled
+    // rejection，按钮虽被 once 解锁但界面毫无反馈（“点了没反应”）。
+    try {
+      const r = await api('/api/wifi/connect', { method:'POST', body:{ ssid }, timeout:0 });
+      toast(`无线：${r.detail}`, r.ok ? 'ok' : 'err');
+      if (r.ok) { await loadWifiScan(); await refresh(); }
+    } catch (e) { toast('连接失败：' + e.message, 'err'); }
   });
 }
 
@@ -2309,31 +2422,53 @@ async function runIpv6Check() {
   });
 }
 
-document.querySelectorAll('.tab').forEach(t => t.onclick = () => {
+const TAB_KEYS = ['accounts', 'events', 'net', 'power', 'settings'];
+function selectTab(t) {
   document.querySelectorAll('.tab').forEach(x => {
     x.classList.remove('active');
     x.setAttribute('aria-selected', 'false');
+    x.tabIndex = -1;
   });
   t.classList.add('active');
   t.setAttribute('aria-selected', 'true');
-  ['accounts','events','net','power','settings'].forEach(k => {
+  t.tabIndex = 0;
+  TAB_KEYS.forEach(k => {
     $('tab-' + k).hidden = k !== t.dataset.tab;
   });
   if (t.dataset.tab === 'events') loadEvents();
   if (t.dataset.tab === 'net') { loadQuality(); loadSpeed(); loadSpeedHistory(); loadPlugins(); }
   if (t.dataset.tab === 'power') loadPower();
   if (t.dataset.tab === 'settings') { loadSettings(); loadBootstart(); }
+}
+
+// 审查 P3-47：页签补齐 roving tabindex 与 ←/→/Home/End 键盘切换
+document.querySelectorAll('.tab').forEach(t => {
+  t.onclick = () => selectTab(t);
+  t.onkeydown = e => {
+    const tabs = Array.from(document.querySelectorAll('.tab'));
+    const i = tabs.indexOf(t);
+    let next = null;
+    if (e.key === 'ArrowRight') next = tabs[(i + 1) % tabs.length];
+    else if (e.key === 'ArrowLeft') next = tabs[(i - 1 + tabs.length) % tabs.length];
+    else if (e.key === 'Home') next = tabs[0];
+    else if (e.key === 'End') next = tabs[tabs.length - 1];
+    if (!next) return;
+    e.preventDefault();
+    selectTab(next);
+    next.focus();
+  };
 });
 
 $('btnAdd').onclick = () => openModal(null);
-$('btnCancel').onclick = () => $('modalBg').classList.remove('open');
+$('btnCancel').onclick = () => closeModal();
 $('btnSave').onclick = saveAccount;
-$('modalBg').onclick = e => { if (e.target === $('modalBg')) $('modalBg').classList.remove('open'); };
+$('modalBg').onclick = e => { if (e.target === $('modalBg')) closeModal(); };
 $('btnToggleMonitor').onclick = toggleMonitor;
 $('btnProbe').onclick = probeNow;
 $('btnRefreshEvents').onclick = () => loadEvents(true);
 $('btnQualitySample').onclick = sampleQuality;
-$('btnSpeedRefresh').onclick = loadSpeed;
+// 审查 P3-45：长耗时按钮加 in-flight 锁（与项目 once() 约定一致），防连点并发
+$('btnSpeedRefresh').onclick = () => once($('btnSpeedRefresh'), loadSpeed);
 $('btnSpeedFix').onclick = () => speedFix(false);
 $('btnSpeedRestore').onclick = () => speedFix(true);
 $('btnSpeedTest').onclick = runSpeedTest;
@@ -2558,8 +2693,9 @@ async function runPowerPrep() {
 
 $('btnPowerOff').onclick = () => powerAction('off');
 $('btnPowerReboot').onclick = () => powerAction('reboot');
-$('btnPowerInfo').onclick = loadWakeHint;
-$('btnPowerPrep').onclick = runPowerPrep;
+// 审查 P3-45：读开机信息与电源体检都是会发请求的动作，锁住按钮防连点并发
+$('btnPowerInfo').onclick = () => once($('btnPowerInfo'), loadWakeHint);
+$('btnPowerPrep').onclick = () => once($('btnPowerPrep'), runPowerPrep);
 $('btnAddPlan').onclick = addWakePlan;
 $('btnAddDevice').onclick = addDevice;
 $('btnQuickOff').onclick = () => powerAction('off');
@@ -2584,18 +2720,29 @@ $('setNotifyChannel').onchange = toggleNotifyFields;
 $('btnBootInstall').onclick = () => setBootstart('install');
 $('btnBootUninstall').onclick = () => setBootstart('uninstall');
 $('btnBootTask').onclick = registerBootTask;
-$('btnDetectPortal').onclick = async () => {
+// 审查 P3-45：探测链本身能走几十秒，锁住按钮防连点重复发起
+$('btnDetectPortal').onclick = () => once($('btnDetectPortal'), async () => {
   const url = $('setDetectUrl').value.trim();
   $('detectResult').textContent = '检测中…';
   try {
     // 关掉默认超时：探测链要对用户填的地址做多次网络尝试，本身就能走到几十秒
     const r = await api('/api/detect-portal?url=' + encodeURIComponent(url), { timeout:0 });
     $('detectResult').textContent = r.portal_url ? '识别到：' + r.portal_url : r.hint;
-    if (r.portal_url) $('fPortal').value = r.portal_url;
+    // 审查 P3-44：结果存到模块级变量，供「+ 添加账号」弹窗预填 fPortal；
+    // 原先把值写进弹窗内的 #fPortal，但弹窗打开时 openModal 会把它重置为空。
+    if (r.portal_url) detectedPortal = r.portal_url;
   } catch (e) { $('detectResult').textContent = '失败: ' + e.message; }
-};
+});
 
-document.addEventListener('keydown', e => { if (e.key === 'Escape') $('modalBg').classList.remove('open'); });
+// 审查 P3-47：Escape 关闭账号弹窗并还原焦点；Tab 在打开的弹层内循环
+document.addEventListener('keydown', e => {
+  if ($('modalBg').classList.contains('open')) {
+    if (e.key === 'Escape') { closeModal(); return; }
+    trapTab(e, $('modalBg'));
+    return;
+  }
+  if ($('authBg').classList.contains('open')) trapTab(e, $('authBg'));
+});
 
 $('authForm').onsubmit = async e => {
   e.preventDefault();
@@ -2604,6 +2751,7 @@ $('authForm').onsubmit = async e => {
   $('authHint').textContent = '验证中…';
   try {
     await api('/api/auth/login', { method:'POST', body:{ token } });
+    authAuthenticated = true;
     hideAuth();
     await refresh();
   } catch (err) {
@@ -2612,36 +2760,39 @@ $('authForm').onsubmit = async e => {
 };
 
 async function generatePair() {
-  const box = $('pairResult');
-  box.innerHTML = '<div class="hint">生成中…</div>';
-  try {
-    const r = await api('/api/pair', { method:'POST', body:{} });
-    box.innerHTML = `
-      <div style="border:1px solid var(--line);border-radius:8px;padding:12px">
-        <div style="font-size:28px;letter-spacing:8px;font-family:var(--mono);font-weight:650">${esc(r.code)}</div>
-        <div class="hint mono" style="margin-top:6px;overflow-wrap:anywhere">${esc(r.url)}</div>
-        <div class="row" style="margin-top:8px">
-          <button class="ghost" data-copy="${esc(r.url)}">复制链接</button>
-          <span class="hint">${esc(r.expires_at)} 前有效，只能用一次；手机打开上面链接即可配对</span>
-        </div>
-      </div>`;
-    box.querySelector('button[data-copy]').onclick = async (e) => {
-      // navigator.clipboard 只在安全上下文（https / localhost）存在。手机上用
-      // http://192.168.x.x:2268 打开时它是 undefined，原来那句可选链会静默跳过，
-      // 而后面的 toast 照样报「已复制」——用户粘出来是空的，配对流程卡在这里。
-      const text = e.target.dataset.copy;
-      if (!navigator.clipboard) {
-        toast('当前地址不支持自动复制，请长按链接手动复制', 'err');
-        return;
-      }
-      try {
-        await navigator.clipboard.writeText(text);
-        toast('已复制', 'ok');
-      } catch {
-        toast('复制失败，请长按链接手动复制', 'err');
-      }
-    };
-  } catch (e) { box.innerHTML = '<div class="empty">生成失败: ' + esc(e.message) + '</div>'; }
+  // 审查 P3-45：连点会生成两个都有效的配对码，后一次结果还会覆盖前一次显示
+  await once($('btnGenPair'), async () => {
+    const box = $('pairResult');
+    box.innerHTML = '<div class="hint">生成中…</div>';
+    try {
+      const r = await api('/api/pair', { method:'POST', body:{} });
+      box.innerHTML = `
+        <div style="border:1px solid var(--line);border-radius:8px;padding:12px">
+          <div style="font-size:28px;letter-spacing:8px;font-family:var(--mono);font-weight:650">${esc(r.code)}</div>
+          <div class="hint mono" style="margin-top:6px;overflow-wrap:anywhere">${esc(r.url)}</div>
+          <div class="row" style="margin-top:8px">
+            <button class="ghost" data-copy="${esc(r.url)}">复制链接</button>
+            <span class="hint">${esc(r.expires_at)} 前有效，只能用一次；手机打开上面链接即可配对</span>
+          </div>
+        </div>`;
+      box.querySelector('button[data-copy]').onclick = async (e) => {
+        // navigator.clipboard 只在安全上下文（https / localhost）存在。手机上用
+        // http://192.168.x.x:2268 打开时它是 undefined，原来那句可选链会静默跳过，
+        // 而后面的 toast 照样报「已复制」——用户粘出来是空的，配对流程卡在这里。
+        const text = e.target.dataset.copy;
+        if (!navigator.clipboard) {
+          toast('当前地址不支持自动复制，请长按链接手动复制', 'err');
+          return;
+        }
+        try {
+          await navigator.clipboard.writeText(text);
+          toast('已复制', 'ok');
+        } catch {
+          toast('复制失败，请长按链接手动复制', 'err');
+        }
+      };
+    } catch (e) { box.innerHTML = '<div class="empty">生成失败: ' + esc(e.message) + '</div>'; }
+  });
 }
 
 async function claimPairFromHash() {
@@ -2651,6 +2802,7 @@ async function claimPairFromHash() {
   try {
     await api('/api/pair/claim', { method:'POST', body:{ code } });
     location.hash = '';
+    authAuthenticated = true;
     hideAuth();
     await refresh();
     toast('配对成功', 'ok');
@@ -2684,16 +2836,26 @@ initAuth().then(async data => {
 });
 // 常态轮询：10 秒刷一次账号与状态，事件页开着时顺带刷新它，
 // 这样后台监控触发重连时页面也会自动显示阶段，不必手动点。
+// 审查 P3-37：加轮次在途锁——上一轮还没跑完（服务慢/半开连接）就跳过本轮，
+// 避免请求在 10 秒定时器上无限叠加；令牌弹窗打开/尚未通过校验时暂停业务轮询。
+let _pollBusy = false;
 state.timer = setInterval(async () => {
-  // initAuth 只在启动时跑一次。启动那一刻服务可能还没就绪（刚开机、程序在初始化），
-  // 不在这里重试的话页面会永远停在「连不上服务」，哪怕服务几秒后就起来了。
-  if (!authReady) {
-    try { await initAuth(); } catch { /* 还没起来，下一轮再说 */ }
+  if (_pollBusy) return;
+  _pollBusy = true;
+  try {
+    // initAuth 只在启动时跑一次。启动那一刻服务可能还没就绪（刚开机、程序在初始化），
+    // 不在这里重试的话页面会永远停在「连不上服务」，哪怕服务几秒后就起来了。
+    if (!authReady) {
+      try { await initAuth(); } catch { return; /* 还没起来，下一轮再说 */ }
+    }
+    if (authPending || (authRequired && !authAuthenticated)) return;
+    const jobs = [refresh(), pollProgress()];
+    if (!$('tab-events').hidden) jobs.push(loadEvents());
+    if (!$('tab-net').hidden) { jobs.push(loadQuality()); jobs.push(loadPlugins()); }
+    await Promise.all(jobs);
+  } finally {
+    _pollBusy = false;
   }
-  refresh();
-  pollProgress();
-  if (!$('tab-events').hidden) loadEvents();
-  if (!$('tab-net').hidden) { loadQuality(); loadPlugins(); }
 }, 10000);
 </script>
 </body>

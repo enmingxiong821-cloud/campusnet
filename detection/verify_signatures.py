@@ -117,6 +117,10 @@ def main(argv: list[str] | None = None) -> int:
     except RuleError as exc:
         print(f"[规则错误] {exc}", file=sys.stderr)
         return 2
+    except (OSError, ValueError) as exc:
+        # 审查 P3-99：坏 JSON 夹具 / 夹具缺失按 docstring 返回 2，不抛 traceback
+        print(f"[输入错误] {exc}", file=sys.stderr)
+        return 2
 
     if args.json:
         print(json.dumps(result, ensure_ascii=False, indent=2))

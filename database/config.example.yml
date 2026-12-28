@@ -20,6 +20,10 @@ interval: 15                    # 掉线检测间隔（秒），范围 10-3600�
 headless: true                  # 浏览器登录是否无头运行
 autostart: true                 # 服务启动时是否自动开启监控
 max_events: 2000                # 事件日志保留条数，超出自动裁剪
+max_quality_samples: 2000       # 质量采样历史保留条数，范围 50-200000
+max_speed_tests: 2000           # 测速历史保留条数，范围 50-200000
+max_usage_samples: 2000         # 会话用量采样历史保留条数，范围 50-200000
+login_attempts_keep_days: 7     # 登录尝试记录保留天数，范围 1-365
 
 # ---------- 通知（webhook） ----------
 notify_channel: generic         # generic / toast / bark / serverchan / pushplus / wecom / dingtalk / feishu / telegram / ntfy / gotify

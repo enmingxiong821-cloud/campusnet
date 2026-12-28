@@ -1,15 +1,18 @@
-# 防护能力审计工装（通用）
+# 防护能力审计工装（引擎通用 + campusnet 模板）
 
 一份 **技术类别模板** + 一份 **目标档案** → 执行校验 → 落证据 → 出底稿。
-引擎里没有任何产品专属逻辑：产品名、任务名、库路径、账号 ID 全是 `{{VAR}}` 占位符，
-换一个被测产品 / 换一台机器，只换 `--target` 指向的档案，不改引擎、不改模板。
+引擎本身不含产品专属逻辑：产品名、任务名、库路径、账号 ID 等都走 `{{VAR}}` 占位符。
+但仓库自带的 `checks.spec.json` 与 `probes/` 是 **campusnet 专用模板**（C3-01 直接查
+`accounts` 表与 `_obf` 列，C2-02 解析 `srun.py`，C4-01 驱动 `campusnet` 的 Monitor
+状态机）：同一产品换机器 / 换目标档案只换 `--target`，换不同产品还需另写模板与探针
+（`examples/` 是与产品无关的最小模板）。
 
 ## 文件
 
 | 文件 | 作用 |
 |---|---|
 | `audit_verify.py` | 引擎：模板校验 → 占位符替换 → 平台过滤 → 执行 → 证据 → 底稿 |
-| `checks.spec.json` | 技术类别模板：机理 / 影响面 / 验证命令 / 通过判据 / 失败判据 |
+| `checks.spec.json` | 技术类别模板（当前为 campusnet 专用）：机理 / 影响面 / 验证命令 / 通过判据 / 失败判据 |
 | `target.json` | 当前被测目标的取值：engagement、vars、workdir（可选 out_dir、redact） |
 | `probes/` | 检查项用到的只读探针脚本（`srun_params.py` AST 静态读字面量与 `SrunConfig` 默认值；`cooldown_probe.py` 临时库离线驱动冷却状态机，会话复核换替身并禁 socket） |
 | `examples/` | 与产品无关的最小示例（模板 + 目标档案），可直接跑通 |
@@ -32,19 +35,25 @@ python audit/audit_verify.py --list                 # 列出检查项与本机�
 - 默认输出目录是系统临时目录下的 `audit-verify`（不写仓库），要存档用 `--out-dir <仓库外目录>`；
 - 写 `evidence.json` / `workpaper.md` 前对 SID、主机名、`Users`/`home` 路径脱敏（目标档案写
   `"redact": false` 关闭，`"redact": {"extra": [["regex", "repl"]]}` 追加规则）；
-- `_meta` 记录 `generated_at` / `commit` / `version`（git describe）/ `spec_sha256` / `workdir`（已脱敏）。
+- `_meta` 记录 `generated_at` / `commit` / `version`（git describe）/ `spec_sha256` / `target_sha256` / `workdir`（已脱敏）。
 
 `--run` 全量执行会**整份重生成** `evidence.json`（不混入旧 commit 的条目）；只有 `--only`
-局部执行才合并已有 `evidence.json`（保留未执行项的 `run_at` 时间戳）；`--fresh` 强制清空。
+局部执行才合并已有 `evidence.json`（保留未执行项的 `run_at` 时间戳），合并前校验
+`_meta.spec_sha256` 与 `_meta.target_sha256`，模板或目标档案换了就自动丢弃旧证据，
+并且只保留当前模板仍存在的检查项 ID；`--fresh` 强制清空。
 `--only C1,C2` 只跑前缀匹配项，`--timeout` 调单条命令超时。
 
-## 换一个被测产品 / 换一台机器
+## 换一台机器 / 换目标档案（同一产品）
 
 ```bash
 mkdir -p audit/targets
 cp audit/target.json audit/targets/<产品>.json    # 改 engagement 和 vars
 python audit/audit_verify.py --target audit/targets/<产品>.json --dry-run
 ```
+
+同一产品的不同机器/账号只改 target 档案的 engagement 与 vars，引擎不用动；换不同产品时，
+`checks.spec.json` 的命令与 `probes/` 都是 campusnet 专用，需要另写模板与探针
+（可参考 `examples/minimal.spec.json`），引擎本身可复用。
 
 `target.json` 的字段：
 

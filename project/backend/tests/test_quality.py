@@ -10,6 +10,7 @@ import pytest
 from campusnet import quality as quality_mod
 from campusnet.monitor import Monitor
 from campusnet.probe import ProbeResult
+from campusnet.storage import Account
 
 
 class _Proc:
@@ -403,6 +404,10 @@ def _fake_quality_sample(score: int = 90, grade: str = "优") -> quality_mod.Qua
 
 
 def test_maybe_sample_quality_throttles_and_respects_switch(store, monkeypatch) -> None:  # noqa: ANN001
+    # 审查 P3-22：后台质量采样要求至少有一个启用账号（空配置不采样）。
+    store.add_account(
+        Account(name="甲", portal_url="http://10.0.0.1/x", username="u", password="p")
+    )
     mon = Monitor(store, interval=15)
     calls: list[int] = []
     monkeypatch.setattr(mon, "sample_quality", lambda stop=None: calls.append(1) or None)
@@ -422,6 +427,28 @@ def test_maybe_sample_quality_throttles_and_respects_switch(store, monkeypatch) 
     now[0] += 1000
     mon._maybe_sample_quality()  # noqa: SLF001
     assert len(calls) == 2
+
+
+def test_maybe_sample_quality_skipped_without_enabled_accounts(store, monkeypatch) -> None:  # noqa: ANN001
+    """审查 P3-22：没有启用账号时后台不再定时采样（手动 sample_quality 不受限）。"""
+    mon = Monitor(store, interval=15)
+    calls: list[int] = []
+    monkeypatch.setattr(mon, "sample_quality", lambda stop=None: calls.append(1) or None)
+
+    mon._maybe_sample_quality()  # noqa: SLF001
+    assert calls == []
+
+    store.add_account(
+        Account(
+            name="停用",
+            portal_url="http://10.0.0.1/x",
+            username="u",
+            password="p",
+            enabled=False,
+        )
+    )
+    mon._maybe_sample_quality()  # noqa: SLF001
+    assert calls == []
 
 
 def monitor_mod_time():

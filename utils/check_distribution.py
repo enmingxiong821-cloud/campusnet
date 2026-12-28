@@ -69,11 +69,16 @@ ENV_CREDENTIAL = re.compile(
 CHINESE_CREDENTIAL = re.compile(
     r"(?:密码|口令|令牌)\s*[:：=]\s*(['\"])([^'\"\r\n]{6,})\1"
 )
-#: 本机绝对用户目录（C:\Users\<真实用户名>\… 或 C:/Users/…）。占位写法
-#: （<user>、%USERPROFILE%、$env:USERPROFILE、{user}、xxx、user、name）不算。
-#: 2026-12-25 复核发现 doc/自测指南.md（随发布包分发）与 audit/* 里留着开发机用户名。
+#: 本机绝对用户目录（Windows：C:\Users\<真实用户名>\… / C:/Users/…；
+#: macOS/Linux：/Users/<name>、/home/<name>）。占位写法（<user>、
+#: %USERPROFILE%、$env:USERPROFILE、{user}、xxx、user、name、campusnet）不算。
+#: 2026-12-25 复核发现 doc/自测指南.md（随发布包分发）与 audit/* 里留着开发机用户名；
+#: 审查 P3-54：原规则只认 Windows 盘符，mac/Linux 开发机写进文档的家目录路径全漏报。
 LOCAL_USER_PATH = re.compile(
-    r"(?i)[a-z]:[\\/]+Users[\\/]+(?!<|\$|%|\{|xxx\b|user\b|username\b|name\b|yourname\b)[A-Za-z0-9._\-\u4e00-\u9fff]{2,}"
+    r"(?i:[a-z]:[\\/]+Users[\\/]+(?!<|\$|%|\{|xxx\b|user\b|username\b|name\b|yourname\b)[A-Za-z0-9._\-\u4e00-\u9fff]{2,})"
+    # Unix 分支大小写敏感：macOS 是 /Users/、Linux 是 /home/；不区分大小写会把
+    # 键盘按键写法「/Home/End」这类正常文本误报成本机路径。
+    r"|(?<![\w.])/(?:Users|home)/(?!<|\$|%|\{|xxx\b|user\b|username\b|name\b|yourname\b|campusnet\b|example\b)[A-Za-z0-9._\-\u4e00-\u9fff]{2,}"
 )
 
 
@@ -101,9 +106,12 @@ DISTRIBUTION_TOP = {
 #: 整目录随包发的顶层目录。
 DISTRIBUTION_DIRS = frozenset({"packaging"})
 
-#: doc/ 下只有截图与自测指南会随包发；工作状态存档、实施方案这类内部文档
-#: 留在仓库里，把它们拉进扫描范围只是白扫。
-DISTRIBUTION_DOC = frozenset({"doc/自测指南.md"})
+#: doc/ 下截图、自测指南与研究底稿会随包发（release.yml 逐一 cp 进 dist）；
+#: 工作状态存档、实施方案这类内部文档留在仓库里，把它们拉进扫描范围只是白扫。
+#: 审查 P3-62：研究底稿早就随包发，却不在 --repo 扫描面内，PR 阶段看不到它。
+DISTRIBUTION_DOC = frozenset(
+    {"doc/自测指南.md", "doc/深度研究-隐身反检测与门户协议.md"}
+)
 
 #: 这几份不套本机私有清单（utils/local_sensitive.txt），其余规则照旧生效。
 #: 更新日志按惯例要写「适配了哪个门户」，校名是它绕不开的正文，而且早已随公开
@@ -214,7 +222,16 @@ def main() -> int:
             item for item in repository_files(root) if is_distribution_source(item)
         ]
     else:
+        # 审查 P3-56：release.yml 用 --root 当「包内无凭据」门禁。路径拼错或
+        # 收集步骤产出空目录时 rglob 返回空迭代器，旧代码照样打印「已检查 0 个
+        # 文件」并 return 0——门禁静默绿灯，空包/错包当成通过。
+        if not root.is_dir():
+            print(f"::error::分发目录不存在或不是目录: {root}")
+            return 2
         files = [item.relative_to(root) for item in root.rglob("*") if item.is_file()]
+        if not files:
+            print(f"::error::分发目录里没有可扫描的文件: {root}")
+            return 2
     findings = scan(root, files)
     for relative, rule in findings:
         print(f"::error file={relative.as_posix()}::{rule}")

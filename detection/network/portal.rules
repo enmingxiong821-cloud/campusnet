@@ -2,7 +2,7 @@
 # 部署前按自己的 HOME_NET / 端口调整；所有规则只做告警，不阻断，避免误伤真实门户登录。
 # 语法核对：suricata -T -S detection/network/portal.rules
 
-alert http $HOME_NET any -> $HOME_NET any (msg:"DET NET-S2-01 connectivity probe with browser UA and gzip-deflate-only encoding"; flow:established,to_server; http.method; content:"GET"; http.host; pcre:"/(www\.msftconnecttest\.com|connectivitycheck\.gstatic\.com|captive\.apple\.com|detectportal\.firefox\.com)$/i"; http.user_agent; content:"Chrome/"; nocase; http.accept_encoding; pcre:"/^\s*gzip,\s*deflate\s*$/i"; classtype:policy-violation; metadata:attack_technique T1071.001; sid:9002001; rev:2;)
+alert http $HOME_NET any -> $HOME_NET any (msg:"DET NET-S2-01 connectivity probe with browser UA and gzip-deflate-only encoding"; flow:established,to_server; http.method; content:"GET"; http.host; pcre:"/(www\.msftconnecttest\.com|connectivitycheck\.gstatic\.com|captive\.apple\.com|detectportal\.firefox\.com|connect\.rom\.miui\.com)$/i"; http.user_agent; pcre:"/(Chrome|Firefox|Edg)\//"; http.accept_encoding; pcre:"/^\s*gzip,\s*deflate\s*$/i"; classtype:policy-violation; metadata:attack_technique T1071.001; sid:9002001; rev:3;)
 
 alert http $HOME_NET any -> $HOME_NET any (msg:"DET NET-S3-01 Dr.COM ePortal login (callback=dr1003 login_method=1 rcn)"; flow:established,to_server; http.method; content:"POST"; http.uri; content:"/eportal/portal/login"; http.uri; content:"callback=dr1003"; http.uri; content:"login_method=1"; http.uri; content:"rcn="; classtype:policy-violation; metadata:attack_technique T1071.001; sid:9003001; rev:1;)
 

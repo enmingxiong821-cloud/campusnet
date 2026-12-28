@@ -113,3 +113,49 @@ def test_container_image_is_smoke_tested() -> None:
     text = (WORKFLOWS / "release.yml").read_text(encoding="utf-8")
     assert "冒烟验证镜像" in text
     assert "docker run --rm campusnet-smoke:ci --version" in text
+
+
+def test_release_accepts_prerelease_tag_and_marks_prerelease() -> None:
+    """审查 P3-63：rc/beta/alpha 后缀先剥掉再与 __version__ 比对，且 Release 标 prerelease。"""
+    text = (WORKFLOWS / "release.yml").read_text(encoding="utf-8")
+    assert "s/[-.](alpha|beta|rc)[-.0-9]*$//" in text
+    assert "--prerelease" in text
+    # 与 workflow 里的 sed 规则等价：带后缀的 tag 剥成主干，正式版原样
+    for tag, base in [
+        ("2.13.0-rc1", "2.13.0"),
+        ("2.13.0-beta.2", "2.13.0"),
+        ("2.13.0-alpha", "2.13.0"),
+        ("2.13.0", "2.13.0"),
+    ]:
+        assert re.sub(r"[-.](alpha|beta|rc)[-.0-9]*$", "", tag) == base
+
+
+def test_download_artifact_comment_matches_pinned_v8() -> None:
+    """审查 P3-57：注释不能再说「故意留在 v4」——三处 pin 实际都是 v8。"""
+    text = (WORKFLOWS / "release.yml").read_text(encoding="utf-8")
+    assert "故意留在 v4" not in text
+    assert "download-artifact" in text and "# v8" in text
+
+
+def test_secrets_history_scan_covers_same_patterns_as_current_check() -> None:
+    """审查 P3-61：历史扫描要覆盖当前文件检查的同一组敏感模式。"""
+    text = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
+    for pattern in [
+        r"(^|/)\.env$",
+        r"(^|/)config\.json$",
+        r"\.key$",
+        r"\.api-token$",
+        r"\.db$",
+        r"\.db-wal$",
+        r"\.db-shm$",
+        r"(^|/)database/backup/",
+    ]:
+        assert pattern in text, f"历史扫描缺少模式 {pattern}"
+
+
+def test_tailscale_sidecar_image_is_pinned() -> None:
+    """审查 P3-55：高权限 sidecar 不能跟可动 :latest，必须钉版本 + 摘要。"""
+    text = (ROOT / "docker-compose.tailscale.yml").read_text(encoding="utf-8")
+    assert "tailscale/tailscale:latest" not in text
+    match = re.search(r"image:\s*tailscale/tailscale:(v[0-9.]+)@sha256:([0-9a-f]{64})", text)
+    assert match, "tailscale 镜像应写成 tailscale/tailscale:vX.Y.Z@sha256:<64 位 hex>"

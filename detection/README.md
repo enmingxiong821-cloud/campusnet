@@ -9,10 +9,10 @@
 ```bash
 python detection/verify_signatures.py          # 17 条 Sigma × 90 条事件夹具
 python detection/network/verify_network.py     # 8 条 HTTP 签名 × 40 条请求 + 6 条 beacon + 9 条 TLS（含 2 条黄金向量）
-python -m pytest detection -q                  # 18 条自测
+python -m pytest detection -q                  # 23 条自测
 ```
 
-预期输出：两个脚本退出码均为 0，末尾打印「全部通过 / 夹具比对：全部匹配」；pytest 18 passed。
+预期输出：两个脚本退出码均为 0，末尾打印「全部通过 / 夹具比对：全部匹配」；pytest 23 passed。
 
 依赖：`PyYAML`（仅规则解析用）。`tshark` 可选，用于从真实抓包提取 JA3/HTTP 字段。
 
@@ -101,7 +101,7 @@ tshark -r cap.pcap -Y "tls.handshake.type==1" -T fields \
 - Sigma：`rules/*.yml` 可直接进 `sigma convert` 支持的 SIEM 后端；`timeframe` 字段在 `DET-S2-03` / `DET-S4-01` 上生效于后端，本工装的离线回放把输入当作单一时间窗。
 - Suricata：`suricata -T -S detection/network/portal.rules` 做语法自检，`-l /var/log/suricata -S ...` 上线；全部为告警规则。
 - 基线（浏览器）：在同一主机、同一出口抓一次 Chrome/Edge/Firefox 的 ClientHello，把 `tls.handshake.ja3` 填进 `network/browser_baseline.json`，并删掉 `_fixture_only`。**版本失效策略**：浏览器大版本升级会使旧指纹旋转，表现为 `tls_fixtures.jsonl` 的 `browser` 分类夹具失败；此时重抓三档并把新哈希同步进 `tls_fixtures.jsonl` 的字面量（夹具不复用运行时基线值，防止自证循环）。
-- 基线（Python/OpenSSL）：在目标环境执行 `python detection/network/ja3.py` 取实际哈希，追加到 `network/python_baseline.json` 的 `python` 列表；分类器默认并入当前解释器指纹，但异机部署（Zeek/传感器，Python/OpenSSL 版本可能不同）靠这份列表避免 `python-ssl` 漏报。黄金向量同时把固定 ClientHello 十六进制解析成写死的 JA3 string/hash，JA3 组装逻辑漂移会直接红。
+- 基线（Python/OpenSSL）：在目标环境执行 `python detection/network/ja3.py` 取实际哈希，追加到 `network/python_baseline.json` 的 `python` 列表；分类器默认并入当前解释器指纹，但异机部署（Zeek/传感器，Python/OpenSSL 版本可能不同）靠这份列表避免 `python-ssl` 漏报。黄金向量同时把固定 ClientHello 十六进制解析成写死的 JA3 string/hash，JA3 组装逻辑漂移会直接红。`ja3.py` 的空字段编码为 `""`，与标准 JA3 及 tshark/Zeek 输出一致（审查 P3-94），两边的基线可以互相核对。
 
 ## 调优原则
 

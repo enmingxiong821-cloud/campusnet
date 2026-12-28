@@ -31,7 +31,9 @@ Future<bool> ping(
         .getUrl(_healthUri(baseUrl))
         .timeout(timeout);
     final response = await request.close().timeout(timeout);
-    await response.drain<void>();
+    // 审查 P3-52：drain 也要受同一个超时约束——半开连接下服务端发完响应头就卡住
+    // body 时，原来这里会永久挂起；超时后由 finally 的 client.close(force:true) 断开。
+    await response.drain<void>().timeout(timeout);
     return response.statusCode == 200;
   } on IOException {
     // 审查 P2-41：TlsException / HandshakeException / CertificateException 都是

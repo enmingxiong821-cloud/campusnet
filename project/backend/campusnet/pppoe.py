@@ -5,6 +5,8 @@
 账号附加字段 `pppoe_name`，不填就用账号名。条目本身走 rasapi32 自动创建
 （RasSetEntryPropertiesW / RasSetCredentialsW，per-user 电话簿，不需要管理员），
 拨号时条目不存在会先建再拨，也可以 `pppoe --create` 单独建、`--delete` 删。
+拨号优先用 RasSetCredentialsW 把凭据写进条目后执行不带口令的 `rasdial <条目>`，
+明文密码不进子进程命令行；只有条目尚不存在时的首次探测会退回带口令的 argv（审查 P3-12）。
 """
 
 from __future__ import annotations
@@ -56,7 +58,13 @@ def _windows_only() -> tuple[bool, str]:
 
 
 def dial(name: str, username: str, password: str, timeout: float = DIAL_TIMEOUT) -> tuple[bool, str]:
-    """用已建好的宽带连接条目拨号。"""
+    """用已建好的宽带连接条目拨号。
+
+    审查 P3-12：优先把凭据写进条目（RasSetCredentialsW）后用不带口令的
+    `rasdial <条目>` 拨号，明文密码不出现在子进程命令行（同机其他进程可见）；
+    条目还不存在（凭据写不进去）时才退回带口令的 rasdial 参数形式，交给
+    dial_or_create 的 623 自动建条目流程。
+    """
     ok, err = _windows_only()
     if not ok:
         return False, err
@@ -64,7 +72,12 @@ def dial(name: str, username: str, password: str, timeout: float = DIAL_TIMEOUT)
         return False, "缺少宽带连接名"
     if not username:
         return False, "缺少宽带账号"
-    return _run(["rasdial", name.strip(), username, password], timeout=timeout)
+    clean = name.strip()
+    if password:
+        saved, _msg = _ras_set_credentials(clean, username, password)
+        if saved:
+            return _run(["rasdial", clean], timeout=timeout)
+    return _run(["rasdial", clean, username, password], timeout=timeout)
 
 
 def _entry_missing(output: str) -> bool:
@@ -340,6 +353,30 @@ def _ras_create(name: str, username: str, password: str, phonebook: str) -> tupl
             return True, f"条目已创建，但凭据未保存: {_ras_error_text(ras, rc)}"
         return True, f"已创建宽带条目 {name} 并保存凭据"
     return True, f"已创建宽带条目 {name}"
+
+
+def _ras_set_credentials(
+    name: str, username: str, password: str, phonebook: str = ""
+) -> tuple[bool, str]:
+    """把账号密码写进已有宽带条目的凭据区（RasSetCredentialsW）。
+
+    审查 P3-12：写成功后拨号走不带口令的 `rasdial <条目>`。条目不存在
+    （RasSetCredentialsW 返回 623 等）或非 Windows 时返回 False，由调用方兜底。
+    """
+    ras = _load_ras()
+    if ras is None:
+        return False, "加载 rasapi32 失败（仅支持 Windows）"
+    ct = ras.ctypes
+    cred = ras.RASCREDENTIALSW()
+    cred.dwSize = ct.sizeof(ras.RASCREDENTIALSW)
+    cred.dwMask = RASCM_USERNAME | RASCM_PASSWORD
+    cred.szUserName = username
+    cred.szPassword = password
+    pbk = (phonebook or default_phonebook()).strip()
+    rc = ras.api.RasSetCredentialsW(pbk, name, ct.byref(cred), False)
+    if rc != 0:
+        return False, _ras_error_text(ras, rc)
+    return True, f"已保存宽带条目 {name} 的凭据"
 
 
 def create_entry(name: str, username: str = "", password: str = "", phonebook: str = "") -> tuple[bool, str]:

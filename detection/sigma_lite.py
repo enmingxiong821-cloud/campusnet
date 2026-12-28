@@ -141,7 +141,8 @@ def _match_one(actual: Any, expected: Any, modifier: str) -> bool:
     if isinstance(actual, bool) or isinstance(expected, bool):
         return str(actual).casefold() == str(expected).casefold()
     if modifier == "re":
-        return re.search(str(expected), str(actual)) is not None
+        # 审查 P3-98：|re 与其余字符串修饰符一致，大小写不敏感（Sigma 默认语义）
+        return re.search(str(expected), str(actual), re.I) is not None
     a, e = _fold(actual), _fold(expected)
     if modifier == "contains":
         return e in a
@@ -334,10 +335,15 @@ def evaluate_rule(rule: dict[str, Any], events: list[dict[str, Any]]) -> set[int
         if _eval_condition(base, selections, fields_of(idx))
     }
     group_fields = [f.strip() for f in (fields_raw or "").split(",") if f.strip()]
-    groups: dict[tuple[str, ...], list[int]] = {}
+    # 审查 P3-98：分组字段名走 _field_values 做大小写不敏感取值，避免
+    # 规则写 `by host` 而事件是 `Host` 时全部落进空串桶被错误合并。
+    groups: dict[tuple[tuple[str, ...], ...], list[int]] = {}
     for idx in base_matched:
         fields = fields_of(idx)
-        key = tuple(_fold(fields.get(name, "")) for name in group_fields)
+        key = tuple(
+            tuple(_fold(v) for v in _field_values(fields, name)) or ("",)
+            for name in group_fields
+        )
         groups.setdefault(key, []).append(idx)
     hits: set[int] = set()
     for members in groups.values():

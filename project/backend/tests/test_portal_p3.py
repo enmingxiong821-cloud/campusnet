@@ -1,0 +1,366 @@
+"""portal.py / profiles 审查 P3 回归（P3-11 / P3-13 / P3-14 / P3-15 / P3-16）。"""
+
+from __future__ import annotations
+
+import urllib.parse
+
+import pytest
+
+from campusnet import portal
+from campusnet import profiles as profiles_mod
+from campusnet.probe import ProbeResult
+from campusnet.storage import Account
+
+
+def _acc(**kwargs) -> Account:  # noqa: ANN003
+    base = dict(
+        name="p3",
+        portal_url="http://10.0.0.1/eportal/index.jsp",
+        username="u",
+        password="p",
+        login_mode="auto",
+    )
+    base.update(kwargs)
+    return Account(**base)
+
+
+# ---------- P3-11：wlanuserip 不再当 ePortal 厂商指纹，锐捷优先 ----------
+
+
+RUIJIE_URL = "http://10.0.0.1/eportal/index.jsp?wlanuserip=10.1.1.1&wlanacip=10.1.0.1"
+
+
+def test_p3_11_ruijie_interface_page_identified_as_ruijie_not_eportal() -> None:
+    profile, _token = profiles_mod.identify(
+        "<script>InterFace.do?method=pageInfo</script>", RUIJIE_URL
+    )
+    assert profile is not None and profile.id == "ruijie"
+
+
+def test_p3_11_wlanuserip_alone_is_not_vendor_fingerprint() -> None:
+    """URL 只带通用查询参数 wlanuserip、正文无特征时不能判成 eportal 规则。"""
+    profile, token = profiles_mod.identify("<html>loading...</html>", RUIJIE_URL)
+    assert profile is None and token == ""
+
+
+def test_p3_11_auto_candidates_try_ruijie_before_eportal() -> None:
+    acc = _acc(portal_url=RUIJIE_URL)
+    page = "<script>InterFace.do?method=pageInfo</script>"
+    modes = portal._auto_mode_candidates(acc, page, acc.portal_url)
+    assert modes[0] == "ruijie"
+    assert "eportal" in modes
+    assert modes.index("ruijie") < modes.index("eportal")
+
+
+def test_p3_11_classic_acsetting_still_prefers_eportal() -> None:
+    acc = _acc(portal_url="http://10.0.0.1/eportal/?c=ACSetting&a=Login")
+    page = "<input name='DDDDD'><input name='upass'><script>Msg=00</script>"
+    assert portal._auto_mode_candidates(acc, page, acc.portal_url) == ["eportal", "http"]
+
+
+# ---------- P3-13：auto_login 保留最具体失败原因，不拿最后一个候选覆盖 ----------
+
+
+def _patch_srun_page(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        portal,
+        "_fetch_follow",
+        lambda *a, **k: (
+            200,
+            "srun_portal get_challenge",
+            "http://10.0.0.1/srun_portal_pc?ac_id=8",
+            {},
+        ),
+    )
+
+
+def test_p3_13_auto_login_keeps_earlier_failed_over_later_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """srun 明确 failed（签名校验）不能被后面 http 的 error（没找到表单）盖掉。"""
+    acc = _acc(portal_url="http://10.0.0.1/srun_portal_pc?ac_id=8")
+    _patch_srun_page(monkeypatch)
+    calls: list[str] = []
+
+    def fake(mode, account, **_kw):  # noqa: ANN001
+        calls.append(mode)
+        if mode == "srun":
+            return portal.LoginResult(
+                "failed", "签名校验失败（ac_id 或加密算法不匹配）", "ip=10.0.0.5"
+            )
+        return portal.LoginResult(
+            "error", "门户页面里没找到登录表单，可能需要浏览器模式", "forms=0"
+        )
+
+    monkeypatch.setattr(portal, "_login_by_mode", fake)
+    result = portal.auto_login(acc)
+
+    assert calls == ["srun", "http"]
+    assert result.state == "failed"
+    assert "签名校验失败" in result.message
+    # detail 里保留全部候选原因，排查时不会丢信息
+    assert "srun: 签名校验失败" in result.detail
+    assert "http: 门户页面里没找到登录表单" in result.detail
+    assert result.detail.startswith("auto=srun")
+
+
+def test_p3_13_auto_login_prefers_failed_even_if_it_comes_later(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    acc = _acc(portal_url="http://10.0.0.1/srun_portal_pc?ac_id=8")
+    _patch_srun_page(monkeypatch)
+
+    def fake(mode, account, **_kw):  # noqa: ANN001
+        if mode == "srun":
+            return portal.LoginResult("error", "不是深澜门户", "")
+        return portal.LoginResult("failed", "提交后仍停留在登录页", "status=200")
+
+    monkeypatch.setattr(portal, "_login_by_mode", fake)
+    result = portal.auto_login(acc)
+
+    assert result.state == "failed"
+    assert "提交后仍停留在登录页" in result.message
+    assert "srun: 不是深澜门户" in result.detail
+    assert "http: 提交后仍停留在登录页" in result.detail
+
+
+def test_p3_13_auto_login_keeps_terminal_and_stops(monkeypatch: pytest.MonkeyPatch) -> None:
+    acc = _acc(portal_url="http://10.0.0.1/srun_portal_pc?ac_id=8")
+    _patch_srun_page(monkeypatch)
+    calls: list[str] = []
+
+    def fake(mode, account, **_kw):  # noqa: ANN001
+        calls.append(mode)
+        return portal.LoginResult("failed", "密码错误", "", terminal=True)
+
+    monkeypatch.setattr(portal, "_login_by_mode", fake)
+    result = portal.auto_login(acc)
+
+    assert calls == ["srun"]
+    assert result.terminal is True
+    assert result.state == "failed"
+    assert "密码错误" in result.message
+
+
+# ---------- P3-14：301/307/308 跳转码纳入成功 / 门户页判定 ----------
+
+
+@pytest.mark.parametrize("status", [301, 307, 308])
+def test_p3_14_redirect_status_to_success_page_is_success(status: int) -> None:
+    r = portal.classify_response("<html>ok</html>", status, "http://10.0.0.1/ok")
+    assert r.state == "success" and r.ok
+
+
+@pytest.mark.parametrize("status", [301, 307, 308])
+def test_p3_14_redirect_status_back_to_portal_page_is_failed(status: int) -> None:
+    r = portal.classify_response(
+        "<html>login</html>", status, "http://10.0.0.1/eportal/portal/login"
+    )
+    assert r.state == "failed" and not r.ok
+
+
+# ---------- P3-15：parse_forms 解析 <select>，无 type 的 <button> 默认 submit ----------
+
+
+def test_p3_15_parse_forms_reads_selected_select_option() -> None:
+    page = (
+        '<form action="/login" method="post">'
+        '<input name="username" type="text">'
+        '<input name="pwd" type="password">'
+        '<select name="service"><option value="cmcc">移动</option>'
+        '<option value="cu" selected>联通</option></select>'
+        "</form>"
+    )
+    form = portal.parse_forms(page)[0]
+    assert form.fields["service"] == "cu"
+
+
+def test_p3_15_parse_forms_select_defaults_to_first_option() -> None:
+    page = (
+        '<form action="/l"><select name="domain">'
+        '<option value="1">一</option><option value="2">二</option>'
+        "</select></form>"
+    )
+    form = portal.parse_forms(page)[0]
+    assert form.fields["domain"] == "1"
+
+
+def test_p3_15_parse_forms_select_option_without_value_uses_text() -> None:
+    page = (
+        '<form action="/l"><select name="isp">'
+        "<option selected>电信</option><option value='2'>联通</option>"
+        "</select></form>"
+    )
+    form = portal.parse_forms(page)[0]
+    assert form.fields["isp"] == "电信"
+
+
+def test_p3_15_button_without_type_defaults_to_submit() -> None:
+    page = (
+        '<form action="/l" method="post">'
+        '<input name="user" type="text">'
+        '<input name="pwd" type="password">'
+        '<button name="go" value="1">登录</button>'
+        "</form>"
+    )
+    form = portal.parse_forms(page)[0]
+    assert form.submit_field == "go" and form.submit_value == "1"
+    assert "go" not in form.fields
+
+
+def test_p3_15_button_explicit_type_button_is_not_submit() -> None:
+    page = (
+        '<form action="/l"><input name="user">'
+        '<input name="pwd" type="password">'
+        '<button type="button" name="cancel" value="0">取消</button></form>'
+    )
+    form = portal.parse_forms(page)[0]
+    assert form.submit_field == ""
+    assert "cancel" not in form.fields
+
+
+def test_p3_15_http_login_posts_select_value(monkeypatch: pytest.MonkeyPatch) -> None:
+    page = (
+        '<form action="/login" method="post">'
+        '<input name="username" type="text">'
+        '<input name="password" type="password">'
+        '<select name="service"><option value="cmcc">移动</option>'
+        '<option value="cu" selected>联通</option></select>'
+        "</form>"
+    )
+    monkeypatch.setattr(
+        portal, "_fetch_follow", lambda *a, **k: (200, page, "http://10.0.0.1/", {})
+    )
+    posted: dict[str, str] = {}
+
+    def fake_fetch(opener, url, data=None, referer="", timeout=10.0, extra_headers=None):  # noqa: ANN001
+        body = (data or b"").decode("utf-8")
+        posted.update({k: v[0] for k, v in urllib.parse.parse_qs(body).items()})
+        return 200, '{"result":1}', "http://10.0.0.1/ok", {}
+
+    monkeypatch.setattr(portal, "_fetch", fake_fetch)
+    monkeypatch.setattr(
+        portal.probe_mod,
+        "probe_configured",
+        lambda *a, **k: ProbeResult(True, "online", "ok", ""),
+    )
+    result = portal.http_login(_acc(login_mode="http"), timeout=3.0)
+    assert result.ok, result
+    assert posted["service"] == "cu"
+    assert posted["username"] == "u"
+
+
+# ---------- P3-16：user_ip / user_mac 隐藏字段别名映射到各协议 ----------
+
+
+def test_p3_16_login_ip_mac_alias_precedence() -> None:
+    assert portal._login_ip_mac(
+        {"ip": "1.1.1.1", "user_ip": "2.2.2.2", "mac": "aa", "user_mac": "bb"}
+    ) == ("1.1.1.1", "aa")
+    assert portal._login_ip_mac({"user_ip": "2.2.2.2", "user_mac": "bb"}) == (
+        "2.2.2.2",
+        "bb",
+    )
+    assert portal._login_ip_mac({"wlanuserip": "3.3.3.3"}) == ("3.3.3.3", "")
+    assert portal._login_ip_mac({}) == ("", "")
+
+
+def _alias_account(mode: str) -> Account:
+    return _acc(
+        login_mode=mode,
+        extra_fields={"user_ip": "10.8.8.8", "user_mac": "aa:bb:cc:dd:ee:ff"},
+    )
+
+
+def test_p3_16_drcom_login_reads_user_ip_user_mac(monkeypatch: pytest.MonkeyPatch) -> None:
+    from campusnet import drcom as drcom_mod
+
+    seen: dict[str, str] = {}
+
+    def fake(base, user, pw, **kw):  # noqa: ANN001
+        seen.update(kw)
+        return "failed", "密码错误", ""
+
+    monkeypatch.setattr(drcom_mod, "login", fake)
+    portal.drcom_login(_alias_account("drcom"))
+    assert seen["ip"] == "10.8.8.8"
+    assert seen["mac"] == "aa:bb:cc:dd:ee:ff"
+
+
+def test_p3_16_eportal_login_reads_user_mac_alias(monkeypatch: pytest.MonkeyPatch) -> None:
+    from campusnet import eportal as eportal_mod
+
+    portal._PAGE_HINTS.clear()
+    seen: dict[str, object] = {}
+
+    def fake(base, user, pw, **kw):  # noqa: ANN001
+        seen.update(kw)
+        return "failed", "密码错误", ""
+
+    monkeypatch.setattr(eportal_mod, "login", fake)
+    portal.eportal_login(_alias_account("eportal"))
+    assert seen["ip"] == "10.8.8.8"
+    assert seen["mac"] == "aa:bb:cc:dd:ee:ff"
+    options = seen["options"]
+    assert isinstance(options, dict) and options.get("mac") == "aa:bb:cc:dd:ee:ff"
+
+
+def test_p3_16_ruijie_login_reads_user_ip_user_mac(monkeypatch: pytest.MonkeyPatch) -> None:
+    from campusnet import ruijie as ruijie_mod
+
+    seen: dict[str, object] = {}
+
+    def fake(base, user, pw, **kw):  # noqa: ANN001
+        seen.update(kw)
+        return "failed", "密码错误", ""
+
+    monkeypatch.setattr(ruijie_mod, "login", fake)
+    portal.ruijie_login(_alias_account("ruijie"))
+    assert seen["ip"] == "10.8.8.8"
+    assert seen["mac"] == "aa:bb:cc:dd:ee:ff"
+
+
+def test_p3_16_srun_config_reads_user_ip_alias(monkeypatch: pytest.MonkeyPatch) -> None:
+    acc = _acc(
+        portal_url="http://10.0.0.1/srun_portal_pc",
+        extra_fields={"user_ip": "10.9.9.9"},
+    )
+    monkeypatch.setattr(
+        portal, "_local_ip_for_portal", lambda url: pytest.fail("已有 user_ip 不应再猜 IP")
+    )
+    cfg = portal.srun_config_for(acc, guess_ip=True)
+    assert cfg.ip == "10.9.9.9"
+
+
+def test_p3_16_discovery_hidden_fields_map_to_login(monkeypatch: pytest.MonkeyPatch) -> None:
+    """discovery 把隐藏域原名写回 extra_fields，切到 drcom 后 ip/mac 要真的用上。"""
+    from campusnet import discovery
+    from campusnet import drcom as drcom_mod
+
+    html = (
+        '<form action="/eportal/portal/login" method="post">'
+        '<input type="hidden" name="user_ip" value="10.7.7.7">'
+        '<input type="hidden" name="user_mac" value="AA-BB-CC-DD-EE-FF">'
+        '<input type="text" name="DDDDD">'
+        '<input type="password" name="upass">'
+        "</form>"
+    )
+    candidate = discovery.analyze_portal("http://10.0.0.1/eportal/portal/login", html)
+    assert candidate.extra_fields["user_ip"] == "10.7.7.7"
+    assert candidate.extra_fields["user_mac"] == "AA-BB-CC-DD-EE-FF"
+
+    acc = _acc(
+        portal_url="http://10.0.0.1/eportal/portal/login",
+        login_mode="drcom",
+        extra_fields=dict(candidate.extra_fields),
+    )
+    seen: dict[str, object] = {}
+
+    def fake(base, user, pw, **kw):  # noqa: ANN001
+        seen.update(kw)
+        return "failed", "密码错误", ""
+
+    monkeypatch.setattr(drcom_mod, "login", fake)
+    portal.drcom_login(acc)
+    assert seen["ip"] == "10.7.7.7"
+    assert seen["mac"] == "AA-BB-CC-DD-EE-FF"

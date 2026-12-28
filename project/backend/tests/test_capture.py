@@ -611,3 +611,157 @@ def test_cli_curl_apply_requires_account_and_accepts_explicit_creds(
     saved = store.get_account(acc_id)
     assert saved.username == "newuser"
     assert saved.extra_fields["capture"].count("[[USER]]") >= 1
+
+
+# ---------- 审查 P3：回显脱敏 / -u 与粘连短选项 / 嵌套 JSON ----------
+
+
+def test_build_capture_echo_and_json_use_templated_url() -> None:
+    """审查 P3-8：draft.url 与 as_dict 回显模板化后的 URL，不含明文密码。"""
+    text = "curl 'http://p/login?user=20240001&upass=pw-plain'"
+    draft = capture.build_capture(
+        text, username="20240001", password="pw-plain"
+    )
+    assert draft.url == draft.capture["url"]
+    assert capture.PH_USER in draft.url and capture.PH_PW in draft.url
+    assert "pw-plain" not in draft.url
+    info = draft.as_dict()
+    blob = json.dumps(info, ensure_ascii=False)
+    assert "pw-plain" not in blob and capture.PH_PW in info["url"]
+    # 敏感查询参数（token）在回显 URL 里也要打码
+    draft2 = capture.build_capture("curl 'http://p/login?token=tok-abc&user=u1'", username="u1")
+    assert "tok-abc" not in draft2.url and "***" in draft2.url
+
+
+def test_cli_curl_echo_and_json_mask_url_credentials(capsys: pytest.CaptureFixture) -> None:
+    """审查 P3-8：CLI 默认输出与 --json 都不回显 URL 里的明文密码。"""
+    url = "http://p/login?user=20240001&upass=pw-plain"
+    base = ["curl", "--text", f"curl '{url}'", "--username", "20240001"]
+    assert cli.main(base + ["--password", "pw-plain"]) == 0
+    out = capsys.readouterr().out
+    assert "pw-plain" not in out and "[[PW]]" in out
+
+    assert cli.main(base + ["--password", "pw-plain", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["url"] == payload["capture"]["url"]
+    assert "pw-plain" not in json.dumps(payload, ensure_ascii=False)
+
+
+def test_parse_curl_glued_short_options() -> None:
+    """审查 P3-10：-XPOST / -H'a: b' 这类粘连短选项不能当无值开关丢掉。"""
+    assert capture.parse_curl("curl -XPOST http://p/login").method == "POST"
+    parsed = capture.parse_curl("curl -XDELETE http://p/x -H'X-A: 1'")
+    assert parsed.method == "DELETE" and parsed.headers["X-A"] == "1"
+    # cmd 风格同样拆得开
+    cmd = 'curl ^"http://p/login^" -XPOST'
+    assert capture.parse_curl(cmd).method == "POST"
+
+
+def test_build_capture_user_option_becomes_basic_placeholder() -> None:
+    """审查 P3-10：-u user:pass 生成 Authorization: Basic [[BASIC]]，不落明文。"""
+    text = (
+        "curl 'http://p/login' -u 20240001:pw-plain "
+        "-H 'Content-Type: application/x-www-form-urlencoded' "
+        "--data-raw 'userId=20240001&upass=pw-plain'"
+    )
+    draft = capture.build_capture(
+        text, username="20240001", password="pw-plain"
+    )
+    assert draft.capture["headers"]["Authorization"] == "Basic [[BASIC]]"
+    blob = json.dumps(draft.capture, ensure_ascii=False)
+    assert "pw-plain" not in blob
+    assert _b64("20240001:pw-plain") not in blob
+    rendered = capture.render_value(
+        draft.capture["headers"]["Authorization"],
+        username="20240001",
+        password_encoded="pw-plain",
+        password_raw="pw-plain",
+    )
+    assert rendered == "Basic " + _b64("20240001:pw-plain")
+    # --user=user:pass 与 -uuser:pass 粘连写法也认
+    draft2 = capture.build_capture(
+        "curl 'http://p/login' --user=20240001:pw-plain",
+        username="20240001",
+    )
+    assert draft2.capture["headers"]["Authorization"] == "Basic [[BASIC]]"
+    draft3 = capture.build_capture(
+        "curl 'http://p/login' -u20240001:pw-plain",
+        username="20240001",
+    )
+    assert draft3.capture["headers"]["Authorization"] == "Basic [[BASIC]]"
+
+
+def test_build_capture_user_option_unusable_adds_note() -> None:
+    """审查 P3-10：无法映射的 -u 不再静默丢弃，notes 明确提示手动补 Authorization。"""
+    draft = capture.build_capture("curl 'http://p/login' -u alice", username="alice")
+    assert "Authorization" not in draft.capture["headers"]
+    assert any("已忽略 -u，需手动补 Authorization" in note for note in draft.notes)
+
+    draft2 = capture.build_capture(
+        "curl 'http://p/login' -u bob:pw-plain",
+        username="20240001",
+        password="pw-plain",
+    )
+    assert "Authorization" not in draft2.capture["headers"]
+    assert any("已忽略 -u，需手动补 Authorization" in note for note in draft2.notes)
+
+
+def test_capture_login_renders_basic_placeholder(replay_server, monkeypatch) -> None:  # noqa: ANN001
+    """审查 P3-10：回放时 [[BASIC]] 按账号现算 Basic 凭据并发出。"""
+    base, handler = replay_server
+    _online_probe(monkeypatch)
+    account = Account(
+        name="cap",
+        portal_url=f"{base}/",
+        username="20240001",
+        password="pw-plain",
+    )
+    cap = {
+        "url": f"{base}/login",
+        "method": "POST",
+        "content_type": "application/x-www-form-urlencoded",
+        "headers": {"Authorization": "Basic [[BASIC]]"},
+        "fields": {"user": capture.PH_USER, "pass": capture.PH_PW},
+    }
+    assert portal.capture_login(account, cap, timeout=5).ok
+    assert handler.seen[-1]["headers"].get("Authorization") == (
+        "Basic " + _b64("20240001:pw-plain")
+    )
+
+
+def test_parse_curl_nested_json_with_equals_not_urlencoded() -> None:
+    """审查 P3-17：含 null / 嵌套对象 / '=' 的 JSON 不能被拆成 urlencoded 表单。"""
+    body = json.dumps(
+        {"user": "u1", "pass": "pw-plain", "meta": {"blob": "aGVsbG8=", "flag": None}}
+    )
+    text = f"curl 'http://p/api/login' -H 'Content-Type: application/json' --data-raw '{body}'"
+    parsed = capture.parse_curl(text)
+    assert parsed.json_body == json.loads(body)
+    assert parsed.fields == {}
+    # 没有 Content-Type、正文以 { 开头也走 JSON
+    parsed2 = capture.parse_curl(f"curl 'http://p/api/login' --data-raw '{body}'")
+    assert parsed2.json_body == json.loads(body) and parsed2.fields == {}
+    draft = capture.build_capture(text, username="u1", password="pw-plain")
+    assert "fields" not in draft.capture
+    assert draft.capture["content_type"] == "application/json"
+    blob = json.dumps(draft.capture, ensure_ascii=False)
+    assert "pw-plain" not in blob and capture.PH_PW in blob
+
+
+def test_parse_curl_top_level_json_array_and_bad_json_stay_raw() -> None:
+    """审查 P3-17：顶层数组 / 解析失败的 JSON 保留原始正文，不落入 urlencoded。"""
+    body = '[{"user":"u1","pass":"pw-plain","blob":"aGVsbG8="}]'
+    text = f"curl 'http://p/api' -H 'Content-Type: application/json' --data-raw '{body}'"
+    parsed = capture.parse_curl(text)
+    assert parsed.json_body is None and parsed.fields == {}
+    assert parsed.body == body
+    draft = capture.build_capture(text, username="u1", password="pw-plain")
+    assert "fields" not in draft.capture
+    assert draft.capture["content_type"] == "application/json"
+    assert "pw-plain" not in draft.capture["body"]
+    assert "aGVsbG8=" in draft.capture["body"]
+
+    bad = capture.parse_curl(
+        "curl 'http://p/api' -H 'Content-Type: application/json' --data-raw 'not json a=b'"
+    )
+    assert bad.json_body is None and bad.fields == {}

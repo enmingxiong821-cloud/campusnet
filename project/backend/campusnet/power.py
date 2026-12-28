@@ -49,17 +49,43 @@ def _run(args: list[str]) -> None:
         raise PowerError(output.strip() or f"命令退出码 {proc.returncode}")
 
 
+def _shutdown_when(delay: int) -> str:
+    """POSIX shutdown 的时间参数：0 为 now，其余按分钟向上取整（最少 +1）。
+
+    审查 P3-91：Linux/macOS 的 --delay 之前被算出来就丢弃，用户以为有反悔时间，
+    实际立即关机；这里统一转成 shutdown 的 +N 形式。
+    """
+    if delay <= 0:
+        return "now"
+    return f"+{max(1, (delay + 59) // 60)}"
+
+
 def shutdown_command(delay: int = 0) -> list[str]:
     delay = max(0, int(delay))
     if sys.platform == "win32":
         return ["shutdown", "/s", "/t", str(delay)]
     if sys.platform == "darwin":
         if _macos_gui_session():
+            if delay:
+                # osascript 没有时间参数：先 delay 再关，保持「有反悔时间」的语义。
+                return [
+                    "osascript",
+                    "-e",
+                    f"delay {delay}",
+                    "-e",
+                    'tell application "System Events" to shut down',
+                ]
             return ["osascript", "-e", 'tell application "System Events" to shut down']
-        return ["shutdown", "-h", "now"]
+        return ["shutdown", "-h", _shutdown_when(delay)]
     if shutil.which("systemctl"):
-        return ["systemctl", "poweroff"]
-    return ["shutdown", "-h", "now"]
+        if delay <= 0:
+            return ["systemctl", "poweroff"]
+        # 审查 P3-91：systemd 的 shutdown 壳体支持 +N 分钟；没有它再退回
+        # systemctl 的 --when=（systemd 251+）。
+        if shutil.which("shutdown"):
+            return ["shutdown", "-h", _shutdown_when(delay)]
+        return ["systemctl", "poweroff", f"--when=+{delay}s"]
+    return ["shutdown", "-h", _shutdown_when(delay)]
 
 
 def reboot_command(delay: int = 0) -> list[str]:
@@ -68,11 +94,23 @@ def reboot_command(delay: int = 0) -> list[str]:
         return ["shutdown", "/r", "/t", str(delay)]
     if sys.platform == "darwin":
         if _macos_gui_session():
+            if delay:
+                return [
+                    "osascript",
+                    "-e",
+                    f"delay {delay}",
+                    "-e",
+                    'tell application "System Events" to restart',
+                ]
             return ["osascript", "-e", 'tell application "System Events" to restart']
-        return ["shutdown", "-r", "now"]
+        return ["shutdown", "-r", _shutdown_when(delay)]
     if shutil.which("systemctl"):
-        return ["systemctl", "reboot"]
-    return ["shutdown", "-r", "now"]
+        if delay <= 0:
+            return ["systemctl", "reboot"]
+        if shutil.which("shutdown"):
+            return ["shutdown", "-r", _shutdown_when(delay)]
+        return ["systemctl", "reboot", f"--when=+{delay}s"]
+    return ["shutdown", "-r", _shutdown_when(delay)]
 
 
 def shutdown(delay: int = 0, *, dry_run: bool = False) -> str:

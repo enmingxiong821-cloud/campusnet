@@ -188,6 +188,25 @@ def _child_env_with_modules(base: dict[str, str] | None = None) -> dict[str, str
     return env
 
 
+def powershell_exe() -> str | None:
+    """找可用的 PowerShell：优先 Windows 自带的 powershell，其次跨平台的 pwsh。
+
+    审查 P3-92：powerprep / speedup / shortcuts 都走这一处，别再各自写死 "powershell"。
+    """
+    return shutil.which("powershell") or shutil.which("pwsh")
+
+
+def powershell_env(base: dict[str, str] | None = None) -> dict[str, str]:
+    """PowerShell 子进程环境（补回自带模块目录，审查 P3-92）。"""
+    return _child_env_with_modules(base)
+
+
+def is_powershell_command(exe: str) -> bool:
+    """命令名是否 PowerShell（powershell.exe / pwsh，含完整路径）。审查 P3-92。"""
+    name = os.path.basename(str(exe).replace("\\", "/")).lower()
+    return name.startswith("powershell") or name.startswith("pwsh")
+
+
 def _run_powershell_script(
     script: str, env: dict[str, str] | None = None
 ) -> tuple[bool, str]:
@@ -197,7 +216,7 @@ def _run_powershell_script(
     环境变量；也因此不能用 `-Command -` 从 stdin 读脚本——PowerShell 会把 stdin
     整体当成脚本，密码那一行会被当成命令去执行（这里踩过一次）。
     """
-    exe = shutil.which("powershell") or shutil.which("pwsh")
+    exe = powershell_exe()
     if not exe:
         return False, "找不到 powershell，无法注册计划任务"
     env = _child_env_with_modules(env)
@@ -400,7 +419,12 @@ def launch_command_line(args: Sequence[str], *, console: bool = False) -> str:
 
 
 def log_path() -> Path:
-    """自启动进程的日志落点；database/*.log 已被 .gitignore 覆盖。"""
+    """旧版自启动载体的重定向落点（database/autostart.log）。
+
+    审查 P3-87：自启动载体已不再重定向到这里；运行日志统一由 logging_setup 写
+    database/logs/campusnet-YYYY-MM-DD.log（按天轮转 + 保留天数）。保留该函数
+    仅为兼容旧的排查脚本引用。
+    """
     return ROOT / "database" / LOG_NAME
 
 
@@ -470,6 +494,10 @@ def windows_launcher_text(host: str = API_HOST, port: int = API_PORT) -> str:
 
     cd 到仓库根再跑，和用户手动执行 utils\\start.bat 的行为保持一致；
     run.py 自己处理 sys.path，所以这里不需要再设 PYTHONPATH。
+
+    审查 P3-87：不再把输出追加到 database/autostart.log——serve 启动后
+    logging_setup 会把 print 双写进 database/logs/ 的按天文件（有保留策略），
+    这里再重定向既让每条输出写两遍，又留下一个永不轮转的 autostart.log。
     """
     # cmd 的 .cmd 里 `%` 在双引号内照样展开（要写 %%）；
     # `& | < > ^` 在双引号内安全。所以每个参数都加引号，并转义 %。
@@ -482,8 +510,7 @@ def windows_launcher_text(host: str = API_HOST, port: int = API_PORT) -> str:
         f'cd /d "{ROOT}"\r\n'
         "set PYTHONIOENCODING=utf-8\r\n"
         "set PYTHONUTF8=1\r\n"
-        f'start "" {command}'
-        f' >> "{log_path()}" 2>&1\r\n'
+        f'start "" {command}\r\n'
     )
 
 
@@ -563,6 +590,10 @@ def macos_plist_text(host: str = API_HOST, port: int = API_PORT) -> str:
 
     RunAtLoad=true 表示用户登录时拉起。当前不配置 KeepAlive；
     网络重连由程序自己的监控循环负责，进程重启策略独立处理。
+
+    审查 P3-87：不再是 StandardOutPath/StandardErrorPath 指向永不轮转的
+    database/autostart.log（会与 logging_setup 的按天日志双写），改指 /dev/null；
+    运行日志由 logging_setup 写入 database/logs/campusnet-YYYY-MM-DD.log。
     """
     args = "".join(
         f"        <string>{saxutils.escape(item)}</string>\n"
@@ -573,6 +604,7 @@ def macos_plist_text(host: str = API_HOST, port: int = API_PORT) -> str:
         '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" '
         '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
         '<plist version="1.0">\n'
+        "<!-- 运行日志：database/logs/campusnet-YYYY-MM-DD.log（logging_setup 按天写入） -->\n"
         "<dict>\n"
         "    <key>Label</key>\n"
         f"    <string>{LAUNCH_AGENT_LABEL}</string>\n"
@@ -585,9 +617,9 @@ def macos_plist_text(host: str = API_HOST, port: int = API_PORT) -> str:
         "    <key>RunAtLoad</key>\n"
         "    <true/>\n"
         "    <key>StandardOutPath</key>\n"
-        f"    <string>{saxutils.escape(str(log_path()))}</string>\n"
+        "    <string>/dev/null</string>\n"
         "    <key>StandardErrorPath</key>\n"
-        f"    <string>{saxutils.escape(str(log_path()))}</string>\n"
+        "    <string>/dev/null</string>\n"
         "    <key>EnvironmentVariables</key>\n"
         "    <dict>\n"
         "        <key>PYTHONIOENCODING</key>\n"
@@ -673,11 +705,21 @@ def install(
         ok, message = register_task(host, port, password)
         if not ok:
             return BootStatus(True, False, None, f"注册计划任务失败：{message}", False)
+        # 审查 P3-90：计划任务与启动文件夹 .cmd 并存会让登录时各拉一份服务
+        # （第二个进程靠 SingleInstance 锁退出）；任务注册成功后顺手清掉旧 .cmd。
+        detail = "已注册计划任务（开机触发，无需登录即运行）"
+        launcher = _windows_launcher_path()
+        if launcher.exists():
+            try:
+                launcher.unlink()
+                detail += "，已清理启动文件夹里的旧脚本"
+            except OSError:
+                detail += f"（启动文件夹里还有旧脚本删不掉：{launcher}，请手动删除）"
         return BootStatus(
             True,
             True,
             None,
-            "已注册计划任务（开机触发，无需登录即运行）",
+            detail,
             True,
             effective=True,
         )
@@ -689,6 +731,20 @@ def install(
             _write_entry(path, macos_plist_text(host, port))
         else:
             if systemctl:
+                # 审查 P3-86：root / SSH 会话常没有用户级 systemd 总线（缺
+                # XDG_RUNTIME_DIR），systemctl --user 会报 Failed to connect to bus。
+                # 先探测，别先写文件留下「失败却已落盘」的半截 unit。
+                ok, message = _run_quiet([systemctl, "--user", "show-environment"])
+                if not ok:
+                    return BootStatus(
+                        True,
+                        False,
+                        path,
+                        f"无法连接 systemd 用户总线：{message}；未写入单元文件。"
+                        "root/SSH 会话请改在桌面会话里安装，或用系统级单元 "
+                        "packaging/campusnet.service",
+                        False,
+                    )
                 _write_entry(path, systemd_unit_text(host, port))
                 ok, message = _run_quiet([systemctl, "--user", "daemon-reload"])
                 if not ok:
@@ -716,6 +772,13 @@ def install(
     except OSError as exc:
         return BootStatus(True, False, path, f"写入失败：{type(exc).__name__}: {exc}", False)
     effective, note = True, ""
+    if name == "windows" and task_registered():
+        # 审查 P3-90：自动模式写启动文件夹时若已有「无需登录」计划任务，
+        # 两种载体并存会重复拉起服务；别静默接受，明确提示只留一种。
+        note = (
+            f"（检测到已注册计划任务「{TASK_NAME}」：两种载体并存会重复拉起，"
+            "建议只保留一种；可先 bootstart uninstall 再重装）"
+        )
     if name == "linux":
         if systemctl:
             if is_wsl():
@@ -733,7 +796,8 @@ def install(
     elif name in ("windows", "darwin"):
         # macOS 原来这里什么都不加：LaunchAgent 明明是登录后才跑，却报成光秃秃的
         # 「已注册开机自启动」，与 verify() 的说法对不上。
-        note = f"（登录后才会拉起；{unattended_hint()}）"
+        login_note = f"（登录后才会拉起；{unattended_hint()}）"
+        note = f"{note}{login_note}" if note else login_note
     return BootStatus(
         True, True, path, f"已注册开机自启动{note}", True, effective=effective
     )
@@ -756,6 +820,7 @@ def uninstall() -> BootStatus:
         # 只删一个会留下另一份在暗处继续拉起服务。
         paths = [_linux_unit_path(), _linux_desktop_path()]
 
+    warnings: list[str] = []
     unit_path = _linux_unit_path()
     unit_existed = name == "linux" and unit_path.exists()
     if unit_existed:
@@ -763,7 +828,12 @@ def uninstall() -> BootStatus:
         if systemctl:
             ok, message = _run_quiet([systemctl, "--user", "disable", SYSTEMD_UNIT])
             if not ok:
-                return BootStatus(True, True, unit_path, f"disable 失败：{message}", False)
+                # 审查 P3-86：无用户 bus 时 disable 必失败，但不能卡在这里不删文件；
+                # 记下警告继续清理载体，并给出手动清理启用链接的命令。
+                warnings.append(
+                    f"disable 失败：{message}（可稍后手动执行 "
+                    f"systemctl --user disable {SYSTEMD_UNIT}）"
+                )
 
     removed: list[Path] = []
     for path in paths:
@@ -779,10 +849,14 @@ def uninstall() -> BootStatus:
         if systemctl and not unit_path.exists():
             ok, message = _run_quiet([systemctl, "--user", "daemon-reload"])
             if not ok:
-                return BootStatus(True, False, unit_path, f"启动项已删除，但 daemon-reload 失败：{message}", False)
+                detail = f"启动项已删除，但 daemon-reload 失败：{message}"
+                if warnings:
+                    detail += "；" + "；".join(warnings)
+                return BootStatus(True, False, unit_path, detail, False)
 
+    suffix = ("；" + "；".join(warnings)) if warnings else ""
     if removed:
-        return BootStatus(True, False, removed[0], "已移除开机自启动")
+        return BootStatus(True, False, removed[0], "已移除开机自启动" + suffix)
     if task_removed:
         return BootStatus(True, False, None, "已移除开机自启动的计划任务")
     return BootStatus(True, False, None, "未安装开机自启动")
@@ -866,11 +940,19 @@ def status() -> BootStatus:
     if name not in ("windows", "linux", "darwin"):
         return BootStatus(False, False, None, f"不支持的平台：{name}")
     if name == "windows" and task_registered():
+        detail = f"已注册计划任务「{TASK_NAME}」（开机触发，无需登录）"
+        # 审查 P3-90：两种载体并存时不能只报任务，启动文件夹里的旧脚本也要点出来。
+        launcher = _windows_launcher_path()
+        if launcher.exists():
+            detail += (
+                f"；启动文件夹里还有旧的登录脚本（{launcher}），"
+                "登录后会重复拉起，建议删除或重装"
+            )
         return BootStatus(
             True,
             True,
             None,
-            f"已注册计划任务「{TASK_NAME}」（开机触发，无需登录）",
+            detail,
             True,
             effective=True,
         )
@@ -977,7 +1059,7 @@ def verify() -> tuple[bool, str]:
     if name == "windows":
         if not task_registered():
             return False, "未安装「无需登录」的计划任务（先跑 bootstart install --mode task）"
-        exe = shutil.which("powershell") or shutil.which("pwsh")
+        exe = powershell_exe()
         if not exe:
             return False, "找不到 powershell，无法读取任务运行时间"
         script = (

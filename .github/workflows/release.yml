@@ -65,8 +65,12 @@ jobs:
           # workflow_dispatch 干跑时 GITHUB_REF_NAME 是分支名，跳过。
           if [ "$GITHUB_REF_TYPE" = "tag" ]; then
             PKG_VERSION="$(python -c 'import sys; sys.path.insert(0, "project/backend"); import campusnet; print(campusnet.__version__)')"
-            if [ "$VERSION" != "$PKG_VERSION" ]; then
-              echo "::error::tag v${VERSION} 与 campusnet.__version__=${PKG_VERSION} 不一致，先改齐版本号再发版"
+            # 审查 P3-63：__version__ / CHANGELOG / 扩展 manifest 只接受纯 x.y.z，
+            # 预发布 tag（v2.13.0-rc1 这类）先把后缀剥掉再比对主干版本，否则
+            # 按工作流自己的设计发 rc 必然卡死在 verify。后缀由下面 --prerelease 处理。
+            BASE_VERSION="$(printf '%s' "$VERSION" | sed -E 's/[-.](alpha|beta|rc)[-.0-9]*$//')"
+            if [ "$BASE_VERSION" != "$PKG_VERSION" ]; then
+              echo "::error::tag v${VERSION}（主干 ${BASE_VERSION}）与 campusnet.__version__=${PKG_VERSION} 不一致，先改齐版本号再发版"
               exit 1
             fi
           fi
@@ -422,8 +426,11 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
 
-      # download-artifact 故意留在 v4：release job 只在打 tag 时跑，workflow_dispatch
-      # 干跑覆盖不到它，升上去就是把未验证的改动留给下一次真发布。下次发版时再升。
+      # 审查 P3-57：下载产物已随 dependabot PR #26 从 v4 升到 v8（SHA 钉死，
+      # 三个 download-artifact 同版本）。release job 只在打 tag 时跑，
+      # workflow_dispatch 干跑覆盖不到这一步——验证方式：下次发版前先用一个
+      # 预发布 tag（vX.Y.Z-rc1，现在 verify 放行且 Release 标 prerelease）走一遍
+      # 完整发布链路；若资产下载/解压异常，回退到 v4 的 SHA 再发正式 tag。
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8
         with:
           name: campusnet-release
@@ -479,7 +486,12 @@ jobs:
             echo "删除上一轮遗留的 draft Release ${TAG}，重新创建"
             gh release delete "$TAG" --yes
           fi
-          gh release create "$TAG" --draft \
+          # 审查 P3-63：预发布 tag 要显式 --prerelease，否则 gh 会把 rc 当正式版发。
+          pre_args=""
+          case "$VERSION" in
+            *-*) pre_args="--prerelease" ;;
+          esac
+          gh release create "$TAG" --draft $pre_args \
             --title "校园网自连 v${VERSION}" \
             --generate-notes
           gh release upload "$TAG" \

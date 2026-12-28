@@ -28,6 +28,7 @@ from . import (
     stealth,
 )
 from . import bind as bind_mod
+from . import credentials as credentials_mod
 from . import ddns as ddns_mod
 from . import diagnose as diagnose_mod
 from . import egress as egress_mod
@@ -40,7 +41,12 @@ from . import usage as usage_mod
 from . import wifi as wifi_mod
 from .auth import ApiAuth
 from .lockfile import SingleInstance
-from .monitor import MonitorManager
+from .monitor import (
+    DEFAULT_MAX_QUALITY_SAMPLES,
+    MonitorManager,
+)
+from .monitor import _int_setting as _monitor_int_setting
+from .monitor import _keep_setting as _monitor_keep_setting
 from .paths import API_HOST, API_PORT, FRONTEND_DIR, instance_lock_path, stdout_ready
 from .storage import Account, Device, Store, WakePlan
 
@@ -168,45 +174,12 @@ def _account_from_payload(
         {str(k): str(v) for k, v in extra.items()} if isinstance(extra, dict) else {}
     )
 
-    if not account.name:
-        raise ApiError(HTTPStatus.BAD_REQUEST, "账号名称不能为空")
-    if len(account.interface) > 64 or any(
-        ch in account.interface for ch in "\r\n\t"
-    ):
-        raise ApiError(HTTPStatus.BAD_REQUEST, "网卡名不合法（最多 64 字符，不含控制字符）")
-    if account.login_mode not in (
-        "http", "browser", "manual", "auto", "srun", "eportal", "drcom", "ruijie",
-        "pppoe", "dot1x",
-    ):
-        raise ApiError(
-            HTTPStatus.BAD_REQUEST, f"不支持的登录模式: {account.login_mode}"
-        )
-    # pppoe / dot1x 不走 Web 门户：portal_url 可以留空；给了仍按 http/https 校验
-    link_mode = account.login_mode in ("pppoe", "dot1x")
-    if not account.portal_url and not link_mode:
-        raise ApiError(HTTPStatus.BAD_REQUEST, "门户地址不能为空")
-    if account.portal_url:
-        try:
-            parsed = urllib.parse.urlsplit(account.portal_url)
-        except ValueError:
-            raise ApiError(HTTPStatus.BAD_REQUEST, "门户地址格式不合法") from None
-        if parsed.scheme not in ("http", "https"):
-            raise ApiError(
-                HTTPStatus.BAD_REQUEST, "门户地址必须以 http:// 或 https:// 开头"
-            )
-    if account.probe_url:
-        try:
-            probe_parts = urllib.parse.urlsplit(account.probe_url)
-        except ValueError:
-            raise ApiError(HTTPStatus.BAD_REQUEST, "探活地址格式不合法") from None
-        if probe_parts.scheme not in ("http", "https") or not probe_parts.netloc:
-            raise ApiError(
-                HTTPStatus.BAD_REQUEST, "探活地址必须是 http(s):// 开头的绝对地址"
-            )
-    if account.password_mode not in ("plain", "base64", "md5", "md5_base64", "sha256"):
-        raise ApiError(
-            HTTPStatus.BAD_REQUEST, f"不支持的密码编码方式: {account.password_mode}"
-        )
+    # 审查 P3-3 / P3-5：字段不变量校验与凭据导入共用 credentials.validate_account：
+    # login_mode / 密码编码白名单、max_retries 1–20、门户与探活地址都必须是
+    # http(s):// 绝对地址（带 netloc，空 netloc 的 "http:"、"http:///x" 不再放行）。
+    invalid = credentials_mod.validate_account(account)
+    if invalid:
+        raise ApiError(HTTPStatus.BAD_REQUEST, invalid)
     if not account.password and existing is not None and not payload.get("password"):
         account.password = existing.password
     if (
@@ -353,11 +326,13 @@ class ApiHandler(BaseHTTPRequestHandler):
         query = urllib.parse.parse_qs(parsed.query)
         handler = self.routes.get((method, path))
         if handler is None:
-            allowed = sorted({m for (m, p) in self.routes if p == path})
+            # 审查 P3-35：模板路由（如 /api/accounts/{id}）也要参与方法判断。
+            allowed = _allowed_methods(self.__class__, path)
             if allowed:
                 self._send(
                     HTTPStatus.METHOD_NOT_ALLOWED,
                     {"ok": False, "error": f"{path} 只支持 {'/'.join(allowed)}"},
+                    extra_headers={"Allow": ", ".join(allowed)},
                 )
             else:
                 self._serve_static(path)
@@ -366,6 +341,11 @@ class ApiHandler(BaseHTTPRequestHandler):
             handler({"query": query, "path": path}, self)
         except ApiError as exc:
             self._send(exc.status, {"ok": False, "error": exc.message})
+        except (ConnectionError, TimeoutError):
+            # 审查 P3-7：客户端半路断开（关标签页/休眠）时 _send 抛的
+            # ConnectionResetError/BrokenPipeError 不是 API 异常，不该写 error 事件。
+            self.close_connection = True
+            return
         except Exception as exc:  # noqa: BLE001 - API 不能因单请求崩掉
             self.store.add_event(
                 f"API 处理异常 {method} {path}: {exc}", level="error", stage="api"
@@ -747,8 +727,27 @@ def routes_actions(
 
     def check_all(_: dict[str, Any], h: ApiHandler) -> None:
         monitor = manager.ensure(store)
-        results = monitor.check_all()
-        h._send(HTTPStatus.OK, {"ok": True, "results": results})
+        results, fresh = monitor.try_check_all()
+        if not fresh:
+            # 审查 P3-18：后台检测正占着这一轮时不能静默把上一轮（甚至空）结果
+            # 当成本次检测结果回 200；明确 409 + checking 让调用方知道稍后再试。
+            h._send(
+                HTTPStatus.CONFLICT,
+                {
+                    "ok": False,
+                    "error": "监控正在检测中，请等待本轮完成后再试",
+                    "checking": True,
+                },
+            )
+            return
+        h._send(
+            HTTPStatus.OK,
+            {
+                "ok": True,
+                "results": results,
+                "checked_at": monitor.last_results_at,
+            },
+        )
 
     return {
         ("GET", "/api/probe"): probe_now,
@@ -879,6 +878,34 @@ _SETTING_KINDS: dict[str, type] = {
     "usage_alert_balance": int,
     "usage_alert_used_gb": float,
     "quiet_hours": str,
+    # 审查 P3-27：monitor._prune_aux_tables 读取的四个裁剪阈值此前不在白名单，
+    # 控制台/CLI 无法配置，只能改数据库文件。
+    "max_quality_samples": int,
+    "max_speed_tests": int,
+    "max_usage_samples": int,
+    "login_attempts_keep_days": int,
+}
+
+# 整型设置项的合法范围（审查 P3-29）：只校验类型挡不住 max_events=-1 这类
+# 语义非法值——monitor 侧 `prune_events` 的 keep=max(1, keep) 会把它变成
+# 「只保留 1 条」，一次 PUT 就不可逆地清空事件历史。越界一律 400。
+_SETTING_RANGES: dict[str, tuple[int, int]] = {
+    "interval": (10, 3600),
+    "max_events": (50, 200000),
+    "notify_after_failures": (1, 100),
+    "stealth_jitter_pct": (0, 100),
+    "quality_interval": (5, 86400),
+    "quality_alert_score": (0, 100),
+    "quality_alert_after": (1, 100),
+    "daily_login_limit": (0, 100000),
+    "session_keepalive_interval": (30, 86400),
+    # 0 表示关闭用量采样（见 usage.sample_interval），必须放行
+    "usage_sample_interval": (0, 86400),
+    "usage_alert_balance": (0, 1000000),
+    "max_quality_samples": (50, 200000),
+    "max_speed_tests": (50, 200000),
+    "max_usage_samples": (50, 200000),
+    "login_attempts_keep_days": (1, 365),
 }
 
 
@@ -897,6 +924,12 @@ def _coerce_setting(key: str, value: Any) -> Any:
     elif kind is int:
         if isinstance(value, bool) or not isinstance(value, int):
             raise ApiError(HTTPStatus.BAD_REQUEST, f"{key} 需要整数")
+        bounds = _SETTING_RANGES.get(key)
+        if bounds is not None and not bounds[0] <= value <= bounds[1]:
+            raise ApiError(
+                HTTPStatus.BAD_REQUEST,
+                f"{key} 应在 {bounds[0]}–{bounds[1]} 之间",
+            )
     elif kind is float:
         # 前端 number 输入框可能给出整数；bool 是 int 子类，必须单独挡掉。
         if isinstance(value, bool) or not isinstance(value, (int, float)):
@@ -1597,9 +1630,21 @@ def routes_quality(
     def quality_get(ctx: dict[str, Any], h: ApiHandler) -> None:
         query = ctx["query"]
         limit = int(_clamped_float((query.get("limit") or ["60"])[0], 60, 1, 2000))
-        minutes = int(
+        requested_minutes = int(
             _clamped_float((query.get("minutes") or ["60"])[0], 60, 1, 7 * 24 * 60)
         )
+        # 审查 P3-23：quality_samples 按条数裁剪（默认保留 2000 条），默认 60 秒
+        # 采样下实际只能回溯约 33 小时；minutes 允许到 7 天却不提示，调用方会
+        # 误以为拿全了窗口。按「保留条数 × 采样间隔」算真实可回溯窗口，
+        # 超出的部分截断并在响应里用 truncated/retention_minutes 明示。
+        keep = _monitor_keep_setting(
+            store, "max_quality_samples", DEFAULT_MAX_QUALITY_SAMPLES
+        )
+        interval = max(
+            5, _monitor_int_setting(store, "quality_interval", quality.DEFAULT_QUALITY_INTERVAL)
+        )
+        retention_minutes = max(1, keep * interval // 60)
+        minutes = min(requested_minutes, retention_minutes)
         samples = store.list_quality_samples(limit=limit, minutes=minutes)
         h._send(
             HTTPStatus.OK,
@@ -1608,6 +1653,10 @@ def routes_quality(
                 "latest": samples[0] if samples else None,
                 "samples": samples,
                 "summary": quality.summarize(samples),
+                "minutes": minutes,
+                "requested_minutes": requested_minutes,
+                "retention_minutes": retention_minutes,
+                "truncated": requested_minutes > minutes,
                 "settings": {
                     "quality_enabled": bool(store.get_setting("quality_enabled", True)),
                     "quality_interval": store.get_setting("quality_interval", quality.DEFAULT_QUALITY_INTERVAL),
@@ -1943,6 +1992,18 @@ def _match_route(
     return None, {}
 
 
+def _allowed_methods(handler: type[ApiHandler], path: str) -> list[str]:
+    """同一路径（含 /api/accounts/{id} 这类模板）允许的 HTTP 方法（审查 P3-35）。
+
+    旧实现拿模板字面量和具体路径做 `p == path` 比较，模板永远不相等，
+    方法不匹配时只能落到静态资源 404。
+    """
+    methods = {route_method for (route_method, _template) in handler.routes}
+    return sorted(
+        m for m in methods if _match_route(handler, m, path)[0] is not None
+    )
+
+
 EXTENSION_SCHEME = "chrome-extension://"
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
@@ -2145,11 +2206,13 @@ def _install_dispatch(handler: type[ApiHandler]) -> None:
         query = urllib.parse.parse_qs(parsed.query)
         fn, params = _match_route(handler, method, path)
         if fn is None:
-            allowed = sorted({m for (m, p) in handler.routes if p == path})
+            # 审查 P3-35：模板路由（/api/accounts/{id} 等）也参与方法与 Allow 判断。
+            allowed = _allowed_methods(handler, path)
             if allowed:
                 self._send(
                     HTTPStatus.METHOD_NOT_ALLOWED,
                     {"ok": False, "error": f"{path} 只支持 {'/'.join(allowed)}"},
+                    extra_headers={"Allow": ", ".join(allowed)},
                 )
             else:
                 self._serve_static(path)
@@ -2197,6 +2260,11 @@ def _install_dispatch(handler: type[ApiHandler]) -> None:
             fn({"query": query, "path": path, "params": params}, self)
         except ApiError as exc:
             self._send(exc.status, {"ok": False, "error": exc.message})
+        except (ConnectionError, TimeoutError):
+            # 审查 P3-7：响应写出时客户端已断开（ConnectionResetError /
+            # BrokenPipeError / 超时）不是 API 处理异常——不写 error 事件、不再补发。
+            self.close_connection = True
+            return
         except Exception as exc:  # noqa: BLE001
             self.store.add_event(
                 f"API 处理异常 {method} {path}: {exc}", level="error", stage="api"

@@ -48,3 +48,22 @@ def test_every_operation_has_a_summary(store) -> None:  # noqa: ANN001
     for path, methods in spec["paths"].items():
         for method, operation in methods.items():
             assert operation["summary"], f"{method} {path} 没有说明"
+
+
+def test_ddns_and_usage_routes_have_chinese_summaries(store) -> None:  # noqa: ANN001
+    """审查 P3-32：v2.9+ 新增的 ddns / usage 路由不能回落到裸「METHOD 路径」。"""
+    routes = _routes(store)
+    spec = openapi.build(routes)
+    expected = [
+        ("GET", "/api/ddns"),
+        ("POST", "/api/ddns/update"),
+        ("GET", "/api/usage"),
+        ("POST", "/api/usage/sample"),
+        ("GET", "/api/usage/history"),
+        ("GET", "/api/usage/summary"),
+    ]
+    for method, path in expected:
+        assert (method, path) in routes, f"路由表里缺少 {method} {path}"
+        summary = spec["paths"][openapi.versioned(path)][method.lower()]["summary"]
+        assert summary != f"{method} {path}", f"{method} {path} 仍是 fallback 文案"
+        assert any("\u4e00" <= ch <= "\u9fff" for ch in summary), summary

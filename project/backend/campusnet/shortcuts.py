@@ -19,6 +19,7 @@ from .bootstart import (
     desktop_arg,
     launch_command_line,
     platform_name,
+    powershell_env,
     python_executable,
 )
 from .charset import decode_bytes
@@ -164,10 +165,13 @@ def _run_powershell(script: str) -> tuple[bool, str]:
     if os.name == "nt":
         kwargs["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
     try:
+        # 审查 P3-92：补回 PowerShell 自带模块目录，避免 PSModulePath 被改坏时
+        # WScript.Shell / New-Item 等加载失败。
         proc = subprocess.run(
             [exe, "-NoProfile", "-NonInteractive", "-Command", script],
             capture_output=True,
             timeout=60,
+            env=powershell_env(),
             **kwargs,
         )
     except (OSError, subprocess.SubprocessError) as exc:

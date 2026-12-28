@@ -77,9 +77,10 @@ jobs:
         env:
           PYTHONIOENCODING: utf-8
         # 覆盖率只统计 campusnet 包（测试代码本身不计入分母）。
-        # 门禁卡 90%：当前约 92%，留 2 个点是为了跨平台漂移不至于天天红——
-        # 平台相关的分支在测试里靠伪造 os.name / sys.platform 覆盖，
-        # 两平台跑的是同一批分支，不该有系统差。
+        # 门禁卡 90%：最近一次全量实测 90.75%（TOTAL 14980 语句 / 1385 未覆盖），
+        # 余量不到 1 个点（审查 P3-64：原注释写「约 92%」会误判安全垫），
+        # 新增模块没带测试就很容易把 Windows 矩阵推红。
+        # 当前未开 --cov-branch：这个 90% 是行覆盖率，不代表分支覆盖也在线上。
         # --junitxml 是给下一步用的：日志要登录才读得到，失败用例名只能靠注解带出来。
         run: >
           python -m pytest project/backend/tests detection audit -q
@@ -203,9 +204,12 @@ jobs:
           # 数据库、备份、密钥、令牌、本地配置都不能出现在 git 历史里。
           # 用正则而不是精确路径：早先只写了 database/campusnet.db，
           # 结果 database/backup/*.db 被提交进历史却一路放行（已用 filter-branch 清除）。
+          # 审查 P3-61：模式与上面「检查敏感文件是否被提交」那组对齐（.env、*.key、
+          # *.db-shm、任意路径下的 *.db、config.json、database/backup/），只认路径分量，
+          # 不再只匹配 database/ 目录下的 .db。
           history=$(git log --all --name-only --pretty=format:)
           leaked=""
-          for pattern in 'database/.*\.db$' '\.campusnet_obf\.key$' '\.api-token$' '^config\.json$'; do
+          for pattern in '(^|/)\.env$' '(^|/)config\.json$' '\.key$' '\.api-token$' '\.db$' '\.db-wal$' '\.db-shm$' '(^|/)database/backup/'; do
             if printf '%s\n' "$history" | grep -Eq "$pattern"; then
               echo "::error::历史中存在匹配 $pattern 的敏感文件"
               leaked="$leaked $pattern"

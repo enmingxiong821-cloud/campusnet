@@ -553,3 +553,78 @@ def test_v8_database_gains_interface_column(tmp_path: Path) -> None:
         columns = [row[1] for row in conn.execute("PRAGMA table_info(accounts)")]
     assert columns.count("interface") == 1
     assert storage_mod.SCHEMA_VERSION == 9
+
+
+# ---------- 审查 P3-24 / P3-26 / P3-28 ----------
+
+
+def test_add_usage_sample_keeps_missing_devices_null(
+    store: Store, account: Account
+) -> None:
+    """审查 P3-24：devices 缺失应落 NULL（设备数未知），不能伪造成 0 台设备。"""
+    account_id = store.add_account(account)
+    store.add_usage_sample(account_id, {"online": True, "sum_bytes": 1})
+    store.add_usage_sample(account_id, {"online": True, "devices": 0})
+    rows = store.list_usage_samples(account_id, limit=10)
+    assert rows[0]["devices"] == 0  # 真正上报 0 台仍存 0
+    assert rows[1]["devices"] is None  # 缺失字段保留 NULL
+
+
+def test_update_and_delete_account_clear_old_portal_session(
+    store: Store, account: Account
+) -> None:
+    """审查 P3-26：改了 portal_url/username 或删号后，旧会话行不该永久遗留。"""
+    from campusnet import session as session_mod
+
+    account_id = store.add_account(account)
+    old_key = session_mod.session_key(account.portal_url, account.username)
+    store.save_portal_session(old_key, "blob")
+    assert store.get_portal_session(old_key) == "blob"
+
+    changed = store.get_account(account_id)
+    assert changed is not None
+    changed.username = "renamed"
+    assert store.update_account(account_id, changed)
+    assert store.get_portal_session(old_key) == ""
+
+    new_key = session_mod.session_key(changed.portal_url, changed.username)
+    store.save_portal_session(new_key, "blob2")
+    assert store.delete_account(account_id) is True
+    assert store.get_portal_session(new_key) == ""
+
+
+def test_prune_portal_sessions_drops_expired_rows(store: Store) -> None:
+    """审查 P3-26：portal_sessions 按 updated_at 过期裁剪。"""
+    store.save_portal_session("fresh", "b1")
+    store.save_portal_session("old", "b2")
+    with store._connection() as conn:
+        conn.execute(
+            "UPDATE portal_sessions SET updated_at = "
+            "datetime('now','localtime','-40 days') WHERE session_key = 'old'"
+        )
+    assert store.prune_portal_sessions(max_age_days=30) == 1
+    assert store.get_portal_session("old") == ""
+    assert store.get_portal_session("fresh") == "b1"
+
+
+def test_init_db_skips_ddl_and_write_lock_when_version_current(
+    tmp_db, monkeypatch
+) -> None:  # noqa: ANN001
+    """审查 P3-28：版本已是最新时，Store() 不再跑 DDL / BEGIN IMMEDIATE / 回写版本。"""
+    Store(tmp_db)
+    executed: list[str] = []
+    original = Store.connect
+
+    def traced(self):
+        conn = original(self)
+        conn.set_trace_callback(executed.append)
+        return conn
+
+    monkeypatch.setattr(Store, "connect", traced)
+    Store(tmp_db)
+    upper = "\n".join(executed).upper()
+    assert "CREATE TABLE" not in upper
+    assert "CREATE INDEX" not in upper
+    assert "BEGIN IMMEDIATE" not in upper
+    assert "PRAGMA USER_VERSION =" not in upper
+    assert "PRAGMA JOURNAL_MODE" in upper

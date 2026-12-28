@@ -172,22 +172,12 @@ def evaluate_alerts(
     return alerts
 
 
-def save_samples(store: Store, items: list[dict[str, Any]]) -> int:
-    """把成功的查询结果写入采样表；不支持/失败的账号不落库。"""
-    saved = 0
-    for item in items:
-        if not item.get("ok") or not item.get("supported"):
-            continue
-        account_id = int(item.get("account_id") or 0)
-        if not account_id:
-            continue
-        store.add_usage_sample(account_id, item)
-        saved += 1
-    return saved
-
-
 def _finish_sample(store: Store, items: list[dict[str, Any]]) -> dict[str, Any]:
-    """已采集的结果 → 落库 + 跨阈值告警，sample 与 sample_enabled 共用。"""
+    """已采集的结果 → 落库 + 跨阈值告警，sample 与 sample_enabled 共用。
+
+    审查 P3-69：原 save_samples 与这里的落库循环重复且全仓库无调用方，已删除；
+    落库只走这里（必须先取上一条采样再写，告警才能判断是否跨阈值）。
+    """
     result: dict[str, Any] = {
         "ok": any(item.get("ok") for item in items),
         "items": items,

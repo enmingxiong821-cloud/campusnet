@@ -37,7 +37,15 @@ def test_distribution_scan_reports_synthetic_values(tmp_path, content, rule):
 
 @pytest.mark.parametrize(
     "content",
-    [r"C:\Users\alice\Desktop\campusnet", "C:/Users/Bob/AppData/Roaming/x", r"cd C:\Users\张三\桌面"],
+    [
+        r"C:\Users\alice\Desktop\campusnet",
+        "C:/Users/Bob/AppData/Roaming/x",
+        r"cd C:\Users\张三\桌面",
+        # 审查 P3-54：macOS / Linux 家目录真实路径同样要报
+        "/Users/alice/Desktop/campusnet",
+        "cd /home/bob/project",
+        "path=/Users/张三/桌面",
+    ],
 )
 def test_distribution_scan_reports_local_user_path(tmp_path, content):
     relative = Path("doc.md")
@@ -54,6 +62,12 @@ def test_distribution_scan_reports_local_user_path(tmp_path, content):
         r"C:\Users\xxx\Desktop",
         "/Users/campusnet",
         r"campusnet\\docs\\Users\\readme",
+        "/home/user/project",
+        "/home/<user>/project",
+        "/Users/xxx/Desktop",
+        # 键盘按键写法不是家目录路径（大小写敏感的 Unix 分支不该误伤）
+        "快捷键 /Home/End 移到行尾",
+        "https://example.com/home/docs",
     ],
 )
 def test_distribution_scan_ignores_placeholder_user_paths(tmp_path, content):
@@ -140,6 +154,7 @@ def test_distribution_source_covers_every_shipped_file():
         "docker-compose.tailscale.yml",
         "packaging/campusnet.spec",
         "doc/自测指南.md",
+        "doc/深度研究-隐身反检测与门户协议.md",
         "doc/images/console.png",
         "CHANGELOG.md",
         "CONTRIBUTING.md",
@@ -206,3 +221,26 @@ def test_private_list_skipped_for_changelog_but_other_rules_still_apply(tmp_path
     (tmp_path / readme).write_text(body, encoding="utf-8")
     rules = [rule for _, rule in scanner.scan(tmp_path, [readme])]
     assert rules == ["本地敏感标识 #1", "疑似明文凭据"]
+
+
+def test_root_scan_rejects_missing_or_empty_directory(tmp_path, monkeypatch, capsys):
+    """审查 P3-56：--root 指向不存在/空目录时不能静默 return 0 放过发布门禁。"""
+    import sys
+
+    missing = tmp_path / "does-not-exist"
+    monkeypatch.setattr(sys, "argv", ["check_distribution.py", "--root", str(missing)])
+    assert scanner.main() == 2
+    assert "::error::" in capsys.readouterr().out
+
+    empty = tmp_path / "empty-dist"
+    empty.mkdir()
+    monkeypatch.setattr(sys, "argv", ["check_distribution.py", "--root", str(empty)])
+    assert scanner.main() == 2
+    assert "::error::" in capsys.readouterr().out
+
+    ok_dir = tmp_path / "dist"
+    ok_dir.mkdir()
+    (ok_dir / "README.md").write_text("干净的发布说明\n", encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["check_distribution.py", "--root", str(ok_dir)])
+    assert scanner.main() == 0
+    assert "已检查 1 个拟分发文件" in capsys.readouterr().out

@@ -597,3 +597,63 @@ def test_wake_armed_fix_requires_admin(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(powerprep, "_run", lambda args, timeout=20: (True, ""))
     item = powerprep._check_wake_armed(fix=True)
     assert item.status == powerprep.MANUAL and "管理员" in item.detail
+
+
+# ------------------------------------------- 审查 P3-92：PowerShell 回退与 PSModulePath
+
+
+def test_powershell_exe_uses_pwsh_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        powerprep.shutil,
+        "which",
+        lambda name: "/usr/bin/pwsh" if name == "pwsh" else None,
+    )
+
+    assert powerprep._powershell_exe() == "/usr/bin/pwsh"
+
+
+def test_run_injects_psmodulepath_only_for_powershell(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from campusnet import bootstart as boot_mod
+
+    seen: dict = {}
+
+    class Result:
+        returncode = 0
+        stdout = b""
+        stderr = b""
+
+    def fake_run(args, **kwargs):  # noqa: ANN001, ANN002, ANN003, ANN202
+        seen["args"] = list(args)
+        seen["env"] = kwargs.get("env")
+        return Result()
+
+    monkeypatch.setattr(powerprep.subprocess, "run", fake_run)
+
+    powerprep._run(["C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", "-Command", "echo 1"])
+    assert boot_mod.WINDOWS_PS_MODULES in seen["env"]["PSModulePath"]
+
+    powerprep._run(["reg", "query", "HKLM\\SYSTEM"])
+    assert seen["args"] == ["reg", "query", "HKLM\\SYSTEM"]
+    assert seen["env"] is None
+
+
+def test_wake_magic_adapters_uses_pwsh_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        powerprep.shutil,
+        "which",
+        lambda name: "/usr/bin/pwsh" if name == "pwsh" else None,
+    )
+    seen: dict = {}
+
+    def fake_run(args, timeout=20):  # noqa: ANN001, ANN002, ANN202
+        seen["args"] = list(args)
+        return True, "[]"
+
+    monkeypatch.setattr(powerprep, "_run", fake_run)
+
+    assert powerprep._wake_magic_adapters() == ([], [])
+    assert seen["args"][0] == "/usr/bin/pwsh"

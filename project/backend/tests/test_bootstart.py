@@ -274,13 +274,17 @@ def test_linux_reload_failure_stops_enable(fake_home, monkeypatch):
     calls = []
     def run(args):
         calls.append(args)
+        # 审查 P3-86：install 先探测用户总线（show-environment），这里让它通过，
+        # 专门验证 daemon-reload 失败时不会再往下执行 enable。
+        if "show-environment" in args:
+            return True, ""
         return False, "reload failed"
     monkeypatch.setattr(boot_mod, "_run_quiet", run)
     # 启动自检同样走 _run_quiet，这里只关心 daemon-reload 失败时的行为
     monkeypatch.setattr(boot_mod, "verify_launch", lambda: (True, ""))
     assert not boot_mod.install().installed
-    assert len(calls) == 1
-    assert calls[0][-1] == "daemon-reload"
+    assert calls[-1][-1] == "daemon-reload"
+    assert not any("enable" in call for call in calls)
 
 
 def test_systemd_exec_quotes_paths(monkeypatch):
@@ -1029,6 +1033,7 @@ def test_windows_uninstall_reports_task_delete_failure(
 def test_linux_uninstall_reports_disable_failure(
     fake_home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """审查 P3-86：无用户 bus 时 disable 会失败，但不能卡住不删 unit 文件。"""
     _force(monkeypatch, "linux")
     unit = boot_mod._linux_unit_path()
     unit.parent.mkdir(parents=True, exist_ok=True)
@@ -1038,8 +1043,10 @@ def test_linux_uninstall_reports_disable_failure(
 
     result = boot_mod.uninstall()
 
-    assert result.installed is True
+    assert result.installed is False
+    assert not unit.exists()
     assert "disable 失败" in result.detail
+    assert "systemctl --user disable campusnet.service" in result.detail
 
 
 def test_linux_uninstall_reports_delete_failure(
@@ -1512,3 +1519,163 @@ def test_run_powershell_script_decodes_gbk_error_output(
     assert "拒绝访问" in output
     assert "\ufffd" not in output
     assert boot_mod._looks_like_permission_denied(output) is True
+
+
+# ---------- 审查 P3-86：Linux 无 user bus（root/SSH）----------
+
+
+def test_linux_install_probes_user_bus_before_writing_unit(
+    fake_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """连不上 systemd 用户总线时要先报错，不能在失败前就把 unit 写下去。"""
+    _force(monkeypatch, "linux")
+    monkeypatch.setattr(boot_mod.shutil, "which", lambda _name: "/usr/bin/systemctl")
+    monkeypatch.setattr(boot_mod, "verify_launch", lambda: (True, ""))
+    calls: list[list[str]] = []
+
+    def fake_run(args, **kwargs):  # noqa: ANN001, ANN201
+        calls.append(list(args))
+        return False, "Failed to connect to bus: No medium found"
+
+    monkeypatch.setattr(boot_mod, "_run_quiet", fake_run)
+
+    result = boot_mod.install(port=2268)
+
+    assert result.installed is False and result.success is False
+    assert "用户总线" in result.detail and "Failed to connect to bus" in result.detail
+    assert not boot_mod._linux_unit_path().exists()
+    assert len(calls) == 1 and calls[0][-1] == "show-environment"
+
+
+def test_linux_uninstall_disable_failure_still_removes_unit(
+    fake_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """disable 失败只记警告；文件照样删掉并提示手动清理启用链接。"""
+    _force(monkeypatch, "linux")
+    unit = boot_mod._linux_unit_path()
+    unit.parent.mkdir(parents=True, exist_ok=True)
+    unit.write_text("[Unit]\n", encoding="utf-8")
+    monkeypatch.setattr(boot_mod.shutil, "which", lambda _name: "/usr/bin/systemctl")
+
+    def fake_run(args, **kwargs):  # noqa: ANN001, ANN201
+        if "disable" in args:
+            return False, "Failed to connect to bus"
+        return True, ""
+
+    monkeypatch.setattr(boot_mod, "_run_quiet", fake_run)
+
+    result = boot_mod.uninstall()
+
+    assert result.installed is False and result.success is True
+    assert not unit.exists()
+    assert "disable 失败" in result.detail
+    assert "systemctl --user disable campusnet.service" in result.detail
+
+
+# ---------- 审查 P3-87：自启动载体不再双写/无限写 autostart.log ----------
+
+
+def test_windows_launcher_does_not_redirect_to_autostart_log(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _force(monkeypatch, "windows")
+    text = boot_mod.windows_launcher_text(port=2268)
+    assert "autostart.log" not in text
+    assert ">>" not in text and "2>&1" not in text
+    assert 'start "" ' in text
+
+
+def test_macos_plist_does_not_point_at_autostart_log(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _force(monkeypatch, "darwin")
+    text = boot_mod.macos_plist_text(port=2268)
+    assert "autostart.log" not in text
+    assert "<key>StandardOutPath</key>\n    <string>/dev/null</string>" in text
+    assert "<key>StandardErrorPath</key>\n    <string>/dev/null</string>" in text
+    assert "campusnet-YYYY-MM-DD.log" in text  # 注明真实日志位置
+
+
+# ---------- 审查 P3-90：两种 Windows 载体不并存 ----------
+
+
+def test_task_install_cleans_old_windows_launcher(
+    fake_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _force(monkeypatch, "windows")
+    monkeypatch.setattr(boot_mod, "verify_launch", lambda: (True, ""))
+    monkeypatch.setattr(boot_mod, "register_task", lambda host, port, password: (True, ""))
+    launcher = boot_mod._windows_launcher_path()
+    launcher.parent.mkdir(parents=True, exist_ok=True)
+    launcher.write_text("@echo off\r\n", encoding="utf-8")
+
+    result = boot_mod.install(port=2268, mode="task", password="")
+
+    assert result.installed and result.success
+    assert not launcher.exists()
+    assert "清理" in result.detail
+
+
+def test_status_mentions_residual_windows_launcher(
+    fake_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _force(monkeypatch, "windows")
+    monkeypatch.setattr(boot_mod, "task_registered", lambda: True)
+    launcher = boot_mod._windows_launcher_path()
+    launcher.parent.mkdir(parents=True, exist_ok=True)
+    launcher.write_text("@echo off\r\n", encoding="utf-8")
+
+    result = boot_mod.status()
+
+    assert result.installed is True
+    assert "计划任务" in result.detail
+    assert "启动文件夹" in result.detail and "重复" in result.detail
+    assert "None" not in boot_mod.activate(result)
+
+
+def test_windows_auto_install_warns_when_task_exists(
+    fake_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _force(monkeypatch, "windows")
+    monkeypatch.setattr(boot_mod, "verify_launch", lambda: (True, ""))
+    monkeypatch.setattr(boot_mod, "task_registered", lambda: True)
+
+    result = boot_mod.install(port=2268)
+
+    assert result.installed is True
+    assert "计划任务" in result.detail and "重复" in result.detail
+    assert boot_mod._windows_launcher_path().exists()
+
+
+# ---------- 审查 P3-92：公共 PowerShell 探测/环境 ----------
+
+
+def test_powershell_exe_prefers_powershell_then_pwsh(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[str] = []
+
+    def which(name: str) -> str | None:
+        seen.append(name)
+        return "/usr/bin/pwsh" if name == "pwsh" else None
+
+    monkeypatch.setattr(boot_mod.shutil, "which", which)
+    assert boot_mod.powershell_exe() == "/usr/bin/pwsh"
+    assert seen == ["powershell", "pwsh"]
+
+    monkeypatch.setattr(boot_mod.shutil, "which", lambda _name: None)
+    assert boot_mod.powershell_exe() is None
+
+
+def test_is_powershell_command_recognises_full_paths() -> None:
+    assert boot_mod.is_powershell_command("powershell") is True
+    assert boot_mod.is_powershell_command("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe") is True
+    assert boot_mod.is_powershell_command("/usr/local/bin/pwsh") is True
+    assert boot_mod.is_powershell_command("reg.exe") is False
+    assert boot_mod.is_powershell_command("netsh") is False
+
+
+def test_powershell_env_adds_modules_dir() -> None:
+    env = boot_mod.powershell_env({"PSModulePath": "C:\\bad\\path"})
+    assert env["PSModulePath"].endswith(boot_mod.WINDOWS_PS_MODULES)
+    assert env["PSModulePath"].startswith("C:\\bad\\path")

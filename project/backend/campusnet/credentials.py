@@ -11,7 +11,9 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import dataclass
+import secrets
+import urllib.parse
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -20,6 +22,55 @@ from . import crypto
 from .storage import Account
 
 KIND = "campusnet-credentials"
+
+#: 与 server._account_from_payload 共用的账号字段白名单/范围（审查 P3-5）。
+LOGIN_MODES = (
+    "http", "browser", "manual", "auto", "srun", "eportal", "drcom", "ruijie",
+    "pppoe", "dot1x",
+)
+password_MODES = ("plain", "base64", "md5", "md5_base64", "sha256")
+MIN_RETRIES = 1
+MAX_RETRIES = 20
+
+
+def validate_account(account: Account) -> str | None:
+    """校验账号字段不变量；返回中文错误说明，合法返回 None。
+
+    审查 P3-5：API 建号/改号与凭据导入共用同一份校验，导入不能再绕过
+    login_mode / 密码编码白名单、URL scheme 与 max_retries 范围检查。
+    """
+    if not str(account.name or "").strip():
+        return "账号名称不能为空"
+    interface = str(account.interface or "")
+    if len(interface) > 64 or any(ch in interface for ch in "\r\n\t"):
+        return "网卡名不合法（最多 64 字符，不含控制字符）"
+    if account.login_mode not in LOGIN_MODES:
+        return f"不支持的登录模式: {account.login_mode}"
+    # pppoe / dot1x 不走 Web 门户：portal_url 可以留空；给了仍按 http/https 校验
+    link_mode = account.login_mode in ("pppoe", "dot1x")
+    if not account.portal_url and not link_mode:
+        return "门户地址不能为空"
+    if account.portal_url:
+        try:
+            parsed = urllib.parse.urlsplit(account.portal_url)
+        except ValueError:
+            return "门户地址格式不合法"
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            return "门户地址必须是 http:// 或 https:// 开头的绝对地址"
+    if account.probe_url:
+        try:
+            probe_parts = urllib.parse.urlsplit(account.probe_url)
+        except ValueError:
+            return "探活地址格式不合法"
+        if probe_parts.scheme not in ("http", "https") or not probe_parts.netloc:
+            return "探活地址必须是 http(s):// 开头的绝对地址"
+    if account.password_mode not in password_MODES:
+        return f"不支持的密码编码方式: {account.password_mode}"
+    if isinstance(account.max_retries, bool) or not isinstance(account.max_retries, int):
+        return "max_retries 必须是整数"
+    if not MIN_RETRIES <= account.max_retries <= MAX_RETRIES:
+        return "max_retries 应在 1–20 之间"
+    return None
 
 #: 导出包含的字段；last_state / last_checked_at 这类运行态刻意不带走。
 _FIELDS = (
@@ -52,13 +103,18 @@ class ImportReport:
     updated: int = 0
     skipped: int = 0
     dry_run: bool = False
+    # 审查 P3-5：跳过原因逐条留档，导入者能看出是哪条记录、为什么被拒。
+    skipped_reasons: list[str] = field(default_factory=list)
 
     def summary(self) -> str:
         prefix = "（试运行，未写入数据库）" if self.dry_run else ""
-        return (
+        text = (
             f"{prefix}新增 {self.created} 个，更新 {self.updated} 个，"
             f"跳过 {self.skipped} 个。"
         )
+        if self.skipped_reasons:
+            text += f"（跳过原因：{'；'.join(self.skipped_reasons)}）"
+        return text
 
 
 def _record(account: Account) -> dict[str, Any]:
@@ -88,11 +144,18 @@ def write_export(envelope: dict[str, Any], path: Path | str) -> Path:
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
     text = json.dumps(envelope, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
-    temp = target.with_name(f".{target.name}.tmp")
+    # 审查 P3-6：临时名随机 + O_EXCL（不设 O_TRUNC），避免可预测的 .tmp 被
+    # 预先放符号链接/已有文件截断，也避免并发导出互相覆盖；与 auth.py 一致。
+    temp = target.with_name(f".{target.name}.{secrets.token_hex(6)}.tmp")
     try:
-        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
         with os.fdopen(os.open(temp, flags, 0o600), "w", encoding="utf-8") as stream:
             stream.write(text)
+            stream.flush()
+            try:
+                os.fsync(stream.fileno())
+            except OSError:
+                pass
         temp.replace(target)
         if os.name == "posix":
             os.chmod(target, 0o600)
@@ -140,9 +203,10 @@ def import_accounts(
     }
     report = ImportReport(dry_run=dry_run)
     for item in records:
-        account = _account_from_record(item)
+        account, reason = _account_from_record(item)
         if account is None:
             report.skipped += 1
+            report.skipped_reasons.append(reason)
             continue
         key = (account.name, account.username)
         target = existing.get(key)
@@ -158,16 +222,31 @@ def import_accounts(
     return report
 
 
-def _account_from_record(item: object) -> Account | None:
+def _account_from_record(item: object) -> tuple[Account | None, str]:
+    """把导出里的一条记录还原成 Account；非法记录返回 (None, 原因)。
+
+    审查 P3-5：与 API 建号共用 validate_account，未知 login_mode / 密码编码、
+    非 http(s) URL、越界 max_retries 不再静默入库。max_retries 越界按 1–20 夹取，
+    与 monitor 侧对存量脏值「夹取而不是拒绝」的口径一致。
+    """
     if not isinstance(item, dict):
-        return None
+        return None, "记录不是 JSON 对象"
     try:
         name = str(item.get("name", "")).strip()
         portal_url = str(item.get("portal_url", "")).strip()
         username = str(item.get("username", "")).strip()
         if not name or not portal_url or not username:
-            return None
+            return None, "缺少名称/门户地址/用户名"
         probe_url = str(item.get("probe_url") or "").strip() or Account.probe_url
+        raw_retries = item.get("max_retries")
+        if raw_retries in (None, ""):
+            max_retries = 3
+        else:
+            try:
+                max_retries = int(raw_retries)
+            except (TypeError, ValueError):
+                return None, "max_retries 必须是整数"
+        max_retries = max(MIN_RETRIES, min(MAX_RETRIES, max_retries))
         account = Account(
             name=name,
             portal_url=portal_url,
@@ -180,15 +259,18 @@ def _account_from_record(item: object) -> Account | None:
             login_mode=str(item.get("login_mode") or "http"),
             interface=str(item.get("interface") or "").strip(),
             submit_button=str(item.get("submit_button", "")),
-            max_retries=int(item.get("max_retries") or 3),
+            max_retries=max_retries,
             enabled=bool(item.get("enabled", True)),
         )
-    except (TypeError, ValueError):
-        return None
+    except (TypeError, ValueError) as exc:
+        return None, f"字段类型不合法：{exc}"
+    reason = validate_account(account)
+    if reason:
+        return None, reason
     extra = item.get("extra_fields")
     account.extra_fields = (
         {str(key): str(value) for key, value in extra.items()}
         if isinstance(extra, dict)
         else {}
     )
-    return account
+    return account, ""

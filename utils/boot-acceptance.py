@@ -8,12 +8,13 @@
     3. 网络：探活放行（canary 地址可达）
     4. 账号：所有启用账号的最近状态为 online / logged_in
 
-用法（重启后等 30 秒再跑，或直接 --wait 等它自己好）：
+用法（重启后等 30 秒再跑，或直接 --timeout 180 让它自动重试到通过）：
 
     python utils/boot-acceptance.py --timeout 180
     python utils/boot-acceptance.py --timeout 180 --json 验收证据.json
 """
 
+# 审查 P3-88：原头部用法写了不存在的 --wait；实际只有 --timeout（0=只测一次）。
 from __future__ import annotations
 
 import argparse

@@ -1,6 +1,8 @@
 """一键自检：把「无人值守到底处在什么状态」集中成一次输出。
 
 doctor 只做只读检查（默认再加一次真实探活），不会登录、不会改配置、不会写事件。
+数据库部分先用只读连接核对结构版本（审查 P3-89）：旧结构只提示「下次启动会执行
+迁移」，不会在自检时就地迁移；结构已是当前版本时才打开存储读取账号与通知配置。
 用途很具体：机器在宿舍、人在外面，需要一条命令回答「它到底能不能连上、
 为什么连不上、日志在哪」。
 """
@@ -11,9 +13,11 @@ import json
 import os
 import platform
 import re
+import sqlite3
 import stat as stat_mod
 import sys
 from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import Any
 
 from . import __version__, bootstart, ports
@@ -67,6 +71,31 @@ def _root_check() -> Check:
     return Check(label, OK, str(ROOT))
 
 
+def _read_schema_version(path: Path) -> int | None:
+    """只读连接读 PRAGMA user_version；文件不存在/打不开返回 None。
+
+    审查 P3-89：Store() 构造就会 init_db（建表/迁移/写 user_version），
+    直接用它会把手检变成就地迁移，也让「结构版本旧」的提示成死代码。
+    """
+    if not path.exists():
+        return None
+    try:
+        uri = path.resolve().as_uri() + "?mode=ro"
+    except ValueError:
+        return None
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=5)
+    except sqlite3.Error:
+        return None
+    try:
+        row = conn.execute("PRAGMA user_version").fetchone()
+        return int(row[0]) if row else None
+    except (sqlite3.Error, TypeError, ValueError):
+        return None
+    finally:
+        conn.close()
+
+
 def _storage_check() -> tuple[Check, Any | None]:
     from .storage import SCHEMA_VERSION, Store
 
@@ -75,6 +104,12 @@ def _storage_check() -> tuple[Check, Any | None]:
         path.parent.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         return Check("数据库", FAIL, f"无法创建目录 {path.parent}：{exc}"), None
+    # 审查 P3-89：先只读看结构版本。旧库只提示待迁移、不在这里迁移；
+    # 否则 doctor / setup 的「检查」会顺手改库，提示分支也永远走不到。
+    before = _read_schema_version(path)
+    if before is not None and before < SCHEMA_VERSION:
+        detail = f"{path}（结构版本 {before}/{SCHEMA_VERSION}）"
+        return Check("数据库", WARN, f"{detail}，下次启动会执行迁移（自检不改库）"), None
     try:
         store = Store(path)
     except Exception as exc:  # noqa: BLE001 - 打不开就如实报，不带崩整个自检
@@ -85,8 +120,6 @@ def _storage_check() -> tuple[Check, Any | None]:
     finally:
         conn.close()
     detail = f"{path}（结构版本 {version}/{SCHEMA_VERSION}）"
-    if version < SCHEMA_VERSION:
-        return Check("数据库", WARN, f"{detail}，下次启动会执行迁移"), store
     return Check("数据库", OK, detail), store
 
 
@@ -268,7 +301,7 @@ def _tun_check(platform_name: str | None = None) -> Check:
 
 def _notify_check(store: Any | None) -> Check:
     if store is None:
-        return Check("失败通知", WARN, "数据库打不开，无法读取通知配置")
+        return Check("失败通知", WARN, "数据库不可用（或结构待迁移），无法读取通知配置")
     from .notify import CHANNELS, Notifier
 
     notifier = Notifier.from_store(store)

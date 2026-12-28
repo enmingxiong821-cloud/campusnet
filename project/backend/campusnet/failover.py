@@ -13,6 +13,7 @@ import os
 import re
 import socket
 import subprocess
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -25,6 +26,9 @@ METRICS_KEY = "failover_metrics"
 PREFERRED_METRIC = 1
 BACKUP_METRIC = 50
 DEFAULT_PROBE_TARGET = "www.baidu.com:443"
+# 审查 P3-19：switch/restore 串行化。并发切换时 B 可能在 A 改完度量后把
+# 「当前度量」当原始值；两条 netsh 序列交错还会留下错误的中间态。
+_FAILOVER_LOCK = threading.RLock()
 
 
 class FailoverError(Exception):
@@ -325,50 +329,69 @@ def switch_to(
     管理通道，用户要的就是「换物理出口」，不是「关掉 VPN」。只有显式
     include_virtual=True（或目标本身是虚拟网卡）才纳入。
     """
-    # 先拒后写：不支持切换的平台不要先把原度量写进 settings，否则一份
-    # 永远没法 restore 的脏记录会留在库里。
-    if not dry_run and not _is_windows():
-        raise FailoverError("接口度量切换目前只支持 Windows")
-    items = adapters(include_virtual=include_virtual or target.is_virtual)
-    saved = _load_saved(store)
-    for item in items:
-        saved.setdefault(str(item.index), item.metric)
-    # 先落盘再改系统：中途某条 netsh 失败时，已经改过的网卡仍能 restore 回去。
-    if store is not None and not dry_run:
-        try:
-            store.set_setting(METRICS_KEY, saved)
-        except Exception:  # noqa: BLE001
-            pass
-    commands = [_apply_metric(target, metric, dry_run=dry_run)]
-    if demote_others:
+    # 审查 P3-19：switch/restore 全程串行，防止并发切换互相覆盖原始度量、
+    # 让两条 netsh 序列交错。
+    with _FAILOVER_LOCK:
+        # 先拒后写：不支持切换的平台不要先把原度量写进 settings，否则一份
+        # 永远没法 restore 的脏记录会留在库里。
+        if not dry_run and not _is_windows():
+            raise FailoverError("接口度量切换目前只支持 Windows")
+        items = adapters(include_virtual=include_virtual or target.is_virtual)
+        # 已有记录不被覆盖：setdefault 只补没记过的网卡，原始度量保持第一次的值。
+        saved = _load_saved(store)
         for item in items:
-            if item.index != target.index and item.gateway:
-                commands.append(_apply_metric(item, max(BACKUP_METRIC, item.metric), dry_run=dry_run))
-    return {
-        "ok": True,
-        "target": target.name,
-        "metric": metric,
-        "commands": commands,
-        "saved": saved,
-        "dry_run": dry_run,
-    }
+            saved.setdefault(str(item.index), item.metric)
+        # 先落盘再改系统：中途某条 netsh 失败时，已经改过的网卡仍能 restore 回去。
+        if store is not None and not dry_run:
+            try:
+                store.set_setting(METRICS_KEY, saved)
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            commands = [_apply_metric(target, metric, dry_run=dry_run)]
+            if demote_others:
+                for item in items:
+                    if item.index != target.index and item.gateway:
+                        commands.append(_apply_metric(item, max(BACKUP_METRIC, item.metric), dry_run=dry_run))
+        except FailoverError as exc:
+            # 命令失败保留已落盘的原始度量，并明确提示先 restore 再重试。
+            raise FailoverError(
+                f"{exc}（原始度量记录已保留，请先执行恢复 restore）",
+                needs_admin=exc.needs_admin,
+            ) from exc
+        return {
+            "ok": True,
+            "target": target.name,
+            "metric": metric,
+            "commands": commands,
+            "saved": saved,
+            "dry_run": dry_run,
+        }
 
 
 def restore(store: Any, dry_run: bool = False) -> dict[str, Any]:
     """按切换前保存的度量恢复；没有保存记录时返回空。"""
-    saved = _load_saved(store)
-    if not saved:
-        return {"ok": True, "restored": [], "dry_run": dry_run, "message": "没有保存的度量记录"}
-    items = {str(item.index): item for item in adapters(include_virtual=True)}
-    restored: list[str] = []
-    for index_text, metric in saved.items():
-        item = items.get(index_text)
-        if item is None:
-            continue
-        restored.append(_apply_metric(item, metric, dry_run=dry_run))
-    if store is not None and not dry_run:
+    with _FAILOVER_LOCK:
+        saved = _load_saved(store)
+        if not saved:
+            return {"ok": True, "restored": [], "dry_run": dry_run, "message": "没有保存的度量记录"}
+        items = {str(item.index): item for item in adapters(include_virtual=True)}
+        restored: list[str] = []
         try:
-            store.set_setting(METRICS_KEY, {})
-        except Exception:  # noqa: BLE001
-            pass
-    return {"ok": True, "restored": restored, "dry_run": dry_run}
+            for index_text, metric in saved.items():
+                item = items.get(index_text)
+                if item is None:
+                    continue
+                restored.append(_apply_metric(item, metric, dry_run=dry_run))
+        except FailoverError as exc:
+            # 中途失败不清理保存记录：已改回的网卡不会重复写，剩下的一次可继续。
+            raise FailoverError(
+                f"{exc}（度量记录已保留，修正后可重新执行恢复 restore）",
+                needs_admin=exc.needs_admin,
+            ) from exc
+        if store is not None and not dry_run:
+            try:
+                store.set_setting(METRICS_KEY, {})
+            except Exception:  # noqa: BLE001
+                pass
+        return {"ok": True, "restored": restored, "dry_run": dry_run}

@@ -954,7 +954,10 @@ def test_dial_or_create_and_disconnect_validation(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(pppoe, "_windows_only", lambda: (False, "仅支持 Windows"))
     assert pppoe.disconnect("宽带") == (False, "仅支持 Windows")
     assert pppoe.delete_entry("宽带") == (False, "仅支持 Windows")
-    assert pppoe.list_entries() == [] or pppoe.list_entries() is not None
+    # 审查 P3-71：原 `== [] or is not None` 对恒返回 list 的 list_entries 恒真；
+    # 固定为非 Windows 平台后应确定返回空列表，不再受本机电话簿真实条目影响。
+    monkeypatch.setattr(pppoe.os, "name", "posix")
+    assert pppoe.list_entries() == []
 
 
 def test_pppoe_run_and_non_windows_branches(monkeypatch: pytest.MonkeyPatch) -> None:

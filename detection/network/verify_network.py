@@ -251,7 +251,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json", action="store_true")
     args = parser.parse_args(argv)
 
-    signatures = json.loads(SIGNATURES.read_text(encoding="utf-8"))["signatures"]
+    try:
+        signatures = json.loads(SIGNATURES.read_text(encoding="utf-8"))["signatures"]
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        # 审查 P3-99：signatures.json 缺失/坏 JSON/结构不对按 docstring 返回 2
+        print(f"[输入错误] signatures.json: {exc}", file=sys.stderr)
+        return 2
     for sig in signatures:
         try:
             validate_match(sig.get("match") or {})
@@ -268,10 +273,18 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{sig['id']}  {sig['level']:<8} {','.join(sig.get('attack', [])):<12} {sig['title']}")
         return 0
 
-    http_failures = evaluate_http(signatures, load_jsonl(HTTP_FIXTURES))
-    beacon_failures = evaluate_beacon(load_jsonl(BEACON_FIXTURES))
-    baseline = ja3_mod.load_baseline()
-    tls_failures = evaluate_tls(load_jsonl(TLS_FIXTURES), baseline)
+    try:
+        http_rows = load_jsonl(HTTP_FIXTURES)
+        beacon_rows = load_jsonl(BEACON_FIXTURES)
+        tls_rows = load_jsonl(TLS_FIXTURES)
+        baseline = ja3_mod.load_baseline()
+    except (OSError, ValueError) as exc:
+        # 审查 P3-99：夹具缺失/坏 JSON 行、基线文件损坏均按「输入有问题」返回 2
+        print(f"[输入错误] {exc}", file=sys.stderr)
+        return 2
+    http_failures = evaluate_http(signatures, http_rows)
+    beacon_failures = evaluate_beacon(beacon_rows)
+    tls_failures = evaluate_tls(tls_rows, baseline)
     missing_baseline = [name for name in ("chrome", "edge", "firefox") if not baseline.get(name)]
     if missing_baseline:
         tls_failures.append(
@@ -286,10 +299,10 @@ def main(argv: list[str] | None = None) -> int:
 
     report = {
         "ok": not (http_failures or beacon_failures or tls_failures),
-        "http": {"signatures": len(signatures), "fixtures": len(load_jsonl(HTTP_FIXTURES)),
+        "http": {"signatures": len(signatures), "fixtures": len(http_rows),
                  "failures": http_failures},
-        "beacon": {"fixtures": len(load_jsonl(BEACON_FIXTURES)), "failures": beacon_failures},
-        "tls": {"fixtures": len(load_jsonl(TLS_FIXTURES)), "failures": tls_failures,
+        "beacon": {"fixtures": len(beacon_rows), "failures": beacon_failures},
+        "tls": {"fixtures": len(tls_rows), "failures": tls_failures,
                 "python_ja3": ja3_mod.python_ja3()},
     }
     if args.json:

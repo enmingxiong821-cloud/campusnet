@@ -835,7 +835,9 @@ def test_tune_fix_relaunches_elevated(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(net_mod.os, "name", "nt")
     monkeypatch.setattr(powerprep, "_is_admin", lambda: False)
     called: list[int] = []
-    monkeypatch.setattr(net_mod, "_relaunch_tune_elevated", lambda: (called.append(1), 7)[1])
+    monkeypatch.setattr(
+        net_mod, "_relaunch_tune_elevated", lambda as_json=False: (called.append(1), 7)[1]
+    )
     args = argparse.Namespace(fix=True, restore=False, dry_run=False, no_elevate=False)
     rc = net_mod.cmd_tune(args)
     assert rc == 7 and called == [1]
@@ -1141,9 +1143,13 @@ def test_repair_elevation_conditions_and_relaunch(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(net_mod.os, "name", "nt")
     monkeypatch.setattr(powerprep, "_is_admin", lambda: False)
     seen: list[tuple] = []
-    monkeypatch.setattr(net_mod, "_relaunch_elevated", lambda log_name, label: (seen.append((log_name, label)), 5)[1])
+    monkeypatch.setattr(
+        net_mod,
+        "_relaunch_elevated",
+        lambda log_name, label, as_json=False: (seen.append((log_name, label, as_json)), 5)[1],
+    )
     rc = net_mod.cmd_repair(args)
-    assert rc == 5 and seen == [("campusnet_repair_elevated.log", "repair")]
+    assert rc == 5 and seen == [("campusnet_repair_elevated.log", "repair", False)]
 
 
 def test_power_wake_via_relay(monkeypatch: pytest.MonkeyPatch, capsys) -> None:  # noqa: ANN001

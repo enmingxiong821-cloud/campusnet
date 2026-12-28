@@ -236,6 +236,20 @@ class Store:
             conn.close()
 
     def init_db(self) -> None:
+        # 审查 P3-28：版本已等于当前 schema 时只做读取校验 + 确认 WAL 模式，
+        # 不再跑全量 CREATE TABLE/INDEX、不再 BEGIN IMMEDIATE 抢写锁、也不再
+        # 无条件回写 user_version（那会脏库头，在只读介质上直接报 readonly）。
+        # doctor / bundle / status 这类只读命令经 Store() 走的就是这条快路径。
+        with self._connection() as conn:
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            if version > SCHEMA_VERSION:
+                raise RuntimeError(
+                    f"数据库版本 {version} 高于当前支持的 {SCHEMA_VERSION}，拒绝降级运行"
+                )
+            if version == SCHEMA_VERSION:
+                # 已是 WAL 时该 PRAGMA 不改写库头，只回读当前模式。
+                conn.execute("PRAGMA journal_mode = WAL")
+                return
         schema = SCHEMA_PATH.read_text(encoding="utf-8")
         with _WRITE_LOCK, self._connection() as conn:
             version = conn.execute("PRAGMA user_version").fetchone()[0]
@@ -357,6 +371,9 @@ class Store:
 
     def update_account(self, account_id: int, account: Account) -> bool:
         with _WRITE_LOCK, self._connection() as conn:
+            old = conn.execute(
+                "SELECT portal_url, username FROM accounts WHERE id = ?", (account_id,)
+            ).fetchone()
             cur = conn.execute(
                 """
                 UPDATE accounts SET name = ?, portal_url = ?, probe_url = ?, username = ?,
@@ -384,11 +401,28 @@ class Store:
                     account_id,
                 ),
             )
+            # 审查 P3-26：门户地址或账号名变了，旧 (portal_url, username) 的会话行
+            # 再也命中不了，留着只是一份没人会读的加密 Cookie。
+            if (
+                cur.rowcount > 0
+                and old is not None
+                and (
+                    old["portal_url"] != account.portal_url
+                    or old["username"] != account.username
+                )
+            ):
+                self._forget_portal_session_for(conn, old["portal_url"], old["username"])
             return cur.rowcount > 0
 
     def delete_account(self, account_id: int) -> bool:
         with _WRITE_LOCK, self._connection() as conn:
+            old = conn.execute(
+                "SELECT portal_url, username FROM accounts WHERE id = ?", (account_id,)
+            ).fetchone()
             cur = conn.execute("DELETE FROM accounts WHERE id = ?", (account_id,))
+            # 审查 P3-26：删号后旧会话行会永久遗留（含门户会话标识），顺手清掉。
+            if cur.rowcount > 0 and old is not None:
+                self._forget_portal_session_for(conn, old["portal_url"], old["username"])
             return cur.rowcount > 0
 
     def set_state(self, account_id: int, state: str) -> None:
@@ -498,6 +532,40 @@ class Store:
                 "DELETE FROM portal_sessions WHERE session_key = ?", (key,)
             )
             return (cur.rowcount or 0) > 0
+
+    @staticmethod
+    def _forget_portal_session_for(
+        conn: sqlite3.Connection, portal_url: str, username: str
+    ) -> None:
+        """审查 P3-26：删掉某个 (portal_url, username) 对应的会话行。
+
+        延迟导入 session：session -> crypto 不反向依赖 storage，但放函数里
+        避免模块级循环导入，也只在真正改账号时才付出 PBKDF2 派生开销。
+        """
+        if not portal_url and not username:
+            return
+        from . import session as session_mod
+
+        conn.execute(
+            "DELETE FROM portal_sessions WHERE session_key = ?",
+            (session_mod.session_key(portal_url, username),),
+        )
+
+    def prune_portal_sessions(self, max_age_days: int = 30) -> int:
+        """审查 P3-26：按 updated_at 清理过期会话行。
+
+        portal_sessions 是唯一没有裁剪入口的只增表：session_key 算法升级后
+        旧键全部成孤儿，只剩时间能兜底。生产调用点（monitor 的周期裁剪）不在
+        本次改动范围内，先提供统一入口与测试。
+        """
+        days = max(1, int(max_age_days))
+        with _WRITE_LOCK, self._connection() as conn:
+            cur = conn.execute(
+                "DELETE FROM portal_sessions WHERE updated_at < "
+                "datetime('now','localtime', ?)",
+                (f"-{days} days",),
+            )
+            return max(0, cur.rowcount or 0)
 
     # ---------- login attempts ----------
 
@@ -797,7 +865,9 @@ class Store:
                     sample.get("sum_seconds"),
                     sample.get("user_balance"),
                     sample.get("wallet_balance"),
-                    int(sample.get("devices") or 0),
+                    # 审查 P3-24：devices 缺失要保留 NULL，不能落成 0——「设备数未知」
+                    # 与「0 台设备」在库里必须可区分，与同函数其它字段语义一致。
+                    None if sample.get("devices") is None else int(sample["devices"]),
                 ),
             )
             return int(cur.lastrowid or 0)

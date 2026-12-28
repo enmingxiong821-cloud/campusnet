@@ -307,7 +307,11 @@ def cmd_wifi(args: argparse.Namespace) -> int:
     connect = getattr(args, "connect", "") or ""
     if best or connect:
         patterns = [p for p in re.split(r"[,\s]+", best or connect) if p]
-        if best:
+        if best or min_signal > 0 or not prefer_5g:
+            # 审查 P3-34：--connect 以前固定调 connect_campus_wifi，它没有
+            # min_signal/prefer_5g 参数，用户显式给了 --min-signal / --no-prefer-5g
+            # 也被静默吞掉。显式给了这两个门槛时改走支持它们的 connect_best；
+            # 默认参数下仍走原路径，保持 --connect 的旧语义不变。
             check = wifi_mod.connect_best(
                 patterns,
                 connect_wait=getattr(args, "wait", 30.0),
@@ -319,7 +323,14 @@ def cmd_wifi(args: argparse.Namespace) -> int:
             check = wifi_mod.connect_campus_wifi(
                 patterns, connect_wait=getattr(args, "wait", 30.0)
             )
-        print(("已连接: " if check.ok else "未连接: ") + check.detail)
+        if getattr(args, "json", False):
+            # 审查 P3-30：--json 分支不再被表格文本吞掉
+            print(json.dumps(
+                {"ok": check.ok, "detail": check.detail, "ssid": check.ssid},
+                ensure_ascii=False,
+            ))
+        else:
+            print(("已连接: " if check.ok else "未连接: ") + check.detail)
         return 0 if check.ok else 1
 
     ssid = wifi_mod.current_ssid()
@@ -517,10 +528,14 @@ def cmd_usage(args: argparse.Namespace) -> int:
         result = usage_mod.sample(store, account_id=account_id, timeout=timeout)
     else:
         result = usage_mod.collect_all(store, account_id=account_id, timeout=timeout)
+    items = result.get("items") or []
     if getattr(args, "json", False):
         print(json.dumps(result, ensure_ascii=False, indent=2))
+        # 审查 P3-30：退出码只由数据状态决定，与文本分支保持一致——
+        # 没有账号不算失败（return 0），有 error 才算。
+        if not items:
+            return 1 if result.get("error") else 0
         return 0 if result.get("ok") else 1
-    items = result.get("items") or []
     if not items:
         print(result.get("error") or "没有已配置账号。")
         return 1 if result.get("error") else 0
@@ -544,6 +559,38 @@ def _ddns_source_text(config: dict) -> str:
         configured = config.get("source_arg") or config.get("source_arg_set")
         return "command(已设置)" if configured else "command(未设置)"
     return source
+
+
+def _ddns_config_payload(
+    config: dict, ok: bool, missing: list[str] | None = None
+) -> dict:
+    """审查 P3-30：ddns --configure --json 的配置摘要。
+
+    与 ddns.status 同口径：只回字段名/开关，不回令牌、key_id 与 source_arg
+    原文（api/command 来源可能是一段带令牌的 URL 或命令）。
+    """
+    source = str(config.get("source") or "local")
+    payload: dict = {
+        "ok": ok,
+        "configured": ok,
+        "provider": str(config.get("provider") or ""),
+        "domain": config.get("domain", ""),
+        "domains": config.get("domains")
+        or ([config["domain"]] if config.get("domain") else []),
+        "record_type": str(config.get("record_type") or "A").upper(),
+        "source": source,
+        "source_arg_set": bool(config.get("source_arg")),
+        "interface": str(config.get("source_arg") or "") if source == "interface" else "",
+        "ttl": config.get("ttl"),
+        "interval": config.get("interval"),
+        "enabled": bool(config.get("enabled")),
+        "zone_set": bool(config.get("zone")),
+        "token_set": bool(config.get("token_obf")),
+        "key_id_set": bool(config.get("key_id")),
+    }
+    if missing is not None:
+        payload["missing"] = missing
+    return payload
 
 
 def cmd_ddns(args: argparse.Namespace) -> int:
@@ -572,6 +619,8 @@ def cmd_ddns(args: argparse.Namespace) -> int:
             )
         except ddns_mod.DdnsError as exc:
             print(f"配置失败：{exc}", file=sys.stderr)
+            if getattr(args, "json", False):
+                print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
             return 2
         # 审查 P2-33：存进去不等于能更新——configured() 对 Cloudflare 还要求 zone、
         # 对阿里云/DNSPod 还要求 key_id，缺一项 update() 就抛「DDNS 未配置」。这里
@@ -592,7 +641,16 @@ def cmd_ddns(args: argparse.Namespace) -> int:
             if not config.get("token_obf"):
                 # 保留原来的提示语，文档与脚本按「还没有令牌」匹配
                 print("注意：还没有令牌，--token 或 CAMPUSNET_DDNS_TOKEN 给一个。", file=sys.stderr)
+            if getattr(args, "json", False):
+                print(json.dumps(
+                    _ddns_config_payload(config, False, missing),
+                    ensure_ascii=False,
+                ))
             return 2
+        if getattr(args, "json", False):
+            # 审查 P3-30：--configure 也尊重 --json，不再只打一行中文
+            print(json.dumps(_ddns_config_payload(config, True), ensure_ascii=False))
+            return 0
         print(
             f"DDNS 已配置：{config['provider']} "
             f"{', '.join(config.get('domains') or [config['domain']])} "
@@ -722,7 +780,13 @@ def cmd_portal_report(args: argparse.Namespace) -> int:
     from .. import fixtures as fixtures_mod
 
     if args.replay:
-        info = fixtures_mod.replay(args.replay)
+        try:
+            info = fixtures_mod.replay(args.replay)
+        except OSError as exc:
+            # 审查 P3-33：与 --from-file 分支一致，读不到文件给友好退出码 2，
+            # 不把 FileNotFoundError/IsADirectoryError 的 traceback 甩给用户。
+            print(f"读不到 {args.replay}：{exc}", file=sys.stderr)
+            return 2
         printable = (
             ("url", info.get("url", "")),
             ("vendor", info.get("vendor", "")),
@@ -783,7 +847,8 @@ def cmd_quality(args: argparse.Namespace) -> int:
         rows = store.list_quality_samples(limit=args.history)
         if args.json:
             print(json.dumps({"ok": True, "samples": rows}, ensure_ascii=False, indent=2))
-            return 0
+            # 审查 P3-30：空历史在文本与 JSON 分支统一退出码 1（同一状态不再相反）
+            return 0 if rows else 1
         if not rows:
             print("还没有质量采样记录。")
             return 1
@@ -858,10 +923,18 @@ def cmd_speedtest(args: argparse.Namespace) -> int:
     store = Store()
     if getattr(args, "clear_history", False):
         n = store.clear_speed_tests()
-        print(f"已清除 {n} 条测速记录")
+        if args.json:
+            # 审查 P3-30：--clear-history 与 --history 同样尊重 --json
+            print(json.dumps({"ok": True, "cleared": n}, ensure_ascii=False))
+        else:
+            print(f"已清除 {n} 条测速记录")
         return 0
     if getattr(args, "history", False):
-        _print_speed_history(store.list_speed_tests(limit=getattr(args, "limit", 20) or 20))
+        rows = store.list_speed_tests(limit=getattr(args, "limit", 20) or 20)
+        if args.json:
+            print(json.dumps({"ok": True, "items": rows}, ensure_ascii=False, indent=2))
+        else:
+            _print_speed_history(rows)
         return 0
     url = args.url or str(store.get_setting("speedtest_url", "") or "")
     multi = bool(getattr(args, "multi", False))
@@ -996,12 +1069,12 @@ def _tune_needs_elevation(args: argparse.Namespace) -> bool:
     return not _is_admin()
 
 
-def _relaunch_tune_elevated() -> int:
+def _relaunch_tune_elevated(as_json: bool = False) -> int:
     """弹 UAC 用管理员身份重跑当前命令行（tune …），返回子进程退出码。"""
-    return _relaunch_elevated("campusnet_tune_elevated.log", "tune")
+    return _relaunch_elevated("campusnet_tune_elevated.log", "tune", as_json=as_json)
 
 
-def _relaunch_elevated(log_name: str, label: str) -> int:
+def _relaunch_elevated(log_name: str, label: str, as_json: bool = False) -> int:
     """弹 UAC 用管理员身份重跑当前命令行，返回子进程退出码。
 
     提权后的窗口是独立控制台，输出不回到这里；所以让它把 stdout/stderr 写进
@@ -1031,7 +1104,11 @@ def _relaunch_elevated(log_name: str, label: str) -> int:
         + elevate_command_line("/c " + inner)
         + " -Wait -PassThru; exit $p.ExitCode } catch { exit 1 }"
     )
-    print(f"需要管理员权限：正在请求 UAC 提权，并在提权后的窗口里重跑 {label} …")
+    # 审查 P3-30：--json 时提权提示改走 stderr，stdout 只留子进程写回的 JSON。
+    print(
+        f"需要管理员权限：正在请求 UAC 提权，并在提权后的窗口里重跑 {label} …",
+        file=sys.stderr if as_json else sys.stdout,
+    )
     try:
         proc = subprocess.run([exe, "-NoProfile", "-Command", script], timeout=600)
     except (OSError, subprocess.SubprocessError) as exc:
@@ -1052,7 +1129,7 @@ def cmd_tune(args: argparse.Namespace) -> int:
     from .. import speedup as speedup_mod
 
     if _tune_needs_elevation(args):
-        return _relaunch_tune_elevated()
+        return _relaunch_tune_elevated(as_json=bool(getattr(args, "json", False)))
 
     if args.restore:
         saved = ""
@@ -1121,7 +1198,10 @@ def cmd_repair(args: argparse.Namespace) -> int:
     from .. import repair as repair_mod
 
     if _repair_needs_elevation(args):
-        return _relaunch_elevated("campusnet_repair_elevated.log", "repair")
+        return _relaunch_elevated(
+            "campusnet_repair_elevated.log", "repair",
+            as_json=bool(getattr(args, "json", False)),
+        )
 
     results = repair_mod.run(
         renew=bool(getattr(args, "renew", False)),
@@ -1228,7 +1308,8 @@ def cmd_failover(args: argparse.Namespace) -> int:
     )
     if args.json:
         print(json.dumps(report, ensure_ascii=False, indent=2))
-        return 0
+        # 审查 P3-30：没有可用出口时 JSON 分支与文本分支同样退 1
+        return 0 if report.get("adapters") else 1
     for item in report["adapters"]:
         health = item.get("health") or {}
         mark = "OK  " if health.get("ok") else ("FAIL" if health else "-   ")

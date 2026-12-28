@@ -47,11 +47,26 @@ class PowerItem:
         return asdict(self)
 
 
+def _powershell_exe() -> str:
+    """审查 P3-92：powerprep 自己的 PowerShell 探测统一走 bootstart 的
+    powershell → pwsh 回退；都没有时保留 "powershell" 让 _run 如实报错。"""
+    from .bootstart import powershell_exe
+
+    return powershell_exe() or "powershell"
+
+
 def _run(args: list[str], timeout: int = 20) -> tuple[bool, str]:
     """跑一条系统命令，返回 (是否成功, 合并后的文本输出)。"""
     kwargs: dict[str, object] = {}
     if os.name == "nt":
         kwargs["creationflags"] = CREATE_NO_WINDOW
+    if args:
+        from .bootstart import is_powershell_command, powershell_env
+
+        if is_powershell_command(args[0]):
+            # 审查 P3-92：PowerShell 调用统一补回自带模块目录，避免打包运行时 /
+            # 某些终端改坏 PSModulePath 后 NetAdapter 等模块加载失败。
+            kwargs["env"] = powershell_env()
     try:
         proc = subprocess.run(args, capture_output=True, timeout=timeout, **kwargs)
     except (OSError, ValueError, subprocess.SubprocessError):
@@ -159,7 +174,7 @@ def _wake_magic_adapters() -> tuple[list[str], list[str]]:
         "WakeOnMagicPacket = [string]$_.WakeOnMagicPacket; "
         "WakeOnPattern = [string]$_.WakeOnPattern } } | ConvertTo-Json -Compress"
     )
-    ok, text = _run(["powershell", "-NoProfile", "-Command", script])
+    ok, text = _run([_powershell_exe(), "-NoProfile", "-Command", script])
     if not ok or not text.strip():
         return [], []
     try:
@@ -222,7 +237,7 @@ def _check_wake_on_lan(fix: bool) -> PowerItem:
                     f"Set-NetAdapterPowerManagement -Name '{safe_name}'"
                     f" -WakeOnMagicPacket Enabled -WakeOnPattern Enabled"
                 )
-                if _run(["powershell", "-NoProfile", "-Command", script])[0]:
+                if _run([_powershell_exe(), "-NoProfile", "-Command", script])[0]:
                     fixed.append(name)
                 else:
                     failed.append(name)
@@ -438,7 +453,7 @@ def _check_bios_ac_recovery() -> PowerItem:
     else:
         # Win11 24H2 / Server 2025 起 wmic 默认已移除：换 CIM 查一次
         ok2, text2 = _run([
-            "powershell", "-NoProfile", "-NonInteractive", "-Command",
+            _powershell_exe(), "-NoProfile", "-NonInteractive", "-Command",
             "$b = Get-CimInstance Win32_BaseBoard -ErrorAction SilentlyContinue | Select-Object -First 1; "
             "if ($b) { ($b.Manufacturer + ' ' + $b.Product).Trim() }",
         ])

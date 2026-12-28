@@ -1,6 +1,6 @@
 {
   "name": "campusnet-windows",
-  "description": "被测产品：校园网自连（campusnet）—— Windows 本机、计划任务（AtStartup）载体。换产品/换机器只改这份档案，不改引擎和模板。",
+  "description": "被测产品：校园网自连（campusnet）—— Windows 本机、计划任务（AtStartup）载体。同一产品换机器/换目标档案只改这份档案；换不同产品还需另写 checks 模板与 probes（当前模板为 campusnet 专用）。",
   "workdir": "..",
   "engagement": {
     "contract_ref": "{{CONTRACT_ID}}",

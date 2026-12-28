@@ -277,3 +277,70 @@ def test_tun_check_posix_detects_fake(monkeypatch) -> None:  # noqa: ANN001
 def test_doctor_run_includes_tun_check(store) -> None:  # noqa: ANN001
     names = {item.name for item in doctor_mod.run(probe=False)}
     assert "代理/TUN 干扰" in names
+
+
+# ---------- 审查 P3-89：数据库检查不再就地迁移旧库 ----------
+
+
+def test_read_schema_version_handles_missing_and_corrupt(tmp_path) -> None:  # noqa: ANN001
+    assert doctor_mod._read_schema_version(tmp_path / "nope.db") is None
+    bad = tmp_path / "bad.db"
+    bad.write_text("not a sqlite database", encoding="utf-8")
+    assert doctor_mod._read_schema_version(bad) is None
+
+
+def test_doctor_storage_check_warns_without_migrating_old_db(
+    tmp_path, monkeypatch  # noqa: ANN001
+) -> None:
+    """旧结构库只提示「下次启动会迁移」，自检本身不得改 user_version。"""
+    import sqlite3
+
+    db = tmp_path / "old.db"
+    conn = sqlite3.connect(db)
+    conn.execute("PRAGMA user_version = 3")
+    conn.close()
+    monkeypatch.setenv("CAMPUSNET_DB", str(db))
+
+    check, store = doctor_mod._storage_check()
+
+    assert check.status == doctor_mod.WARN
+    assert "下次启动会执行迁移" in check.detail
+    assert store is None
+    conn = sqlite3.connect(db)
+    try:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+    finally:
+        conn.close()
+
+
+def test_doctor_storage_check_current_db_reports_ok(tmp_db) -> None:  # noqa: ANN001
+    from campusnet.storage import SCHEMA_VERSION, Store
+
+    Store(tmp_db)
+    check, store = doctor_mod._storage_check()
+
+    assert check.status == doctor_mod.OK
+    assert f"{SCHEMA_VERSION}/{SCHEMA_VERSION}" in check.detail
+    assert store is not None
+
+
+def test_doctor_run_with_old_db_stays_warn_only(
+    tmp_path, monkeypatch  # noqa: ANN001
+) -> None:
+    import sqlite3
+
+    db = tmp_path / "old.db"
+    conn = sqlite3.connect(db)
+    conn.execute("PRAGMA user_version = 1")
+    conn.close()
+    monkeypatch.setenv("CAMPUSNET_DB", str(db))
+
+    checks = doctor_mod.run(probe=False)
+
+    assert _by_name(checks)["数据库"].status == doctor_mod.WARN
+    # 旧库未迁移：user_version 保持原样
+    conn = sqlite3.connect(db)
+    try:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+    finally:
+        conn.close()

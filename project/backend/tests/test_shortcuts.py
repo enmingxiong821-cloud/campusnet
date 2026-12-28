@@ -511,3 +511,150 @@ def test_create_catches_oserror_from_create_posix(
     ok, message = shortcuts_mod.create(tmp_path, platform="linux")
 
     assert ok is False and "OSError" in message
+
+
+# ---------- 审查 P3-66：桌面真实路径解析与 PowerShell 成功分支 ----------
+
+_MISSING = object()
+
+
+def _install_fake_winreg(monkeypatch, raw=_MISSING, error=None):  # noqa: ANN001, ANN202
+    """把 winreg 注入 sys.modules（跨平台可用），模拟 OpenKey / QueryValueEx。"""
+    import types
+
+    class _Key:
+        def __enter__(self):  # noqa: ANN204
+            return self
+
+        def __exit__(self, *args):  # noqa: ANN002, ANN204
+            return False
+
+    def open_key(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+        if error is not None:
+            raise error
+        return _Key()
+
+    def query_value(_key, name):  # noqa: ANN001, ANN202
+        if raw is _MISSING:
+            raise FileNotFoundError(name)
+        return raw, 2
+
+    fake = types.SimpleNamespace(
+        HKEY_CURRENT_USER=object(),
+        OpenKey=open_key,
+        QueryValueEx=query_value,
+    )
+    monkeypatch.setitem(__import__("sys").modules, "winreg", fake)
+
+
+def test_windows_desktop_expands_registry_env(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """REG_EXPAND_SZ 里的变量要展开，返回存在的那份桌面（OneDrive 场景）。"""
+    desktop = tmp_path / "OneDrive Desktop"
+    desktop.mkdir()
+    monkeypatch.setenv("CAMPUSNET_TEST_DESKTOP", str(desktop))
+    _install_fake_winreg(monkeypatch, "${CAMPUSNET_TEST_DESKTOP}")
+
+    assert shortcuts_mod._windows_desktop() == desktop
+
+
+def test_windows_desktop_requires_existing_directory(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    missing = tmp_path / "不存在"
+    monkeypatch.setenv("CAMPUSNET_TEST_DESKTOP", str(missing))
+    _install_fake_winreg(monkeypatch, "${CAMPUSNET_TEST_DESKTOP}")
+
+    assert shortcuts_mod._windows_desktop() is None
+
+
+def test_windows_desktop_handles_empty_missing_and_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_fake_winreg(monkeypatch, "")
+    assert shortcuts_mod._windows_desktop() is None
+
+    _install_fake_winreg(monkeypatch)  # QueryValueEx 抛 FileNotFoundError
+    assert shortcuts_mod._windows_desktop() is None
+
+    _install_fake_winreg(monkeypatch, error=OSError("无权限"))
+    assert shortcuts_mod._windows_desktop() is None
+
+    monkeypatch.setitem(__import__("sys").modules, "winreg", None)
+    assert shortcuts_mod._windows_desktop() is None
+
+
+def test_desktop_dir_live_branch_uses_registry_on_windows(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """platform=None 时才走实况解析；注入 platform 会跳过它。"""
+    resolved = tmp_path / "RealDesktop"
+    monkeypatch.setattr(shortcuts_mod, "platform_name", lambda: "windows")
+    monkeypatch.setattr(shortcuts_mod, "_windows_desktop", lambda: resolved)
+
+    assert shortcuts_mod.desktop_dir() == resolved
+
+
+def test_desktop_dir_live_branch_windows_falls_back(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(shortcuts_mod, "platform_name", lambda: "windows")
+    monkeypatch.setattr(shortcuts_mod, "_windows_desktop", lambda: None)
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+
+    assert shortcuts_mod.desktop_dir() == tmp_path / "Desktop"
+
+
+def test_desktop_dir_live_branch_uses_xdg_on_linux(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    resolved = tmp_path / "桌面"
+    monkeypatch.setattr(shortcuts_mod, "platform_name", lambda: "linux")
+    monkeypatch.setattr(shortcuts_mod, "_xdg_desktop", lambda: resolved)
+
+    assert shortcuts_mod.desktop_dir() == resolved
+
+
+def test_desktop_dir_live_branch_darwin_falls_back_to_home(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(shortcuts_mod, "platform_name", lambda: "darwin")
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+
+    assert shortcuts_mod.desktop_dir() == tmp_path / "Desktop"
+
+
+def test_xdg_desktop_missing_file_returns_none(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "nope"))
+
+    assert shortcuts_mod._xdg_desktop() is None
+
+
+def test_run_powershell_success_and_pwsh_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """成功退出 0 要返回 (True, "")，并给子进程补 PSModulePath（审查 P3-92）。"""
+    from campusnet import bootstart as boot_mod
+
+    seen: dict = {}
+
+    def fake_run(args, **kwargs):  # noqa: ANN001, ANN002, ANN003, ANN202
+        seen["args"] = list(args)
+        seen["env"] = kwargs.get("env")
+        return _proc(0, "")
+
+    monkeypatch.setattr(
+        shortcuts_mod.shutil,
+        "which",
+        lambda name: "/usr/bin/pwsh" if name == "pwsh" else None,
+    )
+    monkeypatch.setattr(shortcuts_mod.subprocess, "run", fake_run)
+
+    ok, message = shortcuts_mod._run_powershell("echo 1")
+
+    assert ok is True and message == ""
+    assert seen["args"][0] == "/usr/bin/pwsh"
+    assert boot_mod.WINDOWS_PS_MODULES in seen["env"]["PSModulePath"]

@@ -758,3 +758,77 @@ def test_wake_on_lan_unreadable_is_not_marked_fixable(
     assert item.fixable is False
     # 这就是「修不了」的证据：fix=True 走回同一条分支，状态毫无变化。
     assert powerprep._check_wake_on_lan(fix=True).status == powerprep.MANUAL
+
+
+# ------------------------------------------------- 审查 P3-91：--delay 在 POSIX 上生效
+
+
+def test_linux_delay_uses_shutdown_plus_minutes(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(power.sys, "platform", "linux")
+    monkeypatch.setattr(power.shutil, "which", lambda name: f"/usr/bin/{name}")
+
+    assert power.shutdown_command(60) == ["shutdown", "-h", "+1"]
+    # 61 秒向上取整到 +2 分钟，不能悄悄少等
+    assert power.reboot_command(61) == ["shutdown", "-r", "+2"]
+    assert power.shutdown_command(0) == ["systemctl", "poweroff"]
+
+
+def test_linux_delay_without_shutdown_uses_systemctl_when(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(power.sys, "platform", "linux")
+    monkeypatch.setattr(
+        power.shutil,
+        "which",
+        lambda name: "/usr/bin/systemctl" if name == "systemctl" else None,
+    )
+
+    assert power.shutdown_command(90) == ["systemctl", "poweroff", "--when=+90s"]
+    assert power.reboot_command(90) == ["systemctl", "reboot", "--when=+90s"]
+
+
+def test_linux_fallback_delay_and_zero(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(power.sys, "platform", "linux")
+    monkeypatch.setattr(power.shutil, "which", lambda _name: None)
+
+    assert power.shutdown_command(30) == ["shutdown", "-h", "+1"]
+    assert power.reboot_command(120) == ["shutdown", "-r", "+2"]
+    assert power.shutdown_command(0) == ["shutdown", "-h", "now"]
+    assert power.reboot_command(0) == ["shutdown", "-r", "now"]
+
+
+def test_darwin_gui_delay_waits_before_shutdown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(power.sys, "platform", "darwin")
+    monkeypatch.setattr(power, "_macos_gui_session", lambda: True)
+
+    assert power.shutdown_command(60) == [
+        "osascript",
+        "-e",
+        "delay 60",
+        "-e",
+        'tell application "System Events" to shut down',
+    ]
+    assert power.reboot_command(5) == [
+        "osascript",
+        "-e",
+        "delay 5",
+        "-e",
+        'tell application "System Events" to restart',
+    ]
+    # delay=0 保持原命令不变
+    assert power.shutdown_command() == [
+        "osascript",
+        "-e",
+        'tell application "System Events" to shut down',
+    ]
+
+
+def test_darwin_headless_delay_uses_shutdown(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(power.sys, "platform", "darwin")
+    monkeypatch.setattr(power, "_macos_gui_session", lambda: False)
+
+    assert power.shutdown_command(90) == ["shutdown", "-h", "+2"]
+    assert power.reboot_command(90) == ["shutdown", "-r", "+2"]
+    assert power.shutdown_command(0) == ["shutdown", "-h", "now"]

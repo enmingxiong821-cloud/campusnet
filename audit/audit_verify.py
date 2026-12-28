@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """通用防护能力审计工装：模板 + 目标档案 → 校验 → 证据 → 底稿。
 
-引擎本身不含任何产品专属逻辑。一个被测产品的取值全部是 {{VAR}} 占位符：
+引擎本身不含产品专属逻辑；但随仓库分发的 checks.spec.json 与 probes/ 是 campusnet
+专用模板（直接查 accounts 表、解析 srun.py、驱动 campusnet Monitor 状态机）。
+换不同产品需要另写模板与探针（参考 examples/ 的无产品示例）；同一产品换目标档案
+或换机器才只需换 --target。占位符约定：
 
   checks.spec.json   技术类别模板：机理 / 影响面 / 命令 / 判据，命令里写 {{VAR}}
   target.json        当前被测目标的取值：engagement、vars、workdir、out_dir
-  --target <file>    换被测产品只换 target，不改引擎
+  --target <file>    同一产品换目标/换机器只换 target；换产品还需换模板与探针
   --var KEY=VALUE    命令行临时覆盖占位符（可重复）
 
 用法:
@@ -20,7 +23,8 @@
     或 --allow-side-effects 才执行；
   - 默认输出目录是系统临时目录下的 audit-verify（不写仓库），用 --out-dir 指定存档目录；
   - 写 evidence.json 前对 output_tail / command / _meta.workdir 做脱敏（SID、主机名、
-    Users 路径），并在 _meta 记录 git commit/version 与模板 sha256。
+    Users 路径），并在 _meta 记录 git commit/version、模板 sha256 与目标档案 sha256；
+    --only 合并旧 evidence 时校验这两个指纹，不匹配即丢弃（审查 P3-97）。
 
 判定语义（按顺序）:
   FAIL         输出命中 fail_on（优先于 pass_on，不论退出码）
@@ -488,6 +492,12 @@ def main(argv: list[str] | None = None) -> int:
     target_path = Path(args.target).resolve()
     target = load_target(target_path)
     spec = load_spec(spec_path)
+    # 审查 P3-97：模板/目标档案指纹写进 _meta，合并旧证据前先比对
+    spec_sha256 = hashlib.sha256(spec_path.read_bytes()).hexdigest()
+    target_sha256 = (
+        hashlib.sha256(target_path.read_bytes()).hexdigest()
+        if target_path.is_file() else ""
+    )
 
     mapping = {
         **builtin_vars(),
@@ -531,11 +541,18 @@ def main(argv: list[str] | None = None) -> int:
     if not args.fresh and evidence_path.is_file():
         try:
             raw = json.loads(evidence_path.read_text(encoding="utf-8"))
-            if isinstance(raw, dict):
-                previous = {k: v for k, v in raw.items() if not k.startswith("_")}
         except (json.JSONDecodeError, OSError):
-            previous = {}
+            raw = {}
+        if isinstance(raw, dict):
+            # 审查 P3-97：模板或目标档案换了（指纹不匹配）就丢弃旧证据，
+            # 不能把上一个产品的 PASS/FAIL 带进新底稿。
+            old_meta = raw.get("_meta") if isinstance(raw.get("_meta"), dict) else {}
+            same_spec = old_meta.get("spec_sha256") == spec_sha256
+            same_target = old_meta.get("target_sha256") == target_sha256
+            if same_spec and same_target:
+                previous = {k: v for k, v in raw.items() if not k.startswith("_")}
     valid_ids = {ck["id"] for _cat, ck in checks}
+    # 审查 P3-97：已删除/改名的检查项不进 results，避免陈旧 FAIL 卡退出码
     previous = {k: v for k, v in previous.items() if k in valid_ids}
 
     results = dict(previous)
@@ -578,7 +595,8 @@ def main(argv: list[str] | None = None) -> int:
             "target": target.get("name", target_path.name),
             "platform": sys.platform,
             "spec": spec_path.name,
-            "spec_sha256": hashlib.sha256(spec_path.read_bytes()).hexdigest(),
+            "spec_sha256": spec_sha256,
+            "target_sha256": target_sha256,
             "commit": commit,
             "version": version,
             "workdir": redactor(str(workdir)),
@@ -605,9 +623,11 @@ def main(argv: list[str] | None = None) -> int:
     if left:
         print(f"[占位符] 未解析（保留原样）：{', '.join(left)}")
     if args.run:
-        bad = [k for k, v in results.items() if v.get("status") in BAD_STATUSES]
-        passed = sum(1 for v in results.values() if v.get("status") == "PASS")
-        print(f"[结论] PASS {passed}/{len(results)}，未通过：{bad or '无'}")
+        # 审查 P3-97：结论与退出码只按当前模板的检查项统计
+        current_ids = [ck["id"] for _cat, ck in checks if ck["id"] in results]
+        bad = [cid for cid in current_ids if results[cid].get("status") in BAD_STATUSES]
+        passed = sum(1 for cid in current_ids if results[cid].get("status") == "PASS")
+        print(f"[结论] PASS {passed}/{len(current_ids)}，未通过：{bad or '无'}")
         return 0 if not bad else 1
     return 0
 

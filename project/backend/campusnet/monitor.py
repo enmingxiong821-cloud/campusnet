@@ -174,11 +174,27 @@ def _int_setting(store: Any, key: str, default: int) -> int:
     旧版 /api/settings 不校验类型，一条 {"interval": "abc"} 就能落库，
     此后 MonitorManager.ensure() 每次 int() 都抛异常、服务再也起不来。
     校验已在 API 边界补上，这里兜的是存量数据。
+
+    审查 P3-29：不再用 `or default` 吞掉 0——0 在 daily_login_limit（不限制）
+    这类键上是合法语义，旧写法把 0 悄悄换成默认值。
     """
     try:
-        return int(store.get_setting(key, default) or default)
+        raw = store.get_setting(key, default)
+        if raw is None:
+            return default
+        return int(raw)
     except (TypeError, ValueError):
         return default
+
+
+def _keep_setting(store: Any, key: str, default: int) -> int:
+    """读裁剪「保留量」设置；<=0 是存量脏值，退回默认（审查 P3-29）。
+
+    storage 的 prune_* 都是 keep=max(1, int(keep))，直接传 0/负数会把整张表
+    清到只剩 1 条——API 边界已用范围拦截，这里兜旧库里已有的脏值。
+    """
+    value = _int_setting(store, key, default)
+    return default if value <= 0 else value
 
 
 class Monitor:
@@ -239,7 +255,14 @@ class Monitor:
         self._quiet_announced: set[tuple[int, str, str]] = set()
         # 网络匹配跳过事件去重：(账号, 当前网络指纹)。同一网络状态下只写一条。
         self._match_announced: set[tuple[int, str]] = set()
+        # 已发送 WOL 的进程内去重：(plan_id, 日期)。mark_wake_plan_run 写库失败时
+        # last_run_at 没更新，下一轮 should_fire 仍为 True，靠它避免重复发魔术包
+        # （审查 P3-20）。
+        self._wake_sent: set[tuple[int, str]] = set()
         self.last_results: list[dict[str, Any]] = []
+        # 最近一轮真实检测完成的时间（time.time）；抢锁失败复用 last_results 时
+        # 不更新，供 /api/check 标 checked_at 与判断结果新旧（审查 P3-18）。
+        self.last_results_at: float | None = None
         self.running = False
         # 只有后台循环里的检测才该被 stop() 打断。
         # 手动「立即检测」走的是同一条路径，但监控线程通常没在跑，
@@ -424,14 +447,13 @@ class Monitor:
                     # 避免密集空转；这不代表 online=True，CLI 仍返回失败码。
                     # 暂停中的账号既不算失败也不算恢复：用户主动下线后，
                     # 不该因为「没网」被拉回 retry_interval 密集重试。
-                    ok = (
-                        all(
-                            r.get("online")
-                            or r.get("state") in (STATE_UNKNOWN, STATE_PAUSED)
-                            for r in results
-                        )
-                        if results
-                        else False
+                    # 审查 P3-22：没有启用账号时 results 为空，按 all_ok 处理——
+                    # 旧写法空结果恒为 False，会让 daemon 按 retry_interval（~5 秒）
+                    # 永久空转，而不是按 interval 等待。
+                    ok = all(
+                        r.get("online")
+                        or r.get("state") in (STATE_UNKNOWN, STATE_PAUSED)
+                        for r in results
                     )
                     all_unknown = _all_unknown(results)
                     self._unknown_rounds = self._unknown_rounds + 1 if all_unknown else 0
@@ -493,6 +515,10 @@ class Monitor:
     def _maybe_sample_quality(self) -> None:
         """按 quality_interval 节流采样网络质量；关闭时什么都不做。"""
         if not bool(self.store.get_setting("quality_enabled", DEFAULT_QUALITY_ENABLED)):
+            return
+        # 审查 P3-22：没有启用账号时不做后台质量采样（默认网关/canary 采样
+        # 对空配置没有意义，只是定期白耗 ipconfig/HTTP 开销）。
+        if not self.store.list_accounts(enabled_only=True):
             return
         gap = max(5, _int_setting(self.store, "quality_interval", DEFAULT_QUALITY_INTERVAL))
         now = time.monotonic()
@@ -606,28 +632,55 @@ class Monitor:
         if not plans:
             return
         now = datetime.now()
+        today = now.strftime("%Y-%m-%d")
         for plan in plans:
-            schedule = wakeplan.parse_schedule(plan.schedule)
-            if schedule is None:
-                continue
-            last_run = wakeplan.parse_last_run(plan.last_run_at)
-            if not wakeplan.should_fire(schedule, now, last_run):
-                continue
+            # 审查 P3-20：单条计划的任何异常（解析、发送、标记、写事件）都只影响
+            # 它自己，不能让本轮其它计划被跳过，更不能穿出 _loop。
             try:
-                wakeplan.send_wol(plan.mac, plan.broadcast, plan.port)
-            except Exception as exc:  # noqa: BLE001 - 单条失败不影响其它计划
-                self.store.add_event(
-                    f"唤醒计划 {plan.name} 发送失败：{type(exc).__name__}: {exc}",
+                schedule = wakeplan.parse_schedule(plan.schedule)
+                if schedule is None:
+                    continue
+                last_run = wakeplan.parse_last_run(plan.last_run_at)
+                if not wakeplan.should_fire(schedule, now, last_run):
+                    continue
+                dedupe_key = (plan.id, today)
+                if dedupe_key in self._wake_sent:
+                    continue
+                try:
+                    wakeplan.send_wol(plan.mac, plan.broadcast, plan.port)
+                except Exception as exc:  # noqa: BLE001 - 单条失败不影响其它计划
+                    self._safe_add_event(
+                        f"唤醒计划 {plan.name} 发送失败：{type(exc).__name__}: {exc}",
+                        level="warning",
+                        stage="wake",
+                    )
+                    continue
+                self._wake_sent.add(dedupe_key)
+                if len(self._wake_sent) > 256:
+                    self._wake_sent = {
+                        key for key in self._wake_sent if key[1] == today
+                    }
+                try:
+                    self.store.mark_wake_plan_run(plan.id, now)
+                except Exception as exc:  # noqa: BLE001 - 写库失败不再重发魔术包
+                    self._safe_add_event(
+                        f"唤醒计划 {plan.name} 已发送，但记录运行时间失败："
+                        f"{type(exc).__name__}: {exc}",
+                        level="warning",
+                        stage="wake",
+                    )
+                    continue
+                self._safe_add_event(
+                    f"唤醒计划 {plan.name} 已发送 WOL 到 {plan.mac}",
+                    level="info",
+                    stage="wake",
+                )
+            except Exception as exc:  # noqa: BLE001 - 单条计划异常隔离
+                self._safe_add_event(
+                    f"唤醒计划 {plan.name} 调度异常：{type(exc).__name__}: {exc}",
                     level="warning",
                     stage="wake",
                 )
-                continue
-            self.store.mark_wake_plan_run(plan.id, now)
-            self.store.add_event(
-                f"唤醒计划 {plan.name} 已发送 WOL 到 {plan.mac}",
-                level="info",
-                stage="wake",
-            )
 
     def _check_network_identity(self, account: Account) -> None:
         """SSID 身份检查，结果只记事件，不阻断流程。
@@ -659,7 +712,9 @@ class Monitor:
                 )
                 check = wifi_mod.connect_campus_wifi(wanted)
                 if check.ok:
-                    self.store.add_event(
+                    # 审查 P3-21：身份检查里的写事件全部走 _safe_add_event，
+                    # 写库失败也不能把异常抛进检测主流程。
+                    self._safe_add_event(
                         f"{account.name}: 无线已自动连回 - {check.detail}",
                         level="info",
                         stage="wifi",
@@ -667,7 +722,7 @@ class Monitor:
                     )
                     self.emit_progress(account, "wifi", check.detail)
                     return
-                self.store.add_event(
+                self._safe_add_event(
                     f"{account.name}: 无线自动连回失败 - {check.detail}",
                     level="warning",
                     stage="wifi",
@@ -676,7 +731,7 @@ class Monitor:
                 self.emit_progress(account, "warn", check.detail)
                 return
         except Exception as exc:  # noqa: BLE001 - 身份检查失败绝不能打断检测
-            self.store.add_event(
+            self._safe_add_event(
                 f"{account.name}: 网络身份检查异常 - {type(exc).__name__}: {exc}",
                 level="warning",
                 stage="wifi",
@@ -687,7 +742,7 @@ class Monitor:
             self.emit_progress(account, "wifi", check.detail)
             return
         self.emit_progress(account, "warn", check.detail)
-        self.store.add_event(
+        self._safe_add_event(
             f"{account.name}: {check.detail}",
             level="warning",
             stage="wifi",
@@ -844,7 +899,8 @@ class Monitor:
                 account.id, account.name, outcome.online, outcome.state, outcome.message
             )
         except Exception as exc:  # noqa: BLE001 - 通知失败绝不打断检测
-            self.store.add_event(
+            # 审查 P3-21：异常路径的写事件不能再抛（否则检测结果被改判异常）。
+            self._safe_add_event(
                 f"{account.name}: 通知发送异常 - {type(exc).__name__}: {exc}",
                 level="warning",
                 stage="notify",
@@ -853,7 +909,7 @@ class Monitor:
             return
         if kind:
             label = "恢复" if kind == "recovered" else "连续失败"
-            self.store.add_event(
+            self._safe_add_event(
                 f"{account.name}: 已发送{label}通知",
                 level="info",
                 stage="notify",
@@ -1456,8 +1512,18 @@ class Monitor:
         )
 
     def check_all(self) -> list[dict[str, Any]]:
+        """跑一轮检测；抢不到锁时返回上一轮结果（兼容旧调用方）。"""
+        results, _fresh = self.try_check_all()
+        return results
+
+    def try_check_all(self) -> tuple[list[dict[str, Any]], bool]:
+        """跑一轮检测，返回 (结果, 是否本轮新鲜结果)（审查 P3-18）。
+
+        HTTP 手动检测要区分「这次真跑了一轮」和「后台正在跑、只能拿到上一轮
+        甚至空结果」——后者不该当成检测结论展示。
+        """
         if not self._lock.acquire(blocking=False):
-            return self.last_results
+            return self.last_results, False
         self.running = True
         try:
             accounts = self.store.list_accounts(enabled_only=True)
@@ -1472,7 +1538,9 @@ class Monitor:
                     # 这里按「本轮未知」记：不写 offline（_check_account 可能在
                     # 任何一步抛，我们并不知道它到底在不在线），也就不进连续失败
                     # 计数、不误发掉线通知。
-                    self.store.add_event(
+                    # 审查 P3-21：异常处理路径自身写事件也可能失败（磁盘满/库锁），
+                    # 必须走 _safe_add_event，否则剩余账号全部不再检测。
+                    self._safe_add_event(
                         f"{account.name}: 本轮检测异常 - {type(exc).__name__}: {exc}",
                         level="error",
                         stage="monitor",
@@ -1491,6 +1559,7 @@ class Monitor:
                 if self.on_event:
                     self.on_event(outcome.as_dict())
             self.last_results = results
+            self.last_results_at = time.time()
             self._prune_events()
             self._prune_aux_tables()
             # DDNS 自己会按 interval 节流；这里只负责给自动更新一个驱动力，
@@ -1512,7 +1581,7 @@ class Monitor:
                     usage_mod.maybe_sample(self.store)
                 except Exception:  # noqa: BLE001
                     pass
-            return results
+            return results, True
         finally:
             self.running = False
             self._lock.release()
@@ -1530,7 +1599,7 @@ class Monitor:
         settings 是单行覆盖，不增长也不参与裁剪。
         """
         try:
-            keep = _int_setting(self.store, "max_events", DEFAULT_MAX_EVENTS)
+            keep = _keep_setting(self.store, "max_events", DEFAULT_MAX_EVENTS)
             removed = self.store.prune_events(keep)
             if not removed:
                 return
@@ -1561,14 +1630,15 @@ class Monitor:
             # 只在裁剪首次生效时留一条事件，之后靠 settings 查统计
             if not self._prune_announced:
                 self._prune_announced = True
-                self.store.add_event(
+                self._safe_add_event(
                     f"事件日志已启用自动裁剪（保留最近 {keep} 条），"
                     f"本次裁掉 {removed} 条；后续统计见 settings.{PRUNE_STATS_KEY}",
                     level="info",
                     stage="maintenance",
                 )
         except Exception as exc:  # noqa: BLE001
-            self.store.add_event(
+            # 审查 P3-21：异常处理路径写事件失败不能再抛出去带走本轮 check_all。
+            self._safe_add_event(
                 f"事件裁剪失败: {exc}", level="error", stage="maintenance"
             )
 
@@ -1591,9 +1661,15 @@ class Monitor:
             (self.store.prune_login_attempts, "login_attempts_keep_days", DEFAULT_LOGIN_ATTEMPTS_KEEP_DAYS),
         ):
             try:
-                fn(_int_setting(self.store, key, default))
+                fn(_keep_setting(self.store, key, default))
             except Exception:  # noqa: BLE001 - 单张表裁剪失败不影响其它表
                 pass
+        # 审查 P3-26：portal_sessions 原先没有裁剪入口（session_key 算法升级留下的
+        # 孤儿行只能靠 updated_at 兜底）；按 30 天清一次。
+        try:
+            self.store.prune_portal_sessions(30)
+        except Exception:  # noqa: BLE001 - 同上，裁剪失败不影响检测
+            pass
 
     def prune_stats(self) -> dict[str, Any]:
         """裁剪统计，从 settings 读，不受 events 裁剪影响。"""
@@ -1604,7 +1680,7 @@ class Monitor:
             "last_removed": 0,
             "last_at": None,
             "total_removed": self._prune_total_removed,
-            "keep": _int_setting(self.store, "max_events", DEFAULT_MAX_EVENTS),
+            "keep": _keep_setting(self.store, "max_events", DEFAULT_MAX_EVENTS),
             "suppressed": self._prune_log_suppressed,
         }
 

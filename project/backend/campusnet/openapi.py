@@ -62,6 +62,14 @@ _SUMMARIES: dict[tuple[str, str], str] = {
     ("POST", "/api/notify/test"): "按当前配置发送测试通知",
     ("GET", "/api/quality"): "网络质量：最近采样、历史与汇总",
     ("POST", "/api/quality/sample"): "立即采样一次网络质量",
+    # 审查 P3-32：v2.9+ 新增的 ddns / usage 路由原先没登记，契约里回落到裸
+    # 「METHOD 路径」，与「主要接口有中文说明」的宣发不一致。
+    ("GET", "/api/ddns"): "查看 DDNS 配置与状态",
+    ("POST", "/api/ddns/update"): "立即更新 DDNS 记录",
+    ("GET", "/api/usage"): "查询会话用量（SRUN，免凭据）",
+    ("POST", "/api/usage/sample"): "立即采样一次会话用量",
+    ("GET", "/api/usage/history"): "查看用量采样历史",
+    ("GET", "/api/usage/summary"): "今日用量汇总",
     ("GET", "/api/speed"): "网速体检（链路 / TCP / 限流 / 电源 / DNS）",
     ("POST", "/api/speed/test"): "多线程并发测速",
     ("POST", "/api/speed/fix"): "应用或恢复网速调优设置（需 confirm）",

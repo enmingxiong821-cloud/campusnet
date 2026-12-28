@@ -208,6 +208,24 @@ async function loginByFetch(portal, username, password, fields, mode, timeoutMs 
   } finally {
     clearTimeout(timer);
   }
+  // 审查 P3-50：redirect:'follow' 下 307/308 会把含密码的表单体原样重发到
+  // 重定向目标。跟随重定向后核对最终地址：跨源（或响应被重定向却读不到
+  // 最终地址）一律判失败，绝不把凭据已转发后的响应当登录成功。
+  if (resp.url) {
+    try {
+      if (typeof URL === 'function' && new URL(resp.url).origin !== new URL(portal).origin) {
+        return {
+          state: 'error',
+          message: `门户登录被重定向到其他源（${new URL(resp.url).origin}），已判失败；请检查门户地址或改用 https`,
+          url: resp.url,
+        };
+      }
+    } catch {
+      // 地址解析失败时交给下方 classify 兜底
+    }
+  } else if (resp.redirected) {
+    return { state: 'error', message: '门户登录发生重定向但无法确认最终地址，已判失败' };
+  }
   return classify(text, resp.status, resp.url);
 }
 
@@ -404,11 +422,16 @@ async function checkOnce(opts) {
     return { skipped: true };
   }
 
+  // 审查 P3-51：本轮探活失败会先把 state.online 置 false；记下上一轮状态，
+  // 本地服务全为 skipped/paused/unknown 时沿用而不是误判掉线。
+  const prevOnline = state.online;
   state.checking = true;
   setBadge('logging');
-  await saveState();
 
   try {
+    // 审查 P3-48：saveState 放进 try，写存储失败也能走 finally 复位 checking，
+    // 不会让后续每轮都被「检测进行中」互斥挡死。
+    await saveState();
     const probe = await probeAll(settings.probeUrls);
     state.lastCheckedAt = Date.now();
 
@@ -448,9 +471,24 @@ async function checkOnce(opts) {
           await saveState();
           return { online: false, via: 'local-service', results, reason: 'no_accounts' };
         }
-        const allOnline = results.every(item => item.online);
+        // 审查 P3-51：skipped（match_ssid/match_gateway 不匹配）、paused（手动下线暂停）、
+        // unknown（暂停时段 / 门户会话未确认）都不是故障结果，不能参与 allOnline 判定；
+        // 否则开启本地服务时徽标会被误刷红，还会触发「校园网已掉线」通知。
+        const decisive = results.filter(item => item && !item.skipped
+          && item.state !== 'paused' && item.state !== 'unknown');
         const summary = results.map(item => item.message).filter(Boolean).join('；')
           || '本地服务已处理这一轮检测';
+        if (!decisive.length) {
+          // 全是跳过/暂停/未确认：这一轮没有可判定的在线结论，沿用上一轮状态
+          // （包括 null），不判成掉线。
+          state.online = prevOnline;
+          state.lastMessage = `本地服务本轮无明确结论：${summary}`;
+          setBadge(prevOnline === true ? 'online' : prevOnline === false ? 'offline' : 'idle');
+          await logEvent('info', 'service', `交给本地服务（无明确结论）：${summary}`);
+          await saveState();
+          return { online: prevOnline, via: 'local-service', results, reason: 'undecided' };
+        }
+        const allOnline = decisive.every(item => item.online);
         state.online = allOnline;
         state.lastMessage = summary;
         setBadge(allOnline ? 'online' : 'offline');
@@ -539,46 +577,58 @@ async function setEnabled(on) {
 /* ------------------------------------------------------------------ 消息 */
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  // 审查 P3-48：分支里任何一步抛错都必须回包，否则调用方的 send() 永远不 resolve
+  // （popup 的按钮一直禁用、选项页轮询卡住）。replied 守卫避免重复回包。
+  let replied = false;
+  const reply = (payload) => {
+    if (replied) return;
+    replied = true;
+    sendResponse(payload);
+  };
   (async () => {
-    switch (msg && msg.type) {
-      case 'getState': {
-        const settings = await load();
-        sendResponse({ ok: true, state, settings, alarms: await chrome.alarms.getAll() });
-        return;
-      }
-      case 'checkNow': {
-        // 审查 P2-40：手动检测把 force 透传给 checkOnce
-        const result = await checkOnce({ force: !!(msg && msg.force) });
-        sendResponse({ ok: true, result, state });
-        return;
-      }
-      case 'setEnabled': {
-        const result = await setEnabled(msg.enabled);
-        sendResponse({ ok: true, ...result, state });
-        return;
-      }
-      case 'applySchedule': {
-        // 设置页改完间隔后调用：改了设置就得重建闹钟，否则新值不生效。
-        sendResponse({ ok: true, enabled: await applySchedule() });
-        return;
-      }
-      case 'openPortal': {
-        const settings = await load();
-        if (!settings.portalUrl) {
-          sendResponse({ ok: false, error: '未配置门户地址' });
+    try {
+      switch (msg && msg.type) {
+        case 'getState': {
+          const settings = await load();
+          reply({ ok: true, state, settings, alarms: await chrome.alarms.getAll() });
           return;
         }
-        const result = await openPortalForManual(settings.portalUrl);
-        sendResponse({ ok: true, result });
-        return;
+        case 'checkNow': {
+          // 审查 P2-40：手动检测把 force 透传给 checkOnce
+          const result = await checkOnce({ force: !!(msg && msg.force) });
+          reply({ ok: true, result, state });
+          return;
+        }
+        case 'setEnabled': {
+          const result = await setEnabled(msg.enabled);
+          reply({ ok: true, ...result, state });
+          return;
+        }
+        case 'applySchedule': {
+          // 设置页改完间隔后调用：改了设置就得重建闹钟，否则新值不生效。
+          reply({ ok: true, enabled: await applySchedule() });
+          return;
+        }
+        case 'openPortal': {
+          const settings = await load();
+          if (!settings.portalUrl) {
+            reply({ ok: false, error: '未配置门户地址' });
+            return;
+          }
+          const result = await openPortalForManual(settings.portalUrl);
+          reply({ ok: true, result });
+          return;
+        }
+        case 'clearEvents': {
+          await chrome.storage.local.set({ events: [] });
+          reply({ ok: true });
+          return;
+        }
+        default:
+          reply({ ok: false, error: `未知消息 ${msg && msg.type}` });
       }
-      case 'clearEvents': {
-        await chrome.storage.local.set({ events: [] });
-        sendResponse({ ok: true });
-        return;
-      }
-      default:
-        sendResponse({ ok: false, error: `未知消息 ${msg && msg.type}` });
+    } catch (e) {
+      reply({ ok: false, error: String((e && e.message) || e) });
     }
   })();
   return true;

@@ -270,3 +270,37 @@ def test_run_plugin_passes_create_no_window_flags(
     result = plugins_mod.run_kind("notify", {})[0]
     assert seen.get("creationflags") == 0x08000000
     assert result.ok is False
+
+
+# ------------------------------------------- 审查 P3-2：enabled=false 不能被 run_named 绕过
+
+
+def test_disabled_plugin_is_not_run_by_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """按名字运行（/api/plugins/run 与 CLI plugin run 的入口）同样不执行禁用插件。"""
+    root = tmp_path / "plugins"
+    _make_plugin(root, "off", "notify", "import sys; sys.exit(3)\n", enabled=False)
+    _use_dir(monkeypatch, root)
+
+    result = plugins_mod.run_named("off", {})
+
+    assert result is not None
+    assert result.ok is False
+    assert "禁用" in result.error
+    assert "退出码" not in result.error  # 子进程根本没启动
+
+
+def test_cli_plugin_run_disabled_reports_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from campusnet import cli
+
+    root = tmp_path / "plugins"
+    _make_plugin(root, "off", "notify", ECHO, enabled=False)
+    _use_dir(monkeypatch, root)
+
+    assert cli.main(["plugin", "run", "off"]) == 1
+
+    out = capsys.readouterr().out
+    assert "[FAIL] off" in out and "禁用" in out

@@ -122,10 +122,21 @@ def _no_window_flags() -> int:
 
 
 def _run(args: list[str], timeout: float = 20.0) -> tuple[int, str]:
-    """跑一条系统命令；非 0 返回码也把输出带回来（netsh 失败原因在输出里）。"""
+    """跑一条系统命令；非 0 返回码也把输出带回来（netsh 失败原因在输出里）。
+
+    审查 P3-92：PowerShell 命令（powershell/pwsh）统一补回 PSModulePath，
+    避免打包运行时或终端改坏环境变量后 NetAdapter 等模块加载失败。
+    """
+    env = None
+    if args:
+        from .bootstart import is_powershell_command, powershell_env
+
+        if is_powershell_command(args[0]):
+            env = powershell_env()
     try:
         proc = subprocess.run(
-            args, capture_output=True, timeout=timeout, creationflags=_no_window_flags()
+            args, capture_output=True, timeout=timeout,
+            creationflags=_no_window_flags(), env=env,
         )
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
         return -1, f"{type(exc).__name__}: {exc}"
@@ -174,7 +185,7 @@ def net_adapters() -> list[dict[str, str]]:
     if not is_windows():
         return []
     rc, out = _run([
-        "powershell", "-NoProfile", "-NonInteractive", "-Command",
+        _powershell_exe(), "-NoProfile", "-NonInteractive", "-Command",
         "Get-NetAdapter -Physical | Where-Object Status -eq 'Up' | ForEach-Object "
         "{ $_.Name + '|' + $_.InterfaceDescription + '|' + $_.LinkSpeed + '|' + $_.MediaType }",
     ])
@@ -214,7 +225,11 @@ def wifi_status() -> dict[str, Any] | None:
     signal = _find_value(pairs, "信号", "Signal")
     recv = _find_value(pairs, "接收速率", "Receive rate")
     tx = _find_value(pairs, "传输速率", "Transmit rate")
-    ssid = _find_value(pairs, "SSID")
+    # 审查 P3-93：'BSSID' 也含 'SSID'，_kv 又丢掉空值行，SSID 为空（隐藏 SSID /
+    # 刚关联）时会误取 BSSID 的 MAC；先过滤掉 BSSID 行（与 wifi.current_ssid 一致）。
+    ssid = _find_value(
+        [(key, value) for key, value in pairs if "bssid" not in key.lower()], "SSID"
+    )
     return {
         "ssid": ssid,
         "signal_pct": int(m.group(1)) if (m := re.search(r"(\d+)\s*%", signal or "")) else None,
@@ -313,7 +328,7 @@ def dns_servers() -> list[dict[str, Any]]:
     if not is_windows():
         return []
     rc, out = _run([
-        "powershell", "-NoProfile", "-NonInteractive", "-Command",
+        _powershell_exe(), "-NoProfile", "-NonInteractive", "-Command",
         "Get-DnsClientServerAddress -AddressFamily IPv4 | Where-Object {$_.ServerAddresses} "
         "| ForEach-Object { $_.InterfaceAlias + '|' + ($_.ServerAddresses -join ',') }",
     ])
@@ -343,7 +358,7 @@ def dns_target_interface() -> str:
     """
     if is_windows():
         rc, out = _run([
-            "powershell", "-NoProfile", "-NonInteractive", "-Command",
+            _powershell_exe(), "-NoProfile", "-NonInteractive", "-Command",
             "Get-NetIPConfiguration | Where-Object { $_.IPv4DefaultGateway -ne $null } "
             "| ForEach-Object { $_.InterfaceAlias + '|' + $_.InterfaceDescription }",
         ])
@@ -524,9 +539,10 @@ def active_ipv4_interfaces() -> list[str]:
 
 
 def _powershell_exe() -> str:
-    import shutil
+    # 审查 P3-92：与 bootstart 共用 powershell → pwsh 回退探测。
+    from .bootstart import powershell_exe
 
-    return shutil.which("powershell") or shutil.which("pwsh") or "powershell"
+    return powershell_exe() or "powershell"
 
 
 def _nic_power_command(disable: bool) -> list[str]:

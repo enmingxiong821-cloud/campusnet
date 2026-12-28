@@ -84,6 +84,7 @@ class LoginForm:
     username_field: str = ""
     password_field: str = ""
     submit_field: str = ""
+    submit_value: str = ""
 
     def classify(self) -> "LoginForm":
         """没显式配置账号/密码字段名时，按字段名启发式猜测。"""
@@ -114,9 +115,33 @@ _FORM_TAG_RE = re.compile(r"<form\b[^>]*>", re.I | re.S)
 _FORM_END_RE = re.compile(r"</form\s*>", re.I)
 _ATTR_RE = re.compile(r"""([\w:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))""")
 _INPUT_RE = re.compile(
-    r"""<input\b[^>]*>|<button\b[^>]*>.*?</button>|<textarea\b[^>]*>.*?</textarea>""",
+    r"""<input\b[^>]*>|<button\b[^>]*>.*?</button>|<textarea\b[^>]*>.*?</textarea>"""
+    r"""|<select\b[^>]*>.*?</select>""",
     re.I | re.S,
 )
+# <option> 可能没有闭合标签；body 到下一个 option / </select> 为止
+_OPTION_RE = re.compile(
+    r"<option\b([^>]*)>(.*?)(?=</option\s*>|<option\b|</select\s*>|$)", re.I | re.S
+)
+_SELECTED_RE = re.compile(r"(?:^|\s)selected\b", re.I)
+
+
+def _select_value(token: str) -> str:
+    """取 <select> 里已选 option 的 value；没有 selected 就取第一个 option。
+
+    option 没写 value 属性时按 HTML 规范用它的文本内容。审查 P3-15
+    """
+    first = ""
+    for match in _OPTION_RE.finditer(token or ""):
+        head, body = match.group(1), match.group(2)
+        attrs = _attrs(head)
+        text = html.unescape(re.sub(r"<[^>]+>", "", body)).strip()
+        value = html.unescape(attrs.get("value", text))
+        if _SELECTED_RE.search(head):
+            return value
+        if not first:
+            first = value
+    return first
 
 # result 字段必须带边界匹配：result:10 / result:12 不是成功。
 # 参考 guet-drcom 的处理（要求 1 后面不是数字），Dr.COM 的 result 还会是 -1。
@@ -164,12 +189,19 @@ def parse_forms(page_html: str) -> list[LoginForm]:
             name = tag_attrs.get("name", "").strip()
             if not name:
                 continue
+            if token.lower().startswith("<select"):
+                # 审查 P3-15：<select> 取已选 option 的 value（默认第一个 option）
+                form.fields[name] = _select_value(token)
+                form.types[name] = "select"
+                continue
             kind = (tag_attrs.get("type") or "").lower()
             if not kind and token.lower().startswith("<button"):
-                kind = "button"
+                # 审查 P3-15：<button> 不写 type 时 HTML 规范默认是 submit
+                kind = "submit"
             if kind in ("submit", "image", "reset", "button", "file"):
                 if kind == "submit" and not form.submit_field:
                     form.submit_field = name
+                    form.submit_value = tag_attrs.get("value", "")
                 continue
             value = tag_attrs.get("value", "")
             if not value and token.lower().startswith("<textarea"):
@@ -390,6 +422,27 @@ def _is_credential_failure(message: str) -> bool:
     return any(hint.lower() in low for hint in _CREDENTIAL_FAILURE_HINTS)
 
 
+def _extra_alias(extra: dict[str, Any], *names: str) -> str:
+    """从附加字段里按别名顺序取第一个非空值（审查 P3-16）。"""
+    for name in names:
+        value = (extra or {}).get(name)
+        if value is not None and str(value).strip():
+            return str(value).strip()
+    return ""
+
+
+def _login_ip_mac(extra: dict[str, Any]) -> tuple[str, str]:
+    """统一解析附加字段里的 IP / MAC（审查 P3-16）。
+
+    discovery 会把表单隐藏域原名写回 extra_fields，Dr.COM/锐捷门户常见
+    user_ip / user_mac；只认 ip / mac 会让登录用 uuid.getnode() 猜的 MAC。
+    """
+    return (
+        _extra_alias(extra, "ip", "user_ip", "wlanuserip"),
+        _extra_alias(extra, "mac", "user_mac"),
+    )
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D102, ANN001
         return None
@@ -604,10 +657,12 @@ def classify_response(body: str, status: int, final_url: str) -> LoginResult:
     if looks_already_authenticated(final_url):
         return LoginResult("success", "门户跳转到登录成功页", final_url)
 
-    if probe_mod.is_portal_url(final_url) and status in (200, 302, 401, 403):
+    # 审查 P3-14：_fetch 对 301/302/303/307/308 都会解析 Location 作为 final_url，
+    # 判定表也要认这几个跳转码，否则 301/307/308 的成功跳转会被判成 error。
+    if probe_mod.is_portal_url(final_url) and status in (200, 301, 302, 303, 307, 308, 401, 403):
         return LoginResult("failed", "提交后仍停留在登录页", f"status={status} url={final_url}")
 
-    if status in (200, 302, 303):
+    if status in (200, 301, 302, 303, 307, 308):
         return LoginResult("success", "未匹配到明确失败标记，按成功处理", f"status={status}")
 
     return LoginResult("error", f"门户返回异常状态 {status}", f"status={status} url={final_url}")
@@ -1378,7 +1433,7 @@ def auto_login(
 
     candidates = _auto_mode_candidates(account, page, final_url)
     emit("parse", f"候选登录方式：{' → '.join(candidates)}")
-    last = LoginResult("error", "没有可用的登录方式", "")
+    attempts: list[tuple[str, LoginResult]] = []
     for mode in candidates:
         emit("retry", f"自动模式尝试 {mode}")
         result = _login_by_mode(
@@ -1393,12 +1448,29 @@ def auto_login(
                 f"auto={mode} {result.detail}".strip(),
                 result.terminal,
             )
-        last = result
+        attempts.append((mode, result))
         if result.terminal:
             break
         emit("warn", f"{mode} 未成功（{result.message}），尝试下一种方式")
+    if not attempts:
+        return LoginResult("error", "自动模式未成功：没有可用的登录方式", "")
+    # 审查 P3-13：不能拿最后一个候选的错误盖掉更具体的原因——终态优先，
+    # 其次 failed（门户明确说失败）优先于 error（协议/页面形态不匹配），
+    # 同级取靠前的候选（越靠前越贴近识别出的厂商）。detail 里带全部候选原因。
+    best_mode, best = min(
+        attempts,
+        key=lambda item: (
+            0 if item[1].terminal else 1,
+            0 if item[1].state == "failed" else 1,
+        ),
+    )
+    summary = "；".join(f"{mode}: {res.message}" for mode, res in attempts)
+    detail = f"auto={best_mode} {best.detail}".strip()
     return LoginResult(
-        last.state, f"自动模式未成功：{last.message}", last.detail, last.terminal
+        best.state,
+        f"自动模式未成功：{best.message}",
+        f"{detail} | 各候选：{summary}",
+        best.terminal,
     )
 
 
@@ -1526,7 +1598,7 @@ def srun_config_for(
     from . import srun as srun_mod
 
     base = (account.portal_url or "").strip()
-    ip = account.extra_fields.get("ip") or account.extra_fields.get("user_ip") or ""
+    ip = _extra_alias(account.extra_fields, "ip", "user_ip", "wlanuserip")
     if not ip and guess_ip:
         ip = _local_ip_for_portal(base)
 
@@ -1634,13 +1706,15 @@ def drcom_login(
     if not base:
         return LoginResult("error", "未配置门户地址", "")
     cookies = session_mod.load(store, base, account.username)
+    # 审查 P3-16：统一解析 user_ip / user_mac 等别名
+    ip, mac = _login_ip_mac(account.extra_fields)
     try:
         state, message, detail = drcom_mod.login(
             base,
             account.username,
             account.password,
-            ip=account.extra_fields.get("ip", ""),
-            mac=account.extra_fields.get("mac", ""),
+            ip=ip,
+            mac=mac,
             timeout=10.0,
             on_progress=emit,
             cookies=cookies,
@@ -1698,6 +1772,9 @@ def eportal_login(
     # 变空回落 local_ip（VPN/多网卡下猜错出口），门户报源 IP 不一致（审查 P2-18）。
     if not extra.get("ip") and extra.get("user_ip"):
         extra["ip"] = str(extra.get("user_ip") or "").strip()
+    # 审查 P3-16：user_mac 是 mac 的别名（discovery 把隐藏域原名写回 extra_fields）
+    if not extra.get("mac") and extra.get("user_mac"):
+        extra["mac"] = str(extra.get("user_mac") or "").strip()
     if "wlanuserip" not in extra and (extra.get("ip") or extra.get("user_ip")):
         hints.pop("wlanuserip", None)
         hints.pop("ip", None)
@@ -1751,13 +1828,15 @@ def ruijie_login(
     if not base:
         return LoginResult("error", "未配置门户地址", "")
     cookies = session_mod.load(store, base, account.username)
+    # 审查 P3-16：统一解析 user_ip / user_mac 等别名
+    ip, mac = _login_ip_mac(account.extra_fields)
     try:
         state, message, detail = ruijie_mod.login(
             base,
             account.username,
             account.password,
-            ip=account.extra_fields.get("ip", ""),
-            mac=account.extra_fields.get("mac", ""),
+            ip=ip,
+            mac=mac,
             query_string=account.extra_fields.get("queryString", ""),
             insecure=base.lower().startswith("https"),
             timeout=10.0,

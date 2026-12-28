@@ -550,3 +550,70 @@ def test_example_template_runs_cross_platform(tmp_path):
     assert ev["X1-01"]["status"] == "PASS"
     assert ev["X1-02"]["status"] == "PASS"
     assert rc == 0
+
+
+# ---------------------------------------------------------------- 证据合并（审查 P3-97）
+
+
+def test_cli_merge_ignores_stale_evidence_ids(tmp_path):
+    """审查 P3-97：旧 evidence 里已删除/改名的检查项不参与合并、不卡退出码。"""
+    spec_path = _write(tmp_path, "s.json", _spec(_check(id="A-01")))
+    base = ["--spec", str(spec_path), "--target", str(tmp_path / "none.json"),
+            "--out-dir", str(tmp_path), "--run"]
+    assert av.main(base + ["--only", "A-01"]) == 0
+    ev_path = tmp_path / "evidence.json"
+    ev = json.loads(ev_path.read_text(encoding="utf-8"))
+    ev["Z-99"] = {"id": "Z-99", "status": "FAIL", "note": "stale"}
+    ev_path.write_text(json.dumps(ev, ensure_ascii=False), encoding="utf-8")
+    assert av.main(base + ["--only", "A-01"]) == 0
+    ev = json.loads(ev_path.read_text(encoding="utf-8"))
+    assert set(ev) - {"_meta"} == {"A-01"}
+
+
+def test_cli_merge_discards_evidence_when_spec_changes(tmp_path):
+    """审查 P3-97：同一 out_dir 换模板（spec hash 变化）自动丢弃旧 evidence。"""
+    spec_path = tmp_path / "s.json"
+    spec_path.write_text(
+        json.dumps(_spec(_check(id="A-01"), _check(id="A-02")), ensure_ascii=False),
+        encoding="utf-8",
+    )
+    base = ["--spec", str(spec_path), "--target", str(tmp_path / "none.json"),
+            "--out-dir", str(tmp_path), "--run"]
+    assert av.main(base + ["--only", "A-01"]) == 0
+    ev = json.loads((tmp_path / "evidence.json").read_text(encoding="utf-8"))
+    assert set(ev) - {"_meta"} == {"A-01"}
+    # 模板内容改（ID 不变）→ 指纹不匹配，旧 A-01 不得带进新底稿
+    spec_path.write_text(
+        json.dumps(
+            _spec(
+                _check(id="A-01", command=[sys.executable, "-c", "print('ok2')"]),
+                _check(id="A-02"),
+            ),
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    assert av.main(base + ["--only", "A-02"]) == 0
+    ev = json.loads((tmp_path / "evidence.json").read_text(encoding="utf-8"))
+    assert set(ev) - {"_meta"} == {"A-02"}
+
+
+def test_cli_merge_discards_evidence_when_target_changes(tmp_path):
+    """审查 P3-97：同一 out_dir 换目标档案自动丢弃旧 evidence；同目标仍可合并。"""
+    spec_path = _write(tmp_path, "s.json", _spec(_check(id="A-01"), _check(id="A-02")))
+    t1 = _write(tmp_path, "t1.json", {"name": "target-1"})
+    t2 = _write(tmp_path, "t2.json", {"name": "target-2"})
+    base = ["--spec", str(spec_path), "--out-dir", str(tmp_path), "--run"]
+    assert av.main(base + ["--target", str(t1), "--only", "A-01"]) == 0
+    ev = json.loads((tmp_path / "evidence.json").read_text(encoding="utf-8"))
+    assert set(ev) - {"_meta"} == {"A-01"}
+    assert len(ev["_meta"]["target_sha256"]) == 64
+    first_hash = ev["_meta"]["target_sha256"]
+    assert av.main(base + ["--target", str(t2), "--only", "A-02"]) == 0
+    ev = json.loads((tmp_path / "evidence.json").read_text(encoding="utf-8"))
+    assert set(ev) - {"_meta"} == {"A-02"}
+    assert ev["_meta"]["target_sha256"] != first_hash
+    # 同一目标继续 --only：仍按 check id 合并
+    assert av.main(base + ["--target", str(t2), "--only", "A-01"]) == 0
+    ev = json.loads((tmp_path / "evidence.json").read_text(encoding="utf-8"))
+    assert set(ev) - {"_meta"} == {"A-01", "A-02"}
