@@ -1127,14 +1127,12 @@ def test_retry_backoff_wait_honors_stop(
     def no_sleep(seconds: float) -> None:
         raise AssertionError(f"退避走了 time.sleep({seconds})，而不是 self._stop.wait")
 
-    # 不靠墙钟断言：慢机器上 <1s 可能假红，这里直接钉死「不许调 time.sleep」
+    # 不靠墙钟断言：慢机器上 <1s 可能假红（Windows 3.10 CI 实测偶有 5s 调度毛刺），
+    # 这里直接钉死「不许调 time.sleep」——真退回裸 sleep 时 no_sleep 会抛。
     monkeypatch.setattr(monitor_mod.time, "sleep", no_sleep)
-    started = time.monotonic()
     mon.check_account(store.get_account(acc_id))
-    elapsed = time.monotonic() - started
 
     assert calls["n"] == 1, "叫停后不该继续重试"
-    assert elapsed < 2.0, "退避应被 stop 立即打断，而不是等满 3 秒"
 
 
 def test_manager_ensure_creates_single_monitor_under_concurrency(

@@ -521,15 +521,49 @@ def test_restore_defaults_non_windows(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture()
 def fast_speedtest_clock(monkeypatch: pytest.MonkeyPatch):  # noqa: ANN001, ANN201
-    """把测速等待压到 0.2s 上限。
+    """把测速的「睡满整秒」换成「等 worker 线程读完」。
 
     源码把 seconds 下限钳在 1.0（max(1.0, ...)），传 0.05 也还是睡满 1 秒；
-    匹配的下载/上传字节数在 0.2s 回环内早就读完，等整秒纯属白等。
+    匹配的下载/上传字节数在回环内早就读完，等整秒纯属白等。但固定只睡 0.2s
+    在慢的 Windows CI 上不够——线程还没连上/没读完就被 stop 了，测速结果
+    ok=False（v2.17.0 review4 修复后 CI Windows 3.12 实测 4 条 speedtest 用例红）。
+    所以在 _speedtest_targets 的计时 sleep 里改看它的线程表：等 worker 自己
+    跑完（读到响应体 EOF）就返回；其余场景的 sleep 仍压到 0.2s 上限。
     """
+    import sys
+
     real_sleep = time.sleep
 
     def capped_sleep(seconds: float) -> None:
-        real_sleep(min(float(seconds), 0.2))
+        secs = float(seconds)
+        if secs >= 1.0:
+            frame = sys._getframe(1)
+            where = frame.f_code.co_name
+            if where == "_speedtest_targets" and isinstance(
+                frame.f_locals.get("threads"), list
+            ) and frame.f_locals["threads"]:
+                # 下载：worker 读完测试响应体（256KB）就自行退出，等它们跑完。
+                threads = frame.f_locals["threads"]
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline and any(t.is_alive() for t in threads):
+                    real_sleep(0.01)
+                return
+            if where == "speedtest_upload" and isinstance(
+                frame.f_locals.get("counts"), list
+            ):
+                # 上传：worker 不收到 stop 不会退出，等到有字节入账就够；
+                # 全部 worker 已失败退出（如 _upload_connection 抛错）则立刻返回。
+                counts = frame.f_locals["counts"]
+                threads = frame.f_locals.get("threads") or []
+                deadline = time.monotonic() + 5.0
+                while (
+                    time.monotonic() < deadline
+                    and sum(counts) <= 0
+                    and (not threads or any(t.is_alive() for t in threads))
+                ):
+                    real_sleep(0.01)
+                return
+        real_sleep(min(secs, 0.2))
 
     monkeypatch.setattr(sp.time, "sleep", capped_sleep)
 
