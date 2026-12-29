@@ -3840,6 +3840,10 @@ def test_slow_header_trickle_hits_total_deadline(
                     break
             except TimeoutError:
                 pass
+            except OSError:
+                # Windows 下服务端关闭时 recv 可能抛 ConnectionAbortedError（10053）
+                closed = True
+                break
             time.sleep(0.05)
     elapsed = time.monotonic() - start
     assert closed
