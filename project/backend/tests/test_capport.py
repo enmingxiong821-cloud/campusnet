@@ -60,7 +60,7 @@ def api_server():
         },
     )
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thread.start()
     yield f"http://127.0.0.1:{httpd.server_address[1]}", handler
     httpd.shutdown()
@@ -129,12 +129,25 @@ def test_fetch_follows_redirect(api_server) -> None:  # noqa: ANN001
     assert handler.requests == 2
 
 
-def test_fetch_http_error_and_unreachable(api_server) -> None:  # noqa: ANN001
+def test_fetch_http_error_and_unreachable(api_server, monkeypatch) -> None:  # noqa: ANN001
     base, handler = api_server
     handler.status = 404
     result = capport.fetch(f"{base}/api", timeout=5)
     assert result.ok is False and "404" in result.detail
-    assert capport.fetch("http://127.0.0.1:1/api", timeout=1).ok is False
+
+    import urllib.error
+
+    class _RefusedOpener:
+        def open(self, request, timeout=None):  # noqa: ANN001, ANN201
+            raise urllib.error.URLError(ConnectionRefusedError(111, "Connection refused"))
+
+    # 不真连 127.0.0.1:1：Windows 连死端口被拒要 ~1s，只验 URLError 的映射。
+    monkeypatch.setattr(
+        capport.probe_mod, "_build_follow_opener", lambda insecure=False: _RefusedOpener()
+    )
+    unreachable = capport.fetch("http://127.0.0.1:1/api", timeout=1)
+    assert unreachable.ok is False and "连不上" in unreachable.detail
+
     bad = capport.fetch("ftp://x/api")
     assert bad.ok is False and "http" in bad.detail
 

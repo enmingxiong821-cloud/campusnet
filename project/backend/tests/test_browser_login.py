@@ -417,15 +417,19 @@ def test_browser_login_errors_when_both_fill_methods_fail(
 
 
 SUBMIT_SELECTOR = (
-    "#login-account, input[type=submit], button[type=submit], "
-    "#loginSubmitBtn, .login-btn, button"
+    "#login-account",
+    "input[type=submit]",
+    "button[type=submit]",
+    "#loginSubmitBtn",
+    ".login-btn",
+    "button",
 )
 
 
 def test_browser_login_reports_submit_click_failure(
     monkeypatch: pytest.MonkeyPatch, account: Account
 ) -> None:
-    page = _Page(fail_click=[SUBMIT_SELECTOR])
+    page = _Page(fail_click=SUBMIT_SELECTOR)
     _install_fake_playwright(monkeypatch, page, {})
     _patch_probe(monkeypatch, online=True)
 
@@ -500,7 +504,7 @@ def test_browser_login_closes_browser_even_when_submit_fails(
     monkeypatch: pytest.MonkeyPatch, account: Account
 ) -> None:
     """点击失败走的是早退分支，同样不能漏关浏览器。"""
-    page = _Page(fail_click=["input[type=submit], button[type=submit], #loginSubmitBtn, .login-btn, button"])
+    page = _Page(fail_click=SUBMIT_SELECTOR)
     captured: dict = {}
     _install_fake_playwright(monkeypatch, page, captured)
     _patch_probe(monkeypatch, online=True)

@@ -47,7 +47,7 @@ def test_bootstart_interaction(store, monkeypatch, width):
     server._install_dispatch(handler)
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     httpd.daemon_threads = True
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thread.start()
     try:
         with sync_playwright() as playwright:
@@ -123,7 +123,7 @@ def test_console_keeps_unsaved_settings_and_clears_trimmed_toast_records(store):
     store.set_setting("interval", 45)
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     httpd.daemon_threads = True
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thread.start()
     try:
         with sync_playwright() as playwright:
@@ -193,7 +193,7 @@ def test_console_settings_save_persists_interval_headless_autostart(store):
     store.set_setting("autostart", False)
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     httpd.daemon_threads = True
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thread.start()
     try:
         with sync_playwright() as playwright:
@@ -277,7 +277,7 @@ def test_console_edit_account_says_whether_password_is_kept(store):
     server._install_dispatch(handler)
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     httpd.daemon_threads = True
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thread.start()
     try:
         with sync_playwright() as playwright:

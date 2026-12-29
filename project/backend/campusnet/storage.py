@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import sqlite3
 import threading
@@ -42,6 +43,32 @@ STATE_FAILED = "failed"
 # 手动注销后的暂停期：监控跳过该账号，既不探活也不重登。
 # 与 offline 分开，否则每一轮都在事件里记一次「掉线」，而这是用户主动做的。
 STATE_PAUSED = "paused"
+
+# SQLite INTEGER 是有符号 64 位：越界整数绑定会抛 OverflowError（审查 storage-config-2）。
+_SQLITE_INT_MIN = -(2**63)
+_SQLITE_INT_MAX = 2**63 - 1
+
+
+def _sqlite_int(value: Any) -> Any:
+    """把要落进 SQLite INTEGER 列的值收进有符号 64 位范围（审查 storage-config-2）。
+
+    门户返回 10**20 这类超大整数时 sqlite3 绑定直接抛 OverflowError，把整批用量
+    采样打断；入口处越界/非有限一律按「未知」落 NULL（不伪造 0），与同函数其它
+    缺失字段的语义一致。
+    """
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, int):
+        return value if _SQLITE_INT_MIN <= value <= _SQLITE_INT_MAX else None
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            return None
+        if value < _SQLITE_INT_MIN or value > _SQLITE_INT_MAX:
+            return None
+        return int(value) if value.is_integer() else value
+    return value
 
 
 @dataclass
@@ -465,13 +492,44 @@ class Store:
     def delete_account(self, account_id: int) -> bool:
         with _WRITE_LOCK, self._connection() as conn:
             old = conn.execute(
-                "SELECT portal_url, username FROM accounts WHERE id = ?", (account_id,)
+                "SELECT name, portal_url, username FROM accounts WHERE id = ?", (account_id,)
             ).fetchone()
             cur = conn.execute("DELETE FROM accounts WHERE id = ?", (account_id,))
             # 审查 P3-26：删号后旧会话行会永久遗留（含门户会话标识），顺手清掉。
             if cur.rowcount > 0 and old is not None:
+                # 审查 security-surface-4：events 表不随账号级联删除，正文里
+                # 「账号名/学号: ...」的前缀会原样留在库里并随排查包外发；删号时
+                # 把该 account_id 的事件正文里的账号名/用户名打码（与 bundle 同口径）。
+                self._anonymize_events_for(conn, account_id, old["name"], old["username"])
                 self._forget_portal_session_for(conn, old["portal_url"], old["username"])
             return cur.rowcount > 0
+
+    @staticmethod
+    def _anonymize_events_for(
+        conn: sqlite3.Connection, account_id: int, name: str, username: str
+    ) -> None:
+        """把某账号事件正文里的账号名/用户名打码（审查 security-surface-4）。"""
+        masks: dict[str, str] = {}
+        for raw in (name, username):
+            text = str(raw or "")
+            # 与 bundle._account_mask_map 同口径：1 个字符的名字替换会误伤正文，跳过。
+            if len(text) >= 2:
+                masks.setdefault(text, stealth.mask_name(text))
+        if not masks:
+            return
+        rows = conn.execute(
+            "SELECT id, message FROM events WHERE account_id = ?", (account_id,)
+        ).fetchall()
+        for row in rows:
+            message = str(row["message"] or "")
+            masked = message
+            for raw in sorted(masks, key=len, reverse=True):
+                if raw in masked:
+                    masked = masked.replace(raw, masks[raw])
+            if masked != message:
+                conn.execute(
+                    "UPDATE events SET message = ? WHERE id = ?", (masked, row["id"])
+                )
 
     def set_state(self, account_id: int, state: str) -> None:
         with _WRITE_LOCK, self._connection() as conn:
@@ -898,6 +956,13 @@ class Store:
     # ---------- usage samples ----------
     def add_usage_sample(self, account_id: int, sample: dict[str, Any]) -> int:
         """存一条会话用量采样；缺失字段保留 NULL，不伪造 0。"""
+        devices_raw = sample.get("devices")
+        devices: int | None = None
+        if devices_raw is not None:
+            try:
+                devices = _sqlite_int(int(devices_raw))
+            except (TypeError, ValueError, OverflowError):
+                devices = None
         with _WRITE_LOCK, self._connection() as conn:
             cur = conn.execute(
                 """
@@ -909,13 +974,15 @@ class Store:
                 (
                     int(account_id),
                     1 if sample.get("online") else 0,
-                    sample.get("sum_bytes"),
-                    sample.get("sum_seconds"),
-                    sample.get("user_balance"),
-                    sample.get("wallet_balance"),
+                    # 审查 storage-config-2：入口处把越界整数清成 NULL，避免 sqlite3
+                    # 绑定抛 OverflowError 把整批采样（或接口/CLI）带崩。
+                    _sqlite_int(sample.get("sum_bytes")),
+                    _sqlite_int(sample.get("sum_seconds")),
+                    _sqlite_int(sample.get("user_balance")),
+                    _sqlite_int(sample.get("wallet_balance")),
                     # 审查 P3-24：devices 缺失要保留 NULL，不能落成 0——「设备数未知」
                     # 与「0 台设备」在库里必须可区分，与同函数其它字段语义一致。
-                    None if sample.get("devices") is None else int(sample["devices"]),
+                    devices,
                 ),
             )
             return int(cur.lastrowid or 0)

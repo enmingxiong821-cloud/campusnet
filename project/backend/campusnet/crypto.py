@@ -390,9 +390,15 @@ def decrypt_blob(envelope: object, passphrase: str) -> bytes:
     if not passphrase:
         raise CredentialExportError("导入口令不能为空")
     try:
-        iterations = int(envelope["iterations"])  # type: ignore[arg-type]
-    except (KeyError, TypeError, ValueError) as exc:
+        raw_iterations = envelope["iterations"]
+    except KeyError as exc:
         raise CredentialExportError("导出文件缺少 KDF 参数") from exc
+    # 审查 storage-config-5：iterations 只收真正的整数。bool 是 int 子类要显式拒掉；
+    # JSON 里的 Infinity 会被 json.loads 解析成 float('inf')，旧实现 int(inf) 抛裸
+    # OverflowError，破坏了 CredentialExportError 契约（也不收 float 形态的数值）。
+    if isinstance(raw_iterations, bool) or not isinstance(raw_iterations, int):
+        raise CredentialExportError("导出文件的 KDF 迭代次数参数格式不对（应为整数）")
+    iterations = raw_iterations
     # 迭代次数来自外部文件：设成 2**31 能把单线程挂死，0/负数会让 pbkdf2 抛裸异常。
     if not (1000 <= iterations <= 10_000_000):
         raise CredentialExportError(

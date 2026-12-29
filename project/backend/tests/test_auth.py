@@ -144,7 +144,7 @@ def test_auth_protects_business_api_and_keeps_health_public(tmp_path) -> None:  
     handler = server_mod.build_handler(store, manager, auth=auth, auth_required=True)
     server_mod._install_dispatch(handler)
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thread.start()
     base = f"http://127.0.0.1:{httpd.server_address[1]}"
     try:

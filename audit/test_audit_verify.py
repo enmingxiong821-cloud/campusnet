@@ -854,3 +854,202 @@ def test_cli_empty_checks_spec_is_config_error(tmp_path, capsys):
         ])
     assert exc.value.code == 2
     assert not (tmp_path / "evidence.json").exists()
+
+
+# ---------------------------------------------------------------- G9 审查（detection-audit）
+
+
+def test_load_spec_rejects_bad_category_and_engagement(tmp_path, capsys):
+    """detection-audit-4：类别 id/name 非字符串、engagement 非对象/值非字符串按配置错误退出 2。"""
+    good_checks = _spec(_check())["categories"]
+    bad_specs = [
+        {"categories": [{"name": "n", "checks": [_check()]}]},
+        {"categories": [{"id": 5, "name": "n", "checks": [_check()]}]},
+        {"categories": [{"id": "C", "name": "", "checks": [_check()]}]},
+        {"categories": [{"id": "C", "name": 7, "checks": [_check()]}]},
+        {"engagement": ["x"], "categories": good_checks},
+        {"engagement": {"contract_ref": 5}, "categories": good_checks},
+    ]
+    for idx, payload in enumerate(bad_specs):
+        p = _write(tmp_path, f"bad_cat_{idx}.json", payload)
+        with pytest.raises(SystemExit) as exc:
+            av.load_spec(p)
+        assert exc.value.code == 2, payload
+        assert "配置校验失败" in capsys.readouterr().err
+    # 合法 category id/name 与字符串 engagement 仍通过
+    ok = _spec(_check())
+    ok["engagement"] = {"contract_ref": "C-1"}
+    assert av.load_spec(_write(tmp_path, "ok_engagement.json", ok))["engagement"] == {
+        "contract_ref": "C-1"
+    }
+
+
+def test_cli_only_and_skip_overlap_is_config_error(tmp_path, capsys):
+    """detection-audit-5：--only 与 --skip 覆盖全部选中项时退出 2，不写 evidence/底稿。"""
+    spec_path = _write(tmp_path, "s.json", _spec(_check(id="A-01"), _check(id="B-01")))
+    base = ["--spec", str(spec_path), "--target", str(tmp_path / "none.json"),
+            "--out-dir", str(tmp_path)]
+    for extra in (["--run"], ["--dry-run"], []):
+        with pytest.raises(SystemExit) as exc:
+            av.main(base + ["--only", "A-01", "--skip", "A-01", *extra])
+        assert exc.value.code == 2
+        err = capsys.readouterr().err
+        assert "--only" in err and "--skip" in err
+        assert not (tmp_path / "evidence.json").exists()
+        assert not (tmp_path / "workpaper.md").exists()
+
+
+def test_cli_run_skip_is_recorded_and_partial_skip_keeps_rest(tmp_path):
+    """detection-audit-5：--skip 命中项记 SKIPPED 带原因；--only 剩余项照常执行合并。"""
+    spec_path = _write(tmp_path, "s.json", _spec(
+        _check(id="A-01"), _check(id="A-02"), _check(id="B-01"),
+    ))
+    base = ["--spec", str(spec_path), "--target", str(tmp_path / "none.json"),
+            "--out-dir", str(tmp_path), "--run"]
+    assert av.main(base + ["--only", "A", "--skip", "A-02"]) == 0
+    ev = json.loads((tmp_path / "evidence.json").read_text(encoding="utf-8"))
+    assert set(ev) - {"_meta"} == {"A-01", "A-02"}
+    assert ev["A-01"]["status"] == "PASS"
+    assert ev["A-02"]["status"] == "SKIPPED"
+    assert "--skip" in ev["A-02"]["note"]
+    assert "B-01" not in ev
+    # 全量 --run 里 --skip 命中的项也显式落 SKIPPED，而不是从 results 消失
+    assert av.main(base + ["--skip", "B-01", "--fresh"]) == 0
+    ev = json.loads((tmp_path / "evidence.json").read_text(encoding="utf-8"))
+    assert set(ev) - {"_meta"} == {"A-01", "A-02", "B-01"}
+    assert ev["B-01"]["status"] == "SKIPPED"
+    assert "--skip" in ev["B-01"]["note"]
+    assert ev["A-01"]["status"] == "PASS"
+
+
+def test_cli_merge_uses_var_hash_not_redacted_lookalike(tmp_path):
+    """detection-audit-6：--var 原值脱敏后同形（alice/bob）也不得误合并证据。"""
+    spec_path = _write(tmp_path, "s.json", _spec(_check(id="A-01"), _check(id="A-02")))
+    base = ["--spec", str(spec_path), "--target", str(tmp_path / "none.json"),
+            "--out-dir", str(tmp_path), "--run"]
+    alice = r"C:\Users\alice\proj"
+    bob = r"C:\Users\bob\proj"
+    assert av.main(base + ["--only", "A-01", "--var", f"P={alice}"]) == 0
+    ev = json.loads((tmp_path / "evidence.json").read_text(encoding="utf-8"))
+    assert ev["_meta"]["vars"] == {"P": r"C:\Users\<user>\proj"}
+    assert ev["_meta"]["vars_sha256"]["P"] != alice
+    assert len(ev["_meta"]["vars_sha256"]["P"]) == 64
+    # 脱敏串相同但原值不同 → 哈希不同 → 丢弃旧证据
+    assert av.main(base + ["--only", "A-02", "--var", f"P={bob}"]) == 0
+    ev = json.loads((tmp_path / "evidence.json").read_text(encoding="utf-8"))
+    assert set(ev) - {"_meta"} == {"A-02"}
+    # 同一原值继续 --only：仍按 check id 合并
+    assert av.main(base + ["--only", "A-01", "--var", f"P={bob}"]) == 0
+    ev = json.loads((tmp_path / "evidence.json").read_text(encoding="utf-8"))
+    assert set(ev) - {"_meta"} == {"A-01", "A-02"}
+
+
+def test_cli_merge_uses_workdir_hash_when_redacted_paths_collide(tmp_path, monkeypatch):
+    """detection-audit-6：workdir 脱敏后同形的两个用户路径（alice/bob）不得合并证据。"""
+    spec_path = _write(tmp_path, "s.json", _spec(_check(id="A-01"), _check(id="A-02")))
+    target = _write(tmp_path, "t.json", {
+        "name": "same-target",
+        "workdir": "{{REPO_ROOT}}",
+        # 把 alice/bob 也脱敏成同一串，模拟 builtin 规则在两个用户下脱敏后同形
+        "redact": {"extra": [["alice|bob", "<user>"]]},
+    })
+    repo_alice = tmp_path / "Users" / "alice" / "repo"
+    repo_bob = tmp_path / "Users" / "bob" / "repo"
+    for repo in (repo_alice, repo_bob):
+        repo.mkdir(parents=True)
+    base = ["--spec", str(spec_path), "--target", str(target),
+            "--out-dir", str(tmp_path), "--run"]
+    monkeypatch.setattr(av, "HERE", repo_alice / "audit")
+    assert av.main(base + ["--only", "A-01"]) == 0
+    ev = json.loads((tmp_path / "evidence.json").read_text(encoding="utf-8"))
+    display = ev["_meta"]["workdir"]
+    assert "alice" not in display and "<user>" in display
+    assert len(ev["_meta"]["workdir_sha256"]) == 64
+    first_sha = ev["_meta"]["workdir_sha256"]
+    monkeypatch.setattr(av, "HERE", repo_bob / "audit")
+    assert av.main(base + ["--only", "A-02"]) == 0
+    ev = json.loads((tmp_path / "evidence.json").read_text(encoding="utf-8"))
+    # 若用脱敏串比较，两次 display 相同会被误判同指纹而合并 A-01；哈希指纹不同 → 丢弃
+    assert ev["_meta"]["workdir"] == display
+    assert ev["_meta"]["workdir_sha256"] != first_sha
+    assert set(ev) - {"_meta"} == {"A-02"}
+
+
+def test_manual_check_is_marked_pending_and_excluded_from_conclusion(tmp_path, capsys):
+    """detection-audit-9：manual 检查项不执行命令，记 SKIPPED 之外的待人工确认，不进 PASS 分母。"""
+    manual = _check(id="A-02", manual="现场确认 BIOS Restore AC Power Loss = Power On")
+    for key in ("command", "pass_on", "fail_on"):
+        del manual[key]
+    spec_path = _write(tmp_path, "s.json", _spec(_check(id="A-01"), manual))
+    rc = av.main(["--spec", str(spec_path), "--target", str(tmp_path / "none.json"),
+                  "--out-dir", str(tmp_path), "--run"])
+    assert rc == 0
+    ev = json.loads((tmp_path / "evidence.json").read_text(encoding="utf-8"))
+    assert ev["A-01"]["status"] == "PASS"
+    assert ev["A-02"]["status"] == "MANUAL"
+    assert "待人工确认" in ev["A-02"]["note"]
+    out = capsys.readouterr().out
+    assert "[结论] PASS 1/1" in out
+    workpaper = (tmp_path / "workpaper.md").read_text(encoding="utf-8")
+    assert "待人工确认" in workpaper
+    assert "人工确认：现场确认 BIOS Restore AC Power Loss = Power On" in workpaper
+    assert "待执行" not in workpaper.split("A-02")[1].split("###")[0]
+
+
+def test_load_spec_manual_validation(tmp_path, capsys):
+    """detection-audit-9：manual 项不能同时声明 command/pass_on/fail_on，manual 须非空字符串。"""
+    with pytest.raises(SystemExit) as exc:
+        av.load_spec(_write(tmp_path, "m1.json", _spec(_check(id="A-01", manual="现场确认"))))
+    assert exc.value.code == 2
+    assert "不能同时声明" in capsys.readouterr().err
+    manual = _check(id="A-02")
+    for key in ("command", "pass_on", "fail_on"):
+        del manual[key]
+    manual["manual"] = "   "
+    with pytest.raises(SystemExit) as exc:
+        av.load_spec(_write(tmp_path, "m2.json", _spec(manual)))
+    assert exc.value.code == 2
+    assert "manual 需为非空字符串" in capsys.readouterr().err
+
+
+def test_real_spec_splits_manual_firmware_and_captcha_items():
+    """detection-audit-9/10：C1-02/C2-02 只做可自动验证的部分，BIOS 与门户验证码单列 manual。"""
+    checks = _real_checks()
+    assert "manual" not in checks["C1-02"]
+    assert "Restore AC Power Loss" in checks["C1-02"]["pass_criteria"]
+    c1_03 = checks["C1-03"]
+    assert "manual" in c1_03 and "Restore AC Power Loss" in c1_03["manual"]
+    assert "command" not in c1_03 and "pass_on" not in c1_03
+    c2_02 = checks["C2-02"]
+    assert "manual" not in c2_02
+    assert "源码级" in c2_02["pass_criteria"]
+    assert "C2-03" in c2_02["pass_criteria"]
+    c2_03 = checks["C2-03"]
+    assert "manual" in c2_03 and "验证码" in c2_03["manual"]
+    assert "extra_fields" in c2_03["manual"]
+
+
+def test_cli_timeout_must_be_finite_positive(tmp_path, capsys):
+    """detection-audit-11：--timeout inf/nan/0/负值按配置错误退出 2，不抛 OverflowError。"""
+    spec_path = _write(tmp_path, "s.json", _spec(_check()))
+    base = ["--spec", str(spec_path), "--target", str(tmp_path / "none.json"),
+            "--out-dir", str(tmp_path), "--run"]
+    for bad in ("inf", "-inf", "nan", "0", "-1"):
+        with pytest.raises(SystemExit) as exc:
+            av.main(base + ["--timeout", bad])
+        assert exc.value.code == 2, bad
+        assert "--timeout" in capsys.readouterr().err
+        assert not (tmp_path / "evidence.json").exists()
+
+
+def test_run_check_separates_stdout_and_stderr(tmp_path):
+    """detection-audit-12：stdout 末尾无换行时与 stderr 之间补换行，按行锚定判据不漏判。"""
+    code = "import sys;sys.stdout.write('line1');sys.stderr.write('ERROR boom')"
+    ck = _check(command=[sys.executable, "-c", code],
+                pass_on="(?m)^ERROR boom$", fail_on="Traceback")
+    res = av.run_check(ck, 10, tmp_path)
+    assert res["status"] == "PASS", res
+    assert "line1\nERROR boom" in res["output_tail"]
+    # stderr 为空时 stdout 保持原样，不多补空行
+    plain = av.run_check(_check(command=[sys.executable, "-c", "print('ok')"]), 10, tmp_path)
+    assert plain["output_tail"] in ("ok\n", "ok\r\n")

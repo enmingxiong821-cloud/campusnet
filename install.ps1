@@ -41,12 +41,27 @@ if ($DryRun) {
 $Py = $null
 $verOut = ""
 $seen = $false
+# 审查 ops-platform-2：Windows PowerShell 5.1 下，原生命令往 stderr 写东西且被重定向时
+# （2>$null / 2>&1）会产生 NativeCommandError，配合全局 $ErrorActionPreference = "Stop"
+# 直接抛终止性异常、把整个脚本打断——Microsoft Store 占位的 python、没装解释器的 py
+# （py --version 写 stderr、退出码 103）正是这样，后面的 python3 永远轮不到。
+# 候选探测循环里把 EAP 降到 Continue 并用 try/catch 兜住：探测失败只当成「这个候选不行」，
+# 继续试后面的候选；循环结束后恢复 Stop。
+$ErrorActionPreference = "Continue"
 foreach ($candidate in @("py", "python", "python3")) {
     $found = Get-Command $candidate -ErrorAction SilentlyContinue
     if (-not $found) { continue }
     $seen = $true
-    $out = & $candidate --version 2>$null
-    if ($LASTEXITCODE -ne 0) { continue }
+    $out = $null
+    $code = 1
+    try {
+        $out = & $candidate --version 2>&1
+        $code = $LASTEXITCODE
+    } catch {
+        $code = 1
+        $out = $_.Exception.Message
+    }
+    if ($code -ne 0) { $verOut = ((@($out) -join " ")).Trim(); continue }
     $text = ((@($out) -join " ")).Trim()
     if ($text -match "Python (\d+)\.(\d+)") {
         if ([int]$Matches[1] -gt 3 -or ([int]$Matches[1] -eq 3 -and [int]$Matches[2] -ge 10)) {
@@ -57,6 +72,7 @@ foreach ($candidate in @("py", "python", "python3")) {
     }
     $verOut = $text
 }
+$ErrorActionPreference = "Stop"
 if (-not $Py) {
     if (-not $seen) {
         Die "没找到 Python。请先安装 Python 3.10 或更高版本：https://www.python.org/downloads/（勾选 Add python.exe to PATH）"
@@ -110,11 +126,13 @@ if (Test-Path $RunPy) {
 # ---- 3. 委托给 setup（它做：快捷方式 + 浏览器依赖检查 + 自检 + 下一步指引）----
 if ($DryRun) {
     Say "[预演] 会执行：& $Py `"$RunPy`" setup"
+    # 审查 ops-platform-12：预演时什么都没做，不能再打印「[完成]…桌面已生成快捷方式」。
+    Say "[预演] 以上步骤未实际执行；去掉 -DryRun 再运行才会真正安装并生成快捷方式。"
 } else {
     Say "[信息] 正在运行一键配置……"
     & $Py $RunPy setup
     $code = $LASTEXITCODE
     if ($code -ne 0) { Die "一键配置返回退出码 $code，请阅读上面的输出" }
+    Say "[完成] 安装流程结束。桌面已生成「校园网自连」快捷方式；"
+    Say "        下一步建议：注册开机自启（菜单里有），并添加你的校园网账号。"
 }
-Say "[完成] 安装流程结束。桌面已生成「校园网自连」快捷方式；"
-Say "        下一步建议：注册开机自启（菜单里有），并添加你的校园网账号。"

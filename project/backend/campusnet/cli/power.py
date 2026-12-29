@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import sys
 
@@ -28,19 +29,33 @@ def cmd_power(args: argparse.Namespace) -> int:
             if not pending:
                 print(powerprep_mod.render(preview, as_json=args.json))
                 return powerprep_mod.exit_code(preview)
-            print("将尝试自动修复：")
+            # 审查 ops-platform-7：--json 下 stdout 只能留 JSON，预览与确认提示
+            # 一律走 stderr（input 的提示也写 stdout，所以 json 时传空提示）。
+            stream = sys.stderr if args.json else sys.stdout
+            print("将尝试自动修复：", file=stream)
             for item in pending:
-                print(f"  - {item.name}：{item.detail}")
+                print(f"  - {item.name}：{item.detail}", file=stream)
             try:
-                answer = input("确认执行？[y/N] ")
+                if args.json:
+                    print("确认执行？[y/N] ", end="", file=sys.stderr, flush=True)
+                    answer = input("")
+                else:
+                    answer = input("确认执行？[y/N] ")
             except (EOFError, KeyboardInterrupt):
                 # 没有终端时（双击快捷方式、计划任务、stdin 被重定向）input 直接抛
                 # EOFError，Ctrl-C 抛 KeyboardInterrupt——以前这两种都会带着整条栈
                 # 冒到用户面前。与 menu.py 的处理一致按「取消」算：读不到确认就等于
                 # 没确认，绝不顺着往下走去改注册表和 powercfg。
+                # --json 下仍给出结构化预览并返回 2（取消/未确认），脚本不会误判成功。
+                if args.json:
+                    print(powerprep_mod.render(preview, as_json=True))
+                    return 2
                 print("\n已取消，未做任何修改。")
                 return 0
             if answer.strip().lower() not in ("y", "yes"):
+                if args.json:
+                    print(powerprep_mod.render(preview, as_json=True))
+                    return 2
                 print("已取消，未做任何修改。")
                 return 0
         items = powerprep_mod.run(fix=args.fix, yes=args.yes)
@@ -60,6 +75,12 @@ def cmd_power(args: argparse.Namespace) -> int:
             if getattr(args, "relay", ""):
                 from .. import relay as relay_mod
 
+                # 审查 cli-api-14：负值 / NaN 的 --relay-timeout 让 urllib 抛 ValueError
+                # （relay.wake_via_relay 只接 URLError/TimeoutError/OSError），先拦住。
+                timeout = args.relay_timeout
+                if not math.isfinite(timeout) or timeout <= 0:
+                    print(f"--relay-timeout 必须是正数：{timeout}", file=sys.stderr)
+                    return 2
                 token = args.relay_token or os.environ.get(relay_mod.TOKEN_ENV, "")
                 try:
                     result = relay_mod.wake_via_relay(
@@ -68,9 +89,9 @@ def cmd_power(args: argparse.Namespace) -> int:
                         token,
                         broadcast=args.broadcast if args.broadcast != "255.255.255.255" else "",
                         port=args.port if args.port != 9 else 0,
-                        timeout=args.relay_timeout,
+                        timeout=timeout,
                     )
-                except relay_mod.RelayError as exc:
+                except (relay_mod.RelayError, ValueError) as exc:
                     print(f"中继唤醒失败：{exc}", file=sys.stderr)
                     return 1
                 print(f"中继已发送唤醒包：{result.get('target', '')}（{result.get('mac', '')}）")
@@ -104,13 +125,24 @@ def _run_relay(args: argparse.Namespace) -> int:
         )
         return 2
     allowed = tuple(args.allow_mac or relay_mod.allowed_macs_from_env())
+    # 审查 cli-api-13：越界端口在 relay.make_server 的 socket.bind 抛的是
+    # OverflowError（不是 OSError），命令行上会直接甩 traceback；--port 0 会绑
+    # 随机端口却打印 :0。这里按 1-65535 校验，打印实际绑定的端口。
+    port = args.port
+    if not 1 <= port <= 65535:
+        print(f"--port 必须在 1–65535 之间：{port}", file=sys.stderr)
+        return 2
     try:
-        server = relay_mod.make_server(args.host, args.port, token, allowed)
-    except (relay_mod.RelayError, OSError) as exc:
+        server = relay_mod.make_server(args.host, port, token, allowed)
+    except (relay_mod.RelayError, OSError, OverflowError) as exc:
         print(f"中继启动失败：{exc}", file=sys.stderr)
         return 1
-    print(f"WOL 中继已启动：http://{args.host}:{args.port}/wake")
-    print(f"客户端：power wake --relay http://<本机地址>:{args.port} --relay-token <TOKEN> --mac <MAC>")
+    try:
+        bound_port = int(server.server_address[1])
+    except (AttributeError, IndexError, TypeError, ValueError):
+        bound_port = port
+    print(f"WOL 中继已启动：http://{args.host}:{bound_port}/wake")
+    print(f"客户端：power wake --relay http://<本机地址>:{bound_port} --relay-token <TOKEN> --mac <MAC>")
     print("只接受带令牌的 POST /wake；不要把端口直接暴露到公网，走 Tailscale / WireGuard / 内网。")
     if allowed:
         print("MAC 白名单：" + ", ".join(allowed))

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import socket
 import sys
 from types import SimpleNamespace
@@ -739,6 +740,160 @@ def test_cli_power_prep_without_fixable_item_does_not_ask(
 
     assert cli_mod.main(["power", "prep", "--fix"]) == 0
     assert "已关闭，关机就是真关机" in capsys.readouterr().out
+
+
+# ------------------------------------------------- 审查 ops-platform-7：prep --json
+
+
+@pytest.mark.parametrize("answer", ["y", "yes"])
+def test_cli_power_prep_fix_json_keeps_stdout_pure_json(
+    monkeypatch: pytest.MonkeyPatch, capsys, answer: str  # noqa: ANN001
+) -> None:
+    """审查 ops-platform-7：--fix --json 的预览与确认提示走 stderr，stdout 只留 JSON。"""
+    calls: list[bool] = []
+    monkeypatch.setattr(powerprep, "run", _fake_prep_run(calls, _pending_item()))
+    monkeypatch.setattr("builtins.input", lambda _prompt: answer)
+
+    assert cli_mod.main(["power", "prep", "--fix", "--json"]) == 0
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert payload[0]["status"] == powerprep.FIXED
+    assert "将尝试自动修复" not in captured.out
+    assert "将尝试自动修复" in captured.err
+    assert "确认执行？" in captured.err
+    assert calls == [False, True]
+
+
+@pytest.mark.parametrize("error", [EOFError, KeyboardInterrupt])
+def test_cli_power_prep_fix_json_without_tty_returns_structured_cancel(
+    monkeypatch: pytest.MonkeyPatch, capsys, error: type[BaseException]  # noqa: ANN001
+) -> None:
+    """审查 ops-platform-7：--json 下无 tty 取消也要给出可解析 JSON，且退出码非 0。"""
+    calls: list[bool] = []
+    monkeypatch.setattr(powerprep, "run", _fake_prep_run(calls, _pending_item()))
+
+    def no_input(_prompt: str = "") -> str:
+        raise error()
+
+    monkeypatch.setattr("builtins.input", no_input)
+
+    rc = cli_mod.main(["power", "prep", "--fix", "--json"])
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert rc == 2
+    assert payload[0]["name"] == "快速启动"
+    assert calls == [False]
+    assert "将尝试自动修复" not in captured.out
+
+
+def test_cli_power_prep_fix_json_declined_returns_structured_cancel(
+    monkeypatch: pytest.MonkeyPatch, capsys  # noqa: ANN001
+) -> None:
+    calls: list[bool] = []
+    monkeypatch.setattr(powerprep, "run", _fake_prep_run(calls, _pending_item()))
+    monkeypatch.setattr("builtins.input", lambda _prompt: "n")
+
+    rc = cli_mod.main(["power", "prep", "--fix", "--json"])
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert rc == 2 and calls == [False]
+    assert payload[0]["status"] == powerprep.WARN
+
+
+# ------------------------------------------------- 审查 cli-api-13 / 14：power relay
+
+
+def test_cli_power_relay_rejects_out_of_range_port(
+    monkeypatch: pytest.MonkeyPatch, capsys  # noqa: ANN001
+) -> None:
+    """审查 cli-api-13：--port 越界给参数错误退 2，不再让 socket.bind 抛 OverflowError traceback。"""
+    from campusnet import relay as relay_mod
+
+    called: list = []
+    monkeypatch.setattr(
+        relay_mod,
+        "make_server",
+        lambda *a, **k: called.append((a, k)) or pytest.fail("越界端口不应走到 make_server"),
+    )
+    for port in ("70000", "-1", "0"):
+        rc = cli_mod.main(
+            ["power", "relay", "--token", "x", "--host", "127.0.0.1", "--port", port]
+        )
+        err = capsys.readouterr().err
+        assert rc == 2, port
+        assert "--port" in err and "65535" in err
+    assert called == []
+
+
+def test_cli_power_relay_prints_actual_bound_port(
+    monkeypatch: pytest.MonkeyPatch, capsys  # noqa: ANN001
+) -> None:
+    """审查 cli-api-13：打印实际绑定的端口（server_address[1]），不是入参原值。"""
+    from campusnet import relay as relay_mod
+
+    closed: list[int] = []
+
+    class FakeServer:
+        server_address = ("127.0.0.1", 18787)
+
+        def serve_forever(self) -> None:
+            raise KeyboardInterrupt
+
+        def server_close(self) -> None:
+            closed.append(1)
+
+    monkeypatch.setattr(
+        relay_mod, "make_server", lambda host, port, token, allowed: FakeServer()
+    )
+    rc = cli_mod.main(
+        ["power", "relay", "--token", "x", "--host", "127.0.0.1", "--port", "8787"]
+    )
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "http://127.0.0.1:18787/wake" in out
+    assert closed == [1]
+
+
+@pytest.mark.parametrize("value", ["-1", "0", "nan", "inf"])
+def test_cli_power_wake_relay_rejects_bad_timeout(
+    monkeypatch: pytest.MonkeyPatch, capsys, value: str  # noqa: ANN001
+) -> None:
+    """审查 cli-api-14：--relay-timeout 负 / 0 / NaN / inf 在 CLI 退 2，不进 urllib。"""
+    from campusnet import relay as relay_mod
+
+    called: list = []
+    monkeypatch.setattr(relay_mod, "wake_via_relay", lambda *a, **k: called.append(1))
+    rc = cli_mod.main(
+        [
+            "power", "wake", "--mac", "AA:BB:CC:DD:EE:FF",
+            "--relay", "http://127.0.0.1:9", "--relay-token", "tok",
+            "--relay-timeout", value,
+        ]
+    )
+    assert rc == 2, value
+    assert "--relay-timeout" in capsys.readouterr().err
+    assert called == []
+
+
+def test_cli_power_wake_relay_valueerror_wrapped(
+    monkeypatch: pytest.MonkeyPatch, capsys  # noqa: ANN001
+) -> None:
+    """审查 cli-api-14：relay.wake_via_relay 内部抛 ValueError 也按「中继唤醒失败」退 1。"""
+    from campusnet import relay as relay_mod
+
+    def boom(*a, **k):  # noqa: ANN002, ANN003, ANN202
+        raise ValueError("Timeout value out of range")
+
+    monkeypatch.setattr(relay_mod, "wake_via_relay", boom)
+    rc = cli_mod.main(
+        [
+            "power", "wake", "--mac", "AA:BB:CC:DD:EE:FF",
+            "--relay", "http://127.0.0.1:9", "--relay-token", "tok",
+        ]
+    )
+    err = capsys.readouterr().err
+    assert rc == 1 and "中继唤醒失败" in err
+    assert "Traceback" not in err
 
 
 def test_wake_on_lan_unreadable_is_not_marked_fixable(

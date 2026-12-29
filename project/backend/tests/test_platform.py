@@ -40,7 +40,6 @@ def test_decode_base64_success() -> None:
     [
         "不是 base64!!",   # 非 ASCII 字符
         "###",# 非法字符
-        "",                # 空串解出空串，不算失败
         "YWJ",             # 长度不是 4 的倍数
     ],
 )
@@ -51,8 +50,12 @@ def test_decode_base64_failure_returns_empty(bad: str) -> None:
 
     注意别拿「YWJj」当失败样本 —— 那是 abc 的合法 base64。
     """
-    result = crypto.decode_password(bad, "base64")
-    assert result == "" or bad == ""
+    assert crypto.decode_password(bad, "base64") == ""
+
+
+def test_decode_base64_empty_string_returns_empty() -> None:
+    """空串是合法 base64（解出空串），单独锁住返回值。"""
+    assert crypto.decode_password("", "base64") == ""
 
 
 def test_decode_md5_base64_success() -> None:

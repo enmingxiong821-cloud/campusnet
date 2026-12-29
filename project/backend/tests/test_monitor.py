@@ -1950,3 +1950,129 @@ def test_wifi_auto_connect_failure_warning_deduped(
     mon.check_account(store.get_account(acc_id))
     warnings = [e for e in store.list_events(limit=100) if "无线自动连回失败" in e["message"]]
     assert len(warnings) == 1
+
+
+# ---------- review4 G3_monitor：并发与时钟 ----------
+
+
+def test_start_replaces_stop_event_so_old_worker_stays_stopped(store) -> None:  # noqa: ANN001
+    """审查 monitor-concurrency-1：start() 不能 clear 掉在途 worker 持有的旧 stop Event。"""
+    mon = Monitor(store, interval=10)
+    entered = threading.Event()
+    release = threading.Event()
+    worker_done = threading.Event()
+    saw_stop: list[bool | None] = []
+    old_stop = mon._stop
+    holder: dict[str, object] = {}
+
+    def old_worker(stop=None):  # noqa: ANN001
+        entered.set()
+        release.wait(5)
+        saw_stop.append(stop.is_set() if stop is not None else None)
+        worker_done.set()
+        return "late"
+
+    def caller() -> None:
+        holder["value"] = mon._run_stoppable(old_worker, stop=mon._stop)
+
+    mon.running_loop = True
+    caller_thread = threading.Thread(target=caller)
+    caller_thread.start()
+    started_thread = None
+    try:
+        assert entered.wait(2)
+        mon._stop.set()
+        caller_thread.join(timeout=2)
+        assert not caller_thread.is_alive()
+        assert holder.get("value") is None
+
+        loop_ready = threading.Event()
+
+        def fake_loop() -> None:
+            loop_ready.set()
+            mon._stop.wait(5)
+
+        mon._thread = None
+        mon.running_loop = False
+        mon._loop = fake_loop  # type: ignore[method-assign]
+        assert mon.start() is True
+        started_thread = mon._thread
+        assert loop_ready.wait(2)
+        assert mon._stop is not old_stop and not mon._stop.is_set()
+
+        release.set()
+        assert worker_done.wait(2)
+        assert saw_stop == [True], "旧 worker 的停止标志不能被新 start() 抹掉"
+    finally:
+        release.set()
+        mon._stop.set()
+        caller_thread.join(timeout=1)
+        if started_thread is not None:
+            started_thread.join(timeout=2)
+
+
+def test_maybe_sample_quality_stop_does_not_advance_throttle(store, monkeypatch) -> None:  # noqa: ANN001
+    """审查 monitor-concurrency-2：质量采样被 stop 打断时不推进 _quality_last_at。"""
+    store.add_account(
+        Account(
+            name="甲",
+            portal_url="http://10.0.0.1/x",
+            username="u",
+            password="p",
+        )
+    )
+    mon = Monitor(store, interval=15)
+    calls: list[int] = []
+
+    def interrupted(stop=None):  # noqa: ANN001
+        calls.append(1)
+        mon._stop.set()
+        return None
+
+    monkeypatch.setattr(mon, "sample_quality", interrupted)
+    mon._maybe_sample_quality()
+    assert calls == [1]
+    assert mon._quality_last_at == 0.0
+
+    mon._stop.clear()
+
+    def ok_sample(stop=None):  # noqa: ANN001
+        calls.append(2)
+        return {"score": 90}
+
+    monkeypatch.setattr(mon, "sample_quality", ok_sample)
+    mon._maybe_sample_quality()
+    assert calls == [1, 2], "stop 打断后下一轮应立刻能采，不能被节流挡住"
+
+
+def test_prune_aux_tables_uses_monotonic_clock(store, monkeypatch) -> None:  # noqa: ANN001
+    """审查 monitor-concurrency-5：墙钟回拨不再让辅助表裁剪停摆。"""
+
+    class _Clock:
+        def __init__(self) -> None:
+            self.mono = 1000.0
+            self.wall = 1_000_000.0
+
+        def monotonic(self) -> float:
+            return self.mono
+
+        def time(self) -> float:
+            return self.wall
+
+    mon = Monitor(store, interval=60)
+    clock = _Clock()
+    calls: list[str] = []
+    monkeypatch.setattr(monitor_mod, "time", clock)
+    monkeypatch.setattr(store, "prune_quality_samples", lambda keep: calls.append("q") or 0)
+    monkeypatch.setattr(store, "prune_speed_tests", lambda keep: 0)
+    monkeypatch.setattr(store, "prune_usage_samples", lambda keep: 0)
+    monkeypatch.setattr(store, "prune_login_attempts", lambda keep: 0)
+    monkeypatch.setattr(store, "prune_portal_sessions", lambda days: 0)
+
+    mon._prune_aux_tables()
+    assert calls == ["q"]
+
+    clock.mono += 3600.0
+    clock.wall -= 86400 * 365  # 模拟系统墙钟回拨一年
+    mon._prune_aux_tables()
+    assert calls == ["q", "q"], "单调时钟已到期就应裁剪，不受墙钟回拨影响"

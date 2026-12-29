@@ -28,9 +28,9 @@
         },
         {
           "id": "C1-02",
-          "name": "断电恢复固件行为",
-          "mechanism": "ATX 电源 PS_ON# 由南桥控制，BIOS 的 Restore AC Power Loss 决定掉电恢复后是否自动加电；该行为在操作系统之下，软件无法替代。",
-          "impact": "固件设为 Power Off/Last State 时，断电后整条软件链都不会启动，所有上层保护失效。",
+          "name": "快速启动关闭（完整引导，可自动验证）",
+          "mechanism": "快速启动（HiberbootEnabled=1）走混合引导/休眠内核，断电恢复路径与完整引导不可比；本项自动查询只确认 HiberbootEnabled=0。BIOS 的 Restore AC Power Loss 在操作系统之下、软件无法读取，单列为 C1-03 人工确认项（审查 detection-audit-9）。",
+          "impact": "快速启动开启时即使上层配置齐全，断电恢复也可能不经过完整引导；但本项 PASS 不代表 BIOS 断电力矩已验证（见 C1-03）。",
           "command": [
             "reg",
             "query",
@@ -40,8 +40,20 @@
           ],
           "pass_on": "(?i)HiberbootEnabled\\s+REG_DWORD\\s+0x0",
           "fail_on": "(?i)HiberbootEnabled\\s+REG_DWORD\\s+0x1|找不到|ERROR",
-          "pass_criteria": "快速启动关闭（完整引导），且现场确认 BIOS 为 Power On；拔插电源 30 秒内自动开机",
-          "fail_criteria": "快速启动开启且未做冷启动验证；或 BIOS 项为 Power Off/Last State",
+          "pass_criteria": "HiberbootEnabled=0（快速启动关闭，走完整引导）；本项仅自动验证快速启动，BIOS Restore AC Power Loss 与断电冷启动由 C1-03 现场人工确认，不计入本项 PASS",
+          "fail_criteria": "HiberbootEnabled=1（快速启动开启且未做冷启动验证）；BIOS 固件项不在本项判定范围（见 C1-03）",
+          "platforms": [
+            "windows"
+          ]
+        },
+        {
+          "id": "C1-03",
+          "name": "BIOS Restore AC Power Loss 与断电冷启动（人工确认）",
+          "mechanism": "ATX 电源 PS_ON# 由南桥控制，BIOS 的 Restore AC Power Loss（Power On / Power Off / Last State）决定掉电恢复后是否自动加电；该行为在操作系统之下，软件无法读取或替代，只能现场进 BIOS 查看并做拔插电源冷启动验证（审查 detection-audit-9）。",
+          "impact": "固件设为 Power Off/Last State 时，断电后整条软件链都不会启动，所有上层保护失效——即使 C1-02 的快速启动已关闭也不成立。",
+          "manual": "进入 BIOS 确认 Restore AC Power Loss = Power On；做一次拔插电源/断电 30 秒冷启动：重新上电后无需人工按键或登录，应自动出现 campusnet 服务进程（可与 C1-01 任务 XML 一并复核）",
+          "pass_criteria": "BIOS Restore AC Power Loss = Power On，且断电 30 秒后重新上电自动开机、无需登录即出现服务进程",
+          "fail_criteria": "BIOS 为 Power Off / Last State，或冷启动后需人工按键/登录才恢复",
           "platforms": [
             "windows"
           ]
@@ -77,9 +89,9 @@
         },
         {
           "id": "C2-02",
-          "name": "验证码与双栈分支",
-          "mechanism": "部分部署开启 captchaVal 校验或 IPv4/IPv6 双栈（double_stack=1）；协议直登在 captcha 开启时不可用，双栈需参数化。检查方式：读 srun 登录参数构造处（audit/probes/srun_params.py，AST 静态解析字面量与 SrunConfig 字段默认值）确认两个字段的实际取值。",
-          "impact": "参数错配时登录被拒但不报明确原因，产品表现为『偶发登录失败』，掩盖真实原因。",
+          "name": "SRUN 登录参数源码取值（double_stack / captchaVal）",
+          "mechanism": "audit/probes/srun_params.py 只做源码 AST 静态解析：读 srun.py 登录参数字典里 captchaVal 的字面量（当前恒为空串）与 SrunConfig.double_stack 字段默认值（当前为 '0'）。注意 portal.py 会以账号 extra_fields 的 double_stack 覆盖该默认值，门户是否开启验证码校验也无法从源码判定——这两项单列为 C2-03 人工/实登确认项（审查 detection-audit-10）。",
+          "impact": "静态探针只能证明产品源码默认发送 double_stack=0 与空 captchaVal；账号级覆盖或门户开验证码时登录仍可能被拒且不报明确原因，表现为『偶发登录失败』。",
           "command": [
             "{{PYTHON}}",
             "{{AUDIT_DIR}}/probes/srun_params.py",
@@ -87,8 +99,17 @@
           ],
           "pass_on": "(?i)double_stack=0\\s+captchaVal=\\s*$",
           "fail_on": "(?i)double_stack=1|double_stack=\\?|captchaVal=\\?|Traceback",
-          "pass_criteria": "登录请求参数里 double_stack=0、captchaVal 为空（门户未开验证码），或产品显式支持对应分支",
-          "fail_criteria": "门户开启验证码而产品无 OCR/人工兜底；双栈校未参数化"
+          "pass_criteria": "源码级：srun.py 登录参数里 captchaVal 为字面量空串、SrunConfig.double_stack 默认 '0'（产线输出 double_stack=0 captchaVal=）。本项只证明源码默认值，不覆盖账号 extra_fields 覆盖 double_stack 与门户开验证码的情形（见 C2-03），这些未测项不计入本项 PASS",
+          "fail_criteria": "源码默认值 double_stack 非 0、captchaVal 非空，或探针无法解析（输出 ?）；门户验证码与账号级 extra_fields 由 C2-03 人工确认，不因本项 PASS 视为已验证"
+        },
+        {
+          "id": "C2-03",
+          "name": "账号 extra_fields 与门户验证码（人工/实登确认）",
+          "mechanism": "portal.py 用 extra.get('double_stack', '0') 覆盖 SrunConfig 默认值，srun.py 里 captchaVal 固定为空串；账号 extra_fields 配了 double_stack=1 或门户开启验证码校验时，C2-02 的静态探针看不到，需查目标账号实际配置并核对一次真实登录返回（审查 detection-audit-10）。",
+          "impact": "账号级 double_stack=1 而产品按默认 0 发送，或门户开验证码时协议直登被拒但不报明确原因，表现为『偶发登录失败』，掩盖真实原因。",
+          "manual": "查目标账号 extra_fields 是否配置 double_stack（非 0 即覆盖源码默认）；在目标门户确认是否开启验证码校验；必要时用 --only C2-01 实登一次核对返回码（会触网，属 side_effects）",
+          "pass_criteria": "目标账号 extra_fields 未覆盖 double_stack（或产品参数化支持该值），且门户未开启验证码校验（或产品有 OCR/人工兜底）",
+          "fail_criteria": "账号 double_stack 与发送值不一致，或门户开验证码而协议直登无兜底"
         }
       ]
     },

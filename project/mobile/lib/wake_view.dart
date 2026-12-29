@@ -94,6 +94,8 @@ class _WakeViewState extends State<WakeView> {
             '它按设备发，不认裸 MAC';
       case RelayOutcome.unauthorized:
         return '中转设备拒绝了令牌。令牌会随它那边重新登录而失效，重抄一遍';
+      case RelayOutcome.invalidToken:
+        return '中转令牌含非法字符（只能是可见 ASCII），请到设置页重新抄写一遍令牌';
       case RelayOutcome.unreachable:
         return '连不上中转设备（${widget.store.relayUrl}），地址或网络不对';
       case RelayOutcome.failed:
@@ -122,6 +124,10 @@ class _WakeViewState extends State<WakeView> {
       localNote = '同网段广播（发往 ${sent.join('、')}）';
     } on WolError catch (error) {
       localNote = '同网段广播：${error.message}';
+    } catch (error) {
+      // 审查 extension-mobile-8：本地广播的意外异常也不能穿出 _wake——_waiting 已置
+      // true，异常逃出会让等待／轮询循环根本不启动，界面卡在「等它开机」。
+      localNote = '同网段广播：$error';
     }
 
     // 中转只要配了就一定打一次，哪怕上面那条「成功」了。原因是 `send()` 返回

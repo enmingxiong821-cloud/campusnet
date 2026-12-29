@@ -14,7 +14,13 @@ def _repo_root() -> Path:
 
 
 def data_home(home: Path) -> Path:
-    """冻结运行时的数据目录（数据库、日志、密钥都落这里）。
+    """冻结运行时的数据目录（数据库、日志、API 令牌都落这里）。
+
+    注意：本机加密密钥不在这个目录里——它固定在 ~/.campusnet_obf.key，只有
+    显式设置 CAMPUSNET_KEY_FILE（或 CAMPUSNET_OBF_KEY）才换位置
+    （见 crypto._key_file_path）。备份/迁移数据根目录时要把那把密钥单独带上，
+    否则 v2 密文（账号密码、门户 Cookie、DDNS token）换机后解不开
+    （审查 storage-config-7）。
 
     开发时不需要它：仓库目录本身就是可写的。之所以单独一份逻辑，是因为
     PyInstaller 单文件运行时资源在临时解包目录里——把数据库写在那儿，

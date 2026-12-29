@@ -685,6 +685,7 @@ def test_status_prefers_registered_task(
 ) -> None:
     _force(monkeypatch, "windows")
     monkeypatch.setattr(boot_mod, "task_registered", lambda: True)
+    monkeypatch.setattr(boot_mod, "task_enabled", lambda: True)
 
     result = boot_mod.status()
 
@@ -692,6 +693,60 @@ def test_status_prefers_registered_task(
     assert result.effective is True
     assert "计划任务" in result.detail
     assert "None" not in boot_mod.activate(result)
+
+
+# ---------- 审查 ops-platform-8：被禁用的计划任务不能报成已生效 ----------
+
+
+def test_status_reports_disabled_task_as_installed_but_ineffective(
+    fake_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _force(monkeypatch, "windows")
+    monkeypatch.setattr(boot_mod, "task_registered", lambda: True)
+    monkeypatch.setattr(boot_mod, "task_enabled", lambda: False)
+
+    result = boot_mod.status()
+
+    assert result.installed is True
+    assert result.effective is False
+    assert "禁用" in result.detail
+    assert "不会生效" in boot_mod.activate(result)
+
+
+def test_task_enabled_parses_localized_schtasks_output(
+    monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """中文机 / 英文机的标签与取值都认；「空闲时间: 已禁用」不能误判成任务被禁用。"""
+    _force(monkeypatch, "windows")
+    monkeypatch.setattr(boot_mod.shutil, "which", lambda name: "schtasks")
+
+    chinese_on = (
+        "计划任务状态:                       已启用\n"
+        "空闲时间:                           已禁用\n"
+    )
+    monkeypatch.setattr(boot_mod, "_run_quiet", lambda args: (True, chinese_on))
+    assert boot_mod.task_enabled() is True
+
+    chinese_off = "计划任务状态:                       已禁用\n"
+    monkeypatch.setattr(boot_mod, "_run_quiet", lambda args: (True, chinese_off))
+    assert boot_mod.task_enabled() is False
+
+    english_off = "Scheduled Task State:   Disabled\nIdle Time:              Disabled\n"
+    monkeypatch.setattr(boot_mod, "_run_quiet", lambda args: (True, english_off))
+    assert boot_mod.task_enabled() is False
+
+    # 解析不到 / 命令失败：返回 None，交给调用方按原口径处理
+    monkeypatch.setattr(boot_mod, "_run_quiet", lambda args: (True, "无关输出"))
+    assert boot_mod.task_enabled() is None
+    monkeypatch.setattr(boot_mod, "_run_quiet", lambda args: (False, "错误"))
+    assert boot_mod.task_enabled() is None
+
+
+def test_ps_quote_escapes_curly_single_quotes() -> None:
+    """审查 security-surface-5：PowerShell 把 U+2018–U+201B 也当单引号定界符。"""
+    for quote in ("\u2018", "\u2019", "\u201a", "\u201b"):
+        assert boot_mod.ps_quote("a" + quote + "b") == "'a" + quote * 2 + "b'"
+    assert boot_mod.ps_quote("it's") == "'it''s'"
 
 
 def test_uninstall_removes_registered_task(
@@ -745,7 +800,12 @@ def test_verify_task_ran_after_boot_is_effective(
     monkeypatch.setattr(boot_mod, "task_registered", lambda: True)
     _ps_returns(
         monkeypatch,
-        "BOOT=2026-10-12T08:00:00Z\nRUN=2026-10-12T08:00:05Z",
+        "BOOT=2026-10-12T08:00:00Z\n"
+        "RUN=2026-10-12T08:00:05Z\n"
+        "RESULT=41301\n"
+        "STATE=Running\n"
+        "BOOTTRIG=1\n"
+        "LOGON=2026-10-12T08:00:30Z",
     )
 
     ok, detail = boot_mod.verify()
@@ -818,13 +878,247 @@ def test_verify_task_ran_before_boot_is_not_effective(
     monkeypatch.setattr(boot_mod, "task_registered", lambda: True)
     _ps_returns(
         monkeypatch,
-        "BOOT=2026-10-12T08:00:00Z\nRUN=2026-10-11T20:00:00Z",
+        "BOOT=2026-10-12T08:00:00Z\n"
+        "RUN=2026-10-11T20:00:00Z\n"
+        "RESULT=0\n"
+        "STATE=Ready\n"
+        "BOOTTRIG=1\n"
+        "LOGON=2026-10-12T08:00:30Z",
     )
 
     ok, detail = boot_mod.verify()
 
     assert ok is False
     assert "重新安装" in detail
+
+
+# ---------- 审查 ops-platform-3：verify 要看 LastTaskResult / 触发器归因 ----------
+
+
+def test_verify_task_result_failure_is_not_effective(
+    fake_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """启动失败（0x80070002 路径失效 / 0x8007052E 凭据错误）同样刷新 LastRunTime，
+    光比时间会误判成已生效；现在按 LastTaskResult 拒绝。"""
+    _force(monkeypatch, "windows")
+    monkeypatch.setattr(boot_mod, "task_registered", lambda: True)
+    _ps_returns(
+        monkeypatch,
+        "BOOT=2026-10-12T08:00:00Z\n"
+        "RUN=2026-10-12T08:00:05Z\n"
+        "RESULT=80070002\n"
+        "STATE=Ready\n"
+        "BOOTTRIG=1\n"
+        "LOGON=2026-10-12T08:00:30Z",
+    )
+
+    ok, detail = boot_mod.verify()
+
+    assert ok is False
+    assert "80070002" in detail
+    assert "启动失败" in detail
+
+
+def test_verify_task_started_in_boot_second_is_not_before_boot(
+    fake_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """LastRunTime 截到整秒、开机时间带亚秒：同一秒内启动不能被说成「早于开机」。"""
+    _force(monkeypatch, "windows")
+    monkeypatch.setattr(boot_mod, "task_registered", lambda: True)
+    _ps_returns(
+        monkeypatch,
+        "BOOT=2026-10-12T08:00:00.5000000Z\n"
+        "RUN=2026-10-12T08:00:00.0000000Z\n"
+        "RESULT=41301\n"
+        "STATE=Running\n"
+        "BOOTTRIG=1\n"
+        "LOGON=2026-10-12T08:00:20Z",
+    )
+
+    ok, detail = boot_mod.verify()
+
+    assert ok is True
+    assert "生效" in detail
+
+
+def test_verify_task_disabled_is_not_effective(
+    fake_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _force(monkeypatch, "windows")
+    monkeypatch.setattr(boot_mod, "task_registered", lambda: True)
+    _ps_returns(
+        monkeypatch,
+        "BOOT=2026-10-12T08:00:00Z\n"
+        "RUN=2026-10-12T08:00:05Z\n"
+        "RESULT=0\n"
+        "STATE=Disabled\n"
+        "BOOTTRIG=1\n"
+        "LOGON=2026-10-12T08:00:30Z",
+    )
+
+    ok, detail = boot_mod.verify()
+
+    assert ok is False
+    assert "禁用" in detail
+
+
+def test_verify_task_without_enabled_boot_trigger_is_not_effective(
+    fake_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """AtStartup 触发器缺失/被禁用时，登录触发同样会刷新 LastRunTime，不能算开机自启。"""
+    _force(monkeypatch, "windows")
+    monkeypatch.setattr(boot_mod, "task_registered", lambda: True)
+    _ps_returns(
+        monkeypatch,
+        "BOOT=2026-10-12T08:00:00Z\n"
+        "RUN=2026-10-12T08:00:20Z\n"
+        "RESULT=41301\n"
+        "STATE=Running\n"
+        "BOOTTRIG=0\n"
+        "LOGON=2026-10-12T08:00:20Z",
+    )
+
+    ok, detail = boot_mod.verify()
+
+    assert ok is False
+    assert "开机（AtStartup）触发器" in detail
+
+
+def test_verify_task_started_at_logon_is_not_attributed_to_boot(
+    fake_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """任务运行时间不早于最近一次登录：可能是登录触发或手动启动拉起的，不能自证。"""
+    _force(monkeypatch, "windows")
+    monkeypatch.setattr(boot_mod, "task_registered", lambda: True)
+    _ps_returns(
+        monkeypatch,
+        "BOOT=2026-10-12T08:00:00Z\n"
+        "RUN=2026-10-12T08:00:20Z\n"
+        "RESULT=41301\n"
+        "STATE=Running\n"
+        "BOOTTRIG=1\n"
+        "LOGON=2026-10-12T08:00:20Z",
+    )
+
+    ok, detail = boot_mod.verify()
+
+    assert ok is False
+    assert "登录" in detail
+    assert "生效" not in detail
+
+
+def test_verify_same_second_logon_trigger_is_not_attributed_to_boot(
+    fake_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """LastRunTime 只精确到秒（.0000000），登录时间带亚秒：同一秒内的登录触发
+    不能被当成「早于登录」而误判成开机触发。"""
+    _force(monkeypatch, "windows")
+    monkeypatch.setattr(boot_mod, "task_registered", lambda: True)
+    _ps_returns(
+        monkeypatch,
+        "BOOT=2026-10-12T08:00:00.5000000Z\n"
+        "RUN=2026-10-12T08:00:20.0000000Z\n"
+        "RESULT=41301\n"
+        "STATE=Running\n"
+        "BOOTTRIG=1\n"
+        "LOGON=2026-10-12T08:00:20.0476590Z",
+    )
+
+    ok, detail = boot_mod.verify()
+
+    assert ok is False
+    assert "登录" in detail
+
+
+def test_verify_task_refused_trigger_while_running_is_effective(
+    fake_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """实测 Windows 11：开机触发拉起后，登录触发被 MultipleInstances=IgnoreNew 拒绝，
+    LastTaskResult 写成 0x800710E0、LastRunTime 刷新为登录时刻、状态仍是 Running。
+    这种「触发被拒」恰恰说明登录前已有实例在跑，要判生效而不是失败。"""
+    _force(monkeypatch, "windows")
+    monkeypatch.setattr(boot_mod, "task_registered", lambda: True)
+    _ps_returns(
+        monkeypatch,
+        "BOOT=2026-10-12T08:00:00Z\n"
+        "RUN=2026-10-12T08:00:20Z\n"
+        "RESULT=800710E0\n"
+        "STATE=Running\n"
+        "BOOTTRIG=1\n"
+        "LOGON=2026-10-12T08:00:20Z",
+    )
+
+    ok, detail = boot_mod.verify()
+
+    assert ok is True
+    assert "生效" in detail
+    assert "已有实例" in detail
+
+
+def test_verify_task_refused_trigger_not_running_is_not_effective(
+    fake_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """同样是 0x800710E0，但任务当前并没有在运行：不能当成功。"""
+    _force(monkeypatch, "windows")
+    monkeypatch.setattr(boot_mod, "task_registered", lambda: True)
+    _ps_returns(
+        monkeypatch,
+        "BOOT=2026-10-12T08:00:00Z\n"
+        "RUN=2026-10-12T08:00:20Z\n"
+        "RESULT=800710E0\n"
+        "STATE=Ready\n"
+        "BOOTTRIG=1\n"
+        "LOGON=2026-10-12T08:00:20Z",
+    )
+
+    ok, detail = boot_mod.verify()
+
+    assert ok is False
+    assert "800710E0" in detail
+
+
+def test_verify_windows_script_reads_result_and_boot_trigger(
+    fake_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """脚本要把 LastTaskResult、任务状态、开机触发器与登录时间都带回来。"""
+    _force(monkeypatch, "windows")
+    monkeypatch.setattr(boot_mod, "task_registered", lambda: True)
+    scripts: list[str] = []
+    monkeypatch.setattr(boot_mod.shutil, "which", lambda name: "powershell")
+    monkeypatch.setattr(
+        boot_mod,
+        "_run_powershell_script",
+        lambda script: (scripts.append(script) or (True, "NOT_RUN")),
+    )
+
+    boot_mod.verify()
+
+    script = scripts[0]
+    assert "LastTaskResult" in script
+    assert "MSFT_TaskBootTrigger" in script
+    assert "BOOTTRIG=" in script
+    assert "LOGON=" in script
+    assert "$t.State" in script
+
+
+def test_verify_task_missing_result_is_not_confirmed(
+    fake_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """读不到 LastTaskResult 宁可说未证实，不退回旧口径直接判成功。"""
+    _force(monkeypatch, "windows")
+    monkeypatch.setattr(boot_mod, "task_registered", lambda: True)
+    _ps_returns(
+        monkeypatch,
+        "BOOT=2026-10-12T08:00:00Z\n"
+        "RUN=2026-10-12T08:00:05Z\n"
+        "STATE=Running\n"
+        "BOOTTRIG=1",
+    )
+
+    ok, detail = boot_mod.verify()
+
+    assert ok is False
+    assert "LastTaskResult" in detail
 
 
 def test_verify_without_task_is_not_confirmed(
@@ -1794,6 +2088,7 @@ def test_status_mentions_residual_windows_launcher(
 ) -> None:
     _force(monkeypatch, "windows")
     monkeypatch.setattr(boot_mod, "task_registered", lambda: True)
+    monkeypatch.setattr(boot_mod, "task_enabled", lambda: True)
     launcher = boot_mod._windows_launcher_path()
     launcher.parent.mkdir(parents=True, exist_ok=True)
     launcher.write_text("@echo off\r\n", encoding="utf-8")

@@ -386,7 +386,7 @@ def replay_server():
         },
     )
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thread.start()
     yield f"http://127.0.0.1:{httpd.server_address[1]}", handler
     httpd.shutdown()
@@ -1034,3 +1034,20 @@ def test_form_body_detection_accepts_trailing_amp_and_flag_items() -> None:
         password_raw=pw,
     )
     assert rendered2 == "login&user=u%261&pw=p%26w%3D1"
+
+
+# ------ review4 security-surface-2 ------
+
+
+def test_scrub_kv_shares_stealth_vocabulary() -> None:
+    """security-surface-2：抓包脱敏与 stealth 共用一份词表和正则，补齐 chksum/info/rcn/challenge/cookie。"""
+    from campusnet import stealth
+
+    assert capture._SENSITIVE_KV_RE is stealth.SENSITIVE_KV_RE
+    out, changed = capture._scrub_kv(
+        "chksum=deadbeef info={SRBX1}abcdef cookie=JSESSIONID=abc challenge=token123 rcn=abc123"
+    )
+    assert changed is True
+    for leaked in ("deadbeef", "abcdef", "JSESSIONID", "token123", "abc123"):
+        assert leaked not in out, leaked
+    assert "chksum=***" in out and "rcn=***" in out

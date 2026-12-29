@@ -77,7 +77,7 @@ def ruijie_server():
         "login_payload": {"result": "success", "message": "认证成功"}, "seen": {},
     })
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thread.start()
     yield f"http://127.0.0.1:{httpd.server_address[1]}", handler
     httpd.shutdown()
@@ -116,7 +116,7 @@ def test_probe_query_string_reads_intercept_page(monkeypatch: pytest.MonkeyPatch
             return
 
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), _H)
-    t = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     t.start()
     try:
         monkeypatch.setattr(ruijie, "_INTERCEPT_PROBES", (f"http://127.0.0.1:{httpd.server_address[1]}/generate_204",))
@@ -139,7 +139,7 @@ def test_probe_query_string_204_means_online(monkeypatch: pytest.MonkeyPatch) ->
             return
 
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), _H)
-    t = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     t.start()
     try:
         monkeypatch.setattr(ruijie, "_INTERCEPT_PROBES", (f"http://127.0.0.1:{httpd.server_address[1]}/generate_204",))
@@ -176,7 +176,8 @@ def test_login_encrypts_with_rsa_and_posts_documented_fields(ruijie_server) -> N
     stages: list[str] = []
     state, message, detail = ruijie.login(
         f"{base}/eportal/index.jsp", "20240001",
-        "s3cret", mac="aa:bb:cc:dd:ee:ff", query_string="wlanuserip=10.0.0.9&wlanacname=AC1",
+        "s3cret", ip="10.0.0.9", mac="aa:bb:cc:dd:ee:ff",
+        query_string="wlanuserip=10.0.0.9&wlanacname=AC1",
         timeout=5, on_progress=lambda s, m: stages.append(s),
     )
     assert state == "success", message
@@ -186,7 +187,7 @@ def test_login_encrypts_with_rsa_and_posts_documented_fields(ruijie_server) -> N
     assert form["queryString"] == "wlanuserip=10.0.0.9&wlanacname=AC1"
     assert form["passwordEncrypt"] == "true"
     assert form["service"] == "" and form["operatorPwd"] == "" and form["validcode"] == ""
-    assert detail.endswith("encrypted=true ip=10.0.0.9") or "encrypted=true" in detail
+    assert detail.endswith("encrypted=true ip=10.0.0.9")
     # 密文可被私钥解回「明文>大写MAC」
     assert _decrypt(form[PW]) == b"s3cret>AABBCCDDEEFF"
     assert stages == ["connect", "submit", "done"]

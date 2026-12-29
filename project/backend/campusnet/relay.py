@@ -49,6 +49,15 @@ BODY_READ_TIMEOUT = 5.0
 DRAIN_TIMEOUT = 2.0
 # 并发连接（线程）上限（审查 security-core-2）：超出直接关连接，不开新线程。
 MAX_CONNECTIONS = 32
+# 审查 security-core-1：单来源 IP 最多同时占用的连接数，一个来源不能占满全部槽位。
+MAX_CONNECTIONS_PER_IP = 8
+# 审查 security-core-2：请求头总字节上限（stdlib parse_headers 只限单行 64KB 与 100 行）。
+MAX_HEADER_BYTES = 64 * 1024
+# 审查 security-core-1：响应写出的总截止时间（socket 超时只是逐次 send 超时）。
+WRITE_TIMEOUT = 10.0
+WRITE_CHUNK = 16 * 1024
+# 审查 security-core-1：keep-alive 空闲等下一请求的超时（HTTP/1.0 下一般用不到，防御性保留）。
+KEEPALIVE_IDLE_TIMEOUT = 2.5
 
 
 class _DeadlineReader:
@@ -126,15 +135,109 @@ class _DeadlineReader:
         return data
 
 
+class _DeadlineWriter:
+    """带「总截止时间」的 socket 写出器（与 server._DeadlineWriter 同款，保持中继零依赖）。
+
+    审查 security-core-1：socket 超时只是逐次 send 的超时，慢读客户端可以无限拖住
+    响应写出。整段响应共用一个 time.monotonic() 总截止时间，超时抛 TimeoutError。
+    """
+
+    def __init__(self, sock: socket.socket, total_timeout: float) -> None:
+        self._sock = sock
+        self._timeout = total_timeout
+        self._deadline: float | None = None
+        self._closed = False
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    def close(self) -> None:
+        self._closed = True
+
+    def flush(self) -> None:
+        return
+
+    def start_response(self) -> None:
+        self._deadline = None
+
+    def write(self, data: bytes) -> int:
+        view = memoryview(data)
+        if not view:
+            return 0
+        if self._deadline is None:
+            self._deadline = time.monotonic() + self._timeout
+        while view:
+            remaining = self._deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("响应写出超过总时限")
+            self._sock.settimeout(min(self._timeout, remaining))
+            sent = self._sock.send(view[:WRITE_CHUNK])
+            if sent <= 0:
+                raise ConnectionError("连接已关闭")
+            view = view[sent:]
+        return len(data)
+
+
+class _HeaderTooLarge(Exception):
+    """请求头总字节数超过上限（审查 security-core-2）。"""
+
+
+class _HeaderBudgetReader:
+    """请求头阶段的字节预算包装（审查 security-core-2），超出即抛 _HeaderTooLarge。"""
+
+    def __init__(self, inner: _DeadlineReader, budget: int) -> None:
+        self._inner = inner
+        self._remaining = budget
+
+    @property
+    def closed(self) -> bool:
+        return self._inner.closed
+
+    def close(self) -> None:
+        self._inner.close()
+
+    def _consume(self, data: bytes) -> bytes:
+        self._remaining -= len(data)
+        if self._remaining < 0:
+            raise _HeaderTooLarge()
+        return data
+
+    def readline(self, limit: int = -1) -> bytes:
+        cap = self._remaining + 1
+        if limit is None or limit <= 0 or limit > cap:
+            limit = cap
+        return self._consume(self._inner.readline(limit))
+
+    def read(self, size: int = -1) -> bytes:
+        cap = self._remaining + 1
+        if size is None or size < 0 or size > cap:
+            size = cap
+        return self._consume(self._inner.read(size))
+
+
+def _client_ip_of(client_address: Any) -> str:
+    """取来源 IP 字符串；地址形状不对时统一归到 '?'。"""
+    try:
+        return str(client_address[0])
+    except (TypeError, IndexError, KeyError):
+        return "?"
+
+
 class _RelayServer(ThreadingHTTPServer):
     """带并发连接上限的中继服务器（审查 security-core-2）。"""
 
     daemon_threads = True
     max_connections = MAX_CONNECTIONS
+    max_connections_per_ip = MAX_CONNECTIONS_PER_IP
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._connection_slots = threading.BoundedSemaphore(self.max_connections)
+        # 审查 security-core-1：按来源 IP 限制并发，单个来源占不满全部槽位。
+        self._slots_lock = threading.Lock()
+        self._active_total = 0
+        self._active_by_ip: dict[str, int] = {}
 
     def handle_error(self, request: Any, client_address: Any) -> None:
         exc = sys.exc_info()[1]
@@ -142,22 +245,47 @@ class _RelayServer(ThreadingHTTPServer):
             return
         super().handle_error(request, client_address)
 
+    def _try_admit(self, client_address: Any) -> str | None:
+        """按来源 IP 与总槽位判断是否放行；放行时占住一个槽位并返回来源 IP。"""
+        ip = _client_ip_of(client_address)
+        with self._slots_lock:
+            if self._active_by_ip.get(ip, 0) >= self.max_connections_per_ip:
+                return None
+            if self._active_total >= self.max_connections:
+                return None
+            if not self._connection_slots.acquire(blocking=False):
+                return None
+            self._active_total += 1
+            self._active_by_ip[ip] = self._active_by_ip.get(ip, 0) + 1
+        return ip
+
+    def _release_slot(self, ip: str) -> None:
+        with self._slots_lock:
+            self._active_total = max(0, self._active_total - 1)
+            count = self._active_by_ip.get(ip, 0) - 1
+            if count > 0:
+                self._active_by_ip[ip] = count
+            else:
+                self._active_by_ip.pop(ip, None)
+            self._connection_slots.release()
+
     def process_request(self, request: Any, client_address: Any) -> None:
-        """并发连接已满时直接关掉新连接，不为它新建线程。"""
-        if not self._connection_slots.acquire(blocking=False):
+        """并发连接已满（或同一来源 IP 过多）时直接关掉新连接，不为它新建线程。"""
+        ip = self._try_admit(client_address)
+        if ip is None:
             self.close_request(request)
             return
         try:
             super().process_request(request, client_address)
         except BaseException:
-            self._connection_slots.release()
+            self._release_slot(ip)
             raise
 
     def process_request_thread(self, request: Any, client_address: Any) -> None:
         try:
             super().process_request_thread(request, client_address)
         finally:
-            self._connection_slots.release()
+            self._release_slot(_client_ip_of(client_address))
 
 
 class RelayError(Exception):
@@ -178,10 +306,20 @@ def _token_from_headers(headers: Any) -> str:
     return str(headers.get("X-WOL-Token", "") or "").strip()
 
 
+def _reject_json_constant(name: str) -> Any:
+    """json.loads 的 parse_constant：标准 JSON 不允许 Infinity / NaN（审查 security-core-3）。"""
+    raise RelayError(f"不支持的 JSON 数值: {name}")
+
+
 def _parse_json(raw: bytes) -> dict[str, Any]:
     try:
-        data = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        # 审查 security-core-3：默认 json.loads 放行 NaN/Infinity 字面量，它们会在
+        # 后续 int() 处炸成 OverflowError；解析入口统一按 400 拒绝。
+        # RecursionError 同 server._read_body：超深嵌套不是 ValueError，别漏成 500。
+        data = json.loads(
+            raw.decode("utf-8"), parse_constant=_reject_json_constant
+        )
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
         raise RelayError("请求体不是合法 JSON") from exc
     if not isinstance(data, dict):
         raise RelayError("请求体必须是 JSON 对象")
@@ -280,7 +418,12 @@ def make_server(
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "campusnet-relay"
+        # 审查 security-core-5：不把宿主 Python 的精确版本拼进 Server 头。
+        sys_version = ""
         timeout = HEADER_READ_TIMEOUT
+
+        def version_string(self) -> str:
+            return self.server_version
 
         def setup(self) -> None:
             super().setup()
@@ -294,13 +437,52 @@ def make_server(
                 original.close()
             except Exception:  # noqa: BLE001 - 关闭旧流失败不影响后续读取
                 pass
+            # 审查 security-core-1：响应写出同样带总截止时间。
+            self.wfile = _DeadlineWriter(self.connection, WRITE_TIMEOUT)
+            self._served_requests = 0
 
         def handle_one_request(self) -> None:
-            # 每条请求（keep-alive 复用同一连接时也一样）重新起算请求头总时限。
             reader = self.rfile
             if isinstance(reader, _DeadlineReader):
-                reader.start_request(HEADER_READ_TIMEOUT)
-            super().handle_one_request()
+                # 每条请求（keep-alive 复用同一连接时也一样）重新起算请求头总时限。
+                total = (
+                    HEADER_READ_TIMEOUT
+                    if self._served_requests == 0
+                    else KEEPALIVE_IDLE_TIMEOUT
+                )
+                reader.start_request(total)
+            writer = self.wfile
+            if isinstance(writer, _DeadlineWriter):
+                writer.start_response()
+            self._served_requests += 1
+            try:
+                super().handle_one_request()
+            finally:
+                # 审查 security-core-2：keep-alive 空闲期不保留上一请求的头。
+                self.headers = None
+
+        def parse_request(self) -> bool:
+            """限制请求头总字节数（审查 security-core-2）；超限回 431 并关连接。"""
+            reader = self.rfile
+            if not isinstance(reader, _DeadlineReader):
+                return super().parse_request()
+            budget = _HeaderBudgetReader(reader, MAX_HEADER_BYTES)
+            self.rfile = budget
+            try:
+                return super().parse_request()
+            except _HeaderTooLarge:
+                self.close_connection = True
+                try:
+                    self.send_error(
+                        HTTPStatus.REQUEST_HEADER_FIELDS_TOO_LARGE,
+                        "Request headers too large",
+                        f"请求头总字节数超过 {MAX_HEADER_BYTES} 字节上限",
+                    )
+                except (ConnectionError, TimeoutError):
+                    pass
+                return False
+            finally:
+                self.rfile = reader
 
         def log_message(self, fmt: str, *args: Any) -> None:  # noqa: A002
             return
@@ -444,9 +626,16 @@ def make_server(
             if raw_port in (None, ""):
                 port_num = power.WOL_PORT
             else:
+                # 审查 security-core-3：bool 是 int 子类（true 会变成端口 1）；JSON 里的
+                # 1e999 解析成 float('inf')，int() 抛 OverflowError 不在旧捕获列表里，
+                # 会让请求直接断连并刷服务端 traceback。这里显式拒绝 bool 并补上
+                # OverflowError，与 server._account_from_payload 的严格口径一致。
+                if isinstance(raw_port, bool):
+                    self._reject(HTTPStatus.BAD_REQUEST, "端口非法")
+                    return
                 try:
                     port_num = int(raw_port)
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     self._reject(HTTPStatus.BAD_REQUEST, "端口非法")
                     return
             if not 1 <= port_num <= 65535:

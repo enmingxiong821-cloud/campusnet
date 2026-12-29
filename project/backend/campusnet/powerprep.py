@@ -125,6 +125,9 @@ def _check_admin() -> PowerItem:
         "（右键桌面上的「校园网自连」快捷方式选「以管理员身份运行」，"
         "或在管理员终端里执行 python utils/run.py power prep --fix）",
         fixable=False,
+        # 审查 ops-platform-11：这条只是权限提示（真正要改的项自己会报可修的
+        # WARN/MANUAL），不该让非管理员终端的 power prep 退出码恒为 1。
+        advisory=True,
     )
 
 
@@ -161,15 +164,28 @@ def _check_fast_startup(fix: bool) -> PowerItem:
     return PowerItem("快速启动", OK, "已关闭，关机就是真关机", fixable=True, undo=undo)
 
 
-def _wake_magic_adapters() -> tuple[list[str], list[str]]:
-    """返回 (允许魔术包唤醒的网卡名, 明确关着、可以修的网卡名)。
+def _wake_magic_adapters() -> tuple[list[str], list[str], bool]:
+    """返回 (允许魔术包唤醒的网卡名, WakeOnMagicPacket 明确关着可修的网卡名, 是否读到结果)。
 
     枚举必须在 PowerShell 里就转成字符串：`ConvertTo-Json` 在 5.1 上把
     Enabled / Disabled / Unsupported 写成 0 / 1 / 2，Python 侧拿 `== "enabled"`
     比对永远为假，于是每块网卡（含 vEthernet 这类根本管不了唤醒的）都被判成
     「没开魔术包唤醒」，`--fix` 一轮下来还是同样的结果。
+
+    审查 ops-platform-4：Wake on Magic Packet 与 Wake on Pattern Match 是网卡的
+    两项独立设置，魔术包唤醒只依赖 WakeOnMagicPacket。旧实现把两项并进同一个集合、
+    任一为 Enabled 就归 allowed，WakeOnPattern 开着的网卡会被报「允许魔术包唤醒」
+    OK 且 --fix 永不修。现在只看 WakeOnMagicPacket：Enabled 进 allowed，Disabled
+    进 denied（可修），Unsupported / 空不参与。
+
+    审查 ops-platform-5：第三项 readable 区分「命令失败/输出解析不了」与「命令成功
+    但没有任何网卡报告电源管理（驱动未暴露 MSFT_NetAdapterPowerManagementSettingData）」。
+    脚本先用 Get-Command 确认 cmdlet 在，模块缺失时以非 0 退出；所以 ok 且输出为空
+    或全是 Unsupported 时，就确实是驱动没暴露，而不是 PowerShell 模块坏了。
     """
     script = (
+        "if (-not (Get-Command Get-NetAdapterPowerManagement -ErrorAction SilentlyContinue))"
+        " { exit 3 };"
         "Get-NetAdapterPowerManagement -ErrorAction SilentlyContinue | "
         "ForEach-Object { [pscustomobject]@{ "
         "Name = $_.Name; "
@@ -177,12 +193,18 @@ def _wake_magic_adapters() -> tuple[list[str], list[str]]:
         "WakeOnPattern = [string]$_.WakeOnPattern } } | ConvertTo-Json -Compress"
     )
     ok, text = _run([_powershell_exe(), "-NoProfile", "-Command", script])
-    if not ok or not text.strip():
-        return [], []
+    if not ok:
+        # 命令失败（含模块不在）：读不到，如实说读不到
+        return [], [], False
+    if not text.strip():
+        # 命令成功但没有任何网卡报告电源管理：驱动未暴露，不是模块坏了
+        return [], [], True
     try:
         data = json.loads(text)
     except json.JSONDecodeError:
-        return [], []
+        return [], [], False
+    if data is None:
+        return [], [], True
     if isinstance(data, dict):
         data = [data]
     allowed, denied = [], []
@@ -192,33 +214,59 @@ def _wake_magic_adapters() -> tuple[list[str], list[str]]:
         name = str(item.get("Name", "")).strip()
         if not name:
             continue
-        states = {
-            str(item.get("WakeOnMagicPacket", "")).strip().lower(),
-            str(item.get("WakeOnPattern", "")).strip().lower(),
-        }
-        if "enabled" in states:
+        magic = str(item.get("WakeOnMagicPacket", "")).strip().lower()
+        if magic == "enabled":
             allowed.append(name)
-        elif "disabled" in states:
+        elif magic == "disabled":
             denied.append(name)
-        # Unsupported / 空：这块网卡不参与唤醒，列进去只会让人以为「改一下就好」
-    return allowed, denied
+        # Unsupported / 空：这块网卡不报告电源管理，列进去只会让人以为「改一下就好」；
+        # WakeOnPattern 开着也替代不了魔术包（审查 ops-platform-4），不参与判定。
+    return allowed, denied, True
+
+
+def _unpack_wake_magic(
+    result: tuple[list[str], list[str]] | tuple[list[str], list[str], bool],
+) -> tuple[list[str], list[str], bool]:
+    """把 _wake_magic_adapters() 的返回值统一成 (allowed, denied, readable)。
+
+    兼容只返回 (allowed, denied) 二元组的旧测试桩/调用方：没有第三项时按
+    「有网卡就算读到了」推断。
+    """
+    if len(result) == 2:
+        allowed, denied = result
+        return list(allowed), list(denied), bool(allowed or denied)
+    allowed, denied, readable = result
+    return list(allowed), list(denied), bool(readable)
 
 
 def _check_wake_on_lan(fix: bool) -> PowerItem:
     undo = "改回去：Set-NetAdapterPowerManagement -Name <网卡名> "
     undo += "-WakeOnMagicPacket Disabled -WakeOnPattern Disabled"
-    allowed, denied = _wake_magic_adapters()
+    allowed, denied, readable = _unpack_wake_magic(_wake_magic_adapters())
     if not allowed and not denied:
-        # PowerShell 或模块不可用：无法判定，报「需人工」而不是假装 OK。
-        # fixable 必须是 False：读网卡状态靠 Get-NetAdapterPowerManagement，改它靠同
-        # 一模块的 Set-*，模块不可用时 --fix 会落回这条分支，什么也改不了。标成可修会
-        # 让 CLI（cli/power.py 的「将尝试自动修复」）和控制台（index.html 的确认框）都
-        # 把它算进待修清单，用户确认一圈却什么都没发生；这条 detail 自己也写着
-        # 「请手动…」，前后矛盾。
+        if not readable:
+            # PowerShell 或模块不可用：无法判定，报「需人工」而不是假装 OK。
+            # fixable 必须是 False：读网卡状态靠 Get-NetAdapterPowerManagement，改它靠同
+            # 一模块的 Set-*，模块不可用时 --fix 会落回这条分支，什么也改不了。标成可修会
+            # 让 CLI（cli/power.py 的「将尝试自动修复」）和控制台（index.html 的确认框）都
+            # 把它算进待修清单，用户确认一圈却什么都没发生；这条 detail 自己也写着
+            # 「请手动…」，前后矛盾。
+            return PowerItem(
+                "网卡魔术包唤醒",
+                MANUAL,
+                "无法读取网卡电源管理（PowerShell 的 NetAdapter 模块不可用或命令失败）；"
+                "请手动在设备管理器 → 网卡 → 电源管理里勾选「允许此设备唤醒计算机」",
+                fixable=False,
+                undo=undo,
+            )
+        # 审查 ops-platform-5：命令成功、模块正常，只是没有任何物理网卡报告电源管理
+        # （驱动没暴露 MSFT_NetAdapterPowerManagementSettingData，部分 Realtek 与虚拟
+        # 网卡就是这样）——别再误导用户去排查 PowerShell / NetAdapter 模块。
         return PowerItem(
             "网卡魔术包唤醒",
             MANUAL,
-            "无法读取网卡电源管理（PowerShell 的 NetAdapter 模块不可用或命令失败）；"
+            "Get-NetAdapterPowerManagement 未返回任何物理网卡的电源管理数据"
+            "（网卡驱动未暴露该项，软件读不到）；"
             "请手动在设备管理器 → 网卡 → 电源管理里勾选「允许此设备唤醒计算机」",
             fixable=False,
             undo=undo,
@@ -230,13 +278,15 @@ def _check_wake_on_lan(fix: bool) -> PowerItem:
                     "网卡魔术包唤醒", MANUAL,
                     "需要管理员权限才能打开，本次未能修改", fixable=True, undo=undo,
                 )
+            from .bootstart import ps_quote
+
             fixed, failed = [], []
             for name in denied:
-                # 网卡名是用户可控的（可以改成带单引号的），直接拼进 -Command 会被
-                # 当成命令分隔；PowerShell 里单引号内写两个单引号才是转义。
-                safe_name = name.replace("'", "''")
+                # 网卡名是用户可控的（可以改成带单引号/弯引号的），直接拼进 -Command 会被
+                # 当成命令分隔；ps_quote 按 PowerShell 单引号规则转义（含弯引号，
+                # 审查 security-surface-5）。
                 script = (
-                    f"Set-NetAdapterPowerManagement -Name '{safe_name}'"
+                    f"Set-NetAdapterPowerManagement -Name {ps_quote(name)}"
                     f" -WakeOnMagicPacket Enabled -WakeOnPattern Enabled"
                 )
                 if _run([_powershell_exe(), "-NoProfile", "-Command", script])[0]:
@@ -256,13 +306,17 @@ def _check_wake_on_lan(fix: bool) -> PowerItem:
         return PowerItem(
             "网卡魔术包唤醒",
             WARN,
-            f"{', '.join(denied)} 未开启魔术包唤醒，关机后无法被 WOL 叫醒；"
-            "用 --fix 可打开（需管理员）",
+            f"{', '.join(denied)} 的 WakeOnMagicPacket 未开启（只开 WakeOnPattern 不能替代魔术包），"
+            "关机后无法被 WOL 叫醒；用 --fix 可打开（需管理员）",
             fixable=True,
             undo=undo,
         )
     return PowerItem(
-        "网卡魔术包唤醒", OK, f"{', '.join(allowed)} 允许魔术包唤醒", fixable=True, undo=undo
+        "网卡魔术包唤醒",
+        OK,
+        f"{', '.join(allowed)} 已开启 WakeOnMagicPacket 魔术包唤醒",
+        fixable=True,
+        undo=undo,
     )
 
 
@@ -304,7 +358,7 @@ def _wake_adapter_identifiers() -> list[str]:
     for item in _physical_adapter_identifiers():
         if item not in identifiers:
             identifiers.append(item)
-    allowed, denied = _wake_magic_adapters()
+    allowed, denied, _readable = _unpack_wake_magic(_wake_magic_adapters())
     for item in [*allowed, *denied]:
         if item and item not in identifiers:
             identifiers.append(item)
@@ -731,6 +785,8 @@ def exit_code(items: list[PowerItem]) -> int:
 
     审查 ops-platform-15：BIOS 来电自启是纯提示（advisory=True，软件读不到），
     以前它在 Windows 上恒为 MANUAL、退出码恒为 1；现在提示项不计入，
-    OK/FIXED/WARN 也都是能用的状态。
+    OK/FIXED/WARN 也都是能用的状态。审查 ops-platform-11：非管理员时的
+    「管理员权限」MANUAL 同样是纯提示（advisory=True），不再让普通终端的
+    power prep 退出码恒为 1。
     """
     return 1 if any(item.status == MANUAL and not item.advisory for item in items) else 0

@@ -135,3 +135,47 @@ def test_responses_reflect_real_status_codes(store) -> None:  # noqa: ANN001
             assert ("200" in codes) or ("201" in codes), (method, path, codes)
             for code in ("400", "401", "403", "413", "500"):
                 assert code in codes, (method, path, code)
+
+
+def test_template_paths_declare_required_path_parameters(store) -> None:  # noqa: ANN001
+    """审查 cli-api-18：模板路径的 {id} / {action} 必须有 in=path、required=true 的参数。"""
+    import re
+
+    spec = openapi.build(_routes(store))
+    template_count = 0
+    for path, methods in spec["paths"].items():
+        names = re.findall(r"\{([^{}]+)\}", path)
+        if names:
+            template_count += 1
+        for method, operation in methods.items():
+            params = operation.get("parameters", [])
+            assert [p["name"] for p in params] == names, f"{method} {path}"
+            assert all(
+                p["in"] == "path"
+                and p["required"] is True
+                and p["schema"] == {"type": "string"}
+                for p in params
+            ), f"{method} {path}"
+    assert template_count >= 2
+    assert spec["paths"]["/api/v1/accounts/{id}"]["put"]["parameters"] == [
+        {"name": "id", "in": "path", "required": True, "schema": {"type": "string"}}
+    ]
+    assert spec["paths"]["/api/v1/power/{action}"]["post"]["parameters"][0]["name"] == "action"
+
+
+def test_write_operations_declare_json_request_body(store) -> None:  # noqa: ANN001
+    """审查 cli-api-18：POST/PUT/PATCH 补最简 JSON requestBody，只读方法不声明。"""
+    spec = openapi.build(_routes(store))
+
+    post_accounts = spec["paths"]["/api/v1/accounts"]["post"]
+    assert post_accounts["requestBody"]["content"]["application/json"]["schema"] == {
+        "type": "object"
+    }
+    assert "requestBody" not in spec["paths"]["/api/v1/accounts"]["get"]
+
+    for path, methods in spec["paths"].items():
+        for method, operation in methods.items():
+            if method in ("post", "put", "patch"):
+                assert "requestBody" in operation, f"{method} {path}"
+            else:
+                assert "requestBody" not in operation, f"{method} {path}"

@@ -19,10 +19,13 @@ DEFAULT_MAX = 10800
 
 
 def next_wait(current: int, *, step: int, factor: float) -> int:
-    """下一轮等待秒数：严格大于当前值，否则视为到达上限。"""
+    """下一轮等待秒数：严格大于当前值，否则返回当前值表示到达上限。"""
     candidate = int(round(current * max(1.0, factor))) + max(0, step)
     if candidate <= current:
-        candidate = current + max(1, step or 1)
+        # 审查 cli-api-20：step<=0 且 factor<=1 时无法再增长。旧实现回退成
+        # current + 1（与 docstring「否则视为到达上限」不符），默认区间会被拖成
+        # 9001 轮、累计等待约 656 天；现在原样返回 current，由 ladder 判定到达上限。
+        return current
     return candidate
 
 
@@ -65,7 +68,16 @@ def ladder(
                 "rounds": rounds,
             }
         last_ok = wait
-        wait = next_wait(wait, step=step, factor=factor)
+        nxt = next_wait(wait, step=step, factor=factor)
+        if nxt <= wait:
+            # step<=0 且 factor<=1：阶梯无法继续增长，按到达上限处理，绝不无限循环。
+            return {
+                "timeout_between": None,
+                "timeout_false": True,
+                "capped": True,
+                "rounds": rounds,
+            }
+        wait = nxt
     return {"timeout_between": None, "timeout_false": True, "rounds": rounds}
 
 
@@ -73,6 +85,8 @@ def format_range(result: dict[str, Any]) -> str:
     """把 ladder 结果折成一句人话。"""
     if result.get("no_probe"):
         return "未执行任何探测（起始等待超过上限）"
+    if result.get("capped"):
+        return "阶梯无法继续增长（step / factor 过小），已停止探测"
     if result.get("timeout_false"):
         return "达到最大等待仍未掉线：空闲超时更长或不存在"
     pair = result.get("timeout_between")

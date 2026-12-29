@@ -281,3 +281,69 @@ def test_build_bundle_scrubs_log_tail_secrets(store, tmp_path, monkeypatch) -> N
     assert "tok-login-9" not in tail and "hunter2" not in tail
     assert "passwd=***" in tail
     assert "ok=1" in tail
+
+
+# ------ review4 security-surface-2 / security-surface-4 / security-surface-7 ------
+
+
+def test_redact_event_text_scrubs_non_url_secrets_and_short_keys() -> None:
+    """security-surface-2：事件正文里非 URL 的 chksum/info/rcn/challenge/cookie 也要遮。"""
+    out = bundle._redact_event_text(
+        "chksum=deadbeef info={SRBX1}abcdef cookie=JSESSIONID=abc challenge=token123 rcn=abc123",
+        {},
+    )
+    for leaked in ("deadbeef", "abcdef", "JSESSIONID", "token123", "abc123"):
+        assert leaked not in out, leaked
+    assert "chksum=***" in out and "info=***" in out
+
+
+def test_bundle_doctor_json_redacts_home_paths(tmp_path, monkeypatch) -> None:  # noqa: ANN001
+    """security-surface-7：doctor.json 的 detail 也要脱敏（home → ~），不能漏主机路径。"""
+    from pathlib import Path
+
+    from campusnet import doctor as doctor_mod
+
+    home = str(Path.home())
+    fake_checks = [
+        doctor_mod.Check("数据目录", doctor_mod.OK, f"{home}\\app\\data"),
+        doctor_mod.Check("运行日志", doctor_mod.OK, f"{home}/app/logs/campusnet-2026-12-27.log"),
+        doctor_mod.Check("其他", doctor_mod.OK, "正常"),
+    ]
+    monkeypatch.setattr(doctor_mod, "run", lambda probe=False: fake_checks)
+
+    result = bundle.build_bundle(tmp_path / "doc.zip")
+    doctor_text = _read_zip(result["path"])["doctor.json"]
+    payload = json.loads(doctor_text)
+    for item in payload:
+        assert home not in item["detail"], item["detail"]
+    assert payload[0]["detail"].startswith("~")
+    assert payload[2]["detail"] == "正常"
+    assert payload[0]["name"] == "数据目录" and payload[0]["status"] == doctor_mod.OK
+
+
+def test_build_bundle_masks_orphan_event_account_prefixes(store, tmp_path, monkeypatch) -> None:  # noqa: ANN001
+    """security-surface-4：删号后事件仍在表里；排查包要按 account_id 前缀补打码。"""
+    from campusnet import stealth
+
+    stealth.configure(redact=False)  # 模拟入库时没被脱敏处理过的历史事件
+    account = Account(
+        name="李四",
+        portal_url="http://10.0.0.1/",
+        username="20231234567",
+        password="pw",
+    )
+    acc_id = store.add_account(account)
+    store.add_event("李四: 探活失败 offline - x", level="warning", stage="probe", account_id=acc_id)
+    assert store.delete_account(acc_id) is True
+    # 历史/外部写入的孤儿事件：account_id 已不在 accounts 里，正文还带学号前缀
+    with store._connection() as conn:
+        conn.execute(
+            "INSERT INTO events (account_id, level, stage, state, message) VALUES (?,?,?,?,?)",
+            (9999, "warning", "probe", "offline", "20239999999: 探活失败 offline - x"),
+        )
+
+    result = bundle.build_bundle(tmp_path / "orphan.zip", store=store, events_limit=10)
+    events_text = _read_zip(result["path"])["events.json"]
+    assert "李四" not in events_text and "20231234567" not in events_text
+    assert "20239999999" not in events_text
+    assert bundle._mask_username("20239999999") in events_text

@@ -21,6 +21,7 @@ from .bootstart import (
     launch_command_line,
     platform_name,
     powershell_env,
+    ps_quote,
     python_executable,
 )
 from .charset import decode_bytes
@@ -142,7 +143,8 @@ def _remove_legacy(directory: Path) -> list[str]:
 
 
 def _ps_quote(text: str) -> str:
-    return "'" + str(text).replace("'", "''") + "'"
+    """PowerShell 单引号字符串的转义（与 bootstart.ps_quote 同一份实现，含弯引号）。"""
+    return ps_quote(text)
 
 
 def _encoded_command(script: str) -> str:
@@ -169,8 +171,13 @@ def _cmd_command(switch: str, command: str) -> str:
     一对引号。list2cmdline 生成的两条路径都含空格时正好有 4 个引号，剥完
     "C:\\Program Files\\..." 就被截成 C:\\Program，命令根本起不来。外层再包
     一对引号后，cmd 剥掉的正好是这层壳，里面的命令行原样保留。
+
+    审查 security-surface-6：cmd.exe 在双引号内照样展开 %NAME%（实测
+    `cmd /c "echo 100%TEMP%X"` 会把 %TEMP% 展开成当前用户临时目录），所以和
+    bootstart.windows_launcher_text 一样把 % 写成 %%——安装路径/解释器路径
+    里含 % 时，快捷方式实际执行的命令行才不会被 cmd 改写。
     """
-    return switch + ' "' + command + '"'
+    return switch + ' "' + str(command).replace("%", "%%") + '"'
 
 
 def _wrap_cmd_switch(arguments: str) -> str:

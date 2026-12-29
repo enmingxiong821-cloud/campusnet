@@ -173,6 +173,18 @@ def test_read_export_rejects_broken_json(tmp_path) -> None:  # noqa: ANN001
         cred_mod.read_export(path)
 
 
+def test_read_export_rejects_non_finite_json_constants(tmp_path) -> None:  # noqa: ANN001
+    """审查 storage-config-5：iterations=Infinity 按 CredentialFileError 拒绝，不抛裸异常。"""
+    path = tmp_path / "inf.json"
+    path.write_text(
+        '{"kind": "campusnet-credentials", "iterations": Infinity}',
+        encoding="utf-8",
+    )
+
+    with pytest.raises(cred_mod.CredentialFileError, match="不是合法 JSON"):
+        cred_mod.read_export(path)
+
+
 def test_read_export_rejects_missing_file(tmp_path) -> None:  # noqa: ANN001
     with pytest.raises(cred_mod.CredentialFileError, match="读不到导出文件"):
         cred_mod.read_export(tmp_path / "nope.json")

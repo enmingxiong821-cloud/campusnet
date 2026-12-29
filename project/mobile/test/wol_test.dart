@@ -88,6 +88,20 @@ void main() {
     test('越界的段不猜', () {
       expect(guessBroadcast('192.168.1.999'), isNull);
     });
+
+    test('带前导零的段不猜（避免 InternetAddress 抛 ArgumentError，审查 extension-mobile-8）', () {
+      expect(guessBroadcast('192.168.001.5'), isNull);
+      expect(guessBroadcast('192.168.1.005'), isNull);
+    });
+  });
+
+  group('wake 非法广播地址（审查 extension-mobile-8）', () {
+    test('非法/前导零广播地址不会抛 ArgumentError，全局广播仍发出', () async {
+      for (final bad in ['not-an-ip', '192.168.001.255', '192.168.1.999']) {
+        final sent = await wake('AA:BB:CC:DD:EE:FF', broadcast: bad);
+        expect(sent, contains(globalBroadcast), reason: bad);
+      }
+    });
   });
 
   group('定向广播的挑选', () {

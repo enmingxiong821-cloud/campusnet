@@ -371,3 +371,61 @@ def test_cli_update_download_uses_sidecar_assets(
     out = capsys.readouterr().out
     assert "已下载" in out and "已校验" in out
     assert (tmp_path / "campusnet-9.9.9.zip").read_bytes() == payload
+
+
+def test_download_asset_wraps_directory_and_replace_errors(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """审查 cli-api-15：--download 目标是文件 / 被同名目录占住时抛 UpdateError 而非 OSError。"""
+    payload = b"data"
+    asset = {
+        "name": "campusnet-x.exe",
+        "browser_download_url": GH_URL + "campusnet-x.exe",
+        "digest": "sha256:" + hashlib.sha256(payload).hexdigest(),
+    }
+    blocker = tmp_path / "not-a-dir.txt"
+    blocker.write_text("x", encoding="utf-8")
+    with pytest.raises(updater.UpdateError) as excinfo:
+        updater.download_asset(asset, blocker)
+    assert "下载目录不可用" in str(excinfo.value)
+
+    # 目标文件名被同名目录占住：os.replace 的 OSError 也要包成 UpdateError
+    dest = tmp_path / "out"
+    (dest / asset["name"]).mkdir(parents=True)
+    _patch_download(monkeypatch, lambda request, timeout=60.0: _Resp(payload))
+    with pytest.raises(updater.UpdateError) as excinfo:
+        updater.download_asset(asset, dest)
+    assert "保存下载文件失败" in str(excinfo.value)
+    assert not (dest / (asset["name"] + ".part")).exists()
+
+
+def test_cli_update_download_bad_dest_reports_friendly_error(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture, tmp_path
+) -> None:
+    """审查 cli-api-15：`update --download <已存在的文件>` 一行错误 + 退出码 1，无 traceback。"""
+    digest = hashlib.sha256(b"data").hexdigest()
+    release = {
+        "tag_name": "v9.9.9",
+        "name": "x",
+        "html_url": "https://github.com/enmingxiong821-cloud/campusnet/releases/tag/v9.9.9",
+        "published_at": "",
+        "assets": [
+            {
+                "name": "campusnet-9.9.9-windows-x64.exe",
+                "size": 4,
+                "browser_download_url": GH_URL + "campusnet-9.9.9-windows-x64.exe",
+                "digest": "sha256:" + digest,
+            }
+        ],
+    }
+    monkeypatch.setattr(
+        updater, "fetch_latest", lambda api=updater.UPDATE_API, timeout=15.0: release
+    )
+    monkeypatch.setattr(updater, "platform_key", lambda *a: "windows-x64")
+
+    blocker = tmp_path / "README.md"
+    blocker.write_text("not a directory", encoding="utf-8")
+    rc = cli.main(["update", "--download", str(blocker)])
+    err = capsys.readouterr().err
+    assert rc == 1 and "下载目录不可用" in err
+    assert "Traceback" not in err

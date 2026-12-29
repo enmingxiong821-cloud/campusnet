@@ -28,6 +28,7 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import parse_qsl, quote, quote_plus, unquote, urlencode, urlunsplit
 
+from . import stealth
 from .urlsafe import safe_urlsplit
 
 PH_USER = "[[USER]]"
@@ -47,52 +48,28 @@ _DROP_HEADERS = {
     "cookie",
 }
 
-# 审查 P2-8 / security-surface-3：凭据类键名只维护这一份词表，查询串、表单、
-# JSON 嵌套键、请求头与字段脱敏共用。大小写不敏感、按「包含」匹配，覆盖
-# pass / passwd / password1 / user_pass / upass、pwd / userpwd / mypwd / upwd、
-# pw、0mkkey、secretKey、token、session、auth 等键名。
-_SENSITIVE_KEY_HINTS = (
-    "token",
-    "secret",
-    "api-key",
-    "apikey",
-    "api_key",
-    "pass",
-    "passwd",
-    "password",
-    "upass",
-    "pwd",
-    "pw",
-    "upwd",
-    "0mkkey",
-    "key",
-    "session",
-    "auth",
-    "authorization",
-    "credential",
-)
+# 审查 P2-8 / security-surface-2 / security-surface-3：凭据类键名只维护这一份词表
+# （stealth.SENSITIVE_KEY_HINTS），查询串、表单、JSON 嵌套键、请求头与字段脱敏共用；
+# stealth 落盘（storage.add_event / logging_setup）、bundle 与这里用的是同一套词表与
+# 同一个正则，不再各维护半份。大小写不敏感、按「包含」匹配，覆盖 pass / passwd /
+# password1 / user_pass / upass、pwd / userpwd / mypwd / upwd、pw、0mkkey、secretKey、
+# token、session、auth、credential、key 以及 chksum / info / rcn / challenge / cookie /
+# user_account 等键名。
+_SENSITIVE_KEY_HINTS = stealth.SENSITIVE_KEY_HINTS
 
 # 审查 P2-8：认证/会话类请求头不进模板。值要么是会话令牌，要么是编码后的凭据，
 # 写进模板就等于以明文落进账号 extra_fields；回放时由账号配置或 CookieJar 提供。
-_SENSITIVE_HEADER_HINTS = _SENSITIVE_KEY_HINTS + ("cookie",)
+# cookie 已在公共词表里（security-surface-2 并集），这里直接复用。
+_SENSITIVE_HEADER_HINTS = _SENSITIVE_KEY_HINTS
 
 # 字段名/查询参数里像凭据的提示词：模板里出现这些名字且值不是占位符时打码。
 _SENSITIVE_VALUE_HINTS = _SENSITIVE_KEY_HINTS
 
 # 文本（URL / 正文 / 请求头值）里 `token=...`、`pass: ...` 这类片段（审查 P2-8）。
-# 键名前后允许任意字母数字/_.- 前缀后缀：键里只要包含敏感词就整值打码（security-surface-3）。
-# security-surface-1：JSON 文本里被引号包住的键（"passwd":"..."、{'token': '...'}）同样识别：
-# prefix 放宽到 JSON 分隔符，键与值两侧允许成对引号，打码时保留原引号形态。
-_SENSITIVE_KV_RE = re.compile(
-    r"(?i)(?P<prefix>^|[?&\s;,\{\}\[\]])"
-    r"(?P<q>[\"']?)"
-    r"(?P<key>[A-Za-z0-9_.-]*(?:"
-    + "|".join(re.escape(hint) for hint in _SENSITIVE_KEY_HINTS)
-    + r")[A-Za-z0-9_.-]*)"
-    r"(?P=q)"
-    r"(?P<sep>\s*[=:]\s*)"
-    r"(?P<val>\[\[[A-Za-z0-9_]+\]\]|(?P<vq>[\"'])(?:\\.|(?!(?P=vq)).)*(?P=vq)|[^\s&;,#\"']+)"
-)
+# security-surface-1：JSON 文本里被引号包住的键（"passwd":"..."、{'token': '...'}）同样识别。
+# security-surface-2：正则收敛到 stealth.SENSITIVE_KV_RE（词表并集 + 引号键），这里只保留
+# 名字给外部引用。
+_SENSITIVE_KV_RE = stealth.SENSITIVE_KV_RE
 
 _PLACEHOLDERS = (
     "[[USER]]",
@@ -147,31 +124,12 @@ def _scrub_text(text: str, forms: list[tuple[str, str]]) -> str:
 
 
 def _scrub_kv(text: str) -> tuple[str, bool]:
-    """URL/正文里敏感参数的值打码；占位符与已打码的不动（审查 P2-8）。"""
-    changed = False
+    """URL/正文里敏感参数的值打码；占位符与已打码的不动（审查 P2-8）。
 
-    def repl(match: re.Match[str]) -> str:
-        nonlocal changed
-        quote = match.group("q") or ""
-        val_quote = match.group("vq") or ""
-        value = match.group("val")
-        inner = value[1:-1] if val_quote else value
-        if inner.startswith("[[") or inner == "***":
-            return match.group(0)
-        changed = True
-        return (
-            match.group("prefix")
-            + quote
-            + match.group("key")
-            + quote
-            + match.group("sep")
-            + val_quote
-            + "***"
-            + val_quote
-        )
-
-    out = _SENSITIVE_KV_RE.sub(repl, text)
-    return out, changed
+    security-surface-2：实现收敛到 stealth.scrub_kv（同一份词表与正则），
+    这里只固定打码符号为 *** 并保持 (文本, 是否改动) 的返回形态。
+    """
+    return stealth.scrub_kv(text, mask="***")
 
 
 def _scrub_mapping(
@@ -568,6 +526,9 @@ def _landing_from(parsed: ParsedCurl) -> str:
         try:
             parts = safe_urlsplit(referer)
         except ValueError:
+            return ""
+        # 审查 cli-api-7：Referer 可能是 `http:///x` 这类空主机地址，不能原样当门户页。
+        if not parts.netloc:
             return ""
         return urlunsplit((parts.scheme, parts.netloc, parts.path or "/", parts.query, ""))
     try:

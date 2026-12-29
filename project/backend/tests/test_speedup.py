@@ -5,8 +5,10 @@ from __future__ import annotations
 import socket
 import sys
 import threading
+import time
 import types
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
 from campusnet import speedup as sp
@@ -517,6 +519,21 @@ def test_restore_defaults_non_windows(monkeypatch: pytest.MonkeyPatch) -> None:
 # ---------------------------------------------------------------- 测速
 
 
+@pytest.fixture()
+def fast_speedtest_clock(monkeypatch: pytest.MonkeyPatch):  # noqa: ANN001, ANN201
+    """把测速等待压到 0.2s 上限。
+
+    源码把 seconds 下限钳在 1.0（max(1.0, ...)），传 0.05 也还是睡满 1 秒；
+    匹配的下载/上传字节数在 0.2s 回环内早就读完，等整秒纯属白等。
+    """
+    real_sleep = time.sleep
+
+    def capped_sleep(seconds: float) -> None:
+        real_sleep(min(float(seconds), 0.2))
+
+    monkeypatch.setattr(sp.time, "sleep", capped_sleep)
+
+
 class _DownloadHandler(BaseHTTPRequestHandler):
     body = b"x" * (256 * 1024)
 
@@ -533,7 +550,7 @@ class _DownloadHandler(BaseHTTPRequestHandler):
 @pytest.fixture()
 def download_server():
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), _DownloadHandler)
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thread.start()
     yield f"http://127.0.0.1:{httpd.server_address[1]}/file"
     httpd.shutdown()
@@ -541,7 +558,7 @@ def download_server():
     thread.join(timeout=5)
 
 
-def test_speedtest_downloads_and_computes_mbps(download_server: str) -> None:
+def test_speedtest_downloads_and_computes_mbps(download_server: str, fast_speedtest_clock) -> None:  # noqa: ANN001
     result = sp.speedtest(url=download_server, streams=2, seconds=1.0, timeout=3.0)
     assert result["ok"] is True
     assert result["streams"] == 2
@@ -551,16 +568,23 @@ def test_speedtest_downloads_and_computes_mbps(download_server: str) -> None:
     assert result["errors"] == []
 
 
-def test_speedtest_rejects_bad_scheme_and_clamps_streams(download_server: str) -> None:
+def test_speedtest_rejects_bad_scheme_and_clamps_streams(download_server: str, monkeypatch: pytest.MonkeyPatch, fast_speedtest_clock) -> None:  # noqa: ANN001
     bad = sp.speedtest(url="ftp://example.com/file")
     assert bad["ok"] is False and "http" in bad["error"]
+
+    class _FailingOpener:
+        def open(self, target, timeout=15.0):  # noqa: ANN001, ANN201
+            raise OSError("stub refused")
+
+    # 只是验 streams 被夹到 16/1：不真开 16 条回环连接下载，worker 立刻失败即可。
+    monkeypatch.setattr(sp, "_opener", lambda *a, **k: _FailingOpener())
     many = sp.speedtest(url=download_server, streams=999, seconds=1.0, timeout=3.0)
     assert many["streams"] == 16
     few = sp.speedtest(url=download_server, streams=0, seconds=1.0, timeout=3.0)
     assert few["streams"] == 1
 
 
-def test_speedtest_records_worker_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_speedtest_records_worker_errors(monkeypatch: pytest.MonkeyPatch, fast_speedtest_clock) -> None:  # noqa: ANN001
     class _BadOpener:
         def open(self, target, timeout=15.0):  # noqa: ANN001, ANN201
             raise OSError("connection refused")
@@ -659,7 +683,7 @@ def test_speedtest_squeeze_keeps_best_when_later_round_worse(
 # ---------------------------------------------------------------- 多源并发聚合
 
 
-def test_speedtest_multi_aggregates_across_sources(download_server: str) -> None:
+def test_speedtest_multi_aggregates_across_sources(download_server: str, fast_speedtest_clock) -> None:  # noqa: ANN001
     other = download_server + "?src=2"
     result = sp.speedtest_multi(urls=[download_server, other], streams=4, seconds=1.0, timeout=3.0)
     assert result["ok"] is True
@@ -870,26 +894,88 @@ def _real_powershell() -> str:
     return exe
 
 
-def test_new_netqospolicy_apppath_param_is_single_string() -> None:
-    """审查 ops-platform-2：在真实 PowerShell 上确认 -AppPathNameMatchCondition
-    是 System.String 单值参数（传数组会参数绑定失败）。"""
+_QOS_PS_CACHE: dict | None = None
+
+
+def _qos_three_apps(monkeypatch) -> None:  # noqa: ANN001
+    monkeypatch.setattr(
+        sp, "_qos_app_names", lambda: ["python.exe", "pythonw.exe", "campusnet.exe"]
+    )
+
+
+def _run_qos_powershell_checks() -> dict:
+    """一次 PowerShell 进程跑完 3 个 QoS 相关检查并缓存结果。
+
+    原来 3 个用例各起一个 powershell.exe（各 2-3 秒冷启动）：参数类型探针、
+    首次应用脚本、幂等脚本互不依赖，合成一个 -Command 即可（幂等场景的
+    ``exit 0`` 放在最后）。
+    """
+    global _QOS_PS_CACHE
+    if _QOS_PS_CACHE is not None:
+        return _QOS_PS_CACHE
     import subprocess
+    import tempfile
 
     exe = _real_powershell()
+    script = sp._qos_policy_command(False)[-1]
     probe = (
         "$c = Get-Command New-NetQosPolicy -ErrorAction SilentlyContinue;"
-        "if (-not $c) { 'MISSING' } else { "
-        "$c.Parameters['AppPathNameMatchCondition'].ParameterType.FullName }"
+        "if (-not $c) { '__PROBE__=MISSING' } else { "
+        "'__PROBE__=' + $c.Parameters['AppPathNameMatchCondition'].ParameterType.FullName };"
     )
-    proc = subprocess.run(
-        [exe, "-NoProfile", "-NonInteractive", "-Command", probe],
-        capture_output=True,
-        timeout=60,
+    seed1 = (
+        "$global:pol = @([pscustomobject]@{ Name = 'CampusNet-Priority'; "
+        "AppPathNameMatchCondition = 'python.exe' })"
     )
-    out = proc.stdout.decode("utf-8", errors="replace").strip()
-    if out == "MISSING":
+    seed2 = (
+        "$global:pol = @("
+        "[pscustomobject]@{ Name = 'CampusNet-Priority-1'; AppPathNameMatchCondition = 'python.exe' },"
+        "[pscustomobject]@{ Name = 'CampusNet-Priority-2'; AppPathNameMatchCondition = 'pythonw.exe' },"
+        "[pscustomobject]@{ Name = 'CampusNet-Priority-3'; AppPathNameMatchCondition = 'campusnet.exe' })"
+    )
+    with tempfile.TemporaryDirectory(prefix="campusnet-qos-") as tmpdir:
+        log1 = Path(tmpdir) / "qos1.log"
+        log2 = Path(tmpdir) / "qos2.log"
+        harness1 = _QOS_STUB.replace("__LOG__", str(log1).replace("'", "''")).replace(
+            "__SEED__", seed1
+        ) + script
+        harness2 = (
+            _QOS_STUB.replace("__LOG__", str(log2).replace("'", "''")).replace("__SEED__", seed2)
+            + "Add-Content -Path $log -Value 'START';"
+            + script
+        )
+        proc = subprocess.run(
+            [exe, "-NoProfile", "-NonInteractive", "-Command", probe + harness1 + harness2],
+            capture_output=True,
+            timeout=120,
+        )
+        lines1 = log1.read_text(encoding="utf-8").splitlines() if log1.exists() else []
+        lines2 = log2.read_text(encoding="utf-8").splitlines() if log2.exists() else []
+    out = proc.stdout.decode("utf-8", errors="replace")
+    param_type = ""
+    for line in out.splitlines():
+        if line.startswith("__PROBE__="):
+            param_type = line.split("=", 1)[1].strip()
+            break
+    _QOS_PS_CACHE = {
+        "returncode": proc.returncode,
+        "stderr": proc.stderr.decode("utf-8", errors="replace"),
+        "param_type": param_type,
+        "log1": lines1,
+        "log2": lines2,
+    }
+    return _QOS_PS_CACHE
+
+
+def test_new_netqospolicy_apppath_param_is_single_string(monkeypatch) -> None:  # noqa: ANN001
+    """审查 ops-platform-2：在真实 PowerShell 上确认 -AppPathNameMatchCondition
+    是 System.String 单值参数（传数组会参数绑定失败）。"""
+    _qos_three_apps(monkeypatch)
+    result = _run_qos_powershell_checks()
+    assert result["returncode"] == 0, result["stderr"]
+    if result["param_type"] == "MISSING":
         pytest.skip("本机 PowerShell 没有 NetQos 模块")
-    assert out == "System.String"
+    assert result["param_type"] == "System.String"
 
 
 _QOS_STUB = """
@@ -902,33 +988,14 @@ function New-NetQosPolicy { [CmdletBinding()] param([Parameter(Mandatory=$true)]
 """
 
 
-def test_qos_script_runs_against_real_powershell_with_single_string_params(
-    monkeypatch: pytest.MonkeyPatch, tmp_path
-) -> None:
+def test_qos_script_runs_against_real_powershell_with_single_string_params(monkeypatch) -> None:  # noqa: ANN001
     """审查 ops-platform-2：把生成的脚本放进真实 PowerShell 跑，桩函数用 [string]
     重现 CDXML cmdlet 的参数绑定——旧脚本把 $want 数组传进去会立刻转换失败；
     新脚本应删掉旧版单个 CampusNet-Priority，再逐个建 CampusNet-Priority-1..3。"""
-    import subprocess
-
-    exe = _real_powershell()
-    monkeypatch.setattr(
-        sp, "_qos_app_names", lambda: ["python.exe", "pythonw.exe", "campusnet.exe"]
-    )
-    script = sp._qos_policy_command(False)[-1]
-    log = tmp_path / "qos.log"
-    harness = _QOS_STUB.replace("__LOG__", str(log).replace("'", "''")).replace(
-        "__SEED__",
-        "$global:pol = @([pscustomobject]@{ Name = 'CampusNet-Priority'; "
-        "AppPathNameMatchCondition = 'python.exe' })",
-    ) + script
-    proc = subprocess.run(
-        [exe, "-NoProfile", "-NonInteractive", "-Command", harness],
-        capture_output=True,
-        timeout=60,
-    )
-
-    assert proc.returncode == 0, proc.stderr.decode("utf-8", errors="replace")
-    assert log.read_text(encoding="utf-8").splitlines() == [
+    _qos_three_apps(monkeypatch)
+    result = _run_qos_powershell_checks()
+    assert result["returncode"] == 0, result["stderr"]
+    assert result["log1"] == [
         "REMOVE|CampusNet-Priority",
         "NEW|CampusNet-Priority-1|python.exe|46",
         "NEW|CampusNet-Priority-2|pythonw.exe|46",
@@ -936,37 +1003,12 @@ def test_qos_script_runs_against_real_powershell_with_single_string_params(
     ]
 
 
-def test_qos_script_idempotent_when_policies_match(
-    monkeypatch: pytest.MonkeyPatch, tmp_path
-) -> None:
+def test_qos_script_idempotent_when_policies_match(monkeypatch) -> None:  # noqa: ANN001
     """已有逐进程匹配的 CampusNet-Priority-1..3 时脚本直接 exit 0，不删不建。"""
-    import subprocess
-
-    exe = _real_powershell()
-    monkeypatch.setattr(
-        sp, "_qos_app_names", lambda: ["python.exe", "pythonw.exe", "campusnet.exe"]
-    )
-    script = sp._qos_policy_command(False)[-1]
-    log = tmp_path / "qos.log"
-    seed = (
-        "$global:pol = @("
-        "[pscustomobject]@{ Name = 'CampusNet-Priority-1'; AppPathNameMatchCondition = 'python.exe' },"
-        "[pscustomobject]@{ Name = 'CampusNet-Priority-2'; AppPathNameMatchCondition = 'pythonw.exe' },"
-        "[pscustomobject]@{ Name = 'CampusNet-Priority-3'; AppPathNameMatchCondition = 'campusnet.exe' })"
-    )
-    harness = (
-        _QOS_STUB.replace("__LOG__", str(log).replace("'", "''")).replace("__SEED__", seed)
-        + "Add-Content -Path $log -Value 'START';"
-        + script
-    )
-    proc = subprocess.run(
-        [exe, "-NoProfile", "-NonInteractive", "-Command", harness],
-        capture_output=True,
-        timeout=60,
-    )
-
-    assert proc.returncode == 0, proc.stderr.decode("utf-8", errors="replace")
-    assert log.read_text(encoding="utf-8").splitlines() == ["START"]
+    _qos_three_apps(monkeypatch)
+    result = _run_qos_powershell_checks()
+    assert result["returncode"] == 0, result["stderr"]
+    assert result["log2"] == ["START"]
 
 
 def test_qos_app_names_cover_pythonw_and_frozen_exe(
@@ -1268,7 +1310,7 @@ def test_speedtest_interfaces_runs_each_adapter_and_picks_best(
     assert "http" in sp.speedtest_interfaces(urls=["ftp://a"])["error"]
 
 
-def test_speedtest_bound_downloads_via_local_source_address(download_server: str) -> None:
+def test_speedtest_bound_downloads_via_local_source_address(download_server: str, fast_speedtest_clock) -> None:  # noqa: ANN001
     result = sp._speedtest_targets(
         [download_server], streams=1, seconds=1.0, timeout=3.0, source_ip="127.0.0.1"
     )
@@ -1301,7 +1343,7 @@ def download_server_v6():
         httpd = _Server6(("::1", 0), _DownloadHandler)
     except OSError as exc:  # 本机禁用 IPv6 时跳过
         pytest.skip(f"本机没有 IPv6 回环: {exc}")
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thread.start()
     yield f"http://[::1]:{httpd.server_address[1]}/file"
     httpd.shutdown()
@@ -1371,7 +1413,7 @@ def test_v6_create_connection_empty_infos_raises(monkeypatch: pytest.MonkeyPatch
         sp._v6_create_connection(("x.example", 443))
 
 
-def test_speedtest_ipv6_downloads_over_v6_loopback(download_server_v6: str) -> None:
+def test_speedtest_ipv6_downloads_over_v6_loopback(download_server_v6: str, fast_speedtest_clock) -> None:  # noqa: ANN001
     result = sp.speedtest_ipv6(urls=[download_server_v6], streams=1, seconds=1.0, timeout=3.0)
     assert result["ok"] is True and result["ipv6"] is True
     assert result["bytes"] > 0 and result["errors"] == []
@@ -1432,7 +1474,7 @@ class _UploadHandler(BaseHTTPRequestHandler):
 def upload_server():
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), _UploadHandler)
     httpd.daemon_threads = True
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thread.start()
     yield f"http://127.0.0.1:{httpd.server_address[1]}/__up"
     httpd.shutdown()
@@ -1440,7 +1482,7 @@ def upload_server():
     thread.join(timeout=5)
 
 
-def test_speedtest_upload_sends_bytes_and_counts(upload_server: str) -> None:
+def test_speedtest_upload_sends_bytes_and_counts(upload_server: str, fast_speedtest_clock) -> None:  # noqa: ANN001
     result = sp.speedtest_upload(urls=[upload_server], streams=2, seconds=1.0, timeout=5.0)
     assert result["ok"] is True and result["upload"] is True
     assert result["bytes"] > 0 and result["streams"] == 2
@@ -1456,7 +1498,7 @@ def test_upload_connection_parses_url_and_query() -> None:
     conn.close()
 
 
-def test_speedtest_upload_errors_and_validation(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_speedtest_upload_errors_and_validation(monkeypatch: pytest.MonkeyPatch, fast_speedtest_clock) -> None:  # noqa: ANN001
     assert "http" in sp.speedtest_upload(urls=["ftp://x"])["error"]
 
     def boom(url, timeout, source_ip=""):  # noqa: ANN001, ANN201
@@ -1928,3 +1970,69 @@ def test_diagnose_dns_hint_mentions_static_restriction(
     by_key = {item.key: item for item in sp.diagnose()}
     assert "静态 DNS" in by_key["dns"].hint
     assert "仅对自动获取 DNS 的接口生效" in by_key["dns"].hint
+
+
+# ---------- review4 G3_monitor：调优互斥 ----------
+
+
+def test_apply_and_restore_report_busy_when_another_tune_holds_lock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # noqa: ANN001
+    """审查 monitor-concurrency-9：另一个进程持锁时返回明确「正在执行」结果。"""
+    from campusnet.lockfile import SingleInstance
+
+    monkeypatch.setattr(sp.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(sp, "_run", lambda *a, **k: pytest.fail("持锁时不应执行命令"))
+    monkeypatch.setattr(sp, "_reg_set", lambda *a, **k: pytest.fail("持锁时不应执行命令"))
+    monkeypatch.setattr(sp, "_reg_delete", lambda *a, **k: pytest.fail("持锁时不应执行命令"))
+    path = sp._tune_lock_path()  # noqa: SLF001
+    assert path is not None
+    holder = SingleInstance(path)
+    assert holder.acquire()
+    try:
+        monkeypatch.setattr(sp, "CROSS_PROCESS_LOCK_TIMEOUT", 0.05)
+        applied = sp.apply_fixes()
+        assert len(applied) == 1 and applied[0].ok is False
+        assert "另一个 tune 正在执行" in applied[0].detail
+        restored = sp.restore_defaults()
+        assert len(restored) == 1 and restored[0].ok is False
+        assert "另一个 tune 正在执行" in restored[0].detail
+    finally:
+        holder.release()
+
+
+def test_apply_fixes_serializes_concurrent_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # noqa: ANN001
+    """审查 monitor-concurrency-9：进程内并发 apply_fixes 被 RLock 串行化。"""
+    entered = threading.Event()
+    release = threading.Event()
+    active = {"n": 0, "max": 0}
+    calls: list[int] = []
+
+    def fake_locked(**kwargs):  # noqa: ANN003, ANN202
+        active["n"] += 1
+        active["max"] = max(active["max"], active["n"])
+        calls.append(1)
+        entered.set()
+        release.wait(5)
+        active["n"] -= 1
+        return [sp.FixResult("ok", "模拟", "", True)]
+
+    monkeypatch.setattr(sp, "_apply_fixes_locked", fake_locked)
+    results: list[list] = []
+    first = threading.Thread(target=lambda: results.append(sp.apply_fixes()))
+    first.start()
+    second = None
+    try:
+        assert entered.wait(2)
+        second = threading.Thread(target=lambda: results.append(sp.apply_fixes()))
+        second.start()
+        time.sleep(0.2)
+        assert calls == [1], "第二路应被 RLock 挡住，不能与第一路交错执行"
+    finally:
+        release.set()
+        first.join(timeout=3)
+        if second is not None:
+            second.join(timeout=3)
+    assert active["max"] == 1 and len(calls) == 2 and len(results) == 2

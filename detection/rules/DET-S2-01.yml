@@ -3,7 +3,7 @@ title: python 进程查询连通性探测域名
 status: experimental
 author: campusnet detection engineering
 date: 2026/12/22
-description: probe.py 的 DEFAULT_PROBES 含 msftconnecttest / generate_204 / captive.apple.com。系统自检通常由 svchost/浏览器发起，python
+description: probe.py 的 DEFAULT_PROBES 只有两条：www.msftconnecttest.com/connecttest.txt 与 connectivitycheck.gstatic.com/generate_204；账号可在 probe_url 里自配其它探测地址（probe.probe_configured）。规则额外覆盖 captive.apple.com / detectportal.firefox.com / www.msftncsi.com / connect.rom.miui.com 等常见 captive portal 探测域名（含自配地址）。系统自检通常由 svchost/浏览器发起，python
   直接查这些域名是脚本探测的强信号。
 references:
 - https://learn.microsoft.com/troubleshoot/windows-server/networking/troubleshoot-ncsi-guidance

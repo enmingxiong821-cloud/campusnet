@@ -760,6 +760,9 @@ def _patch_offline(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         monitor_mod.portal, "login", lambda *a, **k: LoginResult("failed", "密码错误")
     )
+    monkeypatch.setattr(
+        monitor_mod.portal, "session_state", lambda *a, **k: (False, "无会话")
+    )
     monkeypatch.setattr("time.sleep", lambda *_a: None)
 
 

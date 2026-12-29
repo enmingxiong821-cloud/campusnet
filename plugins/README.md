@@ -19,7 +19,7 @@
 - `kind`：`probe` / `login` / `notify` / `speedtest`
 - `entry`：必须位于插件目录内
 - `timeout`：0.1–30 秒，超时即终止子进程
-- `enabled`：`false` 时只列出不执行
+- `enabled`：`false` 时只列出不执行（手动 `plugin run` 同样拒绝）
 
 ## 调用约定
 
@@ -47,5 +47,7 @@
 
 ```bash
 python utils/run.py plugin list
+# 示例插件 notify_echo 默认 enabled=false：要手动执行，先把
+# plugins/notify_echo/plugin.json 的 enabled 改成 true，否则会报「插件已禁用」
 python utils/run.py plugin run notify_echo --payload '{"text":"hi"}'
 ```

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import subprocess
 from pathlib import Path
@@ -251,24 +252,37 @@ def test_tailscale_sidecar_image_is_pinned() -> None:
 
 
 def test_docs_test_commands_match_ci() -> None:
-    """dev-process-6：AGENTS.md / PR 模板 / CONTRIBUTING 的测试命令必须与 ci.yml 一致。
+    """dev-process-6：AGENTS.md / PR 模板 / CONTRIBUTING / README / 自测指南 的命令须与 ci.yml 一致。
 
     上一轮只改了 CONTRIBUTING，AGENTS.md 与 PR 模板仍写缺 detection/audit 的旧命令；
-    三处文档与 ci.yml 从此由这条用例一起钉住。
+    docs-consistency-1：doc/自测指南.md 也漏了 detection/audit，补进同一份清单由这条用例钉住。
     """
     full = "python -m pytest project/backend/tests detection audit -q"
     stale = "python -m pytest project/backend/tests -q"
+    stale_backslash = "python -m pytest project\\backend\\tests -q"
     ci = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
     assert full in ci, "ci.yml 的 Python 测试步骤应带 detection audit 两个目录"
-    for rel in ("AGENTS.md", ".github/pull_request_template.md", "CONTRIBUTING.md", "README.md"):
+    for rel in (
+        "AGENTS.md",
+        ".github/pull_request_template.md",
+        "CONTRIBUTING.md",
+        "README.md",
+        "doc/自测指南.md",
+    ):
         text = (ROOT / rel).read_text(encoding="utf-8")
         assert full in text, f"{rel} 的测试命令缺 detection/audit 目录"
         assert stale not in text, f"{rel} 仍是缺 detection/audit 的旧测试命令"
-    # dev-process-3：公开文档不再以本机 _tmp/ 参考项目为理由；通用措辞扩到 CONTRIBUTING/README
+        assert stale_backslash not in text, f"{rel} 仍是缺 detection/audit 的旧测试命令（反斜杠写法）"
+    # dev-process-5：pyproject 的 testpaths 已把裸 pytest 限定到这三个目录，
+    # 文档改成如实口径，不再说不存在的「临时目录/子模块」失败模式。
+    pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'testpaths = ["project/backend/tests", "detection", "audit"]' in pyproject
     for rel in ("AGENTS.md", "CONTRIBUTING.md", "README.md"):
         text = (ROOT / rel).read_text(encoding="utf-8")
         assert "参考项目源码" not in text, f"{rel} 仍以本机 _tmp/ 参考项目源码为理由"
-        assert "请显式列出测试目录" in text, f"{rel} 缺少通用的测试目录说明"
+        assert "testpaths" in text, f"{rel} 缺少 testpaths 口径的说明"
+        assert "请显式列出测试目录" not in text, f"{rel} 仍把不成立的裸 pytest 警告钉死"
+        assert "临时目录/子模块" not in text, f"{rel} 仍说不存在的临时目录/子模块问题"
 
 
 def test_release_notes_come_from_changelog_section() -> None:
@@ -432,3 +446,283 @@ def test_readme_changelog_unreleased_wording_matches_changelog() -> None:
     assert "`## 未发布`" not in readme, "README 仍指向不存在的 `## 未发布` 段头"
     assert "「未发布」一节" in readme, "README 应使用 CHANGELOG 开头的「未发布」一节口径"
     assert "**未发布**" in changelog, "CHANGELOG 开头的口径应与 README 一致"
+
+
+def _load_workflow(name: str) -> dict:
+    yaml = pytest.importorskip("yaml")
+    data = yaml.safe_load((WORKFLOWS / name).read_text(encoding="utf-8"))
+    assert isinstance(data, dict), name
+    return data
+
+
+def _triggers(workflow: dict) -> dict:
+    # PyYAML 按 YAML 1.1 把 on: 解析成布尔 True，两种键名都认。
+    keys = [key for key in workflow if str(key).lower() in {"on", "true"}]
+    assert keys, "workflow 缺少 on: 触发定义"
+    triggers = workflow[keys[0]]
+    assert isinstance(triggers, dict), "on: 应为映射"
+    return triggers
+
+
+def test_concurrency_does_not_cancel_latest_run_on_rerun() -> None:
+    """dev-process-3：重跑旧 run 不能取消同分支最新提交的 run。
+
+    v2.17.0 发布当天实测：rerun-failed-jobs 沿用同一 concurrency group，把同分支
+    eef46c6 的 CI run 取消掉。修复口径：只有 pull_request 的新推送才取消；rerun
+    （run_attempt > 1）的 group 带上 run_id，不参与取消/排队。
+    """
+    for name in ("ci.yml", "mobile.yml"):
+        conc = _load_workflow(name)["concurrency"]
+        group = str(conc["group"])
+        cancel = str(conc["cancel-in-progress"])
+        assert "github.ref" in group, name
+        assert "run_attempt" in group and "run_id" in group, (
+            f"{name} 的 group 没让 rerun（run_attempt > 1）用独立 run_id"
+        )
+        assert cancel not in {"true", "True"}, f"{name} 仍恒 cancel-in-progress: true"
+        assert "github.event_name" in cancel and "pull_request" in cancel, (
+            f"{name} 的 cancel-in-progress 应收窄为只在 pull_request 新推送时取消"
+        )
+
+
+def test_path_filtered_push_workflows_have_workflow_dispatch() -> None:
+    """dev-process-7：按路径触发的 push 工作流丢 run 时要有手动补跑入口。
+
+    ci.yml 已记录 push 事件偶尔会丢；mobile.yml 只靠 run 状态（不进必过列表），
+    丢了 run 连红点都没有。release.yml 是 tag 触发的手动/发布入口，ci.yml 也一并核。
+    """
+    found_path_filtered = False
+    for path in sorted(WORKFLOWS.glob("*.yml")):
+        triggers = _triggers(_load_workflow(path.name))
+        push = triggers.get("push")
+        if isinstance(push, dict) and "paths" in push:
+            found_path_filtered = True
+            assert "workflow_dispatch" in triggers, f"{path.name} 按路径触发却没有 workflow_dispatch"
+    assert found_path_filtered, "应至少有一个按路径触发的 push 工作流（mobile.yml）"
+    assert "workflow_dispatch" in _triggers(_load_workflow("ci.yml")), "ci.yml 丢了手动入口"
+
+
+def test_history_scan_jobs_checkout_full_history() -> None:
+    """dev-process-6①：跑 git log --all / git log -p 的作业必须 fetch-depth: 0。
+
+    actions/checkout 默认 depth=1，浅克隆时 git log --all 只剩一个提交，四项历史
+    扫描退化成只看当前树，而测试仍全绿。
+    """
+    for name in ("ci.yml", "release.yml"):
+        workflow = _load_workflow(name)
+        for job_name, job in workflow["jobs"].items():
+            runs = "\n".join(str(step.get("run", "")) for step in job.get("steps", []))
+            if "git log --all" not in runs and "git log -p" not in runs:
+                continue
+            checkouts = [
+                step
+                for step in job.get("steps", [])
+                if str(step.get("uses", "")).startswith("actions/checkout@")
+            ]
+            assert checkouts, f"{name} 的 {job_name} 没有 checkout"
+            for step in checkouts:
+                assert step.get("with", {}).get("fetch-depth") == 0, (
+                    f"{name} 的 {job_name} 跑历史扫描，checkout 必须 fetch-depth: 0"
+                )
+
+
+def test_release_verify_matrix_gate_steps_keep_their_if() -> None:
+    """dev-process-6②：发布门禁步骤的 if 被改坏/删掉时不能静默跳过。
+
+    lint / browser / secrets / 分发扫描这些只在 ubuntu 3.12 单格跑的门禁，
+    if 条件必须同时钉住 matrix.os == 'ubuntu-latest' 与 matrix.python-version == '3.12'，
+    且该组合确实在矩阵里。
+    """
+    verify = _load_workflow("release.yml")["jobs"]["verify"]
+    matrix = verify["strategy"]["matrix"]
+    assert "ubuntu-latest" in matrix["os"]
+    assert "3.12" in [str(item) for item in matrix["python-version"]]
+    expected_if = "matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'"
+    gates = [step for step in verify["steps"] if "matrix.os" in str(step.get("if", ""))]
+    assert gates, "verify 应有带矩阵 if 的门禁步骤"
+    for step in gates:
+        assert str(step.get("if", "")).strip() == expected_if, step.get("name")
+    gate_keywords = [
+        "python -m ruff check",
+        "test_console_browser.py",
+        "git ls-files --error-unmatch",
+        "legacy_base='fe67d9b'",
+        "S-1-5-21-",
+        "check_distribution.py --repo .",
+    ]
+    for keyword in gate_keywords:
+        assert any(keyword in str(step.get("run", "")) for step in gates), (
+            f"verify 里带矩阵 if 的门禁步骤缺少内容：{keyword}"
+        )
+
+
+def test_ci_and_release_secret_scan_steps_do_not_drift() -> None:
+    """dev-process-6③：ci.yml secrets 与 release.yml verify 的复制块必须逐字一致。
+
+    release.yml 的三段扫描是从 ci.yml 逐字复制的；只改一边不会被任何用例发现。
+    """
+    ci_steps = {str(step.get("name")): step for step in _load_workflow("ci.yml")["jobs"]["secrets"]["steps"]}
+    rel_steps = {str(step.get("name")): step for step in _load_workflow("release.yml")["jobs"]["verify"]["steps"]}
+    shared = [
+        "检查敏感文件是否被提交",
+        "检查数据库与密钥是否可恢复",
+        "扫描当前树与历史中的主机标识",
+        "扫描拟分发源码中的敏感内容",
+    ]
+    for name in shared:
+        assert name in ci_steps, f"ci.yml secrets 作业缺步骤 {name}"
+        assert name in rel_steps, f"release.yml verify 缺步骤 {name}"
+        assert str(ci_steps[name].get("run", "")).strip() == str(rel_steps[name].get("run", "")).strip(), (
+            f"ci.yml 与 release.yml 的「{name}」run 文本已漂移，两份复制块必须同步（或抽成共享脚本）"
+        )
+
+
+def test_release_verify_reports_failed_case_names() -> None:
+    """dev-process-8：release verify 也要把失败用例名写成公开可读的注解。"""
+    steps = _load_workflow("release.yml")["jobs"]["verify"]["steps"]
+    pytest_steps = [
+        step for step in steps if "python -m pytest project/backend/tests detection audit -q" in str(step.get("run", ""))
+    ]
+    assert pytest_steps, "verify 缺全量 pytest 步骤"
+    assert "--junitxml=pytest-report.xml" in str(pytest_steps[0]["run"]), "verify 的 pytest 应写 junit 报告"
+    annotate = [step for step in steps if step.get("name") == "失败用例名写成注解"]
+    assert annotate, "verify 缺「失败用例名写成注解」步骤"
+    assert str(annotate[0].get("if", "")).strip() == "failure()"
+    assert "::error::FAILED" in str(annotate[0].get("run", ""))
+
+
+def test_release_collect_step_keeps_database_directory_layout() -> None:
+    """ops-platform-1：分发包里 database/schema.sql 必须保留 database/ 层级。
+
+    多源 cp 只取 basename，平铺到包根后 paths.SCHEMA_PATH 找不到建表脚本，
+    首次 doctor/serve 直接 FileNotFoundError。
+    """
+    from campusnet import paths
+
+    schema_rel = paths.SCHEMA_PATH.relative_to(paths.RESOURCE_ROOT).as_posix()
+    assert schema_rel == "database/schema.sql"
+    steps = _load_workflow("release.yml")["jobs"]["verify"]["steps"]
+    collect = [step for step in steps if step.get("name") == "收集分发文件"]
+    assert collect, "release.yml verify 缺「收集分发文件」步骤"
+    run = str(collect[0].get("run", ""))
+    assert 'mkdir -p "dist/${NAME}/database"' in run
+    assert 'cp database/schema.sql database/config.example.yml "dist/${NAME}/database/"' in run
+    assert 'test -f "dist/${NAME}/database/schema.sql"' in run
+    assert 'test -f "dist/${NAME}/database/config.example.yml"' in run
+    for line in run.splitlines():
+        if line.strip().startswith("cp ") and "database/schema.sql" in line:
+            assert '"dist/${NAME}/database/"' in line, "database/ 两个文件不能再平铺进包根"
+
+
+def test_image_is_smoke_tested_before_push() -> None:
+    """ops-platform-9：镜像必须先冒烟验证，通过后再构建并推送 GHCR。"""
+    text = (WORKFLOWS / "release.yml").read_text(encoding="utf-8")
+    smoke = text.index("冒烟验证镜像（amd64）")
+    push = text.index("- name: 构建并推送")
+    assert smoke < push, "先推 GHCR 后冒烟会让冒烟失败时的坏镜像已经可被拉走"
+
+
+def test_precommit_hook_prefers_python3() -> None:
+    """ops-platform-10：只有 python3 的机器上敏感内容扫描不能整段跳过。"""
+    text = (ROOT / "utils" / "pre-commit").read_text(encoding="utf-8")
+    assert "for candidate in python3 python" in text
+    assert 'command -v "$candidate"' in text
+    assert '"$python_bin" "$repo_root/utils/check_distribution.py"' in text
+
+
+def test_issue_templates_and_contributing_cover_doctor_redaction() -> None:
+    """dev-process-2：故障报告模板与 CONTRIBUTING 要提示先脱敏 doctor 输出。"""
+    template = (ROOT / ".github/ISSUE_TEMPLATE/bug_report.yml").read_text(encoding="utf-8")
+    contributing = (ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
+    assert "粘贴完整输出" not in template, "模板不能再要求原样粘贴完整输出"
+    for name, text in (("bug_report.yml", template), ("CONTRIBUTING.md", contributing)):
+        assert "脱敏" in text, name
+        assert "doctor" in text and "bundle" in text, name
+        assert "绝对路径" in text, name
+
+
+def test_feature_request_template_points_to_existing_readme_section() -> None:
+    """dev-process-4：功能建议模板引用的 README 小节必须真实存在。"""
+    template = (ROOT / ".github/ISSUE_TEMPLATE/feature_request.yml").read_text(encoding="utf-8")
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert "能力对照表" not in template
+    assert "它能做什么、不能做什么" in template
+    assert "## 它能做什么、不能做什么" in readme
+
+
+def test_plugin_run_example_notes_disabled_sample_plugin() -> None:
+    """docs-consistency-4：示例插件默认 enabled=false，文档要写明先启用再 run。"""
+    manifest = json.loads((ROOT / "plugins/notify_echo/plugin.json").read_text(encoding="utf-8"))
+    for rel in ("README.md", "plugins/README.md"):
+        lines = (ROOT / rel).read_text(encoding="utf-8").splitlines()
+        hits = [index for index, line in enumerate(lines) if "plugin run notify_echo" in line]
+        assert hits, f"{rel} 缺 notify_echo 示例命令"
+        window = "\n".join(lines[max(0, hits[0] - 4) : hits[0] + 1])
+        if not manifest.get("enabled", True):
+            assert "enabled" in window, f"{rel} 的 notify_echo 示例没提示先启用（默认 enabled=false）"
+
+
+def test_readme_auto_candidate_order_matches_portal(monkeypatch) -> None:  # noqa: ANN001
+    """docs-consistency-5：README 的 auto 候选顺序要与 _auto_mode_candidates 一致。"""
+    from campusnet import portal
+    from campusnet import profiles as profiles_mod
+    from campusnet.storage import Account
+
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert "srun / ruijie / eportal / drcom / http" in readme
+    assert "srun / eportal / drcom / ruijie / http" not in readme
+    monkeypatch.setattr(profiles_mod, "identify", lambda page, url: (None, ""))
+    account = Account(
+        name="auto-order",
+        portal_url="http://10.0.0.1/x",
+        username="u",
+        password="p",
+        login_mode="auto",
+    )
+    page = "srun_portal get_challenge InterFace.do acsetting DDDDD upass loadConfig"
+    modes = portal._auto_mode_candidates(account, page, account.portal_url)
+    assert modes == ["srun", "ruijie", "eportal"], "实际顺序为 srun → ruijie → eportal → drcom → http，最多 3 个"
+
+
+def test_threat_intel_doc_matches_current_behaviour() -> None:
+    """docs-consistency-3/6/10：底稿的 S1 运行身份、S6 浏览器回退链、S5 检测笔记与代码一致。"""
+    text = (ROOT / "doc/威胁情报-隐身层技术拆解与检测特征.md").read_text(encoding="utf-8")
+    # S1：-Password 是 [string] 参数，密码只经子进程环境变量传入，不再构造 SecureString
+    assert "$env:CAMPUSNET_TASK_" in text
+    assert "-Password <SecureString>" not in text
+    assert "不是 SecureString" in text
+    # S6：chrome → msedge → 自带 Chromium 依次回退
+    assert "`chrome` → `msedge` → Playwright 自带 Chromium" in text
+    assert 'chromium.launch(channel="chrome"' not in text
+    # S5：检测笔记要覆盖冻结 exe 形态
+    assert "python/冻结 exe（`campusnet.exe`、`campusnet-*.exe`）" in text
+    assert "`Image` 为 python 且" not in text
+    assert "Sysmon 11：python 创建" not in text
+
+
+def test_implementation_plan_is_marked_historical_and_facts_updated() -> None:
+    """docs-consistency-7：实施方案标历史稿；能力边界/规则数/测试基线不再与现状相反。"""
+    text = (ROOT / "doc/实施方案.md").read_text(encoding="utf-8")
+    assert "历史设计稿（2026-10-12）" in text
+    assert "802.1X / EAPoL（需驱动、证书、管理员权限）" not in text
+    assert "PPPoE 拨号（需 root 或系统拨号配置）" not in text
+    assert "当前 647 passed" not in text
+    profiles = sorted((ROOT / "project/backend/campusnet/profiles").glob("*.json"))
+    assert f"现已有 {len(profiles)} 条" in text
+
+
+def test_session_doc_python_snippets_work_from_repo_root() -> None:
+    """docs-consistency-8：会话保持文档的 python -c 片段要先加 sys.path，否则 ModuleNotFoundError。"""
+    text = (ROOT / "doc/会话保持与免重登.md").read_text(encoding="utf-8")
+    lines = [line for line in text.splitlines() if "from campusnet" in line]
+    assert lines, "会话保持文档应保留验证片段"
+    for line in lines:
+        assert "sys.path.insert" in line or "PYTHONPATH" in line, f"仓库根直接跑会 ModuleNotFoundError：{line}"
+
+
+def test_readme_api_section_does_not_claim_cli_uses_http() -> None:
+    """docs-consistency-9：命令行直接调用后端模块，不走 HTTP 接口。"""
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert "网页控制台、命令行与浏览器扩展都走同一套 HTTP 接口" not in readme
+    assert "命令行（`utils/run.py`）直接调用同一套后端" in readme
+

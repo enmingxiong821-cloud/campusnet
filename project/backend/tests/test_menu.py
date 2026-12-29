@@ -91,6 +91,77 @@ def test_menu_rejects_invalid_input() -> None:
     assert any("输入无效" in line for line in out)
 
 
+def test_menu_rejects_non_ascii_and_huge_digits() -> None:
+    """审查 cli-api-3：'²' / '①' 的 isdigit 为真、5000 位数字撞 int() 上限，都不能抛崩菜单。"""
+    out: list[str] = []
+
+    code = menu_mod.run_menu(ask=_feed(["²", "①", "1" * 5000, "0"]), out=out.append)
+
+    assert code == 0
+    assert sum(1 for line in out if "输入无效" in line) == 3
+
+
+def test_run_menu_survives_handler_eof(monkeypatch) -> None:  # noqa: ANN001
+    """审查 cli-api-2：handler 里的 ask()/getpass() 遇 EOF 时菜单按取消处理，不抛 traceback。"""
+
+    class FakeItem:
+        label = "假条目"
+        hint = ""
+        section = ""
+        args = ()
+        handler = staticmethod(lambda ask, out: ask("要个输入: "))
+
+    monkeypatch.setattr(menu_mod, "ITEMS", (FakeItem(),))
+    state = {"first": True}
+
+    def ask(_prompt: str = "") -> str:
+        if state["first"]:
+            state["first"] = False
+            return "1"
+        raise EOFError
+
+    out: list[str] = []
+    assert menu_mod.run_menu(ask, out.append) == 0
+    assert not any("退出码" in line for line in out)
+
+
+def test_run_menu_survives_eof_inside_notify_handler(monkeypatch) -> None:  # noqa: ANN001
+    """审查 cli-api-2：选「配置失败通知」后粘贴 webhook 处 EOF，菜单记录取消并干净退出。"""
+    index = menu_mod.index_of("配置失败通知")
+    state = {"first": True}
+
+    def ask(_prompt: str = "") -> str:
+        if state["first"]:
+            state["first"] = False
+            return str(index)
+        raise EOFError
+
+    out: list[str] = []
+    assert menu_mod.run_menu(ask, out.append) == 0
+    assert not any("Traceback" in line for line in out)
+    assert not any("退出码" in line for line in out)
+
+
+def test_guided_add_cancels_on_eof_ask_and_getpass(monkeypatch, store) -> None:  # noqa: ANN001
+    """审查 cli-api-2：guided_add 的 ask / getpass 遇 EOF 或 Ctrl+C 返回取消码 2。"""
+    import getpass
+
+    _fake_discovery(monkeypatch, {"vendor": "srun", "url": "http://10.0.0.1/login"})
+    out: list[str] = []
+
+    def eof_ask(_prompt: str = "") -> str:
+        raise EOFError
+
+    assert menu_mod.guided_add(eof_ask, out.append) == 2
+
+    def eof_getpass(_prompt: str = "") -> str:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(getpass, "getpass", eof_getpass)
+    assert menu_mod.guided_add(_feed(["", "20240001"]), out.append) == 2
+    assert store.list_accounts() == []
+
+
 def test_index_of_returns_zero_when_missing() -> None:
     assert menu_mod.index_of("不存在的功能") == 0
 

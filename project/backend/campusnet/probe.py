@@ -295,10 +295,21 @@ def _plugin_probe(raw: str, timeout: float) -> ProbeResult | None:
     return None
 
 
+def _targets_use_https(targets: list[str] | tuple[str, ...]) -> bool:
+    """探测目标里是否有 https 地址（审查 login-protocols-5）。"""
+    for target in targets:
+        try:
+            if safe_urlsplit(str(target).strip()).scheme.lower() == "https":
+                return True
+        except ValueError:
+            continue
+    return False
+
+
 def probe_configured(
     raw: str,
     timeout: float = 5.0,
-    insecure: bool = False,
+    insecure: bool | None = None,
     stop: threading.Event | None = None,
 ) -> ProbeResult:
     """按账号配置的探测地址探活；配置里可以写多个，任一放行即算在线。
@@ -308,6 +319,10 @@ def probe_configured(
     只挂一个地址会把「其实在线」判成「未放行」，进而产出大量
     「在线未确认」，并放大日志与请求量。
 
+    insecure 省略（None）时按目标地址自动判断：probe_url 里有 https 地址
+    （校园网常见自签成功页/门户页）就跳过证书校验，与门户同口径；否则校验。
+    显式传 True/False 时以调用方为准（审查 login-protocols-5）。
+
     分隔符用空格、逗号或换行都行，例如：
         http://www.msftconnecttest.com/connecttest.txt, http://captive.apple.com/hotspot-detect.html
     """
@@ -315,10 +330,12 @@ def probe_configured(
     if plugin_result is not None:
         return plugin_result
     targets = [item for item in (raw or "").replace(",", " ").split() if item]
+    if insecure is None:
+        insecure = _targets_use_https(targets)
     if not targets:
         # 留空时沿用默认 canary，与 probe() 的行为保持一致。
-        return probe(raw, timeout=timeout, insecure=insecure)
-    return probe_any(tuple(targets), timeout=timeout, insecure=insecure, stop=stop)
+        return probe(raw, timeout=timeout, insecure=bool(insecure))
+    return probe_any(tuple(targets), timeout=timeout, insecure=bool(insecure), stop=stop)
 
 
 def detect_portal_url(start_url: str, timeout: float = 5.0) -> str | None:

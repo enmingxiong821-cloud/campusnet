@@ -41,7 +41,6 @@ from . import session as session_mod
 from . import srun as srun_mod
 from . import wifi as wifi_mod
 from .storage import STATE_OFFLINE, STATE_ONLINE, STATE_UNKNOWN, Account, Store
-from .urlsafe import safe_urlsplit
 
 ProgressCallback = Callable[[str, str], None]
 
@@ -293,19 +292,18 @@ def _strip_tags(text: str) -> str:
 
 
 def _same_host(url: str, base_url: str) -> bool:
-    """注销入口是否与门户同 host。
+    """注销入口是否与门户同一端点（host:port，审查 login-protocols-10）。
 
     门户页是不可信输入：一个被篡改的门户（或劫持页）可以塞一条
     `<a href="http://192.168.1.1/reboot">注销</a>`，让本机替它去打内网
-    设备的未授权接口。通用注销只处理门户自己域内的入口，跨站入口跳过；
+    设备的未授权接口。通用注销只处理门户自己端点内的入口，跨站入口跳过；
+    同主机换端口也算另一端点（与 capture_login / server._endpoint_of 同口径，
+    否则门户页能借通用注销打到同一主机的其他端口服务）；
     真需要跨站的复杂门户用 browser 模式人工点。
     """
-    try:
-        target = safe_urlsplit(url).hostname or ""
-        base = safe_urlsplit(base_url).hostname or ""
-    except ValueError:
-        return False
-    return bool(target) and target.lower() == base.lower()
+    target = portal_mod._endpoint_of(url)
+    base = portal_mod._endpoint_of(base_url)
+    return bool(target) and target == base
 
 
 def _find_logout_targets(
@@ -376,8 +374,16 @@ def _looks_logged_out(status: int, body: str, final_url: str) -> bool:
         return True
     if any(marker.lower() in low for marker in _LOGOUT_OFFLINE_MARKERS):
         return True
+    final_low = (final_url or "").lower()
+    # 审查 login-protocols-7：门户最常见的注销应答是 302 回登录页；_fetch 不跟随
+    # 重定向，此时 body 基本为空，final_url 已是 urljoin 后的 Location。
+    # 3xx 且落到登录/注销页就算已注销，不再要求 body 里有密码框表单。
+    if status in (301, 302, 303, 307, 308) and any(
+        token in final_low for token in ("login", "logon", "signin", "logout", "logoff")
+    ):
+        return True
     # 跳到登录页且页面里确实有密码框：会话已经结束
-    if "login" in (final_url or "").lower():
+    if "login" in final_low:
         form = portal_mod.pick_login_form(portal_mod.parse_forms(body or ""))
         if form is not None and form.password_field:
             return True

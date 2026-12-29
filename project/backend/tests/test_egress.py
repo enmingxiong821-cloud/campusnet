@@ -332,3 +332,83 @@ def test_cli_egress_status_error_returns_one(
     captured = capsys.readouterr()
     assert rc == 1
     assert "出口体检失败：底层炸了" in captured.err
+
+
+# ---------- review4 G3_monitor：STUN 迟到/杂包过滤 ----------
+
+
+def test_stun_exchange_discards_stale_txid_and_answers_later(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # noqa: ANN001
+    """审查 monitor-concurrency-6：事务 ID 对不上的旧响应不能误判为本次失败。"""
+    server = ("1.2.3.4", 3478)
+
+    class Sock:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.txid = b""
+
+        def settimeout(self, value):  # noqa: ANN001
+            pass
+
+        def sendto(self, data, addr):  # noqa: ANN001
+            self.txid = data[8:20]
+
+        def recvfrom(self, size):  # noqa: ANN001
+            self.calls += 1
+            if self.calls == 1:
+                return _response(b"000000000000", "9.9.9.9", 1), server
+            if self.calls == 2:
+                # 事务 ID 正确但来源地址不是目标服务器：同样要丢弃
+                return _response(self.txid, "9.9.9.9", 2), ("9.9.9.9", 3478)
+            return _response(self.txid, "198.51.100.7", 40000), server
+
+    monkeypatch.setattr(egress, "_resolve", lambda host, port: (socket.AF_INET, server))
+    sock = Sock()
+    result = egress.stun_exchange(sock, "x", 3478, timeout=1.0)
+    assert result["ip"] == "198.51.100.7" and result["port"] == 40000
+    assert sock.calls == 3
+
+
+def test_nat_mapping_ignores_previous_server_late_reply(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # noqa: ANN001
+    """审查 monitor-concurrency-6：上一台服务器超时后的迟到回包不能被下一台误收。"""
+    addrs = {"a": ("10.0.0.1", 3478), "b": ("10.0.0.2", 3478)}
+
+    class LateReplySock:
+        def __init__(self) -> None:
+            self.sends = 0
+            self.plan: list = []
+            self.first: tuple[bytes, tuple[str, int]] = (b"", ("", 0))
+
+        def settimeout(self, value):  # noqa: ANN001
+            pass
+
+        def close(self) -> None:
+            pass
+
+        def sendto(self, data, addr):  # noqa: ANN001
+            self.sends += 1
+            current = (data[8:20], addr)
+            if self.sends == 1:
+                self.first = current
+                self.plan = ["timeout"]
+            else:
+                self.plan = [("stale", self.first), ("good", current)]
+
+        def recvfrom(self, size):  # noqa: ANN001
+            step = self.plan.pop(0)
+            if step == "timeout":
+                raise socket.timeout()
+            _, (txid, addr) = step
+            return _response(txid, "198.51.100.7", 40000), tuple(addr)
+
+    monkeypatch.setattr(
+        egress, "_resolve", lambda host, port: (socket.AF_INET, addrs[host])
+    )
+    monkeypatch.setattr(egress.socket, "socket", lambda *a, **k: LateReplySock())
+    result = egress.nat_mapping([("a", 3478), ("b", 3478)], timeout=0.3)
+    assert [item["server"] for item in result["mapped"]] == ["b:3478"]
+    assert result["behavior"] == "single-server-only"
+    assert len(result["errors"]) == 1 and "超时" in result["errors"][0]

@@ -3,9 +3,9 @@
 一份 **技术类别模板** + 一份 **目标档案** → 执行校验 → 落证据 → 出底稿。
 引擎本身不含产品专属逻辑：产品名、任务名、库路径、账号 ID 等都走 `{{VAR}}` 占位符。
 但仓库自带的 `checks.spec.json` 与 `probes/` 是 **campusnet 专用模板**（C3-01 直接查
-`accounts` 表与 `_obf` 列，C2-02 解析 `srun.py`，C4-01 驱动 `campusnet` 的 Monitor
-状态机）：同一产品换机器 / 换目标档案只换 `--target`，换不同产品还需另写模板与探针
-（`examples/` 是与产品无关的最小模板）。
+`accounts` 表与 `_obf` 列，C2-02 源码级解析 `srun.py`（账号 extra_fields 与门户验证码
+单列 C2-03 人工确认），C4-01 驱动 `campusnet` 的 Monitor 状态机）：同一产品换机器 / 换目标档案
+只换 `--target`，换不同产品还需另写模板与探针（`examples/` 是与产品无关的最小模板）。
 
 ## 文件
 
@@ -30,8 +30,11 @@ python audit/audit_verify.py --list                 # 列出检查项与本机�
 
 常用参数：`--spec <file>` 换一份技术类别模板（默认 `audit/checks.spec.json`）；`--target <file>`
 换目标档案（默认 `audit/target.json` 或 `AUDIT_TARGET`）；`--out-dir <dir>` 指定底稿/证据输出目录；
-`--skip <前缀,...>` 按检查项 ID 前缀跳过；`--only <前缀,...>` 只跑前缀匹配项（任一前缀匹配不到任何
-检查项时按配置错误退出 2）。`--only` 与 `--skip` 均逗号分隔、可写前缀 `C1` 或完整 ID `C1-01`。
+`--skip <前缀,...>` 按检查项 ID 前缀跳过（命中的检查项在 `--run` 里显式记 `SKIPPED` 并写原因）；
+`--only <前缀,...>` 只跑前缀匹配项（任一前缀匹配不到任何检查项、或 `--only` 与 `--skip` 合并后
+没有任何可执行项时按配置错误退出 2，不写 evidence/底稿）；`--timeout <秒>` 单条命令超时（必须为
+大于 0 的有限数，`inf`/`nan`/非正数按配置错误退出 2）。`--only` 与 `--skip` 均逗号分隔、可写前缀
+`C1` 或完整 ID `C1-01`。
 
 **安全默认**（审查 P2-66 / 复核 8）：
 
@@ -41,14 +44,17 @@ python audit/audit_verify.py --list                 # 列出检查项与本机�
 - 写 `evidence.json` / `workpaper.md` 前对 SID、主机名、`Users`/`home` 路径脱敏（目标档案写
   `"redact": false` 关闭，`"redact": {"extra": [["regex", "repl"]]}` 追加规则）；
 - `_meta` 记录 `generated_at` / `commit` / `version`（git describe）/ `platform` / `spec_sha256` /
-  `target_sha256` / `workdir`（已脱敏）/ `vars`（`--var` 覆盖，值已脱敏）。
+  `target_sha256` / `workdir`（已脱敏，仅展示）/ `vars`（`--var` 覆盖，值已脱敏，仅展示）/
+  `workdir_sha256` / `vars_sha256`（原始 workdir 与每个 `--var` 原值的 sha256，只存哈希不存明文，
+  用于合并比较——不同用户/主机的路径脱敏后同形也不会被误判成同一指纹）。
 
 `--run` 全量执行会**整份重生成** `evidence.json`（不混入旧 commit 的条目）；只有 `--only`
 局部执行才合并已有 `evidence.json`（保留未执行项的 `run_at` 时间戳），合并前校验
-`_meta.spec_sha256` / `_meta.target_sha256` / `platform` / `workdir` / `vars`（`--var` 覆盖），
-模板、目标档案、平台、工作目录或 `--var` 任意一项变了就自动丢弃旧证据，并且只保留当前模板仍
-存在的检查项 ID；`--fresh` 强制清空。`--only C1,C2` 只跑前缀匹配项，`--skip C4` 按前缀跳过，
-`--timeout` 调单条命令超时。
+`_meta.spec_sha256` / `_meta.target_sha256` / `platform` / `workdir_sha256` / `vars_sha256`
+（原始 workdir 与 `--var` 原值的哈希指纹），模板、目标档案、平台、工作目录或 `--var` 任意一项
+变了就自动丢弃旧证据，并且只保留当前模板仍存在的检查项 ID；`--fresh` 强制清空。
+`--only C1,C2` 只跑前缀匹配项，`--skip C4` 按前缀跳过（记 `SKIPPED`），`--timeout` 调单条命令
+超时（须为大于 0 的有限数）。
 
 ## 换一台机器 / 换目标档案（同一产品）
 
@@ -87,7 +93,7 @@ python audit/audit_verify.py --target audit/targets/<产品>.json --dry-run
 
 检查项可以声明 `"platforms": ["windows"]`（可选 `windows` / `win32` / `linux` / `darwin` / `macos` / `posix` / `any`）。
 本机不匹配的检查记为 `SKIPPED`，**不计入未通过**，底稿里写明「平台不匹配」。
-不写 `platforms` 则处处适用。
+不写 `platforms` 则处处适用。`--skip` 前缀命中的检查项同样记 `SKIPPED` 并写入原因。
 
 ## 写一条检查项
 
@@ -109,10 +115,16 @@ python audit/audit_verify.py --target audit/targets/<产品>.json --dry-run
 判定按顺序：`fail_on` 命中 → FAIL（优先于 `pass_on`，不论退出码）；退出码非 0 且未命中
 `fail_on` → ERROR；退出码 0 且 `pass_on` 命中 → PASS；退出码 0 且都没命中 → INCONCLUSIVE；
 命令起不来 / 超时 → ERROR。`pass_on` 与 `fail_on` 都是 Python 正则，`re.S` 跨行匹配，
-且必须是非空字符串（空判据在模板校验阶段即按配置错误拒绝，退出码 2）。
+且必须是非空字符串（空判据在模板校验阶段即按配置错误拒绝，退出码 2）。stdout 与 stderr 拼接
+时，若 stdout 末尾没有换行会补一个换行再拼 stderr，按行锚定的判据不会因粘连漏判。
 
 检查项可选字段 `side_effects`（字符串或数组，如 `["network"]`、`["production-db"]`）：
 声明会触网/读写生产库的检查默认跳过，不参与自动审计。
+
+检查项可选字段 `manual`（非空字符串，现场人工确认步骤）：声明 `manual` 的检查项不执行命令、
+不要求也不能声明 `command` / `pass_on` / `fail_on`；`--run` 时记为 `MANUAL`（底稿显示「待人工确认」），
+**不进入 PASS/结论汇总**，与自动项分开列出。用于软件无法验证的项（如 BIOS Restore AC Power Loss，
+见 `checks.spec.json` 的 C1-03；账号 extra_fields/门户验证码见 C2-03）。
 
 可选字段 `remediation`（人或命令怎么把这项修好）：写了就在底稿里渲染成「补救：」一行，
 支持 `{{VAR}}` 占位符；不写不出现。FAIL 项的底稿因此自带修复入口。
@@ -123,7 +135,7 @@ python audit/audit_verify.py --target audit/targets/<产品>.json --dry-run
 |---|---|
 | 0 | 全部 PASS（或 `--dry-run` / `--list`） |
 | 1 | 有 FAIL / INCONCLUSIVE / ERROR |
-| 2 | 配置错误（参数、模板校验失败、缺必填字段、空判据、坏 JSON、`--target` 存在但不是文件、`--out-dir` 不可用或写入失败、`--only` 前缀未匹配任何检查项） |
+| 2 | 配置错误（参数、模板校验失败、缺必填字段、空判据、坏 JSON、`--target` 存在但不是文件、`--out-dir` 不可用或写入失败、`--timeout` 非正数或非有限值、`--only` 前缀未匹配任何检查项、`--only` 与 `--skip` 合并后没有可执行项） |
 
 ## 自测
 

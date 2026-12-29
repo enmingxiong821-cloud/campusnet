@@ -6,6 +6,8 @@
 library;
 
 import 'dart:convert';
+import 'dart:io' show InternetAddress, InternetAddressType;
+import 'dart:math';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -18,6 +20,33 @@ import 'wol.dart';
 
 /// 往网页里注入的 JS 用它把结果送回来。名字随便取，只要两边一致。
 const String _bridgeChannel = 'CampusNetBridge';
+
+/// 审查 extension-mobile-9：WebView 只允许导航到控制台同源（与 baseUrl 同
+/// scheme/host/port）。没有这道限制时，WebView 里跳到的任意页面都能调用
+/// CampusNetBridge 改写本地唤醒目标。
+bool consoleNavigationAllowed(String baseUrl, String candidate) {
+  final base = Uri.tryParse(baseUrl);
+  final uri = Uri.tryParse(candidate);
+  if (base == null || uri == null) return false;
+  if (uri.scheme != 'http' && uri.scheme != 'https') return false;
+  return uri.scheme == base.scheme && uri.host == base.host && uri.port == base.port;
+}
+
+/// 审查 extension-mobile-9：JS 桥传来的 broadcast 必须是合法 IPv4 且与 host 同子网
+/// （按 /24 口径：前 3 段与 host 相同、末段 255，与 wol.dart guessBroadcast 一致）。
+/// host 不是 IPv4（域名）时退一步只接受点分 IPv4 的 .255 广播；非法值一律忽略。
+bool validWakeBroadcast(String host, String broadcast) {
+  final parsed = InternetAddress.tryParse(broadcast);
+  if (parsed == null || parsed.type != InternetAddressType.IPv4) return false;
+  final hostAddr = InternetAddress.tryParse(host);
+  if (hostAddr == null || hostAddr.type != InternetAddressType.IPv4) {
+    return broadcast.endsWith('.255');
+  }
+  final hb = hostAddr.rawAddress;
+  final bb = parsed.rawAddress;
+  if (hb.length != 4 || bb.length != 4) return false;
+  return hb[0] == bb[0] && hb[1] == bb[1] && hb[2] == bb[2] && bb[3] == 255;
+}
 
 class ConsolePage extends StatefulWidget {
   const ConsolePage({
@@ -46,6 +75,16 @@ class _ConsolePageState extends State<ConsolePage> {
   bool _probing = true;
   bool _reachable = false;
   bool _tlsFailure = false;
+
+  /// 审查 extension-mobile-9：注入脚本随消息带上的一次性随机 token，Dart 侧校验
+  /// 后才接受唤醒信息——WebView 里其它页面/帧的 postMessage 没有这个 token。
+  late final String _bridgeToken = _makeBridgeToken();
+
+  static String _makeBridgeToken() {
+    final rand = Random.secure();
+    final bytes = List<int>.generate(16, (_) => rand.nextInt(256));
+    return bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).join();
+  }
 
   @override
   void initState() {
@@ -81,6 +120,12 @@ class _ConsolePageState extends State<ConsolePage> {
         ..addJavaScriptChannel(_bridgeChannel, onMessageReceived: _onWakeInfo)
         ..setNavigationDelegate(
           NavigationDelegate(
+            // 审查 extension-mobile-9：只放行控制台同源导航，防止 WebView 跳到任意
+            // 页面后仍能调用 CampusNetBridge 改写本地唤醒目标。
+            onNavigationRequest: (request) =>
+                consoleNavigationAllowed(widget.baseUrl, request.url)
+                    ? NavigationDecision.navigate
+                    : NavigationDecision.prevent,
             // 每次页面加载完都试一次同步网卡 MAC。控制台也是在这时候才把
             // 配对码换成会话的，所以注入的脚本自己会重试几次。
             onPageFinished: (_) => _syncWakeInfo(),
@@ -119,7 +164,8 @@ class _ConsolePageState extends State<ConsolePage> {
               if (d && d.macs && d.macs.length) {
                 $_bridgeChannel.postMessage(JSON.stringify({
                   macs: d.macs,
-                  broadcast: d.broadcast || ''
+                  broadcast: d.broadcast || '',
+                  nonce: '$_bridgeToken'
                 }));
               }
             })
@@ -142,11 +188,16 @@ class _ConsolePageState extends State<ConsolePage> {
       return;
     }
     if (decoded is! Map) return;
+    // 审查 extension-mobile-9：只接受带本轮随机 token 的消息（来源校验）。
+    if ('${decoded['nonce'] ?? ''}' != _bridgeToken) return;
     final macs = decoded['macs'];
     if (macs is! List || macs.isEmpty) return;
 
     final host = _host;
     final broadcast = '${decoded['broadcast'] ?? ''}'.trim();
+    // 审查 extension-mobile-9：broadcast 必须是合法 IPv4 且与 host 同子网；非法时
+    // 忽略并保留旧目标（不能把任意串存进唤醒目标，还会触发 ArgumentError）。
+    if (broadcast.isNotEmpty && !validWakeBroadcast(host, broadcast)) return;
     // 只记第一个。后端取的是 getmac 的输出、把「已连接」的排在前面，但虚拟网卡
     // （Hyper-V / VMware）也自称已连接，所以这里可能记错——离线页上把 MAC 原样
     // 显示出来，就是为了让用户能一眼看出不对并改掉。

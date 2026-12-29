@@ -182,19 +182,50 @@ def test_submit_selector_targets_h3c_button_id() -> None:
 
     既不是 submit 类型也无 login-btn 类，
     只能靠链尾裸 button 撞上——顺序一变就点错按钮。
+    审查 login-protocols-8：候选必须按优先级逐个尝试（列表），不能用逗号链。
     """
     page = _DomPage()
     got = _browser_selectors(page, "", "")
-    assert got["submit"].startswith("#login-account")
+    assert list(got["submit"])[0] == "#login-account"
 
 
 def test_submit_selector_keeps_legacy_candidates() -> None:
     """老门户的 input[type=submit] 不能因此丢掉。"""
     page = _DomPage()
-    submit = _browser_selectors(page, "", "")["submit"]
+    submit = list(_browser_selectors(page, "", "")["submit"])
     assert "input[type=submit]" in submit
     assert "#loginSubmitBtn" in submit
     assert ".login-btn" in submit
+    # 顺序按优先级：#login-account 在 legacy 候选之前
+    assert submit.index("#login-account") < submit.index("input[type=submit]")
+
+
+def test_click_submit_prefers_login_account_over_earlier_button() -> None:
+    """审查 login-protocols-8：页面靠前有干扰 <button> 时仍点 #login-account。"""
+
+    class _PriorityPage:
+        def __init__(self, present: set[str]) -> None:
+            self.present = present
+            self.clicks: list[str] = []
+
+        def locator(self, selector: str):
+            return _Loc(1 if selector in self.present else 0)
+
+        def click(self, selector, timeout=None):
+            self.clicks.append(selector)
+
+    page = _PriorityPage({"button", "#login-account"})
+    clicked, error = portal._click_submit(page, portal.SUBMIT_SELECTORS)
+    assert clicked == "#login-account" and error == ""
+    assert page.clicks == ["#login-account"]
+
+    legacy = _PriorityPage({"button", "input[type=submit]"})
+    clicked, _error = portal._click_submit(legacy, portal.SUBMIT_SELECTORS)
+    assert clicked == "input[type=submit]"
+
+    none_page = _PriorityPage(set())
+    clicked, error = portal._click_submit(none_page, portal.SUBMIT_SELECTORS)
+    assert clicked == "" and error
 
 
 # ---------- JS 渲染时序 ----------

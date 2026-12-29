@@ -7,6 +7,8 @@ on:
     branches: [main]
   schedule:
     - cron: "37 3 * * 3"
+  # 与 ci.yml / mobile.yml 一致：push 事件偶发丢失时可以从 Actions 页面手动补跑。
+  workflow_dispatch:
 
 permissions:
   security-events: write

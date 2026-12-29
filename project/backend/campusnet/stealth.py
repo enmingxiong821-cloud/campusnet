@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import random
 import re
@@ -124,6 +125,24 @@ def configure(
             _config["mask_network"] = bool(mask_network)
 
 
+def _jitter_from_percent(raw_pct: Any) -> float | None:
+    """stealth_jitter_pct（整数百分比）→ 抖动比例；脏值退回 None（不改当前值）。
+
+    审查 storage-config-1：旧版 PUT /api/settings 对 stealth_jitter_pct 没有范围
+    校验，存量库里可能是 10**400 这类超大整数，float() 会抛 OverflowError。
+    这里把转换整个放进 try 并校验有限性，绝不让配置读取把 build_handler 带崩。
+    """
+    if isinstance(raw_pct, bool) or not isinstance(raw_pct, int):
+        return None
+    try:
+        pct = float(raw_pct)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(pct):
+        return None
+    return pct / 100.0
+
+
 def configure_from_store(store: Any) -> None:
     """从 settings 表读取隐身参数（读不到就保持当前值）。"""
     if store is None:
@@ -136,7 +155,7 @@ def configure_from_store(store: Any) -> None:
     except Exception:  # noqa: BLE001 - 配置读取失败不该影响业务
         return
     profile = str(raw_profile).strip().lower() if raw_profile is not None else None
-    jitter = (float(raw_pct) / 100.0) if isinstance(raw_pct, int) and not isinstance(raw_pct, bool) else None
+    jitter = _jitter_from_percent(raw_pct)
     configure(
         profile=profile if profile in PROFILE_CHOICES else None,
         jitter=jitter,
@@ -258,11 +277,95 @@ def jitter_delay(delay: float, fraction: float | None = None) -> float:
 
 _MASK = "[REDACTED]"
 _CIPHER_RE = re.compile(r"\{\s*(MD5|SRBX1)\s*\}[A-Za-z0-9+/=_-]+", re.I)
-_KV_RE = re.compile(
-    r"(?i)(?P<key>\b(?:passwd|upass|user_pass|user_password|password|pwd|token|api[_-]?key|secret|challenge|"
-    r"chksum|info|rcn|sessionid|session_id|cookie|authorization|user_account)\b)"
-    r"(?P<sep>\s*[=:]\s*)(?P<val>\{[^}]*\}[^\s&,;}]*|\"[^\"]*\"|'[^']*'|[^\s&,;}\]]+)"
+# 审查 security-surface-2：敏感键词表只维护这一份——capture 抓包脱敏、stealth 脱敏
+# （storage.add_event / logging_setup 落盘）与 bundle 排查包共用同一套。大小写不敏感、
+# 按「包含」命中：pass / passwd / pw / upwd / 0mkkey / secretKey / token / session /
+# auth / credential / key 等与 chksum / info / rcn / challenge / cookie / user_account
+# 的并集。stealth 原来的 \b 词表不认 JSON 引号键（"token": "x"）且漏了短键名，capture
+# 的词表又缺 chksum/info/rcn/challenge/cookie/user_account，现在收敛到 SENSITIVE_KV_RE。
+SENSITIVE_KEY_HINTS: tuple[str, ...] = (
+    "token",
+    "secret",
+    "api-key",
+    "apikey",
+    "api_key",
+    "pass",
+    "passwd",
+    "password",
+    "upass",
+    "pwd",
+    "pw",
+    "upwd",
+    "0mkkey",
+    "key",
+    "session",
+    "auth",
+    "authorization",
+    "credential",
+    "chksum",
+    "info",
+    "rcn",
+    "challenge",
+    "cookie",
+    "user_account",
 )
+# 键名两侧允许成对引号（JSON 的 "passwd":"x" 或 {'token': 'x'}），打码时保留原来的引号
+# 形态；前缀限定在分隔符上，避免从长标识符中间起匹配。值可以是占位符 [[...]]、带引号
+# 字符串（允许转义）或不含空白的裸值。
+SENSITIVE_KV_RE = re.compile(
+    r"(?i)(?P<prefix>^|[?&\s;,\{\}\[\]])"
+    r"(?P<q>[\"']?)"
+    r"(?P<key>[A-Za-z0-9_.-]*(?:"
+    + "|".join(re.escape(hint) for hint in SENSITIVE_KEY_HINTS)
+    + r")[A-Za-z0-9_.-]*)"
+    r"(?P=q)"
+    r"(?P<sep>\s*[=:]\s*)"
+    r"(?P<val>\[\[[A-Za-z0-9_]+\]\]|(?P<vq>[\"'])(?:\\.|(?!(?P=vq)).)*(?P=vq)|[^\s&;,#\"']+)"
+)
+
+
+def mask_name(name: str) -> str:
+    """账号名/用户名打码：短的整串星号，长的留首尾少量字符（bundle 与删号匿名化共用）。"""
+    text = str(name or "")
+    if len(text) <= 2:
+        return "*" * len(text)
+    if len(text) <= 6:
+        return text[0] + "*" * (len(text) - 2) + text[-1]
+    return text[:2] + "*" * (len(text) - 4) + text[-2:]
+
+
+def scrub_kv(text: str, *, mask: str = _MASK) -> tuple[str, bool]:
+    """把文本里敏感键名对应的值换成 mask，返回 (新文本, 是否改动)。
+
+    审查 security-surface-2：这是「敏感键值脱敏」的唯一实现——stealth.redact、
+    capture._scrub_kv（mask="***"）、storage.add_event、logging_setup 与 bundle
+    都走这里，不再各维护半份词表。已是占位符（[[...]]）或已打码（*** / mask）
+    的值原样保留，避免二次处理。
+    """
+    changed = False
+
+    def repl(match: re.Match[str]) -> str:
+        nonlocal changed
+        quote = match.group("q") or ""
+        val_quote = match.group("vq") or ""
+        value = match.group("val")
+        inner = value[1:-1] if val_quote else value
+        if inner.startswith("[[") or inner == "***" or inner == mask:
+            return match.group(0)
+        changed = True
+        return (
+            match.group("prefix")
+            + quote
+            + match.group("key")
+            + quote
+            + match.group("sep")
+            + val_quote
+            + mask
+            + val_quote
+        )
+
+    out = SENSITIVE_KV_RE.sub(repl, text)
+    return out, changed
 _SENSITIVE_QUERY_RE = re.compile(
     r"(?i)([?&](?:passwd|upass|user_pass|user_password|password|pwd|token|api[_-]?key|rcn|chksum|info|challenge|"
     r"user_account|user_pass|userId|user_name)=)[^&#\s]+"
@@ -290,7 +393,9 @@ def redact(
         if secret:
             out = out.replace(str(secret), mask)
     out = _CIPHER_RE.sub(lambda m: "{" + m.group(1) + "}" + mask, out)
-    out = _KV_RE.sub(lambda m: m.group("key") + m.group("sep") + mask, out)
+    # security-surface-2：JSON 引号键与 pass/pw/upwd/0mkkey/secretKey/session/auth/
+    # credential/key 等短键名同样按公共词表打码（与 capture/storage/logging 同口径）。
+    out, _hit = scrub_kv(out, mask=mask)
     out = _PORTAL_QUERY_RE.sub(lambda m: m.group(1) + "?" + mask, out)
     out = _SENSITIVE_QUERY_RE.sub(lambda m: m.group(1) + mask, out)
     out = _HEADER_SECRET_RE.sub(lambda m: m.group(1) + ": " + mask, out)

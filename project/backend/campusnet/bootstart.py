@@ -164,9 +164,33 @@ def task_action(host: str = API_HOST, port: int = API_PORT) -> tuple[str, str]:
     return exe, args
 
 
+#: PowerShell 当作单引号字符串定界符的字符：除 ASCII 单引号外，还有四个弯引号
+#: U+2018–U+201B（审查 security-surface-5，Windows PowerShell 5.1 实测
+#: `'a’ ; Write-Output PWNED ; 'b'` 会提前闭合字符串、后面的文本被当代码执行）。
+#: 每个字符都双写成两个同字符——实测双写后还原出来的正是原字符，值不被改写。
+_PS_SINGLE_QUOTE_ESCAPES: tuple[tuple[str, str], ...] = (
+    ("'", "''"),
+    ("\u2018", "\u2018\u2018"),
+    ("\u2019", "\u2019\u2019"),
+    ("\u201a", "\u201a\u201a"),
+    ("\u201b", "\u201b\u201b"),
+)
+
+
+def ps_quote(text: str) -> str:
+    """PowerShell 单引号字符串的转义：内部单引号（含弯引号）写成两个。
+
+    shortcuts / powerprep 走这同一份实现，别再各写一个只 replace 直引号的版本。
+    """
+    value = str(text)
+    for quote, escaped in _PS_SINGLE_QUOTE_ESCAPES:
+        value = value.replace(quote, escaped)
+    return "'" + value + "'"
+
+
 def _ps_quote(text: str) -> str:
-    """PowerShell 单引号字符串的转义：内部单引号写成两个。"""
-    return "'" + str(text).replace("'", "''") + "'"
+    """旧名（保留给内部调用）：等价于 ps_quote。"""
+    return ps_quote(text)
 
 
 WINDOWS_PS_MODULES = r"C:\Windows\System32\WindowsPowerShell\v1.0\Modules"
@@ -245,6 +269,37 @@ def task_registered() -> bool:
         return False
     ok, _ = _run_quiet(["schtasks", "/Query", "/TN", TASK_NAME])
     return ok
+
+
+def task_enabled() -> bool | None:
+    """计划任务是否处于启用状态；查不到返回 None（非 Windows / 无 schtasks / 解析失败）。
+
+    审查 ops-platform-8：schtasks /Query 对被禁用（schtasks /Change /DISABLE）的任务
+    同样返回 0，只看「存在」会把被禁用的任务报成已生效。这里读 /V /FO LIST 输出里的
+    「计划任务状态 / Scheduled Task State」一行——中文机的标签和取值、英文机的标签和
+    取值都认，不跟着系统语言走；解析不到就返回 None，交给调用方按原口径处理。
+    """
+    if platform_name() != "windows" or not shutil.which("schtasks"):
+        return None
+    ok, text = _run_quiet(["schtasks", "/Query", "/TN", TASK_NAME, "/V", "/FO", "LIST"])
+    if not ok:
+        return None
+    for line in text.splitlines():
+        stripped = line.strip()
+        if "计划任务状态" not in stripped and "Scheduled Task State" not in stripped:
+            continue
+        # 标签与取值之间可能是半角冒号，也可能是全角冒号
+        value = ""
+        for sep in (":", "："):
+            if sep in stripped:
+                value = stripped.split(sep, 1)[1].strip().lower()
+                break
+        if not value:
+            continue
+        if "禁" in value or "disabl" in value:
+            return False
+        return True
+    return None
 
 
 def _looks_like_permission_denied(message: str) -> bool:
@@ -988,6 +1043,16 @@ def status() -> BootStatus:
         return BootStatus(False, False, None, f"不支持的平台：{name}")
     if name == "windows" and task_registered():
         detail = f"已注册计划任务「{TASK_NAME}」（开机触发，无需登录）"
+        effective = True
+        # 审查 ops-platform-8：被禁用的计划任务 schtasks /Query 同样返回 0，
+        # 不能只看存在性——禁用后开机不会运行，installed 仍是 True 但 effective 为 False。
+        if task_enabled() is False:
+            effective = False
+            detail = (
+                f"已注册计划任务「{TASK_NAME}」，但已被禁用——开机时不会运行；"
+                f"用 schtasks /Change /TN {TASK_NAME} /ENABLE 启用，"
+                "或重新执行 bootstart install --mode task"
+            )
         # 审查 P3-90：两种载体并存时不能只报任务，启动文件夹里的旧脚本也要点出来。
         launcher = _windows_launcher_path()
         if launcher.exists():
@@ -1001,7 +1066,7 @@ def status() -> BootStatus:
             None,
             detail,
             True,
-            effective=True,
+            effective=effective,
         )
     if name == "linux":
         # 审查 P2-54：系统级单元（开机即运行）优先于用户级载体。
@@ -1106,14 +1171,50 @@ def _last_run_is_never(run: str) -> bool:
     return year.isdigit() and int(year) < 2000
 
 
+#: 计划任务上次运行结果里表示「运行中」与「已有实例在跑、新触发被拒」的码。
+#: 审查 ops-platform-3：实测 Windows 11 + MultipleInstances=IgnoreNew 下，开机触发
+#: 拉起任务后，登录触发再来会被任务计划程序拒绝（0x800710E0），而 LastRunTime 会
+#: 被更新成那一次触发的时间、状态仍是 Running——只看 RUN>=BOOT 会把它当成普通运行。
+TASK_RESULT_RUNNING = 0x41301
+TASK_RESULT_REFUSED = 0x800710E0
+
+
+def _parse_task_facts(output: str) -> dict[str, str]:
+    """把 verify 的 PowerShell 脚本输出的 KEY=VALUE 行解析成字典。"""
+    facts: dict[str, str] = {}
+    for line in output.splitlines():
+        if "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip().upper()
+        if key:
+            facts[key] = value.strip()
+    return facts
+
+
+def _utc_second(stamp: str) -> str:
+    """把 ISO-8601 UTC 时间戳截到秒，供字符串比较用。
+
+    PowerShell 输出的时间戳带 7 位小数，而任务计划的 LastRunTime 精度只到秒
+    （小数部分恒为 .0000000）。直接比完整字符串时，同一秒内发生的登录触发会
+    因为 .0000000 小于登录时间的 .0476590 被误判成「早于登录」；截到秒再比，
+    同一秒一律按「不早于」处理，宁可说未证实。
+    """
+    return (stamp or "").strip()[:19]
+
+
 def verify() -> tuple[bool, str]:
     """自证「无需登录即运行」到底有没有真的生效。
 
     「已写入」不等于「会生效」——这正是 status() 里 effective 字段要表达的差异，
     但它只能靠静态判断。这里拿运行事实说话：
 
-    - Windows task 模式：对比计划任务的「上次运行时间」与「系统开机时间」，
-      任务在开机后跑过，才证明它确实是开机触发、没等任何人登录。
+    - Windows task 模式：同时看计划任务的「上次运行时间」「上次运行结果」
+      「任务状态」「有没有启用的开机（AtStartup）触发器」和「最近一次交互登录时间」。
+      光比 LastRunTime 与开机时间不够（审查 ops-platform-3）：任务同时注册了
+      AtLogOn 触发器，登录触发也会刷新 LastRunTime；启动失败（0x80070002 路径失效、
+      0x8007052E 凭据保存错误）同样会刷新 LastRunTime。所以还要求 LastTaskResult
+      正常、开机触发器存在且启用，并且能归因到开机触发而不是登录触发。
     - Linux systemd：linger 打开后 user 管理器才会在开机时启动并常驻，
       这是「未登录也运行」的前提；否则只是登录时启动。系统级单元本身就是
       开机启动，看 is-enabled / is-active 即可（审查 P2-54）。
@@ -1130,6 +1231,8 @@ def verify() -> tuple[bool, str]:
             return False, "找不到 powershell，无法读取任务运行时间"
         script = (
             "$b = (Get-CimInstance Win32_OperatingSystem).LastBootUpTime;"
+            f"$t = Get-ScheduledTask -TaskName {_ps_quote(TASK_NAME)}"
+            " -ErrorAction SilentlyContinue;"
             f"$i = Get-ScheduledTaskInfo -TaskName {_ps_quote(TASK_NAME)}"
             " -ErrorAction SilentlyContinue;"
             # 审查 ops-platform-7：从未运行过的任务 LastRunTime 不是 $null，而是
@@ -1137,7 +1240,26 @@ def verify() -> tuple[bool, str]:
             # 「运行早于开机，请重新安装」。2000 年以前一律当「尚未运行」。
             "if ($i -and $i.LastRunTime -and $i.LastRunTime.Year -ge 2000) {"
             "  Write-Output ('BOOT=' + $b.ToUniversalTime().ToString('o'));"
-            "  Write-Output ('RUN=' + $i.LastRunTime.ToUniversalTime().ToString('o'))"
+            "  Write-Output ('RUN=' + $i.LastRunTime.ToUniversalTime().ToString('o'));"
+            # 审查 ops-platform-3：把归因所需的事实一并带回来——上次运行结果
+            # （0/0x41301 正常，0x80070002/0x8007052E 等是启动失败）、任务状态
+            # （Disabled 已禁用 / Running 运行中）、启用的开机触发器数量、最近一次
+            # 交互登录时间（用来说明任务是不是开机触发而不是登录触发拉起的）。
+            "  Write-Output ('RESULT=' + ('{0:X8}' -f $i.LastTaskResult));"
+            "  if ($t) { Write-Output ('STATE=' + $t.State) } else { Write-Output 'STATE=' };"
+            "  $bt = 0;"
+            "  if ($t) {"
+            "    $bt = @($t.Triggers | Where-Object {"
+            "      $_.CimClass.CimClassName -eq 'MSFT_TaskBootTrigger'"
+            "      -and $_.Enabled -ne $false }).Count"
+            "  };"
+            "  Write-Output ('BOOTTRIG=' + $bt);"
+            "  $lg = Get-CimInstance Win32_LogonSession -ErrorAction SilentlyContinue |"
+            "    Where-Object { $_.LogonType -in 2,10,11 -and $_.StartTime } |"
+            "    Sort-Object StartTime -Descending | Select-Object -First 1;"
+            "  if ($lg) {"
+            "    Write-Output ('LOGON=' + $lg.StartTime.ToUniversalTime().ToString('o'))"
+            "  } else { Write-Output 'LOGON=' }"
             "} else { Write-Output 'NOT_RUN' }"
         )
         ok, output = _run_powershell_script(script)
@@ -1145,22 +1267,71 @@ def verify() -> tuple[bool, str]:
             return False, "任务已注册，但读取运行记录失败，暂无法自证"
         if "NOT_RUN" in output:
             return False, "任务已注册，但开机后尚未运行过——重启一次后再跑本命令验证"
-        boot = run = None
-        for line in output.splitlines():
-            if line.startswith("BOOT="):
-                boot = line[5:].strip()
-            elif line.startswith("RUN="):
-                run = line[4:].strip()
+        facts = _parse_task_facts(output)
+        boot = facts.get("BOOT", "")
+        run = facts.get("RUN", "")
         if not boot or not run:
             return False, "读取到的时间格式不对，暂无法自证"
         # 审查 ops-platform-7 的 Python 兜底：旧脚本/其它来源可能直接把 1999-11-30
         # 当作 RUN 传回来，同样按「尚未运行」而不是「请重新安装」。
         if _last_run_is_never(run):
             return False, "任务已注册，但开机后尚未运行过——重启一次后再跑本命令验证"
-        # 时间戳同为 ISO-8601 UTC，字符串比较等价于时间比较。
-        if run >= boot:
-            return True, "任务在本次开机后已运行——无需登录自启已生效"
-        return False, "任务上一次运行早于本次开机——很可能没有按预期触发，请重新安装"
+        state = facts.get("STATE", "").strip().lower()
+        if state == "disabled":
+            return False, (
+                f"计划任务「{TASK_NAME}」已被禁用，开机时不会运行——"
+                f"用 schtasks /Change /TN {TASK_NAME} /ENABLE 启用，"
+                "或重新执行 bootstart install --mode task"
+            )
+        result_text = facts.get("RESULT", "").strip()
+        if not result_text:
+            return False, "任务已注册，但读不到上次运行结果（LastTaskResult），暂无法自证"
+        try:
+            result = int(result_text, 16)
+        except ValueError:
+            return False, "读到的上次运行结果格式不对，暂无法自证"
+        if result == TASK_RESULT_REFUSED:
+            # 这个码是任务已在运行时又来了一个触发请求、被 IgnoreNew 拒绝（实测见
+            # TASK_RESULT_REFUSED 注释）。只有状态确实是运行中才算「仍在跑」；
+            # 不在运行却收到拒绝，不能当成功。
+            if state not in ("running", "queued"):
+                return False, (
+                    f"上次运行结果 0x{result:08X}（触发被拒）且任务当前未在运行——"
+                    "未生效，请重新安装或查看任务计划程序历史"
+                )
+        elif result not in (0, TASK_RESULT_RUNNING):
+            return False, (
+                f"上次运行结果 0x{result:08X}（启动失败，常见 0x80070002 路径失效、"
+                "0x8007052E 凭据保存错误）——任务虽被触发过但没跑起来，请重新安装"
+            )
+        boottrig_text = facts.get("BOOTTRIG", "").strip()
+        if not boottrig_text:
+            return False, "读不到任务的开机触发器信息，暂无法确认是不是开机触发"
+        try:
+            boottrig = int(boottrig_text)
+        except ValueError:
+            boottrig = 0
+        if boottrig < 1:
+            return False, (
+                "任务没有启用的开机（AtStartup）触发器——只剩登录触发，"
+                "重启后不登录不会运行，请重新安装"
+            )
+        # 时间戳同为 ISO-8601 UTC，截到秒后的字符串比较等价于时间比较。
+        if _utc_second(run) < _utc_second(boot):
+            return False, "任务上一次运行早于本次开机——很可能没有按预期触发，请重新安装"
+        if result == TASK_RESULT_REFUSED:
+            # 登录时那次触发被拒 ⇒ 那一瞬间已有实例在跑 ⇒ 实例早于登录（开机触发拉起的）。
+            return True, (
+                "任务在本次开机后持续运行（上次触发因已有实例在运行被忽略）"
+                "——无需登录自启已生效"
+            )
+        logon = facts.get("LOGON", "").strip()
+        if logon and _utc_second(run) >= _utc_second(logon):
+            return False, (
+                "任务上次运行不早于最近一次交互登录——可能是登录触发或手动启动拉起的，"
+                "无法证明开机即运行；重启后先不要登录再跑本命令验证"
+            )
+        return True, "任务在本次开机后已运行且结果正常——无需登录自启已生效"
 
     if name == "linux":
         # 审查 P2-54：README 装的是系统级单元，先认它（不依赖 linger）。

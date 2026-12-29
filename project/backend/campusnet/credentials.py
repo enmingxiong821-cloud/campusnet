@@ -167,6 +167,16 @@ def write_export(envelope: dict[str, Any], path: Path | str) -> Path:
     return target
 
 
+def _reject_json_constant(name: str) -> Any:
+    """json.loads 的 parse_constant：标准 JSON 不允许 Infinity / NaN（审查 storage-config-5）。
+
+    导出文件的 KDF iterations 写成 Infinity 时，若放行这个常量，下游 int() 会抛裸
+    OverflowError；在解析入口统一按 CredentialFileError 拒绝，与 crypto.decrypt_blob
+    的防线一致。
+    """
+    raise ValueError(f"不支持的 JSON 数值: {name}")
+
+
 def read_export(path: Path | str) -> dict[str, Any]:
     source = Path(path)
     try:
@@ -174,8 +184,8 @@ def read_export(path: Path | str) -> dict[str, Any]:
     except OSError as exc:
         raise CredentialFileError(f"读不到导出文件：{exc}") from exc
     try:
-        envelope = json.loads(raw)
-    except json.JSONDecodeError as exc:
+        envelope = json.loads(raw, parse_constant=_reject_json_constant)
+    except ValueError as exc:  # 含 json.JSONDecodeError（其子类）
         raise CredentialFileError(f"导出文件不是合法 JSON：{exc}") from exc
     if not isinstance(envelope, dict) or envelope.get("kind") != KIND:
         raise CredentialFileError("这不是校园网自连的凭据导出文件")

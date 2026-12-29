@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import os
 import secrets
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -266,22 +267,47 @@ def ensure_self_signed(
     days: int = 825,
     bits: int = 2048,
 ) -> tuple[Path, Path]:
-    """证书与私钥缺任一就重新生成一对；已存在则原样返回。"""
+    """证书与私钥缺任一就重新生成一对；已存在则原样返回（私钥权限照样收紧）。"""
     cert_path = Path(cert_path)
     key_path = Path(key_path)
     if cert_path.is_file() and key_path.is_file():
+        # 审查 security-core-4：从备份/旧机拷来的 key.pem 可能是 0644，以前直接
+        # return 永远不收紧；这里与 crypto._restrict_key_permissions / auth 令牌
+        # 同一口径，收紧失败拒绝继续（这把私钥能解局域网的 HTTPS 控制台流量）。
+        _restrict_key_permissions(key_path)
         return cert_path, key_path
     cert_pem, key_pem = generate_self_signed(hosts=hosts, days=days, bits=bits)
     cert_path.parent.mkdir(parents=True, exist_ok=True)
     key_path.parent.mkdir(parents=True, exist_ok=True)
+    if key_path.exists():
+        # 先收紧再截断覆写：权限收不紧就拒绝继续，也不留下被 O_TRUNC 清空的私钥。
+        _restrict_key_permissions(key_path)
     _write_private(key_path, key_pem)
+    # os.open 的 mode 只在新建时生效（且受 umask 影响），写完再统一收紧一次。
+    _restrict_key_permissions(key_path)
     cert_path.write_text(cert_pem, encoding="ascii")
     return cert_path, key_path
 
 
-def _write_private(path: Path, text: str) -> None:
-    import os
+def _restrict_key_permissions(key_path: Path) -> None:
+    """POSIX 上把 TLS 私钥文件收紧到 0600（与 crypto._restrict_key_permissions 对齐）。
 
+    审查 security-core-4：os.open(..., 0o600) 对已存在的 key.pem 不改变既有权限，
+    全文件以前没有任何 chmod。Windows 没有 POSIX 权限位，直接跳过。
+    """
+    if os.name != "posix":
+        return
+    try:
+        os.chmod(key_path, 0o600)
+    except OSError as exc:
+        raise PermissionError(
+            f"TLS 私钥文件 {key_path} 权限无法收紧到 0600：{type(exc).__name__}: {exc}。"
+            "该文件能解密局域网 HTTPS 控制台流量，请确认它归当前运行用户所有并手动"
+            "设为 0600 后重试。"
+        ) from exc
+
+
+def _write_private(path: Path, text: str) -> None:
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
         os.write(fd, text.encode("ascii"))

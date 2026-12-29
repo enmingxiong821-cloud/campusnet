@@ -22,6 +22,8 @@ import time
 import urllib.request
 from typing import Any
 
+from . import stealth
+
 DEFAULT_AFTER_FAILURES = 3
 TIMEOUT = 5.0
 
@@ -352,6 +354,12 @@ class Notifier:
     ) -> bool:
         if not self.enabled:
             return False
+        # 审查 security-surface-3：通知正文可能来自门户响应原文（last.message），
+        # 外发前与 events 落盘同口径脱敏（stealth.scrub + 公共敏感键词表），
+        # 不把门户/中间人可控的令牌、口令发给 webhook 或系统 Toast。
+        text = stealth.scrub(str(text or ""))
+        account = stealth.scrub(str(account or ""))
+        state = stealth.scrub(str(state or ""))
         if self.channel == "generic":
             return _post(self.url, build_payload(text, kind, account, state))
         if self.channel == "toast":

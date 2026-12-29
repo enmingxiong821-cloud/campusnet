@@ -42,7 +42,7 @@ def _start_api(store: Store, auth: ApiAuth | None = None, auth_required: bool = 
     server_mod._install_dispatch(handler)
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     httpd.daemon_threads = True
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thread.start()
     return httpd, thread, _Api(f"http://127.0.0.1:{httpd.server_address[1]}")
 
@@ -244,7 +244,7 @@ def relay_server(monkeypatch: pytest.MonkeyPatch):  # noqa: ANN201
         lambda mac, broadcast, port: f"{broadcast}:{port}",
     )
     httpd = relay.make_server("127.0.0.1", 0, RELAY_TOKEN, (MAC,))
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thread.start()
     try:
         yield httpd, f"http://127.0.0.1:{httpd.server_address[1]}"
@@ -336,7 +336,7 @@ def test_relay_rejects_connections_over_limit(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setattr(relay._RelayServer, "max_connections", 1)
     httpd = relay.make_server("127.0.0.1", 0, RELAY_TOKEN, ())
     httpd.RequestHandlerClass.timeout = 5.0
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thread.start()
     host, port = httpd.server_address[0], httpd.server_address[1]
     first = socket.create_connection((host, port), timeout=3)

@@ -21,14 +21,20 @@ on:
       - "project/mobile/**"
       - "project/backend/campusnet/power.py"
       - ".github/workflows/mobile.yml"
+  # 与 ci.yml 一致：push 事件偶尔会丢（见 ci.yml 的注释），留一个手动补跑入口。
+  # 本工作流不进分支保护必过列表，丢了 run 连红点都没有，只能靠人看。
+  workflow_dispatch:
 
 # 与 ci.yml 一致：只读代码。
 permissions:
   contents: read
 
+# 与 ci.yml 同一套 concurrency 口径（审查 dev-process-3）：只有 pull_request 的
+# 新推送才取消旧 run；push main 排队不取消，rerun 旧 run（run_attempt > 1）的
+# group 带上 run_id，不会把同分支最新提交的 run 取消。
 concurrency:
-  group: mobile-${{ github.ref }}
-  cancel-in-progress: true
+  group: mobile-${{ github.ref }}-${{ github.run_attempt > 1 && github.run_id || 'live' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   mobile:

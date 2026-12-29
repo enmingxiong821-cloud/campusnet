@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 
 from ..paths import stdout_ready
 
@@ -33,14 +34,15 @@ def cmd_plugin(args: argparse.Namespace) -> int:
     try:
         payload = json.loads(args.payload or "{}")
     except json.JSONDecodeError as exc:
-        print(f"--payload 不是合法 JSON：{exc}")
+        # 审查 cli-api-17：参数错误走 stderr，--json 时 stdout 保持空，不混进数据通道。
+        print(f"--payload 不是合法 JSON：{exc}", file=sys.stderr)
         return 2
     if not isinstance(payload, dict):
-        print("--payload 必须是 JSON 对象")
+        print("--payload 必须是 JSON 对象", file=sys.stderr)
         return 2
     result = plugins_mod.run_named(args.name, payload)
     if result is None:
-        print(f"找不到插件：{args.name}")
+        print(f"找不到插件：{args.name}", file=sys.stderr)
         return 2
     if args.json:
         print(json.dumps(result.as_dict(), ensure_ascii=False, indent=2))

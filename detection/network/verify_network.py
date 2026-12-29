@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import statistics
 import sys
 from pathlib import Path
@@ -71,15 +72,55 @@ MATCH_KEYS = frozenset({
     "headers_contains",
     "headers_absent",
 })
+# 审查 detection-audit-3：这些键的值必须是字符串数组——字符串会被逐字符迭代，
+# 把 `path_suffix: "/login"` 悄悄放宽成「命中任一字符即算后缀匹配」。
+STRING_LIST_KEYS = (
+    "method",
+    "host",
+    "host_suffix",
+    "path_suffix",
+    "query_contains_all",
+    "query_contains_any",
+    "body_contains_all",
+    "body_contains_any",
+    "user_agent_contains",
+    "accept_encoding",
+)
+
+
+def _is_str_list(value: Any) -> bool:
+    return isinstance(value, list) and all(isinstance(item, str) for item in value)
 
 
 def validate_match(match: dict[str, Any]) -> None:
+    if not isinstance(match, dict):
+        raise ValueError("match 必须是对象")
     unknown = sorted(str(k) for k in match if k not in MATCH_KEYS)
     if unknown:
         raise ValueError(
             f"match 含未知键：{', '.join(unknown)}"
             f"（可用：{', '.join(sorted(MATCH_KEYS))}）"
         )
+    for key in STRING_LIST_KEYS:
+        if key in match and not _is_str_list(match[key]):
+            raise ValueError(f"match.{key} 必须是字符串数组")
+    if "path_re" in match:
+        pattern = match["path_re"]
+        if not isinstance(pattern, str) or not pattern:
+            raise ValueError("match.path_re 必须是非空字符串")
+        try:
+            re.compile(pattern)
+        except re.error as exc:
+            raise ValueError(f"match.path_re 不是合法正则：{exc}") from exc
+    if "headers_contains" in match:
+        headers_contains = match["headers_contains"]
+        if not isinstance(headers_contains, dict) or not all(
+            isinstance(name, str) and _is_str_list(needles)
+            for name, needles in headers_contains.items()
+        ):
+            raise ValueError("match.headers_contains 必须是 {header: [字符串...]} 对象")
+    if "headers_absent" in match and not _is_str_list(match["headers_absent"]):
+        raise ValueError("match.headers_absent 必须是字符串数组")
 
 
 def match_request(match: dict[str, Any], request: dict[str, Any]) -> bool:
@@ -102,8 +143,6 @@ def match_request(match: dict[str, Any], request: dict[str, Any]) -> bool:
     if "path_suffix" in match and not _any_endswith(path, match["path_suffix"]):
         return False
     if "path_re" in match:
-        import re
-
         if not re.search(match["path_re"], path):
             return False
     if "query_contains_all" in match:
@@ -321,6 +360,9 @@ def main(argv: list[str] | None = None) -> int:
         beacon_rows = load_jsonl(BEACON_FIXTURES)
         tls_rows = load_jsonl(TLS_FIXTURES)
         baseline = ja3_mod.load_baseline()
+        # 审查 detection-audit-7：python_baseline 与 browser_baseline 一起严格加载，
+        # 损坏/缺失/_fixture_only 统一按「输入有问题」返回 2，不再静默吞成空表
+        python_baseline = ja3_mod.load_python_baseline()
     except (OSError, ValueError) as exc:
         # 审查 P3-99：夹具缺失/坏 JSON 行、基线文件损坏均按「输入有问题」返回 2
         print(f"[输入错误] {exc}", file=sys.stderr)
@@ -329,7 +371,7 @@ def main(argv: list[str] | None = None) -> int:
         http_failures = evaluate_http(signatures, http_rows)
         beacon_failures = evaluate_beacon(beacon_rows)
         tls_failures = evaluate_tls(tls_rows, baseline)
-    except (ValueError, TypeError, AttributeError, KeyError) as exc:
+    except (ValueError, TypeError, AttributeError, KeyError, re.error) as exc:
         # 审查 detection-audit-4：夹具结构/类型错按「输入有问题」返回 2，不抛 traceback
         print(f"[输入错误] {exc}", file=sys.stderr)
         return 2
@@ -339,7 +381,7 @@ def main(argv: list[str] | None = None) -> int:
             {"line": 0, "case": f"browser_baseline.json 缺少基线：{','.join(missing_baseline)}",
              "expected": ["non-empty"], "actual": []}
         )
-    if not ja3_mod.load_python_baseline():
+    if not python_baseline:
         tls_failures.append(
             {"line": 0, "case": "python_baseline.json 缺少 Python/OpenSSL 基线（异机部署会漏报 python-ssl）",
              "expected": ["non-empty"], "actual": []}

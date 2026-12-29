@@ -533,7 +533,7 @@ def srun_server():
     handler = type("H", (_SrunHandler,), {"force_result": None, "seen": {}})
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     httpd.daemon_threads = True
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thread.start()
     yield f"http://127.0.0.1:{httpd.server_address[1]}", handler
     httpd.shutdown()
@@ -626,7 +626,19 @@ def test_get_challenge_missing_token_raises(srun_server) -> None:  # noqa: ANN00
     assert srun.get_challenge(cfg) == "tok-abc-123"
 
 
-def test_srun_login_unreachable_raises() -> None:
+def _patch_refused_opener(monkeypatch) -> None:  # noqa: ANN001
+    """不真连 127.0.0.1:9（Windows 拒绝要 ~1s）：直接抛连接被拒验错误映射。"""
+    import urllib.error
+
+    class _RefusedOpener:
+        def open(self, request, timeout=None):  # noqa: ANN001, ANN201
+            raise urllib.error.URLError(ConnectionRefusedError(111, "Connection refused"))
+
+    monkeypatch.setattr(srun, "_opener", lambda insecure=False: _RefusedOpener())
+
+
+def test_srun_login_unreachable_raises(monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: ANN001
+    _patch_refused_opener(monkeypatch)
     cfg = SrunConfig(
         base_url="http://127.0.0.1:9", username="u", password="p", ip="1.1.1.1", timeout=2
     )
@@ -643,12 +655,13 @@ def test_logout_reports_result(srun_server) -> None:  # noqa: ANN001
     assert reason == "已注销"
 
 
-def test_logout_survives_network_error() -> None:
+def test_logout_survives_network_error(monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: ANN001
+    _patch_refused_opener(monkeypatch)
     cfg = SrunConfig(
         base_url="http://127.0.0.1:9", username="u", password="p", ip="1.1.1.1", timeout=2
     )
-    ok, _ = srun.srun_logout(cfg)
-    assert ok is False
+    ok, reason = srun.srun_logout(cfg)
+    assert ok is False and "连不上认证服务器" in reason
 
 
 # ---------- 与 portal 的接线 ----------
@@ -719,11 +732,12 @@ def test_portal_srun_login_empty_portal() -> None:
     assert "门户地址" in result.message
 
 
-def test_portal_srun_login_wraps_error() -> None:
+def test_portal_srun_login_wraps_error(monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: ANN001
     """SrunError 要转成 LoginResult，不能往上抛打断监控线程。"""
     from campusnet import portal
     from campusnet.storage import Account
 
+    _patch_refused_opener(monkeypatch)
     acc = Account(
         name="x",
         portal_url="http://127.0.0.1:9",
@@ -973,6 +987,44 @@ def test_positive_int_parses_device_count(raw: object, expected: int) -> None:
     from campusnet import srun
 
     assert srun._positive_int(raw) == expected
+
+
+# ---------- 审查 review4 storage-config-2：用量字段超出 SQLite INTEGER 上界 ----------
+
+
+def test_optional_int_rejects_out_of_range() -> None:
+    """超出 SQLite INTEGER 上界的值按无效处理，不能让绑定时抛 OverflowError。"""
+    from campusnet import srun
+
+    assert srun._optional_int({"sum_bytes": 2**63 - 1}, "sum_bytes") == 2**63 - 1
+    assert srun._optional_int({"sum_bytes": 2**63}, "sum_bytes") is None
+    assert srun._optional_int({"sum_bytes": str(10**20)}, "sum_bytes") is None
+    assert srun._optional_int({"sum_bytes": -1}, "sum_bytes") == 0
+    assert srun._optional_int({"sum_bytes": "bad"}, "sum_bytes") is None
+    assert srun._optional_int({}, "sum_bytes") is None
+    assert srun._positive_int(10**20) == 2**63 - 1
+
+
+def test_session_info_ignores_out_of_range_integers(monkeypatch) -> None:  # noqa: ANN001
+    from campusnet import srun
+
+    payload = {
+        "error": "not_online_error",
+        "user_name": "",
+        "online_device_total": str(10**20),
+        "sum_bytes": str(2**63),
+        "sum_seconds": str(2**63 - 1),
+        "user_balance": 10**20,
+        "wallet_balance": -5,
+    }
+    monkeypatch.setattr(srun, "_get", lambda *a, **k: dict(payload))
+    cfg = SrunConfig(base_url="http://10.0.0.1", username="u", password="p", ip="1.1.1.1")
+    info = srun.session_info(cfg)
+    assert "sum_bytes" not in info
+    assert info["sum_seconds"] == 2**63 - 1
+    assert "user_balance" not in info
+    assert info["wallet_balance"] == 0
+    assert info["devices"] == 2**63 - 1
 
 
 def test_local_ip_helper_handles_no_host() -> None:

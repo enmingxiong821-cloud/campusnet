@@ -24,6 +24,7 @@
 python -m pytest project/backend/tests detection audit -q
 ```
 
-必须带上路径：请显式列出测试目录，避免把临时目录/子模块里的测试也收集进来。
-`detection` 与 `audit` 是仓库里的另外两个测试目录，漏掉它们会少跑工装用例；
-这条命令与 `CONTRIBUTING.md`、`.github/workflows/ci.yml` 一致。
+`pyproject.toml` 的 `testpaths` 已把裸 `python -m pytest -q` 限定到
+`project/backend/tests`、`detection`、`audit`，与上面显式写目录的命令等价；显式写
+出来更醒目。`detection` 与 `audit` 是仓库里的另外两个测试目录，漏掉它们会少跑
+工装用例；这条命令与 `CONTRIBUTING.md`、`.github/workflows/ci.yml` 一致。

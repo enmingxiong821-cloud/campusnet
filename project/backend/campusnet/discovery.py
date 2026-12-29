@@ -572,7 +572,9 @@ def _tcp_reachable(url: str, timeout: float) -> bool:
     try:
         with socket.create_connection((parts.hostname, port), timeout=timeout):
             return True
-    except OSError:
+    except (OSError, ValueError, OverflowError):
+        # 审查 cli-api-12：负值 / NaN / inf 超时在 settimeout 里抛的是 ValueError /
+        # OverflowError（不是 OSError），以前接不住会直出 traceback。
         return False
 
 

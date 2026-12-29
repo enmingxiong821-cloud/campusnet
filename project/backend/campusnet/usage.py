@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import math
+import threading
 import time
 from typing import Any
 
@@ -22,6 +23,16 @@ _UNITS = ("B", "KB", "MB", "GB", "TB", "PB")
 DEFAULT_SAMPLE_INTERVAL = 1800
 MIN_SAMPLE_INTERVAL = 60
 SAMPLE_LAST_KEY = "usage_sample_last_attempt"
+# 审查 storage-config-2：SQLite INTEGER 是有符号 64 位，越界整数绑定直接抛
+# OverflowError 把整批采样带崩。落库前把越界值清成 NULL（不伪造 0）。
+_SQLITE_INT_MAX = 2**63 - 1
+_SAMPLE_INT_FIELDS = ("sum_bytes", "sum_seconds", "user_balance", "wallet_balance", "devices")
+# 审查 storage-config-4：daily_usage 改为按账号分别查询，每个账号各自留足
+# 配额（storage.usage_samples_since 上限 50000），不再被全局 20000 条截掉。
+DAILY_SAMPLE_LIMIT = 50000
+# 手动采样（HTTP/CLI）与后台定时采样共用一把进程内可重入锁（审查
+# monitor-concurrency-8）：并发触发时后到者返回 skipped=busy，不再重复采样。
+_SAMPLE_LOCK = threading.RLock()
 
 
 def human_bytes(value: Any) -> str:
@@ -62,6 +73,25 @@ def supported(account: Account) -> bool:
     return mode == "srun" or srun.is_srun_portal(account.portal_url or "")
 
 
+def _sqlite_safe(item: dict[str, Any]) -> dict[str, Any]:
+    """把 SQLite 装不下的超大整数字段清成 None（审查 storage-config-2）。
+
+    门户返回异常 JSON（或被劫持页）时 sum_bytes 等可能是 10**20 之类的整数，
+    直接绑进 INTEGER 列会抛 OverflowError，把整批采样打断。越界按「未知」处理，
+    落 NULL——与同函数其它缺失字段的语义一致，不伪造 0。
+    """
+    safe = dict(item)
+    for key in _SAMPLE_INT_FIELDS:
+        value = safe.get(key)
+        if isinstance(value, bool):
+            continue
+        if isinstance(value, int) and not (-_SQLITE_INT_MAX - 1 <= value <= _SQLITE_INT_MAX):
+            safe[key] = None
+        elif isinstance(value, float) and not math.isfinite(value):
+            safe[key] = None
+    return safe
+
+
 def collect(account: Account, timeout: float = 6.0) -> dict[str, Any]:
     """查一个账号的会话用量；网络错误也转成结构化结果，不向上抛。"""
     base: dict[str, Any] = {
@@ -81,11 +111,11 @@ def collect(account: Account, timeout: float = 6.0) -> dict[str, Any]:
         info = srun.session_info(config)
     except (srun.SrunError, ValueError) as exc:
         return {**base, "ok": False, "supported": True, "error": str(exc)}
-    out: dict[str, Any] = {**base, "ok": True, "supported": True, **info}
-    if info.get("sum_bytes") is not None:
-        out["used_human"] = human_bytes(info["sum_bytes"])
-    if info.get("sum_seconds") is not None:
-        out["online_human"] = human_duration(info["sum_seconds"])
+    out: dict[str, Any] = _sqlite_safe({**base, "ok": True, "supported": True, **info})
+    if out.get("sum_bytes") is not None:
+        out["used_human"] = human_bytes(out["sum_bytes"])
+    if out.get("sum_seconds") is not None:
+        out["online_human"] = human_duration(out["sum_seconds"])
     if not info.get("online"):
         out["message"] = "门户在线表中没有本机会话"
     return out
@@ -202,24 +232,39 @@ def _finish_sample(store: Store, items: list[dict[str, Any]]) -> dict[str, Any]:
 
     审查 P3-69：原 save_samples 与这里的落库循环重复且全仓库无调用方，已删除；
     落库只走这里（必须先取上一条采样再写，告警才能判断是否跨阈值）。
+    审查 storage-config-2：每个账号的落库各自 try + 越界整数清洗，单账号坏数据
+    不拖垮其它账号，失败原因汇总进 error。
     """
     result: dict[str, Any] = {
         "ok": any(item.get("ok") for item in items),
         "items": items,
     }
+    safe_items = [
+        _sqlite_safe(item) if isinstance(item, dict) else item for item in items
+    ]
     previous: dict[int, dict[str, Any] | None] = {}
     saved = 0
-    for item in items:
+    save_errors: list[str] = []
+    for index, item in enumerate(safe_items):
         if not item.get("ok") or not item.get("supported"):
             continue
         aid = int(item.get("account_id") or 0)
         if not aid:
             continue
-        previous[aid] = store.latest_usage_sample(aid)
-        store.add_usage_sample(aid, item)
-        saved += 1
+        try:
+            previous[aid] = store.latest_usage_sample(aid)
+            store.add_usage_sample(aid, item)
+            saved += 1
+        except Exception as exc:  # noqa: BLE001 - 单账号坏数据不能拖垮整批
+            name = str(item.get("account_name") or f"#{aid}")
+            save_errors.append(f"{name}: {type(exc).__name__}: {exc}")
+            # 没落库的账号不参与跨阈值告警（没有基准可比）。
+            previous.pop(aid, None)
+            safe_items[index] = {**item, "ok": False, "save_error": True}
     alerts: list[dict[str, Any]] = []
-    for item in items:
+    for item in safe_items:
+        if item.get("save_error"):
+            continue
         aid = int(item.get("account_id") or 0)
         for alert in evaluate_alerts(store, item, previous.get(aid)):
             entry = {**alert, "account_id": aid, "account_name": item.get("account_name", "")}
@@ -238,7 +283,7 @@ def _finish_sample(store: Store, items: list[dict[str, Any]]) -> dict[str, Any]:
     # 审查 storage-config-2：supported=False（登录方式 http 等没有通用用量接口）
     # 是「不支持」而不是「采样失败」，不能汇总成 error 让 maybe_sample 每 30 分钟
     # 写一条误报 warning。只有 supported 项全部失败且至少有一个 supported 项时才算失败。
-    supported_items = [item for item in items if item.get("supported", True)]
+    supported_items = [item for item in safe_items if item.get("supported", True)]
     if supported_items and not any(item.get("ok") for item in supported_items):
         errors = [
             str(item.get("error") or item.get("message") or "").strip()
@@ -247,15 +292,28 @@ def _finish_sample(store: Store, items: list[dict[str, Any]]) -> dict[str, Any]:
         ]
         first = next((text for text in errors if text), "")
         result["error"] = first or f"{len(supported_items)} 个账号查询失败"
+    if save_errors:
+        text = "用量样本落库失败：" + "；".join(save_errors)
+        result["errors"] = save_errors
+        result["error"] = f"{result['error']}；{text}" if result.get("error") else text
     return result
 
 
 def sample(store: Store, account_id: int = 0, timeout: float = 6.0) -> dict[str, Any]:
-    """查询 + 落库 + 阈值告警（跨阈值时写一条 warning 事件）。"""
-    result = collect_all(store, account_id=account_id, timeout=timeout)
-    if not result.get("items"):
-        return {"ok": bool(result.get("ok")), "items": [], "error": result.get("error", "")}
-    return _finish_sample(store, result["items"])
+    """查询 + 落库 + 阈值告警（跨阈值时写一条 warning 事件）。
+
+    审查 monitor-concurrency-8：与后台定时采样共用 _SAMPLE_LOCK；并发触发时
+    后到者直接返回 skipped=busy，不再重复采一次、重复写样本与告警。
+    """
+    if not _SAMPLE_LOCK.acquire(blocking=False):
+        return {"ok": True, "skipped": "busy", "items": []}
+    try:
+        result = collect_all(store, account_id=account_id, timeout=timeout)
+        if not result.get("items"):
+            return {"ok": bool(result.get("ok")), "items": [], "error": result.get("error", "")}
+        return _finish_sample(store, result["items"])
+    finally:
+        _SAMPLE_LOCK.release()
 
 
 def sample_enabled(
@@ -265,15 +323,22 @@ def sample_enabled(
 
     stop（threading.Event 或 None）置位后不再采后续账号、也不落库
     （审查 monitor-concurrency-3）。
+    审查 monitor-concurrency-8：与手动 sample 共用 _SAMPLE_LOCK，并发时后到者
+    返回 skipped=busy（不落库、不写节流键）。
     """
-    items: list[dict[str, Any]] = []
-    for account in store.list_accounts(enabled_only=True):
+    if not _SAMPLE_LOCK.acquire(blocking=False):
+        return {"ok": True, "skipped": "busy", "items": []}
+    try:
+        items: list[dict[str, Any]] = []
+        for account in store.list_accounts(enabled_only=True):
+            if stop is not None and stop.is_set():
+                return {"ok": True, "skipped": "stopped", "items": []}
+            items.append(collect(account, timeout=timeout))
         if stop is not None and stop.is_set():
             return {"ok": True, "skipped": "stopped", "items": []}
-        items.append(collect(account, timeout=timeout))
-    if stop is not None and stop.is_set():
-        return {"ok": True, "skipped": "stopped", "items": []}
-    return _finish_sample(store, items)
+        return _finish_sample(store, items)
+    finally:
+        _SAMPLE_LOCK.release()
 
 
 def sample_interval(store: Store) -> int:
@@ -289,7 +354,8 @@ def maybe_sample(
 ) -> dict[str, Any]:
     """监控每轮调用；按 usage_sample_interval 节流。
 
-    先落尝试时间再采样：门户不通时如果只在成功后记账，每一轮检测都会
+    采样被中止（stop 置位 / 并发 busy）时不写节流键，其余情况（含门户不通的
+    失败尝试）在采样返回后记账：门户不通时如果只在成功后记账，每一轮检测都会
     再等一个 6 秒超时，检测循环被拖垮，采样也永远等不到「成功」。
     stop（threading.Event 或 None）置位后不再采样、不写节流键和事件
     （审查 monitor-concurrency-3）。
@@ -308,14 +374,18 @@ def maybe_sample(
     # `< interval` 恒成立，采样会静默停摆到时钟追上。负差值视为已过期立即放行。
     if last and 0 <= now - last < interval:
         return {"ok": True, "skipped": "throttled", "items": []}
-    try:
-        store.set_setting(SAMPLE_LAST_KEY, now)
-    except Exception:  # noqa: BLE001 - 写节流时间失败也要继续这一次采样
-        pass
     if stop is not None:
         result = sample_enabled(store, timeout=timeout, stop=stop)
     else:
         result = sample_enabled(store, timeout=timeout)
+    # 审查 monitor-concurrency-2：节流键等采样真正执行后再写。采样被 stop 打断
+    # （skipped=stopped）或另一个采样正在进行（skipped=busy）时若已记账，停止→启动
+    # 后自动用量采样会被白挡整整一个周期（默认 30 分钟）。
+    if result.get("skipped") not in ("stopped", "busy"):
+        try:
+            store.set_setting(SAMPLE_LAST_KEY, now)
+        except Exception:  # noqa: BLE001 - 写节流时间失败也要继续这一次采样
+            pass
     if result.get("error"):
         try:
             store.add_event(
@@ -344,8 +414,26 @@ def daily_usage(
     正差，重连只丢掉那一次差值，不污染全天数字。
     """
     since = _today_start(now)
-    rows = store.usage_samples_since(since=since, account_id=account_id)
-    names = {int(account.id): account.name for account in store.list_accounts()}
+    accounts = store.list_accounts()
+    names = {int(account.id): account.name for account in accounts}
+    # 审查 storage-config-4：storage.usage_samples_since 默认全局只取最近 20000 条，
+    # 14 个账号按 60 秒采样一天就有 20160 条，最早被采账号的样本会被静默截掉。
+    # 改为按账号逐个查询，每个账号各自留足 DAILY_SAMPLE_LIMIT 条配额。
+    if account_id:
+        account_ids = [int(account_id)]
+    else:
+        account_ids = sorted(names)
+    rows: list[dict[str, Any]] = []
+    for aid in account_ids:
+        rows.extend(
+            store.usage_samples_since(
+                since=since, account_id=aid, limit=DAILY_SAMPLE_LIMIT
+            )
+        )
+    # 审查 storage-config-9：max_usage_samples 可设到 50，裁剪后今日增量只剩
+    # 保留窗口内的部分。响应里明确标出保留窗口与是否截断（对齐 /api/quality 的
+    # truncated 口径），不再静默给出偏低数字。
+    keep = max(1, _int_setting(store, "max_usage_samples", 2000))
     per: dict[int, dict[str, Any]] = {}
     for row in rows:
         aid = int(row.get("account_id") or 0)
@@ -384,6 +472,9 @@ def daily_usage(
     for aid in sorted(per):
         item = per[aid]
         last = item["last"] or {}
+        # 返回的样本条数撞到保留上限（或单账号查询配额）说明更早的样本可能已被
+        # 裁掉，今日增量只覆盖 window_start 之后的时间窗。
+        truncated = item["samples"] >= keep or item["samples"] >= DAILY_SAMPLE_LIMIT
         items.append(
             {
                 "account_id": aid,
@@ -397,9 +488,24 @@ def daily_usage(
                 "online": bool(last.get("online")),
                 "first_ts": item["first_ts"],
                 "last_ts": last.get("ts"),
+                "window_start": item["first_ts"],
+                "truncated": truncated,
+                "retention_samples": keep,
             }
         )
-    return {"ok": True, "since": since, "items": items}
+    out: dict[str, Any] = {
+        "ok": True,
+        "since": since,
+        "retention_samples": keep,
+        "truncated": any(item["truncated"] for item in items),
+        "items": items,
+    }
+    if out["truncated"]:
+        out["note"] = (
+            f"每账号只保留最近 {keep} 条用量样本，今日增量只覆盖 window_start 之后；"
+            "调大 max_usage_samples 可保留更早基线"
+        )
+    return out
 
 
 def history(store: Store, account_id: int = 0, limit: int = 50) -> dict[str, Any]:

@@ -457,6 +457,28 @@ function hostOriginPatterns(urls) {
 }
 
 /**
+ * 审查 extension-mobile-3：挑出不能解析成 http/https 源的探测地址。
+ * v2.15 及更早的设置页不校验探测地址 scheme，老用户 storage 里可能存着
+ * `www.msftconnecttest.com/connecttest.txt` 这类无 scheme 值——hostOriginPatterns
+ * 会静默跳过它，缺权限提示也就跟着消失，只剩裸 Failed to fetch。这里显式点名。
+ */
+function invalidProbeUrls(settings) {
+  const raw = settings && settings.probeUrls;
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((url) => {
+      if (typeof url !== 'string' || !url.trim()) return true;
+      try {
+        const u = new URL(url);
+        return u.protocol !== 'http:' && u.protocol !== 'https:';
+      } catch {
+        return true;
+      }
+    })
+    .map((url) => String(url));
+}
+
+/**
  * 审查 extension-mobile-1：v2.15.0 起 http/https 从必需主机权限改为可选。
  * 老用户升级后 Chrome 会收回原授权、可选权限不会自动授予，storage 里的门户/探活
  * 地址还在，但 service worker 的跨源 fetch 会被拦成 Failed to fetch。这里按已存
@@ -493,8 +515,12 @@ async function checkOnce(opts) {
     // 不会让后续每轮都被「检测进行中」互斥挡死。
     await saveState();
     const missingOrigins = await missingHostPermissions(settings);
+    const invalidProbes = invalidProbeUrls(settings);
     const permHint = missingOrigins.length
       ? `（缺少主机权限，请到设置页重新保存以授权：${missingOrigins.join('、')}）`
+      : '';
+    const invalidHint = invalidProbes.length
+      ? `（探测地址无效，请修正为 http:// 或 https:// 开头：${invalidProbes.join('、')}）`
       : '';
     const probe = await probeAll(settings.probeUrls);
     state.lastCheckedAt = Date.now();
@@ -511,7 +537,7 @@ async function checkOnce(opts) {
     // 审查 extension-mobile-2：探活失败的结论先不写进 state.online——本轮可能交给
     // 本地服务、最终结论由它给出（busy/undecided 沿用 prevOnline）。提前置 false 并
     // 落盘会让并发轮询/通知读到「掉线」中间态；这里只记探测日志，最终结论出来再写。
-    await logEvent('warning', 'probe', `探活失败 ${probe.status} - ${probe.detail}${permHint}`);
+    await logEvent('warning', 'probe', `探活失败 ${probe.status} - ${probe.detail}${permHint}${invalidHint}`);
 
     // 跑着 Python 版就优先交给它：认证逻辑与这些年踩过的坑都在那边。
     // 审查 extension-mobile-2：这一段必须在 !portalUrl 判断之前——设置页明示
@@ -586,6 +612,20 @@ async function checkOnce(opts) {
       }
     }
 
+    // 审查 extension-mobile-1/3：缺主机权限（跨源 fetch 一律被拦成 Failed to fetch）
+    // 或探测地址非法时，探活失败并不能说明「网络掉线」——不落掉线结论、不误发掉线
+    // 通知，也不再回落扩展自己的 loginByFetch（同样被拦/必然失败，还会把权限提示
+    // 覆盖成裸 Failed to fetch）。沿用上一轮结论，把真正原因留在 lastMessage 里。
+    if (missingOrigins.length || invalidProbes.length) {
+      state.online = prevOnline;
+      state.lastMessage = `探活失败，但本轮不判掉线：${probe.detail}${permHint}${invalidHint}`;
+      setBadge(prevOnline === true ? 'online' : prevOnline === false ? 'offline' : 'error');
+      await logEvent('warning', 'permission',
+        `缺少主机权限或探测地址无效，本轮不判掉线${permHint}${invalidHint}`);
+      await saveState();
+      return { online: prevOnline, probe, reason: 'missing_permission' };
+    }
+
     // 审查 extension-mobile-2：本地服务没接手（关掉联动或服务不可达）时，探活失败
     // 的结论现在才落盘，最终结论与写盘之间不再有中间态。
     state.online = false;
@@ -625,15 +665,28 @@ async function checkOnce(opts) {
       setBadge(confirm.online ? 'online' : 'offline');
     } else {
       setBadge('error');
-      state.lastMessage = result.message;
+      // 审查 extension-mobile-1：失败文案保留权限/地址提示，别把它覆盖成裸
+      // Failed to fetch（缺权限时 loginByFetch 抛 TypeError 就是这个字符串）。
+      state.lastMessage = `${result.message}${permHint}${invalidHint}`;
     }
     await saveState();
     return { online: state.online, result };
   } catch (err) {
+    // 审查 extension-mobile-6：异常路径返回 online:false，持久化状态也要落到 false，
+    // 否则徽标 × 与上一轮的 online:true 并存（弹窗绿点、掉线通知全被跳过）。
+    state.online = false;
     state.lastMessage = String(err && err.message ? err.message : err);
     setBadge('error');
-    await logEvent('error', 'check', `检测异常: ${state.lastMessage}`);
-    await saveState();
+    try {
+      await logEvent('error', 'check', `检测异常: ${state.lastMessage}`);
+    } catch {
+      /* 存储故障时 logEvent 还会再抛，别让它从 catch 里逃出去 */
+    }
+    try {
+      await saveState();
+    } catch {
+      /* 写盘同样可能失败；内存里的状态已更新，返回值仍要交出去 */
+    }
     return { online: false, error: state.lastMessage };
   } finally {
     state.checking = false;
@@ -747,6 +800,12 @@ chrome.runtime.onInstalled.addListener(async (details) => {
       await logEvent('warning', 'permission',
         `扩展已更新：缺少访问 ${missing.join('、')} 的主机权限，探活与登录会被浏览器拦截；请到设置页重新保存设置并允许授权`);
     }
+    // 审查 extension-mobile-3：旧版本可存下无 scheme 的探测地址，升级时点名提示修正。
+    const invalidProbes = invalidProbeUrls(settings);
+    if (invalidProbes.length) {
+      await logEvent('warning', 'permission',
+        `探测地址无效（需以 http:// 或 https:// 开头）：${invalidProbes.join('、')}；请到设置页修正`);
+    }
   }
   if (await applySchedule()) {
     await checkOnce();
@@ -799,6 +858,9 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
   // 进行中那一轮的中间态去判「刚刚掉线」并弹通知。
   const r = await checkOnce();
   if (r && r.skipped) return;
+  // 审查 extension-mobile-1：缺主机权限/探测地址非法导致的探活失败不是掉线结论，
+  // 不能拿它弹「校园网已掉线」（state.online 已沿用上一轮，这里再兜一层）。
+  if (r && r.reason === 'missing_permission') return;
   await notifyOnTransition(before, state.online, state.lastMessage);
   await saveState();
 });

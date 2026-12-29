@@ -157,20 +157,22 @@ def read_fixture(path: Path | str) -> Fixture:
 
 def fetch_page(url: str, timeout: float = 8.0) -> str:
     """抓取门户页正文（默认按 GBK/GB2312 嗅探解码，https 门户多为自签证书）。"""
-    import ssl
     import urllib.request
 
     from . import charset as charset_mod
+    from . import probe as probe_mod
     from . import stealth
 
+    # 审查 login-protocols-4：stealth.headers() 固定发 Accept-Encoding: gzip, deflate，
+    # 响应必须按 Content-Encoding 解压后再解码，否则 gzip 门户页会被当文本解成乱码，
+    # 导出的 fixture 拿不到表单。同时改用 probe 的直连跟随 opener（不读系统代理、
+    # 带网卡绑定）并给正文设 200KB 上限，与项目其他抓取路径一致。
+    opener = probe_mod._build_follow_opener(insecure=url.lower().startswith("https"))
     request = urllib.request.Request(url, headers=stealth.headers())
-    context = (
-        ssl._create_unverified_context()  # noqa: S323 - 校园门户普遍自签
-        if url.lower().startswith("https")
-        else None
-    )
-    with urllib.request.urlopen(request, timeout=timeout, context=context) as response:
-        raw = response.read()
+    with opener.open(request, timeout=timeout) as response:
+        raw = charset_mod.decompress(
+            response.read(200_000), response.headers.get("Content-Encoding")
+        )
         content_type = response.headers.get("Content-Type", "")
     return charset_mod.decode(raw, content_type=content_type)
 

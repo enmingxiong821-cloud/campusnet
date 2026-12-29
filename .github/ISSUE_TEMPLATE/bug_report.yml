@@ -7,11 +7,16 @@ body:
     attributes:
       value: |
         请先跑一次自检并粘贴输出，能省掉来回确认环境的往返。
+        **粘贴前请先脱敏**：`doctor --json` 的 `detail` 会带出本机绝对路径
+        （`C:\Users\<用户名>\…`、`/home/<用户名>/…`）、账号标签与门户 URL——把路径里的
+        用户名换成占位、账号标签与内网 URL 打码（Issue 是公开可读的）。
+        也可以先跑 `python utils/run.py bundle` 生成排查包（账号名 / URL / 设置已打码，
+        外发前仍请检查 doctor 段里的本机路径），把产物附在 Issue 里。
   - type: textarea
     id: doctor
     attributes:
       label: doctor 输出
-      description: 运行 `python utils/run.py doctor --json` 并粘贴完整输出
+      description: 运行 `python utils/run.py doctor --json`，把输出里的本机绝对路径（用户名段）、账号标签与门户 URL 换成占位后再粘贴（不要直接贴原文）
       placeholder: '{"version": "...", ...}'
     validations:
       required: true

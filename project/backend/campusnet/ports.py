@@ -16,6 +16,15 @@ import socket
 _RESERVED = {0}
 
 
+def _family_for_host(host: str) -> int:
+    """按监听地址选地址族：IPv6 字面量（含冒号）用 AF_INET6。
+
+    审查 monitor-concurrency-4：旧实现固定 AF_INET，`::1` / `::` 这类 IPv6
+    监听地址 bind 必抛 OSError 被当成「已被占用」，IPv6 监听实际不可用。
+    """
+    return socket.AF_INET6 if ":" in str(host or "") else socket.AF_INET
+
+
 def is_port_free(port: int, host: str = "127.0.0.1") -> bool:
     """端口当前是否可用。
 
@@ -24,11 +33,15 @@ def is_port_free(port: int, host: str = "127.0.0.1") -> bool:
     """
     if port in _RESERVED or not (0 < port < 65536):
         return False
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        try:
-            sock.bind((host, port))
-        except OSError:
-            return False
+    try:
+        with socket.socket(_family_for_host(host), socket.SOCK_STREAM) as sock:
+            try:
+                sock.bind((host, port))
+            except OSError:
+                return False
+    except OSError:
+        # 本机没有对应地址族（例如关闭了 IPv6）：按不可用处理，不向上抛。
+        return False
     return True
 
 
@@ -79,7 +92,9 @@ def _who_holds(port: int, host: str) -> str:
         import subprocess
 
         out = subprocess.run(
-            ["netstat", "-ano", "-p", "TCP"],
+            # 审查 monitor-concurrency-4：按监听地址的地址族查 TCP / TCPv6，
+            # 否则 IPv6 端口冲突会报出无关 IPv4 进程的 PID。
+            ["netstat", "-ano", "-p", "TCPv6" if _family_for_host(host) == socket.AF_INET6 else "TCP"],
             capture_output=True,
             timeout=5,
             check=False,

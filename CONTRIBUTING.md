@@ -26,9 +26,10 @@ node --check project/frontend/extension/background.js
 node project/frontend/extension/test-background.js
 ```
 
-> 别用裸 `python -m pytest -q`：请显式列出测试目录，避免把临时目录/子模块里的测试
-> 也收集进来。`detection` 与 `audit` 是仓库里的另外两个测试目录，漏掉它们会少跑
-> 工装用例；CI 与上面的命令都用 `project/backend/tests detection audit` 显式限定范围。
+> `pyproject.toml` 的 `[tool.pytest.ini_options] testpaths` 已把裸 `python -m pytest -q`
+> 限定到 `project/backend/tests`、`detection`、`audit`，与上面显式写目录的命令等价；
+> 显式写出来更醒目，也方便核对 CI 跑的是同一组目录。`detection` 与 `audit` 是仓库里的
+> 另外两个测试目录，漏掉它们会少跑工装用例。
 
 ## 提交前检查
 
@@ -86,7 +87,10 @@ cp utils/pre-commit .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit
 
 ## 提 issue / PR
 
-- 报故障时贴 `python utils/run.py doctor --json` 的输出。
+- 报故障时贴 `python utils/run.py doctor --json` 的输出——**先脱敏再贴**：把
+  `C:\Users\<用户名>\…` / `/home/<用户名>/…` 这类绝对路径里的用户名换成占位，账号标签与
+  门户 URL 打码；或改用 `python utils/run.py bundle` 生成的排查包（账号名 / URL / 设置
+  已打码，外发前仍请检查 doctor 段里的本机路径）。
 - 提规则按上面的「如何为本校提规则」走，优先投稿 fixture 而不是只描述现象。
 
 ## 目录速览

@@ -7,12 +7,12 @@
 ## 快速验证
 
 ```bash
-python detection/verify_signatures.py          # 18 条 Sigma × 112 条事件夹具
+python detection/verify_signatures.py          # 20 条 Sigma × 118 条事件夹具
 python detection/network/verify_network.py     # 9 条 HTTP 签名 × 41 条请求 + 6 条 beacon + 9 条 TLS（含 2 条黄金向量）
-python -m pytest detection -q                  # 41 条自测
+python -m pytest detection -q                  # 52 条自测
 ```
 
-预期输出：两个脚本退出码均为 0，末尾打印「全部通过 / 夹具比对：全部匹配」；pytest 41 passed。
+预期输出：两个脚本退出码均为 0，末尾打印「全部通过 / 夹具比对：全部匹配」；pytest 52 passed。
 脚本退出码：0 通过；1 夹具比对/覆盖失败；2 输入或规则有问题（规则目录/夹具缺失、坏 JSON 或非对象夹具行、规则结构校验失败）。
 
 依赖：`PyYAML`（仅规则解析用）。`tshark` 可选，用于从真实抓包提取 JA3/HTTP 字段。
@@ -23,14 +23,14 @@ python -m pytest detection -q                  # 41 条自测
 |---|---|
 | `sigma_lite.py` | Sigma 子集评估器（logsource、字段修饰符、布尔条件、`count() by` 聚合；`|endswith` 支持 `*`/`?` 通配） |
 | `verify_signatures.py` | 规则结构校验 + 夹具逐条比对 + 覆盖检查（每条规则至少 1 正例、1 同 logsource 负例） |
-| `rules/DET-S*.yml` | 18 条 Sigma 规则 |
-| `fixtures/events.jsonl` | 112 条事件夹具，`expect` 是期望命中的规则 ID 集合（精确相等） |
+| `rules/DET-S*.yml` | 20 条 Sigma 规则（Windows 主机侧 + Linux/macOS 自启载体 S1-05/S1-06） |
+| `fixtures/events.jsonl` | 118 条事件夹具，`expect` 是期望命中的规则 ID 集合（精确相等） |
 | `network/signatures.json` | 9 条归一化 HTTP 签名（NET-*） |
 | `network/http_fixtures.jsonl` | 41 条请求夹具（与 `fixtures/events.jsonl` 的 web 事件同源） |
 | `network/beacon_fixtures.jsonl` | 6 组时间戳，验证轮询节律 CV 判定 |
 | `network/tls_fixtures.jsonl` | 9 条 TLS 夹具：2 条黄金向量（固定 ClientHello 十六进制 → 期望 JA3 string/hash/SNI）+ 7 条分类夹具（哈希字面量，不随运行时指纹变化） |
 | `network/ja3.py` | 纯标准库 ClientHello 解析 + JA3 计算 + 来源分类（Python 基线列表 + 浏览器基线） |
-| `network/verify_network.py` | HTTP / beacon / TLS 三组回放；HTTP `match` 键白名单校验（未知键直接报错） |
+| `network/verify_network.py` | HTTP / beacon / TLS 三组回放；HTTP `match` 键白名单 + 值类型校验（未知键、非字符串数组、坏 `path_re` 直接报错）；`python_baseline.json` 与浏览器基线一起严格加载 |
 | `network/portal.rules` | 与 NET-* 对应的 Suricata 告警规则（sid 9002001–9003008） |
 | `network/browser_baseline.json` | 浏览器 JA3 基线（本机真实抓包，`_fixture_only: false`）；只用于 `browser` 标签，浏览器大版本升级后需重抓 |
 | `network/python_baseline.json` | 实测的 Python/OpenSSL JA3 列表（Python 3.13/OpenSSL 3.0 与 3.11/3.12/OpenSSL 3.5 实测）；用于 `python-ssl` 标签，换大版本后追加 |
@@ -44,7 +44,9 @@ python -m pytest detection -q                  # 41 条自测
 | S1 自启 | DET-S1-02 | medium | T1053.005, T1059.001 | PowerShell/pwsh `New-ScheduledTaskTrigger -AtStartup` + `Register-ScheduledTask`；或 `schtasks /Create /SC ONSTART` |
 | S1 自启 | DET-S1-03 | medium | T1547.001 | 启动文件夹写入 `campusnet-autostart.cmd`（python/powershell/pwsh/冻结 exe 写入） |
 | S1 自启 | DET-S1-04 | low | T1053.005 | `schtasks /Query /TN campusnet`，父进程 python/冻结 exe |
-| S2 探测 | DET-S2-01 | low | T1016, T1071.004 | python/冻结 exe 查询 msftconnecttest / gstatic 204 / captive.apple.com |
+| S1 自启 | DET-S1-05 | medium | T1543.002, T1547.013 | Linux：python/冻结程序写 `campusnet.service`（systemd 用户/系统单元）或 `campusnet.desktop`（XDG autostart） |
+| S1 自启 | DET-S1-06 | medium | T1543.001 | macOS：python/冻结程序写 `com.campusnet.autostart.plist`（LaunchAgent）或 `com.campusnet.daemon.plist`（LaunchDaemon） |
+| S2 探测 | DET-S2-01 | low | T1016, T1071.004 | python/冻结 exe 查询默认探针（msftconnecttest / gstatic 204）及 captive.apple.com 等常见探测域名 |
 | S2 探测 | DET-S2-02 | medium | T1071.001 | 探测域名 + 浏览器 UA + `Accept-Encoding: gzip, deflate`（缺 `br`） |
 | S2 探测 | DET-S2-03 | low | T1071.001, T1016 | 10 分钟内同 (host, src_ip) 请求 >20 次 |
 | S3 认证 | DET-S3-01 | medium | T1071.001 | Dr.COM：`loadConfig` → `portal/login`（callback=dr1003, login_method=1, rcn=） |
@@ -60,6 +62,8 @@ python -m pytest detection -q                  # 41 条自测
 | S6 传输 | DET-S6-02 | medium | T1071.001 | Playwright（python → driver node.exe）拉起 chrome.exe/msedge.exe/headless_shell.exe 且命令行含 `--remote-debugging-pipe` |
 
 > 主机侧规则的 `Image`/`ParentImage` 同时覆盖源码运行（`python.exe`/`pythonw.exe`）与 PyInstaller 单文件发行：`campusnet.exe` 与 `campusnet-<版本>-windows-x64.exe`（规则以 `\campusnet.exe` + `\campusnet-*.exe` 匹配，`sigma_lite` 的 `|endswith` 支持 `*` 通配，夹具含冻结 exe 正例与近似名负例）。
+>
+> **平台覆盖（审查 detection-audit-8）**：自启载体在 Linux（systemd 用户/系统单元 `campusnet.service`、XDG `campusnet.desktop`）与 macOS（LaunchAgent `com.campusnet.autostart.plist`、LaunchDaemon `com.campusnet.daemon.plist`）各有规则 `DET-S1-05`/`DET-S1-06` 与夹具，`Image` 覆盖 `python`/`python3`/`python3.*`/冻结程序 `campusnet`；`logsource.product` 分别为 `linux` / `macos`。其余主机侧主机日志规则（S1-01/02/04、S2-01、S4-01、S5-01/02/03、S6-02）的 `logsource.product` 仍为 `windows`（事件 ID、注册表、Sysmon 分类等字段仅 Windows 有）——非 Windows 平台的对应 Telemetry 需按各自审计框架（auditd/OpenBSM/EndpointSecurity）另做字段映射，属已知覆盖缺口。
 
 网络侧另有：
 
@@ -105,7 +109,7 @@ tshark -r cap.pcap -Y "tls.handshake.type==1" -T fields \
 - Sigma：`rules/*.yml` 可直接进 `sigma convert` 支持的 SIEM 后端；`timeframe` 字段在 `DET-S2-03` / `DET-S4-01` 上生效于后端，本工装的离线回放把输入当作单一时间窗。
 - Suricata：`suricata -T -S detection/network/portal.rules` 做语法自检，`-l /var/log/suricata -S ...` 上线；全部为告警规则。`portal.rules` 的 `http.*` 关键字由 `test_detection.py::test_portal_rules_use_only_known_suricata_http_keywords` 静态校验（Accept-Encoding 的 sticky buffer 是 `http.accept_enc`）。
 - 基线（浏览器）：在同一主机、同一出口抓一次 Chrome/Edge/Firefox 的 ClientHello，把 `tls.handshake.ja3` 填进 `network/browser_baseline.json`，并把 `_fixture_only` 改为 `false`（`ja3.load_baseline` 遇到 `_fixture_only: true` 会直接报输入错误，不会把夹具基线当真基线用于告警）。**版本失效策略**：浏览器大版本升级会使旧指纹旋转，表现为 `tls_fixtures.jsonl` 的 `browser` 分类夹具失败；此时重抓三档并把新哈希同步进 `tls_fixtures.jsonl` 的字面量（夹具不复用运行时基线值，防止自证循环）。
-- 基线（Python/OpenSSL）：在目标环境执行 `python detection/network/ja3.py` 取实际哈希，追加到 `network/python_baseline.json` 的 `python` 列表；分类器默认并入当前解释器指纹，但异机部署（Zeek/传感器，Python/OpenSSL 版本可能不同）靠这份列表避免 `python-ssl` 漏报。黄金向量同时把固定 ClientHello 十六进制解析成写死的 JA3 string/hash，JA3 组装逻辑漂移会直接红。`ja3.py` 的空字段编码为 `""`，与标准 JA3 及 tshark/Zeek 输出一致（审查 P3-94），两边的基线可以互相核对。
+- 基线（Python/OpenSSL）：在目标环境执行 `python detection/network/ja3.py` 取实际哈希，追加到 `network/python_baseline.json` 的 `python` 列表；分类器默认并入当前解释器指纹，但异机部署（Zeek/传感器，Python/OpenSSL 版本可能不同）靠这份列表避免 `python-ssl` 漏报。该文件缺失/坏 JSON/顶层非对象/`_fixture_only: true` 与 `browser_baseline.json` 一样按输入错误退出 2（`verify_network.py` 同时加载两份基线），仅列表为空时按覆盖失败退出 1（审查 detection-audit-7）。黄金向量同时把固定 ClientHello 十六进制解析成写死的 JA3 string/hash，JA3 组装逻辑漂移会直接红。`ja3.py` 的空字段编码为 `""`，与标准 JA3 及 tshark/Zeek 输出一致（审查 P3-94），两边的基线可以互相核对。
 
 ## 调优原则
 

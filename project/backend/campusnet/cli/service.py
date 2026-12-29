@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 
 from ..paths import stdout_ready
 from ..storage import Store
@@ -76,8 +77,14 @@ def cmd_openapi(args: argparse.Namespace) -> int:
         target = Path(args.out)
         # 用户会把文档里的 `--out doc/openapi.json` 原样复制执行；
         # 父目录不存在时不能只抛 FileNotFoundError（仓里其余写盘处都建了父目录）。
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(text + "\n", encoding="utf-8")
+        # 审查 cli-api-16：--out 指向目录 / 只读位置时给一行错误 + 退出码 2，
+        # 不把 PermissionError / IsADirectoryError 的 traceback 甩给用户。
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text + "\n", encoding="utf-8")
+        except OSError as exc:
+            print(f"写不了 {target}：{exc}", file=sys.stderr)
+            return 2
         print(f"已写出契约：{target}（{len(spec['paths'])} 条路径）")
         return 0
     print(text)

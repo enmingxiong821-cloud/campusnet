@@ -38,12 +38,9 @@ _EXTRA_SECRET_HINTS = (
 
 
 def _mask_username(name: str) -> str:
-    text = str(name or "")
-    if len(text) <= 2:
-        return "*" * len(text)
-    if len(text) <= 6:
-        return text[0] + "*" * (len(text) - 2) + text[-1]
-    return text[:2] + "*" * (len(text) - 4) + text[-2:]
+    # 审查 security-surface-4：打码实现收敛到 stealth.mask_name，删号匿名化与
+    # bundle 用同一口径。
+    return stealth.mask_name(name)
 
 
 # ddns_config 是整体存在 settings 里的 dict，键名不含任何提示词，但里面有
@@ -120,18 +117,58 @@ def _account_mask_map(accounts: Any) -> dict[str, str]:
 _URL_RE = re.compile(r"https?://[^\s<>\"']+")
 
 
+# 事件正文开头的「账号名: ...」前缀（monitor 写事件常带 f"{account.name}: "）。
+_EVENT_PREFIX_RE = re.compile(r"^\s*([^\n:：]{1,60}?)\s*[:：]\s")
+_NOT_NAME_PREFIXES = frozenset({"http", "https", "ftp", "file"})
+
+
+def _orphan_event_mask_map(events: Any, accounts: Any) -> dict[str, str]:
+    """security-surface-4：按 account_id 收集已删除账号事件里的「账号名: 」前缀并打码。
+
+    delete_account 时已把该账号的事件正文匿名化；这里兜住历史库/外部写入的
+    孤儿事件（account_id 在 events 里存在、accounts 里已没有对应账号）。
+    """
+    known = {getattr(item, "id", None) for item in accounts or []}
+    mapping: dict[str, str] = {}
+    for event in events or []:
+        if not isinstance(event, dict):
+            continue
+        account_id = event.get("account_id")
+        if account_id is None or account_id in known:
+            continue
+        match = _EVENT_PREFIX_RE.match(str(event.get("message") or ""))
+        if not match:
+            continue
+        prefix = match.group(1).strip()
+        # 排除 URL/IP/域名/路径这类不是账号名的前缀；纯数字学号（如 20231234567）保留。
+        if (
+            len(prefix) < 2
+            or "/" in prefix
+            or "\\" in prefix
+            or prefix.lower() in _NOT_NAME_PREFIXES
+            or ("." in prefix and any(ch.isdigit() for ch in prefix) and " " not in prefix)
+        ):
+            continue
+        mapping.setdefault(prefix, _mask_username(prefix))
+    return mapping
+
+
 def _redact_event_text(text: str, name_map: dict[str, str]) -> str:
     """事件正文脱敏：账号名打码、URL 去查询串/userinfo、敏感 KV 打码。
 
     审查 security-surface-4：事件 message 常以 ``f"{account.name}: ..."`` 开头，
     探活失败还会带上带完整查询串的 Location，原样打进排查包等于把学号/姓名与
     令牌发给了外部帮排查的人。
+    security-surface-2：与 storage.add_event / logging_setup 同口径调用
+    stealth.scrub（同一份词表 + JSON 引号键 + {MD5}/{SRBX1} 密文），再走
+    capture._scrub_kv 把遮罩统一成 ***。
     """
     out = str(text or "")
     for raw in sorted(name_map, key=len, reverse=True):
         if raw and raw in out:
             out = out.replace(raw, name_map[raw])
     out = _URL_RE.sub(lambda match: str(_strip_url_secrets(match.group(0))), out)
+    out = stealth.scrub(out)
     out, _hit = capture_mod._scrub_kv(out)
     return out
 
@@ -233,9 +270,26 @@ def build_bundle(
     from . import doctor as doctor_mod
 
     try:
-        entries["doctor.json"] = doctor_mod.render(doctor_mod.run(probe=False), as_json=True)
+        # 审查 security-surface-7：doctor 的 detail 带本机绝对路径（含用户名）、
+        # 令牌与密钥文件位置；逐项过 stealth.redact（home → ~）再落包，不能因为
+        # 用户在隐身设置里关了 redact 就把主机标识带出去。
+        entries["doctor.json"] = json.dumps(
+            [
+                {
+                    "name": item.name,
+                    "status": item.status,
+                    "detail": stealth.redact(item.detail),
+                }
+                for item in doctor_mod.run(probe=False)
+            ],
+            ensure_ascii=False,
+            indent=2,
+        )
     except Exception as exc:  # noqa: BLE001 - 自检坏了也要出包
-        entries["doctor.json"] = json.dumps([{"error": f"{type(exc).__name__}: {exc}"}])
+        entries["doctor.json"] = json.dumps(
+            [{"error": stealth.redact(f"{type(exc).__name__}: {exc}")}],
+            ensure_ascii=False,
+        )
     if store is not None:
         accounts: list[Any] = []
         try:
@@ -248,12 +302,12 @@ def build_bundle(
         except Exception as exc:  # noqa: BLE001
             entries["accounts.json"] = json.dumps([{"error": str(exc)}])
         try:
+            events = list(store.list_events(limit=max(1, int(events_limit))))
             name_map = _account_mask_map(accounts)
+            # security-surface-4：已删除账号的孤儿事件按正文前缀补打码。
+            name_map.update(_orphan_event_mask_map(events, accounts))
             entries["events.json"] = json.dumps(
-                [
-                    _redact_event(item, name_map)
-                    for item in store.list_events(limit=max(1, int(events_limit)))
-                ],
+                [_redact_event(item, name_map) for item in events],
                 ensure_ascii=False,
                 indent=2,
             )

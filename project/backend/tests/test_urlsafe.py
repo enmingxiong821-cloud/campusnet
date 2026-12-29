@@ -153,7 +153,7 @@ def test_require_same_origin_rejects_malformed_origin(origin: str) -> None:
 def _serve(handler_cls, httpd_cls=ThreadingHTTPServer):  # noqa: ANN001, ANN202
     httpd = httpd_cls(("127.0.0.1", 0), handler_cls)
     httpd.daemon_threads = True
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thread.start()
     return httpd, thread
 

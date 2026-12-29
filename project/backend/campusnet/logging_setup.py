@@ -17,6 +17,7 @@ from __future__ import annotations
 import logging
 import os
 import sys
+import threading
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, TextIO
@@ -66,20 +67,27 @@ class _DailySink:
         self.keep_days = max(1, int(keep_days))
         self._day = ""
         self._stream: TextIO | None = None
+        # 审查 storage-config-10：monitor 线程与 ThreadingHTTPServer 请求线程会同时
+        # print/log；跨天切换与写入共用一把可重入锁（write 持锁期间会调
+        # _stream_for_today，close 也会被它调用）。
+        self._lock = threading.RLock()
 
     def current_path(self) -> Path:
         return self.directory / _filename_for(datetime.now())
 
     def write(self, text: str) -> None:
-        stream = self._stream_for_today()
-        if stream is None:
-            return
-        stream.write(text)
-        # 无人值守下「写进缓冲区但没落盘」等于没写：每次落盘。
-        stream.flush()
+        with self._lock:
+            stream = self._stream_for_today()
+            if stream is None:
+                return
+            stream.write(text)
+            # 无人值守下「写进缓冲区但没落盘」等于没写：每次落盘。
+            stream.flush()
 
     def close(self) -> None:
-        stream, self._stream = self._stream, None
+        with self._lock:
+            stream, self._stream = self._stream, None
+            self._day = ""
         if stream is not None:
             try:
                 stream.close()
@@ -87,12 +95,16 @@ class _DailySink:
                 pass
 
     def prune(self) -> list[Path]:
-        """删掉超过保留天数的历史日志，返回被删文件。"""
+        """删掉超过保留天数的历史日志，返回被删文件。
+
+        审查 storage-config-3：名字不是严格 YYYY-MM-DD 的 campusnet-*.log 是别人的
+        文件（手存/导出/旧命名的日志），解析不出日期就跳过，不能当过期历史日志删掉。
+        """
         removed: list[Path] = []
         today = datetime.now().date()
         for item in self.directory.glob(f"{_PREFIX}*{_SUFFIX}"):
             stamp = _date_from_name(item.name)
-            if stamp is None or (today - stamp).days > self.keep_days:
+            if stamp is not None and (today - stamp).days > self.keep_days:
                 try:
                     item.unlink()
                     removed.append(item)
@@ -101,27 +113,32 @@ class _DailySink:
         return removed
 
     def _stream_for_today(self) -> TextIO | None:
-        day = datetime.now().strftime("%Y-%m-%d")
-        if self._stream is not None and self._day == day:
-            return self._stream
-        self.close()
-        self.directory.mkdir(parents=True, exist_ok=True)
-        path = self.current_path()
-        if os.name == "posix":
-            # 日志里可能出现门户地址、内网 IP、账号名（stealth.scrub 会脱敏口令
-            # 与令牌，但不是所有字段都能脱）。与数据库/令牌文件同一口径收紧到
-            # 0600，同机其他用户读不到。
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-            self._stream = os.fdopen(fd, "a", encoding="utf-8", buffering=1)
-            try:
-                os.chmod(path, 0o600)
-            except OSError:
-                pass
-        else:
-            self._stream = open(path, "a", encoding="utf-8", buffering=1)
-        self._day = day
-        self.prune()
-        return self._stream
+        with self._lock:
+            day = datetime.now().strftime("%Y-%m-%d")
+            if self._stream is not None and self._day == day:
+                return self._stream
+            self.close()
+            self.directory.mkdir(parents=True, exist_ok=True)
+            path = self.current_path()
+            stream: TextIO
+            if os.name == "posix":
+                # 日志里可能出现门户地址、内网 IP、账号名（stealth.scrub 会脱敏口令
+                # 与令牌，但不是所有字段都能脱）。与数据库/令牌文件同一口径收紧到
+                # 0600，同机其他用户读不到。
+                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                stream = os.fdopen(fd, "a", encoding="utf-8", buffering=1)
+                try:
+                    os.chmod(path, 0o600)
+                except OSError:
+                    pass
+            else:
+                stream = open(path, "a", encoding="utf-8", buffering=1)
+            # 审查 storage-config-10：新流先放局部变量，再在锁内一起写回 _stream/_day，
+            # 不会出现别的线程拿到「已被关掉的句柄」或 _stream 为 None 静默丢行。
+            self._stream = stream
+            self._day = day
+            self.prune()
+            return stream
 
 
 class _SinkHandler(logging.Handler):

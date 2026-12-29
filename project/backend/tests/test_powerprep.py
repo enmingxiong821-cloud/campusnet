@@ -247,42 +247,109 @@ def test_fast_startup_fix_failure(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_wake_magic_adapters_variants(monkeypatch: pytest.MonkeyPatch) -> None:
-    # 命令失败 / 空输出 / 坏 JSON / 非 dict 元素
+    # 命令失败 → readable=False；空输出（命令成功却没有网卡报告）→ readable=True
     monkeypatch.setattr(powerprep, "_run", lambda args, timeout=20: (False, ""))
-    assert powerprep._wake_magic_adapters() == ([], [])
+    assert powerprep._wake_magic_adapters() == ([], [], False)
 
     monkeypatch.setattr(powerprep, "_run", lambda args, timeout=20: (True, "   "))
-    assert powerprep._wake_magic_adapters() == ([], [])
+    assert powerprep._wake_magic_adapters() == ([], [], True)
 
+    # 坏 JSON → 读不出来
     monkeypatch.setattr(powerprep, "_run", lambda args, timeout=20: (True, "not json"))
-    assert powerprep._wake_magic_adapters() == ([], [])
+    assert powerprep._wake_magic_adapters() == ([], [], False)
 
     payload = json.dumps([{"Name": ""}, "junk", {"Name": "eth0", "WakeOnMagicPacket": "Disabled"}])
     monkeypatch.setattr(powerprep, "_run", lambda args, timeout=20: (True, payload))
-    allowed, denied = powerprep._wake_magic_adapters()
+    allowed, denied, readable = powerprep._wake_magic_adapters()
     assert allowed == [] and denied == ["eth0"]
+    assert readable is True
+
+
+def test_wake_magic_adapters_only_trusts_wake_on_magic_packet(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """审查 ops-platform-4：WakeOnPattern=Enabled 不能替代 WakeOnMagicPacket。"""
+    payload = json.dumps(
+        [
+            # 只开 Pattern：魔术包唤不醒，必须判 denied 可修，不能判 allowed
+            {"Name": "pattern-only", "WakeOnMagicPacket": "Disabled", "WakeOnPattern": "Enabled"},
+            # 只开 MagicPacket：够了
+            {"Name": "magic-only", "WakeOnMagicPacket": "Enabled", "WakeOnPattern": "Disabled"},
+            # 驱动不支持：不参与判定
+            {"Name": "vethernet", "WakeOnMagicPacket": "Unsupported", "WakeOnPattern": "Unsupported"},
+        ]
+    )
+    seen: dict = {}
+
+    def fake_run(args, timeout=20):  # noqa: ANN001, ANN202
+        seen["args"] = args
+        return True, payload
+
+    monkeypatch.setattr(powerprep, "_run", fake_run)
+    allowed, denied, readable = powerprep._wake_magic_adapters()
+
+    assert allowed == ["magic-only"]
+    assert denied == ["pattern-only"]
+    assert readable is True
+    # 模块缺失时脚本要非 0 退出，才能把「模块坏了」和「驱动没暴露」分开
+    assert "Get-Command Get-NetAdapterPowerManagement" in " ".join(seen["args"])
+
+    # Pattern 开着、MagicPacket 关着 → WARN 且可修（旧逻辑会报 OK）
+    monkeypatch.setattr(powerprep, "_wake_magic_adapters", lambda: (allowed, denied, readable))
+    item = powerprep._check_wake_on_lan(fix=False)
+    assert item.status == powerprep.WARN
+    assert item.fixable is True
+    assert "pattern-only" in item.detail
 
 
 def test_wake_on_lan_unreadable(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(powerprep, "_wake_magic_adapters", lambda: ([], [], False))
+    item = powerprep._check_wake_on_lan(fix=False)
+    assert item.status == powerprep.MANUAL
+    assert item.fixable is False
+    assert "NetAdapter 模块不可用或命令失败" in item.detail
+
+
+def test_wake_on_lan_unsupported_only_blames_driver_not_module(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """审查 ops-platform-5：命令成功但没有任何网卡报告电源管理（全是 Unsupported /
+    物理网卡不在返回集）时，detail 要说驱动未暴露，不能再说 PowerShell 模块坏了。"""
+    monkeypatch.setattr(powerprep, "_wake_magic_adapters", lambda: ([], [], True))
+    item = powerprep._check_wake_on_lan(fix=False)
+
+    assert item.status == powerprep.MANUAL
+    assert item.fixable is False
+    assert "Get-NetAdapterPowerManagement" in item.detail
+    assert "驱动未暴露" in item.detail
+    assert "模块不可用" not in item.detail
+
+
+def test_wake_on_lan_accepts_legacy_two_tuple_stub(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """只返回 (allowed, denied) 二元组的旧调用方/测试桩不能崩。"""
     monkeypatch.setattr(powerprep, "_wake_magic_adapters", lambda: ([], []))
-    assert powerprep._check_wake_on_lan(fix=False).status == powerprep.MANUAL
+    item = powerprep._check_wake_on_lan(fix=False)
+    assert item.status == powerprep.MANUAL
+    assert item.fixable is False
 
 
 def test_wake_on_lan_ok(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(powerprep, "_wake_magic_adapters", lambda: (["eth0"], []))
+    monkeypatch.setattr(powerprep, "_wake_magic_adapters", lambda: (["eth0"], [], True))
     item = powerprep._check_wake_on_lan(fix=False)
     assert item.status == powerprep.OK
     assert "eth0" in item.detail
 
 
 def test_wake_on_lan_fix_needs_admin(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(powerprep, "_wake_magic_adapters", lambda: ([], ["eth0"]))
+    monkeypatch.setattr(powerprep, "_wake_magic_adapters", lambda: ([], ["eth0"], True))
     monkeypatch.setattr(powerprep, "_is_admin", lambda: False)
     assert powerprep._check_wake_on_lan(fix=True).status == powerprep.MANUAL
 
 
 def test_wake_on_lan_fix_all_ok(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(powerprep, "_wake_magic_adapters", lambda: ([], ["eth0", "wlan0"]))
+    monkeypatch.setattr(powerprep, "_wake_magic_adapters", lambda: ([], ["eth0", "wlan0"], True))
     monkeypatch.setattr(powerprep, "_is_admin", lambda: True)
     monkeypatch.setattr(powerprep, "_run", lambda args, timeout=20: (True, ""))
     item = powerprep._check_wake_on_lan(fix=True)
@@ -291,12 +358,35 @@ def test_wake_on_lan_fix_all_ok(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_wake_on_lan_fix_partial_failure(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(powerprep, "_wake_magic_adapters", lambda: ([], ["eth0"]))
+    monkeypatch.setattr(powerprep, "_wake_magic_adapters", lambda: ([], ["eth0"], True))
     monkeypatch.setattr(powerprep, "_is_admin", lambda: True)
     monkeypatch.setattr(powerprep, "_run", lambda args, timeout=20: (False, ""))
     item = powerprep._check_wake_on_lan(fix=True)
     assert item.status == powerprep.MANUAL
     assert "eth0" in item.detail
+
+
+def test_wake_on_lan_fix_escapes_curly_quote_in_adapter_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """审查 security-surface-5：网卡别名里的弯引号 U+2019 也要翻倍转义，
+    否则 PowerShell 会提前闭合字符串、把后面的文本当语句执行。"""
+    calls: list[list[str]] = []
+
+    def fake_run(args, timeout=20):  # noqa: ANN001, ANN202
+        calls.append(list(args))
+        return True, ""
+
+    monkeypatch.setattr(powerprep, "_wake_magic_adapters", lambda: ([], ["eth\u2019lan"], True))
+    monkeypatch.setattr(powerprep, "_is_admin", lambda: True)
+    monkeypatch.setattr(powerprep, "_run", fake_run)
+
+    item = powerprep._check_wake_on_lan(fix=True)
+
+    assert item.status == powerprep.FIXED
+    script = " ".join(calls[0])
+    assert "eth\u2019\u2019lan" in script
+    assert "eth\u2019lan" not in script
 
 
 def test_wake_armed_variants(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -675,6 +765,27 @@ def test_exit_code_ignores_advisory_bios_item(monkeypatch: pytest.MonkeyPatch) -
     assert powerprep.exit_code([ok_item, bios, todo]) == 1
 
 
+def test_exit_code_ignores_admin_prompt_when_not_admin(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """审查 ops-platform-11：非管理员时的「管理员权限」MANUAL 只是提示（advisory），
+    其余项全 OK 时 power prep 的退出码不能恒为 1。"""
+    monkeypatch.setattr(powerprep, "_run", lambda args, timeout=20: (False, ""))
+    admin_item = powerprep._check_admin()
+    assert admin_item.status == powerprep.MANUAL
+    assert admin_item.advisory is True
+
+    ok_items = [
+        powerprep.PowerItem("快速启动", powerprep.OK, "已关闭"),
+        powerprep.PowerItem("远程桌面", powerprep.OK, "已开启"),
+        powerprep.PowerItem("睡眠超时", powerprep.OK, "已设为 0"),
+        powerprep.PowerItem("网卡魔术包唤醒", powerprep.OK, "已开启"),
+        admin_item,
+        powerprep._check_bios_ac_recovery(),
+    ]
+    assert powerprep.exit_code(ok_items) == 0
+
+
 def test_wake_armed_fix_enables_adapter(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(powerprep, "_wake_magic_adapters", lambda: (["eth0"], []))
     monkeypatch.setattr(powerprep, "_is_admin", lambda: True)
@@ -814,5 +925,5 @@ def test_wake_magic_adapters_uses_pwsh_fallback(
 
     monkeypatch.setattr(powerprep, "_run", fake_run)
 
-    assert powerprep._wake_magic_adapters() == ([], [])
+    assert powerprep._wake_magic_adapters() == ([], [], True)
     assert seen["args"][0] == "/usr/bin/pwsh"

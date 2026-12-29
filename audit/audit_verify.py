@@ -24,19 +24,23 @@
   - 默认输出目录是系统临时目录下的 audit-verify（不写仓库），用 --out-dir 指定存档目录；
   - 写 evidence.json 前对 output_tail / command / _meta.workdir / _meta.vars 做脱敏
     （SID、主机名、Users 路径），并在 _meta 记录 git commit/version、模板 sha256、
-    目标档案 sha256、platform、解析后的 workdir 与 --var 覆盖；--only 合并旧 evidence
-    时校验这些指纹，任一不匹配即丢弃（审查 P3-97 / detection-audit-6）。
+    目标档案 sha256、platform、解析后的 workdir 与 --var 覆盖；另存 workdir_sha256 /
+    vars_sha256（原始值的 sha256，只存哈希不存明文）作为合并比较用的指纹——脱敏串只用于
+    展示，两个用户/主机脱敏后同形也不会误合并；--only 合并旧 evidence 时校验这些指纹，
+    任一不匹配即丢弃（审查 P3-97 / detection-audit-6）。
 
 判定语义（按顺序）:
   FAIL         输出命中 fail_on（优先于 pass_on，不论退出码）
   ERROR        退出码非 0 且未命中 fail_on / 命令起不来 / 超时
   PASS         退出码 0 且输出命中 pass_on
   INCONCLUSIVE 退出码 0 且两者都没命中
-  SKIPPED      检查项声明了 platforms 且本机不在其中，或 side_effects 未显式启用
+  SKIPPED      检查项声明了 platforms 且本机不在其中，或 side_effects 未显式启用，或 --skip 跳过
+  MANUAL       模板声明 manual（现场人工确认项，无法软件验证）：不执行命令、记「待人工确认」，
+               不进入 PASS/结论汇总（审查 detection-audit-9）
 
 退出码: 0 全部 PASS（或 dry-run / --list）; 1 有 FAIL/INCONCLUSIVE/ERROR;
 2 配置错误（参数、模板/目标档案校验失败、--target 非文件、输出目录不可写、
---only 前缀未匹配任何检查项）。
+--timeout 非正数或非有限值、--only 前缀未匹配任何检查项、--only 与 --skip 合并后无可执行项）。
 """
 
 from __future__ import annotations
@@ -45,6 +49,7 @@ import argparse
 import hashlib
 import json
 import locale
+import math
 import os
 import re
 import shlex
@@ -65,6 +70,11 @@ DEFAULT_TARGET = HERE / "target.json"
 REQUIRED = (
     "id", "name", "mechanism", "impact", "command",
     "pass_on", "fail_on", "pass_criteria", "fail_criteria",
+)
+# 审查 detection-audit-9：manual 检查项（现场人工确认，如 BIOS 固件项）没有可执行
+# 命令与自动判据，只要求机理/影响面/人话判据与 manual 说明。
+MANUAL_REQUIRED = (
+    "id", "name", "mechanism", "impact", "pass_criteria", "fail_criteria", "manual",
 )
 PLACEHOLDER = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}")
 PLATFORM_TOKENS = {"windows", "win32", "linux", "darwin", "macos", "posix", "any"}
@@ -238,6 +248,18 @@ def load_spec(path: Path) -> dict:
         _config_error(f"模板顶层必须是对象: {path}")
     errors: list[str] = []
     seen: set[str] = set()
+    # 审查 detection-audit-4：spec.engagement 存在时必须是映射且值为字符串——
+    # 否则 main 的 {**engagement} 与 render 的 f-string 会抛 TypeError/KeyError
+    engagement = spec.get("engagement")
+    if engagement is not None:
+        if not isinstance(engagement, dict):
+            errors.append("engagement 必须是对象")
+        else:
+            bad_engagement = [str(k) for k, v in engagement.items() if not isinstance(v, str)]
+            if bad_engagement:
+                errors.append(
+                    f"engagement 的值必须是字符串：{', '.join(bad_engagement)}"
+                )
     categories = spec.get("categories")
     total_checks = 0
     # 审查 detection-audit-6：categories 非数组、类别缺 checks 或 checks 为空/非数组
@@ -251,6 +273,13 @@ def load_spec(path: Path) -> dict:
         if not isinstance(cat, dict):
             errors.append("类别必须是对象")
             continue
+        # 审查 detection-audit-4：类别 id/name 非字符串会在 render 抛 KeyError/TypeError
+        cat_id = cat.get("id")
+        cat_name = cat.get("name")
+        if not isinstance(cat_id, str) or not cat_id.strip():
+            errors.append("类别 id 需为非空字符串")
+        if not isinstance(cat_name, str) or not cat_name.strip():
+            errors.append(f"类别 {cat.get('id', '?')}: name 需为非空字符串")
         cat_checks = cat.get("checks")
         if not isinstance(cat_checks, list) or not cat_checks:
             errors.append(f"类别 {cat.get('id', '?')}: checks 必须是非空数组")
@@ -261,7 +290,19 @@ def load_spec(path: Path) -> dict:
                 errors.append("检查项必须是对象")
                 continue
             cid = ck.get("id", "?")
-            missing = [key for key in REQUIRED if key not in ck]
+            # 审查 detection-audit-9：manual 是现场人工确认项，不执行命令，
+            # 不要求 command/pass_on/fail_on，也不能与它们同时声明
+            is_manual = "manual" in ck
+            if is_manual:
+                manual = ck["manual"]
+                if not isinstance(manual, str) or not manual.strip():
+                    errors.append(f"{cid}: manual 需为非空字符串")
+                stray = [key for key in ("command", "pass_on", "fail_on") if key in ck]
+                if stray:
+                    errors.append(f"{cid}: manual 检查项不能同时声明 {', '.join(stray)}")
+                missing = [key for key in MANUAL_REQUIRED if key not in ck]
+            else:
+                missing = [key for key in REQUIRED if key not in ck]
             for key in missing:
                 errors.append(f"{cid}: 缺字段 {key}")
             # 审查 P2-67：缺必填键时跳过后续索引，别再抛 KeyError traceback
@@ -273,21 +314,22 @@ def load_spec(path: Path) -> dict:
             if cid in seen:
                 errors.append(f"{cid}: 检查项 ID 重复")
             seen.add(cid)
-            if not isinstance(ck["command"], list) or not ck["command"]:
-                errors.append(f"{cid}: command 需为非空数组")
-            elif not all(isinstance(part, str) for part in ck["command"]):
-                errors.append(f"{cid}: command 元素必须都是字符串")
-            for label, pat in (("pass_on", ck["pass_on"]), ("fail_on", ck["fail_on"])):
-                if not isinstance(pat, str):
-                    errors.append(f"{cid}: {label} 必须是字符串")
-                    continue
-                if not pat.strip():
-                    errors.append(f"{cid}: {label} 判据正则不能为空")
-                    continue
-                try:
-                    re.compile(pat)
-                except re.error as exc:
-                    errors.append(f"{cid}: 判据正则非法 {pat!r} ({exc})")
+            if not is_manual:
+                if not isinstance(ck["command"], list) or not ck["command"]:
+                    errors.append(f"{cid}: command 需为非空数组")
+                elif not all(isinstance(part, str) for part in ck["command"]):
+                    errors.append(f"{cid}: command 元素必须都是字符串")
+                for label, pat in (("pass_on", ck["pass_on"]), ("fail_on", ck["fail_on"])):
+                    if not isinstance(pat, str):
+                        errors.append(f"{cid}: {label} 必须是字符串")
+                        continue
+                    if not pat.strip():
+                        errors.append(f"{cid}: {label} 判据正则不能为空")
+                        continue
+                    try:
+                        re.compile(pat)
+                    except re.error as exc:
+                        errors.append(f"{cid}: 判据正则非法 {pat!r} ({exc})")
             platforms = ck.get("platforms")
             if platforms is not None:
                 if not isinstance(platforms, list) or not platforms:
@@ -372,6 +414,20 @@ def judge(ck: dict, out: str, rc: int | None) -> tuple[str, str]:
     return "INCONCLUSIVE", f"无命中（exit={rc}）"
 
 
+def _join_streams(stdout_text: str, stderr_text: str) -> str:
+    """拼接 stdout 与 stderr（审查 detection-audit-12）。
+
+    旧实现直接首尾相接：stdout 末尾没有换行时，stderr 首行会粘在同一行，
+    按行锚定的判据（如 `^ERROR `）可能漏判/误判。两段都非空且前段未以换行
+    结尾时补一个换行，其余情况保持原样。
+    """
+    if not stderr_text:
+        return stdout_text
+    if stdout_text and not stdout_text.endswith("\n"):
+        return stdout_text + "\n" + stderr_text
+    return stdout_text + stderr_text
+
+
 def run_check(
     ck: dict,
     timeout: float,
@@ -390,13 +446,19 @@ def run_check(
             cwd=str(cwd) if cwd else None, env=env,
         )
         rc = proc.returncode
-        out = decode_output(proc.stdout or b"") + decode_output(proc.stderr or b"")
+        out = _join_streams(
+            decode_output(proc.stdout or b""), decode_output(proc.stderr or b"")
+        )
         status, note = judge(ck, out, rc)
     except subprocess.TimeoutExpired as exc:
-        raw = (exc.stdout or b"") + (exc.stderr or b"")
-        out = decode_output(raw) if isinstance(raw, bytes) else str(raw)
+        raw_out, raw_err = exc.stdout or b"", exc.stderr or b""
+        text_out = decode_output(raw_out) if isinstance(raw_out, bytes) else str(raw_out)
+        text_err = decode_output(raw_err) if isinstance(raw_err, bytes) else str(raw_err)
+        out = _join_streams(text_out, text_err)
         status, note = "ERROR", f"超时（>{timeout}s）"
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, OverflowError) as exc:
+        # 审查 detection-audit-11：timeout=inf/nan 等非法值由 main 提前拦下，
+        # OverflowError 兜底仍记 ERROR，不把未捕获 traceback 抛给调用方
         status, note = "ERROR", f"执行失败: {type(exc).__name__}: {exc}"
     command = shlex.join(cmd)
     tail = out[-4000:]
@@ -458,12 +520,18 @@ def render(
     for cat in spec["categories"]:
         for ck in cat["checks"]:
             res = results.get(ck["id"])
-            st = res["status"] if res else "待执行"
-            note = res["note"] if res else "本次未执行"
+            if res:
+                # 审查 detection-audit-9：MANUAL 是待人工确认，不冒充 PASS/FAIL
+                st = "待人工确认" if res["status"] == "MANUAL" else res["status"]
+                note = res["note"]
+            elif ck.get("manual"):
+                st, note = "待人工确认", ck["manual"]
+            else:
+                st, note = "待执行", "本次未执行"
             tally.append(st)
             lines.append(f"| {ck['id']} {ck['name']} | {st} | {note} |")
     counts = Counter(tally)
-    order = ("PASS", "FAIL", "INCONCLUSIVE", "ERROR", "SKIPPED", "待执行")
+    order = ("PASS", "FAIL", "INCONCLUSIVE", "ERROR", "SKIPPED", "待人工确认", "待执行")
     summary = " · ".join(f"{k} {counts[k]}" for k in order if counts[k])
     lines.append(f"| **合计** | {summary} | 共 {len(tally)} 项 |")
     lines.append("")
@@ -473,17 +541,23 @@ def render(
         for ck in cat["checks"]:
             res = results.get(ck["id"])
             if res:
-                st = f"**{res['status']}**　{res['note']}"
+                status = "待人工确认" if res["status"] == "MANUAL" else res["status"]
+                st = f"**{status}**　{res['note']}"
                 if res.get("run_at"):
                     st += f"（{res['run_at']}）"
+            elif ck.get("manual"):
+                st = "待人工确认"
             else:
                 st = "待执行"
             lines += [
                 f"### {ck['id']}　{ck['name']}",
                 f"- 技术机理：{ck['mechanism']}",
                 f"- 影响面：{ck['impact']}",
-                f"- 验证命令：`{shlex.join(ck['command'])}`",
             ]
+            if ck.get("manual"):
+                lines.append(f"- 人工确认：{ck['manual']}")
+            else:
+                lines.append(f"- 验证命令：`{shlex.join(ck['command'])}`")
             if ck.get("platforms"):
                 lines.append(f"- 适用平台：{', '.join(ck['platforms'])}")
             if ck.get("remediation"):
@@ -534,6 +608,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--fresh", action="store_true", help="忽略已有 evidence.json，从头记录")
     ap.add_argument("--list", action="store_true", help="列出检查项与本机适用性后退出")
     args = ap.parse_args(argv)
+    # 审查 detection-audit-11：argparse 的 float 接受 inf/nan，subprocess.run 会抛
+    # OverflowError；非正数超时同样无意义，统一按配置错误退出 2
+    if not math.isfinite(args.timeout) or args.timeout <= 0:
+        _config_error(
+            f"--timeout 必须是大于 0 的有限秒数: {args.timeout!r}"
+        )
 
     spec_path = Path(args.spec).resolve()
     target_path = Path(args.target).resolve()
@@ -566,14 +646,25 @@ def main(argv: list[str] | None = None) -> int:
 
     workdir = resolve_workdir(target, target_path, mapping)
     workdir_display = redactor(str(workdir))
-    # 审查 detection-audit-6：--var 覆盖也写进证据指纹（脱敏后），跨 --var 不合并旧证据
+    # 审查 detection-audit-6：脱敏串只用于展示——C:\Users\alice 与 C:\Users\bob
+    # 都脱敏成 C:\Users\<user>，拿它当指纹会把两个用户/主机的证据误合并。
+    # 比较用不可逆哈希（只存哈希，不存原始明文）。
+    workdir_sha256 = hashlib.sha256(str(workdir).encode("utf-8")).hexdigest()
     var_fingerprint = {
         str(key): redactor(str(value)) for key, value in sorted(overrides.items())
+    }
+    var_sha256 = {
+        str(key): hashlib.sha256(str(value).encode("utf-8")).hexdigest()
+        for key, value in sorted(overrides.items())
     }
 
     checks = [(cat, ck) for cat in spec["categories"] for ck in cat["checks"]]
     only = _split_ids(args.only)
     skip = _split_ids(args.skip)
+
+    def _matches(cid: str, prefixes: list[str]) -> bool:
+        return any(cid.startswith(prefix) for prefix in prefixes)
+
     # 审查 detection-audit-8 / detection-audit-5：--only（以及 --skip）前缀一个都
     # 匹配不到时按配置错误退出 2，不能静默输出 PASS 0/0 并照常重写 evidence/_meta；
     # 校验在 args.run 判断之前，dry-run / 默认模式同样生效。
@@ -591,6 +682,18 @@ def main(argv: list[str] | None = None) -> int:
         ]
         if unmatched_skip:
             _config_error(f"--skip 前缀未匹配任何检查项: {', '.join(unmatched_skip)}")
+    # 审查 detection-audit-5：--only 与 --skip 命中同一批检查项时，旧实现静默
+    # continue 丢弃，--run 仍输出「PASS 0/0」并重写只有 _meta 的 evidence；
+    # 合并后没有任何可执行项按配置错误退出 2（不写 evidence / workpaper）。
+    effective = [
+        ck for _cat, ck in checks
+        if (not only or _matches(ck["id"], only)) and not _matches(ck["id"], skip)
+    ]
+    if only and not effective:
+        _config_error(
+            f"--only 与 --skip 合并后没有可执行的检查项: --only {','.join(only)}"
+            f" --skip {','.join(skip)}"
+        )
 
     if args.list:
         for _cat, ck in checks:
@@ -617,10 +720,11 @@ def main(argv: list[str] | None = None) -> int:
             old_meta = raw.get("_meta") if isinstance(raw.get("_meta"), dict) else {}
             same_spec = old_meta.get("spec_sha256") == spec_sha256
             same_target = old_meta.get("target_sha256") == target_sha256
-            # 审查 detection-audit-6：平台 / 解析后的 workdir / --var 覆盖也参与指纹比较
+            # 审查 detection-audit-6：平台 / 解析后的 workdir / --var 覆盖也参与指纹比较；
+            # workdir/vars 比哈希指纹（不同用户脱敏后同形也不合并），脱敏串只用于展示
             same_platform = old_meta.get("platform") == sys.platform
-            same_workdir = old_meta.get("workdir") == workdir_display
-            same_vars = old_meta.get("vars") == var_fingerprint
+            same_workdir = old_meta.get("workdir_sha256") == workdir_sha256
+            same_vars = old_meta.get("vars_sha256") == var_sha256
             if same_spec and same_target and same_platform and same_workdir and same_vars:
                 previous = {k: v for k, v in raw.items() if not k.startswith("_")}
     valid_ids = {ck["id"] for _cat, ck in checks}
@@ -635,16 +739,32 @@ def main(argv: list[str] | None = None) -> int:
             results = {}
         for _cat, ck in checks:
             cid = ck["id"]
-            explicitly_selected = any(cid.startswith(p) for p in only)
+            explicitly_selected = _matches(cid, only)
             if only and not explicitly_selected:
                 continue
-            if any(cid.startswith(p) for p in skip):
+            if _matches(cid, skip):
+                # 审查 detection-audit-5：--skip 命中的检查项显式记 SKIPPED（带原因），
+                # 不再静默 continue 让该 ID 从 results 里消失
+                matched_prefix = next(p for p in skip if cid.startswith(p))
+                results[cid] = {
+                    "id": cid,
+                    "status": "SKIPPED",
+                    "note": f"按 --skip {matched_prefix} 跳过",
+                }
                 continue
             if not platform_applies(ck):
                 results[cid] = {
                     "id": cid,
                     "status": "SKIPPED",
                     "note": f"平台不匹配（需 {','.join(ck['platforms'])}，当前 {sys.platform}）",
+                }
+                continue
+            if ck.get("manual"):
+                # 审查 detection-audit-9：人工确认项不执行命令，单列「待人工确认」
+                results[cid] = {
+                    "id": cid,
+                    "status": "MANUAL",
+                    "note": f"待人工确认：{ck['manual']}",
                 }
                 continue
             effects = side_effects_of(ck)
@@ -669,8 +789,11 @@ def main(argv: list[str] | None = None) -> int:
             "target_sha256": target_sha256,
             "commit": commit,
             "version": version,
+            # workdir/vars 是脱敏后的展示串；合并比较只看下面的哈希指纹
             "workdir": workdir_display,
             "vars": var_fingerprint,
+            "workdir_sha256": workdir_sha256,
+            "vars_sha256": var_sha256,
             "redacted": redactor.enabled,
         }
         payload = dict(results)
@@ -703,8 +826,15 @@ def main(argv: list[str] | None = None) -> int:
     if left:
         print(f"[占位符] 未解析（保留原样）：{', '.join(left)}")
     if args.run:
-        # 审查 P3-97：结论与退出码只按当前模板的检查项统计
-        current_ids = [ck["id"] for _cat, ck in checks if ck["id"] in results]
+        # 审查 P3-97：结论与退出码只按当前模板的检查项统计；
+        # 审查 detection-audit-9：manual 人工确认项不进入 PASS/结论汇总（单列在底稿）
+        current_ids = [
+            ck["id"] for _cat, ck in checks
+            if ck["id"] in results and not ck.get("manual")
+        ]
+        if not current_ids:
+            print("[结论] 无自动检查项（人工确认项见底稿「待人工确认」）")
+            return 0
         bad = [cid for cid in current_ids if results[cid].get("status") in BAD_STATUSES]
         passed = sum(1 for cid in current_ids if results[cid].get("status") == "PASS")
         print(f"[结论] PASS {passed}/{len(current_ids)}，未通过：{bad or '无'}")

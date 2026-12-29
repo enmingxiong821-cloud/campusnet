@@ -100,8 +100,15 @@ def test_failed_failure_notice_retries_until_sent(monkeypatch: pytest.MonkeyPatc
     assert len(bodies) == 3
 
 
-def test_post_swallows_unreachable_host() -> None:
-    """真发一次到关闭的端口：必须返回 False，而不是抛出去。"""
+def test_post_swallows_unreachable_host(monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: ANN001
+    """连接被拒时必须返回 False，而不是抛出去。"""
+    import urllib.error
+
+    def boom(request, timeout=None):  # noqa: ANN001, ANN002, ANN201
+        raise urllib.error.URLError(ConnectionRefusedError(111, "Connection refused"))
+
+    # 不真连 127.0.0.1:1（Windows 拒绝要 ~1s）：直接抛 URLError 验吞异常路径。
+    monkeypatch.setattr(notify.urllib.request, "urlopen", boom)
     payload = notify.build_payload("测试", "test")
 
     assert notify._post("http://127.0.0.1:1/hook", payload) is False
@@ -414,3 +421,42 @@ def test_notifier_toast_send_calls_send_toast(monkeypatch: pytest.MonkeyPatch) -
     notifier = notify.Notifier("", channel="toast")
     assert notifier.send("failing", "宿舍 连续 3 次未连上") is True
     assert seen["title"] == "掉线" and "连续 3 次" in seen["text"]
+
+
+# ------ review4 security-surface-3 ------
+
+
+def test_notify_text_is_scrubbed_before_sending(sent: list) -> None:
+    """security-surface-3：门户响应原文里的令牌/口令不能原样进 webhook 文本。"""
+    notifier = notify.Notifier("http://hook.test/x", after_failures=1)
+
+    assert (
+        notifier.observe(
+            1,
+            "宿舍",
+            False,
+            "offline",
+            'login {"token":"TK99"} passwd=hunter2 challenge=abc123',
+        )
+        == "failing"
+    )
+    text = sent[0][1]["text"]["content"]
+    assert "TK99" not in text and "hunter2" not in text and "abc123" not in text
+    assert "passwd=[REDACTED]" in text
+
+
+def test_channel_send_scrubs_text_even_for_send_event(monkeypatch) -> None:  # noqa: ANN001
+    """security-surface-3：send_event 走的渠道负载同样先脱敏再外发。"""
+    seen: list[bytes | None] = []
+
+    def fake_send(url: str, method: str = "POST", body: bytes | None = None) -> bool:
+        seen.append(body)
+        return True
+
+    monkeypatch.setattr(notify, "_send", fake_send)
+    notifier = notify.Notifier("", channel="wecom", key="k", events=["power"])
+
+    assert notifier.send_event("power", "关机 token=TK77 pass=pp88") is True
+    body = seen[0] or b""
+    assert b"TK77" not in body and b"pp88" not in body
+    assert "[REDACTED]" in body.decode("utf-8")

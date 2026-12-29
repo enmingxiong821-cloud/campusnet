@@ -1817,7 +1817,9 @@ function probeWith(fetchImpl) {
         truthy(messages.includes('缺少主机权限'), messages);
         truthy(String(storage.data.__state.lastMessage).includes('缺少主机权限'),
           storage.data.__state.lastMessage);
-        eq(r.online, false, 'online');
+        // 审查 extension-mobile-1：缺权限导致的探活失败不是掉线结论，沿用上一轮（初值 null）
+        eq(r.online, null, 'online');
+        eq(r.reason, 'missing_permission', 'reason');
       });
     }
     {
@@ -1900,6 +1902,283 @@ function probeWith(fetchImpl) {
         eq(result.online, true, 'online');
         eq(storage.data.__state.online, true, '最终持久化 online');
         eq(chrome.__notifications.length, 0, '通知条数');
+      });
+    }
+
+    describe('⑬ review4 G8：扩展权限/提示/回收与异常路径回归');
+
+    console.log('\n[extension-mobile-1：缺权限 + 已配门户 + 登录失败]');
+    {
+      // 升级后缺可选主机权限：门户地址还在（常见路径），探活 fetch 抛 TypeError，
+      // loginByFetch 也会失败。旧实现把 lastMessage 覆盖成裸 Failed to fetch、
+      // 判掉线并弹「校园网已掉线」；现在应保留权限提示、沿用上一轮在线状态、不发通知。
+      const storage = {
+        data: {
+          enabled: true,
+          portalUrl: 'http://portal.example/login',
+          username: 'u',
+          password: 'p',
+          probeUrls: ['http://probe.test/x'],
+          useLocalService: false,
+          __state: { online: true, lastCheckedAt: 1, lastMessage: '网络已放行' },
+        },
+      };
+      const { chrome } = loadBackground(storage, async () => { throw new TypeError('Failed to fetch'); });
+      chrome.permissions.__granted = new Set();
+      await chrome.__listeners.alarm({ name: 'campusnet-check' });
+      check('缺权限导致探活+登录都失败时保留权限提示、不判掉线、不误发通知', () => {
+        const msg = String(storage.data.__state.lastMessage);
+        truthy(msg.includes('缺少主机权限'), msg);
+        truthy(msg.includes('probe.test'), msg);
+        eq(storage.data.__state.online, true, '沿用上一轮在线状态');
+        eq(chrome.__notifications.length, 0, '没有弹出掉线通知');
+      });
+    }
+
+    console.log('\n[extension-mobile-2：popup 开启监控时申请可选主机权限]');
+    {
+      const storage = { data: {} };
+      const ui = loadUiScript('popup.js', storage);
+      await flushUi();
+      let enabled = false;
+      ui.chrome.__sendHandler = (msg) => {
+        if (msg.type === 'getState') {
+          return {
+            ok: true,
+            state: { checking: false, online: null },
+            settings: {
+              enabled,
+              portalUrl: '',
+              probeUrls: [
+                'http://www.msftconnecttest.com/connecttest.txt',
+                'https://connectivitycheck.gstatic.com/generate_204',
+              ],
+            },
+          };
+        }
+        if (msg.type === 'setEnabled') { enabled = !!msg.enabled; return { ok: true, enabled }; }
+        return { ok: true };
+      };
+      await ui.dom.$('btnToggle').onclick();
+      check('popup 开启监控时在点击手势里申请默认探测地址的主机权限', () => {
+        const req = ui.chrome.__permissions.find(c => c.type === 'request');
+        truthy(req, '调用了 permissions.request');
+        eq(req.origins, [
+          'http://www.msftconnecttest.com/*',
+          'https://connectivitycheck.gstatic.com/*',
+        ], '申请源');
+        eq(enabled, true, '监控已开启');
+      });
+    }
+    {
+      const storage = { data: {} };
+      const ui = loadUiScript('popup.js', storage, { permissions: { __requestResult: false } });
+      await flushUi();
+      let enabled = false;
+      ui.chrome.__sendHandler = (msg) => {
+        if (msg.type === 'getState') {
+          return {
+            ok: true,
+            state: { checking: false, online: null },
+            settings: { enabled: false, portalUrl: 'http://portal.example/login' },
+          };
+        }
+        if (msg.type === 'setEnabled') { enabled = !!msg.enabled; return { ok: true, enabled }; }
+        return { ok: true };
+      };
+      await ui.dom.$('btnToggle').onclick();
+      check('popup 权限被拒时不打开监控并给出提示', () => {
+        eq(enabled, false, '没有开启监控');
+        truthy(ui.dom.$('msg').textContent.includes('未授予'), ui.dom.$('msg').textContent);
+        eq(ui.dom.$('btnToggle').disabled, false, '按钮解锁');
+      });
+    }
+
+    console.log('\n[extension-mobile-3：无 scheme 的旧探测地址]');
+    {
+      const storage = {
+        data: {
+          enabled: true,
+          portalUrl: '',
+          probeUrls: ['www.msftconnecttest.com/connecttest.txt'],
+          useLocalService: false,
+        },
+      };
+      const { api } = loadBackground(storage, async () => { throw new TypeError('Failed to fetch'); });
+      const r = await api.checkOnce();
+      check('后台对无 scheme 的旧探测地址明确提示「探测地址无效」', () => {
+        const msg = String(storage.data.__state.lastMessage);
+        truthy(msg.includes('探测地址无效'), msg);
+        truthy(msg.includes('www.msftconnecttest.com/connecttest.txt'), msg);
+        const messages = (storage.data.events || []).map(e => e.message).join('\n');
+        truthy(messages.includes('探测地址无效'), messages);
+        eq(r.reason, 'missing_permission', 'reason');
+      });
+    }
+    {
+      const storage = {
+        data: { portalUrl: '', probeUrls: ['www.msftconnecttest.com/connecttest.txt'] },
+      };
+      const ui = loadUiScript('options.js', storage);
+      await flushUi();
+      check('设置页对无 scheme 的探测地址显示「探测地址无效」常驻提示', () => {
+        eq(ui.dom.$('permNotice').hidden, false, '提示可见');
+        const text = ui.dom.$('permNoticeText').textContent;
+        truthy(text.includes('探测地址无效'), text);
+        truthy(text.includes('www.msftconnecttest.com/connecttest.txt'), text);
+      });
+    }
+
+    console.log('\n[extension-mobile-4：btnProbe 未放行继续测后面的地址]');
+    {
+      const storage = { data: {} };
+      const seen = [];
+      const ui = loadUiScript('options.js', storage, {
+        fetch: async (url) => {
+          seen.push(url);
+          if (url === 'http://a.test/x') {
+            return { type: 'opaqueredirect', status: 0, headers: { get: () => null } };
+          }
+          return { type: 'basic', status: 200, ok: true, headers: { get: () => null } };
+        },
+      });
+      await flushUi();
+      ui.dom.$('probeUrls').value = 'http://a.test/x\nhttp://b.test/y';
+      await ui.dom.$('btnProbe').onclick();
+      check('第一个地址被重定向仍继续测后面地址，任一放行即报放行', () => {
+        eq(seen, ['http://a.test/x', 'http://b.test/y'], '两个地址都测了');
+        truthy(ui.dom.$('probeResult').textContent.includes('http://b.test/y → 已放行（HTTP 200）'),
+          ui.dom.$('probeResult').textContent);
+      });
+    }
+    {
+      const storage = { data: {} };
+      const ui = loadUiScript('options.js', storage, {
+        fetch: async (url) => {
+          if (url === 'http://a.test/x') {
+            return { type: 'opaqueredirect', status: 0, headers: { get: () => null } };
+          }
+          return { type: 'basic', status: 503, ok: false, headers: { get: () => null } };
+        },
+      });
+      await flushUi();
+      ui.dom.$('probeUrls').value = 'http://a.test/x\nhttp://b.test/y';
+      await ui.dom.$('btnProbe').onclick();
+      check('全部地址未放行时汇总显示各地址结果', () => {
+        const text = ui.dom.$('probeResult').textContent;
+        truthy(text.includes('http://a.test/x → 未放行'), text);
+        truthy(text.includes('http://b.test/y → HTTP 503'), text);
+      });
+    }
+
+    console.log('\n[extension-mobile-5：options 处理器 storage 异常有可见提示]');
+    {
+      const invalidation = async () => { throw new Error('Extension context invalidated.'); };
+      const cases = [
+        ['btnSave', '保存失败', () => {
+          const ui = loadUiScript('options.js', { data: {} });
+          return ui;
+        }, async ui => {
+          ui.dom.$('portalUrl').value = 'http://portal.example/login';
+          ui.dom.$('probeUrls').value = 'http://probe.test/x';
+          ui.chrome.storage.local.set = invalidation;
+          await ui.dom.$('btnSave').onclick();
+        }],
+        ['btnRegrant', '重新授权失败', () => loadUiScript('options.js', { data: {} }), async ui => {
+          ui.chrome.storage.local.get = invalidation;
+          await ui.dom.$('btnRegrant').onclick();
+        }],
+        ['btnReset', '恢复默认失败', () => loadUiScript('options.js', { data: {} }, { confirm: () => true }), async ui => {
+          ui.chrome.storage.local.remove = invalidation;
+          await ui.dom.$('btnReset').onclick();
+        }],
+        ['btnExport', '导出失败', () => loadUiScript('options.js', { data: {} }), async ui => {
+          ui.chrome.storage.local.get = invalidation;
+          await ui.dom.$('btnExport').onclick();
+        }],
+      ];
+      for (const [btn, expectToast, make, act] of cases) {
+        const ui = make();
+        await flushUi();
+        let threw = false;
+        try { await act(ui); } catch (e) { threw = true; }
+        check(`${btn} 在 storage 抛错时不产生未捕获拒绝并给出提示`, () => {
+          eq(threw, false, '没有向外抛错');
+          truthy(ui.dom.$('toast').textContent.includes(expectToast), ui.dom.$('toast').textContent);
+        });
+      }
+    }
+
+    console.log('\n[extension-mobile-6：checkOnce 异常路径状态一致且不外抛]');
+    {
+      const storage = {
+        data: {
+          enabled: true,
+          probeUrls: 5,
+          useLocalService: false,
+          __state: { online: true, lastCheckedAt: 1, lastMessage: '网络已放行' },
+        },
+      };
+      const { api } = loadBackground(storage, async () => ({
+        status: 302, headers: { get: () => 'http://portal/login' },
+      }));
+      const r = await api.checkOnce();
+      check('异常路径返回 online:false 与持久化状态一致', () => {
+        eq(r.online, false, '返回值 online');
+        eq(storage.data.__state.online, false, '持久化 online 同步为 false');
+      });
+    }
+    {
+      const storage = {
+        data: { enabled: true, portalUrl: '', probeUrls: ['http://probe.test/x'], useLocalService: false },
+      };
+      const { api, chrome } = loadBackground(storage, async () => ({
+        status: 302, headers: { get: () => 'http://portal/login' },
+      }));
+      chrome.storage.local.set = async () => { throw new Error('storage dead'); };
+      let threw = false;
+      let r = null;
+      try { r = await api.checkOnce(); } catch (e) { threw = true; }
+      check('catch 里的 logEvent/saveState 抛错不会逃出 checkOnce', () => {
+        eq(threw, false, '未向外抛错');
+        truthy(r && String(r.error).includes('storage dead'), JSON.stringify(r));
+        eq(r.online, false, 'online');
+      });
+    }
+
+    console.log('\n[extension-mobile-7：换地址/恢复默认回收旧源主机权限]');
+    {
+      const storage = {
+        data: { portalUrl: 'http://old.example/login', probeUrls: ['http://oldprobe.test/x'] },
+      };
+      const ui = loadUiScript('options.js', storage);
+      await flushUi();
+      ui.dom.$('portalUrl').value = 'http://new.example/login';
+      ui.dom.$('probeUrls').value = 'http://newprobe.test/x';
+      await ui.dom.$('btnSave').onclick();
+      await flushUi();
+      check('saveSettings 换地址后按差集回收旧源的可选主机权限', () => {
+        const rem = ui.chrome.__permissions.find(c => c.type === 'remove');
+        truthy(rem, '调用了 permissions.remove');
+        eq(rem.origins, ['http://old.example/*', 'http://oldprobe.test/*'], '回收旧源');
+      });
+    }
+    {
+      const storage = {
+        data: {
+          portalUrl: 'http://old.example/login',
+          probeUrls: ['http://oldprobe.test/x'],
+          enabled: true,
+        },
+      };
+      const ui = loadUiScript('options.js', storage, { confirm: () => true });
+      await flushUi();
+      await ui.dom.$('btnReset').onclick();
+      await flushUi();
+      check('btnReset 恢复默认后回收旧配置的可选主机权限', () => {
+        const rem = ui.chrome.__permissions.find(c => c.type === 'remove');
+        truthy(rem, '调用了 permissions.remove');
+        eq(rem.origins, ['http://old.example/*', 'http://oldprobe.test/*'], '回收旧源');
       });
     }
 

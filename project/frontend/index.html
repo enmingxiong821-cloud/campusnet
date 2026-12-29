@@ -563,7 +563,7 @@
           <input type="password" id="bootTaskPw" autocomplete="new-password"
                  placeholder="当前 Windows 账户密码（留空 = S4U）" style="max-width:190px">
           <button class="ghost" id="btnBootTask">注册计划任务</button>
-          <span class="hint">密码只交给任务计划程序保存一次，不落库、不进日志；留空则用 S4U（不保存密码）；需要管理员权限</span>
+          <span class="hint" id="bootTaskHint">密码只交给任务计划程序保存一次，不落库、不进日志；留空则用 S4U（不保存密码）；密码仅支持 HTTPS 或本机回环（局域网请加 --tls 或留空用 S4U）；需要管理员权限</span>
         </div>
         <p class="hint" style="margin-top:8px">
           目标链路是：通电 → 程序自动运行 → 自动认证你配置好的网络；机器开不开机由你远程决定
@@ -954,7 +954,10 @@ async function initAuth() {
   authRequired = Boolean(data.required);
   authAuthenticated = !authRequired || Boolean(data.authenticated);
   authReady = true;
-  if (authRequired && !data.authenticated) showAuth();
+  // 审查 frontend-web-5：#pair= 待兑换时先不弹令牌框——启动时服务未就绪的场景里
+  // 令牌框一弹（authPending=true）就会挡住轮询对配对码的补试；配对失败时由
+  // claimPairFromHash 的失败分支负责弹框或提示。
+  if (authRequired && !data.authenticated && !location.hash.includes('pair=')) showAuth();
   return data;
 }
 
@@ -1172,7 +1175,7 @@ function timeOf(ms) {
   return `${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}`;
 }
 
-const NET_TEXT = { online:'在线', offline:'掉线', unknown:'在线未确认', none:'未配置账号', disabled:'账号全部停用' };
+const NET_TEXT = { online:'在线', offline:'掉线', unknown:'在线未确认', paused:'已下线暂停', none:'未配置账号', disabled:'账号全部停用' };
 
 // 审查 frontend-web-11：按网络规则跳过的结果（skipped 与 reason）只在检测结果里
 // 下发，账号行本身没有原因字段；用最近一轮结果建映射，让徽标/卡片能区分
@@ -1196,17 +1199,37 @@ function accountSkipText(a, map) {
 }
 
 /**
+ * 审查 frontend-web-4：暂停时段（quiet_hours）会把 last_state 写成 unknown，检测异常
+ * （check_error）不改 last_state；两者都不是「在线未确认」——按最近一轮结果的 reason
+ * 区分，让徽标/卡片能显示「暂停时段」「检测异常」。
+ */
+function accountUnknownNote(a, map) {
+  const r = (map || lastResultMap())[a.id];
+  if (!r) return '';
+  // check_error 不改 last_state（后端刻意不写 offline），无论上一轮是什么状态都要点名。
+  if (r.reason === 'check_error') return '检测异常';
+  if (a.last_state !== 'unknown') return '';
+  if (r.reason === 'quiet_hours') return '暂停时段';
+  return '';
+}
+
+/**
  * 网络状态取所有账号里最坏的一档。这里问的是「现在能不能上网」，不是
  * 「N 个账号里有几个正常」，所以只要有一个掉线，整体就报掉线。
  * 审查 frontend-web-10：只统计启用账号——停用账号不参与检测，last_state 停在
  * 停用前的旧值，算进来会长期把顶栏打红。
+ * 审查 frontend-web-3：手动下线暂停（pauseLeftSec>0）的账号不是掉线——后端暂停期
+ * 不改 last_state（注销后探活写的是 offline/online），必须按暂停剩余时间判；
+ * 全部启用账号都在暂停时单独报 paused，不能报掉线。
  */
 function netState() {
   const all = state.accounts;
   const list = all.filter(a => a.enabled);
   if (!list.length) return all.length ? 'disabled' : 'none';
-  if (list.some(a => ['offline', 'failed'].includes(a.last_state))) return 'offline';
-  if (list.some(a => ['online', 'logged_in'].includes(a.last_state))) return 'online';
+  const active = list.filter(a => pauseLeftSec(a) <= 0);
+  if (!active.length) return 'paused';
+  if (active.some(a => ['offline', 'failed'].includes(a.last_state))) return 'offline';
+  if (active.some(a => ['online', 'logged_in'].includes(a.last_state))) return 'online';
   return 'unknown';
 }
 
@@ -1259,20 +1282,31 @@ function renderCards() {
   // 它的 last_state 是停用前的旧值，计入会把在线/掉线/可用率长期算错。
   const enabled = list.filter(a => a.enabled);
   const results = lastResultMap();
+  // 审查 frontend-web-3：手动下线暂停（pause_remaining>0）的账号既不算掉线也不算
+  // 在线，单独计数，不参与在线/掉线与可用率的分子分母。
+  const pausedIds = new Set(enabled.filter(a => pauseLeftSec(a) > 0).map(a => a.id));
+  const active = enabled.filter(a => !pausedIds.has(a.id));
   // 审查 frontend-web-11：按规则跳过的账号不计入「在线未确认」/「未检测」。
-  const skippedIds = new Set(enabled.filter(a => accountSkipText(a, results)).map(a => a.id));
-  const online = enabled.filter(a => ['online','logged_in'].includes(a.last_state));
-  const offline = enabled.filter(a => ['offline','failed'].includes(a.last_state));
+  const skippedIds = new Set(active.filter(a => accountSkipText(a, results)).map(a => a.id));
+  // 审查 frontend-web-4：暂停时段 / 检测异常虽然也是 unknown，但不计入「在线未确认」。
+  const noteIds = new Set(active.filter(a => accountUnknownNote(a, results)).map(a => a.id));
+  const online = active.filter(a => ['online','logged_in'].includes(a.last_state));
+  const offline = active.filter(a => ['offline','failed'].includes(a.last_state));
   $('cTotal').textContent = list.length;
   $('cEnabled').textContent = '启用 ' + enabled.length;
   $('cOnline').textContent = online.length;
-  $('cOnlineSub').textContent = enabled.length ? Math.round(online.length / enabled.length * 100) + '% 可用' : '—';
+  $('cOnlineSub').textContent = active.length ? Math.round(online.length / active.length * 100) + '% 可用' : '—';
   $('cOffline').textContent = offline.length;
-  const unknown = enabled.filter(a => a.last_state === 'unknown' && a.last_checked_at && !skippedIds.has(a.id)).length;
-  const unchecked = enabled.filter(a => a.last_state === 'unknown' && !a.last_checked_at && !skippedIds.has(a.id)).length;
-  const skippedN = enabled.filter(a => a.last_state === 'unknown' && skippedIds.has(a.id)).length;
+  const unknown = active.filter(a => a.last_state === 'unknown' && a.last_checked_at && !skippedIds.has(a.id) && !noteIds.has(a.id)).length;
+  const unchecked = active.filter(a => a.last_state === 'unknown' && !a.last_checked_at && !skippedIds.has(a.id)).length;
+  const skippedN = active.filter(a => a.last_state === 'unknown' && skippedIds.has(a.id)).length;
+  const quietN = active.filter(a => accountUnknownNote(a, results) === '暂停时段').length;
+  const errN = active.filter(a => accountUnknownNote(a, results) === '检测异常').length;
   const parts = [];
   if (unknown) parts.push(`${unknown} 个在线未确认`);
+  if (pausedIds.size) parts.push(`${pausedIds.size} 个已下线暂停`);
+  if (quietN) parts.push(`${quietN} 个暂停时段`);
+  if (errN) parts.push(`${errN} 个检测异常`);
   if (skippedN) parts.push(`${skippedN} 个按规则跳过`);
   if (unchecked) parts.push(`${unchecked} 个未检测`);
   $('cOfflineSub').textContent = offline.length ? '需要关注' : parts.length ? parts.join('，') : '一切正常';
@@ -1318,6 +1352,8 @@ function accountSig() {
     // 路径会继续显示旧的「已停用 / 按规则跳过」徽标。
     a.enabled ? 1 : 0,
     accountSkipText(a, results),
+    // 审查 frontend-web-4：暂停时段 / 检测异常也进签名，reason 变化时徽标要重建。
+    accountUnknownNote(a, results),
     // 只把「当前是否暂停」放进签名：剩余秒数每轮都在变不能放；
     // 过期时布尔值翻转，下一次轮询才会重建 DOM、把「恢复」按钮换回「下线」。
     pauseLeftSec(a) > 0 ? 1 : 0,
@@ -1358,8 +1394,10 @@ function renderAccounts() {
     // 审查 frontend-web-10/11：停用账号显示「已停用」，按规则跳过的账号显示
     // 「按规则跳过」，不再把停用前的旧状态或 unknown 当现状展示。
     const skipText = a.enabled ? accountSkipText(a, results) : '';
-    const badgeCls = !a.enabled ? 's-unknown' : paused ? 's-paused' : skipText ? 's-unknown' : 's-' + esc(a.last_state);
-    const badgeText = !a.enabled ? '已停用' : paused ? '已下线' : skipText ? skipText
+    const noteText = a.enabled ? accountUnknownNote(a, results) : '';
+    const badgeCls = !a.enabled ? 's-unknown' : paused ? 's-paused' : skipText ? 's-unknown'
+      : noteText ? (noteText === '检测异常' ? 's-warn' : 's-unknown') : 's-' + esc(a.last_state);
+    const badgeText = !a.enabled ? '已停用' : paused ? '已下线' : skipText ? skipText : noteText ? noteText
       : (a.last_state === 'unknown' && !a.last_checked_at ? '未检测' : STATE_TEXT[a.last_state] || esc(a.last_state));
     // 审查 P2-37：暂停时刻按本机当前时间 + 服务端剩余秒数推算，不直接换算服务端 epoch
     const pauseTip = paused
@@ -1413,7 +1451,11 @@ async function rowAction(act, id, btn) {
         // 关掉默认超时：浏览器模式下单个账号就能等十几秒（见 API_TIMEOUT_MS）
         const r = await api(`/api/accounts/${id}/login`, { method:'POST', body:{}, timeout:0 });
         await pollProgress();
-        toast(`${acc.name}: ${r.message}`, r.state === 'failed' ? 'err' : 'ok');
+        // 审查 frontend-web-2：手动登录的失败大多是 state='error'（连不上门户、未配置
+        // 门户地址、人工模式提示等），只认 'failed' 会把它们弹成绿色成功样式。
+        // 与后端 LoginResult.ok 同口径：只有 success / already_online 算成功。
+        const okState = r.state === 'success' || r.state === 'already_online';
+        toast(`${acc.name}: ${r.message}`, okState ? 'ok' : 'err');
         refresh();
       });
     } catch (e) { toast('登录失败: ' + e.message, 'err'); }
@@ -1478,7 +1520,10 @@ async function loadEvents(force = false) {
     const shown = level ? events.filter(e => e.level === level) : events;
     // 10 秒一次的常态轮询也会走到这里（事件页开着的时候）。内容没变就整块跳过：
     // 重写 innerHTML 会把表格整个重建，用户正在翻的那一屏会跳回去。
-    const sig = `${level}|${sel}|${shown.length}|${shown[0] ? shown[0].ts : ''}`;
+    // 审查 frontend-web-7：签名带上最新一条的 id。满 200/2000 条上限后 length 不变，
+    // 而 ts 只有秒级精度——同一秒内新增的事件只看长度与 ts 会被判成「没变化」不重绘。
+    const top = shown[0];
+    const sig = `${level}|${sel}|${shown.length}|${top ? `${top.id}:${top.ts}` : ''}`;
     if (!force && sig === _eventsSig) return;
     _eventsSig = sig;
     if (!shown.length) {
@@ -1501,6 +1546,8 @@ async function loadEvents(force = false) {
 }
 
 let _refreshReq = 0;
+// 审查 frontend-web-6：事件页「账号筛选」下拉的 options 签名，没变就不重建。
+let _evtAccountSig = '';
 
 async function refresh() {
   // 审查 P3-37：与 loadEvents 的 _eventsReq 一样加请求序号，慢响应晚于
@@ -1519,8 +1566,14 @@ async function refresh() {
     renderAccounts(); renderCards(); renderStatus();
     const sel = $('evtAccount');
     const cur = sel.value;
-    sel.innerHTML = '<option value="">全部账号</option>' +
-      state.accounts.map(x => `<option value="${x.id}">${esc(x.name)}</option>`).join('');
+    // 审查 frontend-web-6：账号列表没变就不重建 options——10 秒轮询整块重写会把
+    // 用户正展开的下拉关掉、选到一半的筛选丢失（账号表/事件表已有同类签名保护）。
+    const optSig = state.accounts.map(x => `${x.id}\u0001${x.name}`).join('\u0002');
+    if (optSig !== _evtAccountSig) {
+      _evtAccountSig = optSig;
+      sel.innerHTML = '<option value="">全部账号</option>' +
+        state.accounts.map(x => `<option value="${x.id}">${esc(x.name)}</option>`).join('');
+    }
     sel.value = cur;
   } catch (e) {
     if (req !== _refreshReq) return;
@@ -1721,18 +1774,25 @@ async function probeNow() {
     // 不能算进异常汇总。
     // 审查 frontend-web-3：手动下线暂停（state=paused）是用户主动选的，不是「在线未确认」；
     // 单独计数，且不参与告警色判定。
-    const unconfirmed = results.filter(x => !x.online && !x.skipped && !['offline', 'failed'].includes(x.state) && x.state !== 'paused');
+    // 审查 frontend-web-4：暂停时段（quiet_hours）与单账号检测异常（check_error）同样
+    // 是 state=unknown / online=false / skipped=false，但后端明确把它们排除在「连通未确认」
+    // 之外；按 reason 分流单独计数，别让它们冒充「在线未确认」。
+    const unconfirmed = results.filter(x => !x.online && !x.skipped && !['offline', 'failed'].includes(x.state) && x.state !== 'paused' && x.reason !== 'quiet_hours' && x.reason !== 'check_error');
+    const quiet = results.filter(x => !x.skipped && x.reason === 'quiet_hours');
+    const errored = results.filter(x => !x.skipped && x.reason === 'check_error');
     const skipped = results.filter(x => x.skipped);
     const paused = results.filter(x => x.state === 'paused');
     const summary = [`${results.length} 个账号`];
     if (bad.length) summary.push(`${bad.length} 个掉线`);
     if (unconfirmed.length) summary.push(`${unconfirmed.length} 个在线未确认`);
+    if (quiet.length) summary.push(`${quiet.length} 个暂停时段跳过`);
+    if (errored.length) summary.push(`${errored.length} 个检测异常`);
     if (skipped.length) summary.push(`${skipped.length} 个按规则跳过`);
     if (paused.length) summary.push(`${paused.length} 个已下线暂停`);
     const allClear = !results.length ? '没有可检测账号'
-      : !bad.length && !unconfirmed.length && !skipped.length && !paused.length ? '全部在线'
+      : !bad.length && !unconfirmed.length && !quiet.length && !errored.length && !skipped.length && !paused.length ? '全部在线'
       : summary.join('，');
-    toast(allClear, bad.length ? 'err' : unconfirmed.length ? '' : 'ok');
+    toast(allClear, bad.length || errored.length ? 'err' : unconfirmed.length || quiet.length ? '' : 'ok');
     await pollProgress();        // 收尾再拉一次，拿到最后几条
     refresh();
     if (!$('tab-events').hidden) loadEvents(true);
@@ -1923,7 +1983,27 @@ function renderBootstart(data) {
   const badge = $('bootBadge');
   // 计划任务只存在于 Windows；另外两个平台的替代路径是 packaging/ 下的系统级单元，
   // 要 root，控制台装不了。所以那一整行不出现，而不是摆一个点了必然失败的按钮。
-  $('bootTaskRow').hidden = !(data.supported && data.platform === 'windows');
+  // 审查 frontend-web-1：携带 Windows 账户密码只接受 HTTPS 或本机回环来源
+  // （后端在读到密码后才判 not _is_https() and not is_loopback 并 400）。手机用
+  // http://192.168.x.x 打开是非安全上下文，密码会先明文走完局域网再被拒绝——
+  // 这里按安全上下文关掉密码框与「带密码注册」，只保留留空 S4U。
+  const isWin = data.supported && data.platform === 'windows';
+  const canSendPw = !!window.isSecureContext;
+  $('bootTaskRow').hidden = !isWin;
+  if (isWin) {
+    const pw = $('bootTaskPw');
+    pw.hidden = !canSendPw;
+    pw.disabled = !canSendPw;
+    pw.placeholder = canSendPw
+      ? '当前 Windows 账户密码（留空 = S4U）'
+      : '留空 = S4U（密码需 HTTPS 或本机回环）';
+    const hint = $('bootTaskHint');
+    if (hint) {
+      hint.textContent = canSendPw
+        ? '密码只交给任务计划程序保存一次，不落库、不进日志；留空则用 S4U（不保存密码）；需要管理员权限'
+        : '当前是非 HTTPS 的局域网访问：密码只支持 HTTPS 或本机回环发送（请加 --tls，或在本机用 127.0.0.1 / localhost 打开）；这里只能留空用 S4U（不保存密码）；需要管理员权限';
+    }
+  }
   if (!data.supported) {
     badge.textContent = '本系统不支持';
     badge.className = 'badge s-unknown';
@@ -1979,6 +2059,13 @@ async function registerBootTask() {
   const input = $('bootTaskPw');
   const btn = $('btnBootTask');
   const password = input.value;
+  // 审查 frontend-web-1：提交前再拦一次——即使密码框被禁用后用户仍已填入（或
+  // 旧页面脚本），也不把密码经非安全上下文（明文 HTTP 的局域网地址）发出去。
+  if (password && !window.isSecureContext) {
+    toast('密码只支持 HTTPS 或本机回环发送；局域网请加 --tls，或留空用 S4U 注册', 'err');
+    input.value = '';
+    return;
+  }
   // 留空 = S4U：不保存账户密码，任务同样在登录前运行（后端自动识别空密码）。
   btn.disabled = true;
   $('bootHint').textContent = '注册计划任务中…';
@@ -2884,7 +2971,9 @@ $('btnInstallLater').onclick = () => {
   $('installBar').hidden = true;
 };
 $('btnSaveSettings').onclick = saveSettings;
-$('btnTestNotify').onclick = testNotify;
+// 审查 frontend-web-8：/api/notify/test 同步发一次外部请求（默认超时 120 秒），
+// 与其它长耗时按钮一样用 once() 锁住，连点不会并发多条测试通知。
+$('btnTestNotify').onclick = () => once($('btnTestNotify'), testNotify);
 $('setNotifyChannel').onchange = toggleNotifyFields;
 $('btnBootInstall').onclick = () => setBootstart('install');
 $('btnBootUninstall').onclick = () => setBootstart('uninstall');
@@ -2981,10 +3070,17 @@ async function claimPairFromHash() {
     toast('配对成功', 'ok');
     return true;
   } catch (e) {
-    // 审查 frontend-web-7：只有服务端明确判定码无效/过期/已用（400/401）才清掉
-    // hash；网络错误或 5xx 保留 hash，交给常态轮询重试（服务刚启动的窗口）。
-    const dead = !!(e && (e.status === 400 || e.status === 401));
+    // 审查 frontend-web-7/5：4xx 都是终态——无效/过期/已用（400/401）与尝试次数
+    // 过多/已锁定（429）重试也不会变对：清掉 hash 并给出终态提示；只有网络错误或
+    // 5xx（服务刚启动的窗口）保留 hash，交给常态轮询在服务就绪后补试。
+    const dead = !!(e && e.status >= 400 && e.status < 500);
     if (dead) location.hash = '';
+    if (!dead) {
+      // 瞬时失败不弹令牌框：authPending 一置位，轮询里的补试就被挡死了；
+      // 先提示一句，下一轮（服务就绪后）自动再试。
+      toast('暂时连不上服务，稍后会自动重试配对：' + e.message, 'err', 'pair');
+      return false;
+    }
     // 审查 frontend-web-6：免令牌模式（回环访问）下没有令牌可输，不能调用 showAuth
     // 弹出令牌框并置 authPending 把轮询锁死；只提示失败即可（已认证用户同理）。
     if (authRequired && !authAuthenticated) {
@@ -3033,10 +3129,16 @@ state.timer = setInterval(async () => {
     if (!authReady) {
       try { await initAuth(); authJustReady = authReady; } catch { return; /* 还没起来，下一轮再说 */ }
     }
-    // 审查 frontend-web-7：启动瞬间服务未就绪时 initAuth 失败，启动路径不会走到
-    // #pair= 配对；服务恢复后在这里补试（失效码已清 hash，可重试失败保留 hash）。
+    // 审查 frontend-web-7/5：启动瞬间服务未就绪时 initAuth 失败，启动路径不会走到
+    // #pair= 配对；服务恢复后在这里补试。但令牌框开着（authPending）时不能再重试
+    // ——旧顺序把配对重试排在令牌守卫之前，令牌框开着也每 10 秒打一次 /api/pair/claim。
+    // 4xx（含 429 限流/锁定）已在 claimPairFromHash 里按终态清掉 hash；只有网络
+    // 错误/5xx 保留 hash，下一轮这里再试。
+    if (authPending) return;
     if (location.hash.includes('pair=') && await claimPairFromHash()) return;
-    if (authPending || (authRequired && !authAuthenticated)) return;
+    // 还有 #pair= 待兑换（上一轮瞬时失败保留了 hash）时继续补试；码失效/限流已是
+    // 终态，hash 被清掉后会走到下面这条守卫暂停业务轮询。
+    if (authRequired && !authAuthenticated && !location.hash.includes('pair=')) return;
     const jobs = [refresh(), pollProgress()];
     // 审查 frontend-web-4：启动时服务未就绪、靠轮询补 initAuth 恢复的场景也要加载会话用量。
     if (authJustReady) jobs.push(loadUsageHistory());

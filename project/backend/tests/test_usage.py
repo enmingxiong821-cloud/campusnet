@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import sqlite3
+import threading
+import time
+
 import pytest
 from campusnet import portal, srun, usage
 from campusnet.storage import Account, Store
@@ -396,3 +400,239 @@ def test_offline_sample_does_not_retrigger_balance_alert(
     assert store.latest_usage_sample(aid)["user_balance"] == 5
     events = store.list_events(limit=50)
     assert sum("用量告警" in e["message"] for e in events) == 1
+
+
+# ---------- review4 G3_monitor：采样互斥、节流与超大全量 ----------
+
+
+def test_maybe_sample_interrupted_by_stop_does_not_write_throttle_key(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:  # noqa: ANN001
+    """审查 monitor-concurrency-2：stop 打断采样时不能先写节流键，重启后立刻能采。"""
+    aid = store.add_account(_account(name="A"))
+    store.set_setting("usage_sample_interval", 900)
+    stop = threading.Event()
+
+    def fake_collect(account: Account, timeout: float = 6.0) -> dict:
+        stop.set()
+        return {
+            "account_id": account.id,
+            "account_name": account.name,
+            "ok": True,
+            "supported": True,
+            "online": True,
+            "sum_bytes": 100,
+            "sum_seconds": 10,
+        }
+
+    monkeypatch.setattr(usage, "collect", fake_collect)
+    interrupted = usage.maybe_sample(store, stop=stop)
+    assert interrupted.get("skipped") == "stopped"
+    assert store.get_setting(usage.SAMPLE_LAST_KEY, None) is None
+
+    resumed = usage.maybe_sample(store)
+    assert resumed.get("saved") == 1
+    assert store.latest_usage_sample(aid) is not None
+
+
+def test_sample_and_sample_enabled_are_mutually_exclusive(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:  # noqa: ANN001
+    """审查 monitor-concurrency-8：并发采样时后到者返回 skipped=busy，不重复落库。"""
+    aid = store.add_account(_account(name="A"))
+    held = threading.Event()
+    release = threading.Event()
+
+    def holder() -> None:
+        with usage._SAMPLE_LOCK:  # noqa: SLF001 - 模拟另一路采样正在途
+            held.set()
+            release.wait(5)
+
+    thread = threading.Thread(target=holder)
+    thread.start()
+    try:
+        assert held.wait(2)
+        calls: list[int] = []
+
+        def fake_collect(account: Account, timeout: float = 6.0) -> dict:
+            calls.append(account.id)
+            return {
+                "account_id": account.id,
+                "account_name": account.name,
+                "ok": True,
+                "supported": True,
+                "online": True,
+                "sum_bytes": 100,
+                "sum_seconds": 10,
+            }
+
+        monkeypatch.setattr(usage, "collect", fake_collect)
+        store.set_setting("usage_sample_interval", 900)
+        assert usage.sample(store).get("skipped") == "busy"
+        assert usage.sample_enabled(store).get("skipped") == "busy"
+        assert usage.maybe_sample(store).get("skipped") == "busy"
+        assert calls == []
+        assert store.get_setting(usage.SAMPLE_LAST_KEY, None) is None
+        assert store.list_usage_samples(limit=10) == []
+    finally:
+        release.set()
+        thread.join(timeout=2)
+
+    saved = usage.sample(store)
+    assert saved["saved"] == 1
+    assert store.latest_usage_sample(aid) is not None
+
+
+def test_finish_sample_sanitizes_sqlite_overflow_values(store: Store) -> None:
+    """审查 storage-config-2：超过 SQLite INTEGER 上限的字段清成 NULL，不再抛 OverflowError。"""
+    aid = store.add_account(_account(name="A"))
+    result = usage._finish_sample(
+        store,
+        [
+            {
+                "account_id": aid,
+                "account_name": "A",
+                "ok": True,
+                "supported": True,
+                "online": True,
+                "sum_bytes": 10**20,
+                "sum_seconds": 30,
+                "user_balance": 5,
+                "wallet_balance": 6,
+                "devices": 2**70,
+            }
+        ],
+    )
+    assert result["saved"] == 1
+    assert not result.get("error")
+    latest = store.latest_usage_sample(aid)
+    assert latest["sum_bytes"] is None and latest["devices"] is None
+    assert latest["sum_seconds"] == 30 and latest["user_balance"] == 5
+
+
+def test_finish_sample_isolates_single_account_write_failure(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:  # noqa: ANN001
+    """审查 storage-config-2：单账号落库异常不拖垮其它账号，错误汇总进 error。"""
+    first = store.add_account(_account(name="A"))
+    second = store.add_account(_account(id=0, name="B"))
+    real_add = store.add_usage_sample
+
+    def flaky(account_id: int, sample: dict) -> int:
+        if account_id == first:
+            raise OverflowError("Python int too large to convert to SQLite INTEGER")
+        return real_add(account_id, sample)
+
+    monkeypatch.setattr(store, "add_usage_sample", flaky)
+    result = usage._finish_sample(
+        store,
+        [
+            {
+                "account_id": first,
+                "account_name": "A",
+                "ok": True,
+                "supported": True,
+                "online": True,
+                "sum_bytes": 1,
+            },
+            {
+                "account_id": second,
+                "account_name": "B",
+                "ok": True,
+                "supported": True,
+                "online": True,
+                "sum_bytes": 2,
+            },
+        ],
+    )
+    assert result["saved"] == 1
+    assert "落库失败" in result["error"] and "OverflowError" in result["error"]
+    assert store.latest_usage_sample(first) is None
+    assert store.latest_usage_sample(second)["sum_bytes"] == 2
+
+
+def test_daily_usage_not_truncated_by_global_row_limit(store: Store) -> None:
+    """审查 storage-config-4：14 个账号各 1440 条今日样本（>20000）也要全量计入。"""
+    accounts = 14
+    rows_per_account = 1440
+    for index in range(accounts):
+        store.add_account(_account(id=0, name=f"A{index}"))
+    ids = [int(account.id) for account in store.list_accounts()]
+    ts = f"{time.strftime('%Y-%m-%d')} 12:00:00"
+    conn = sqlite3.connect(store.db_path)
+    try:
+        payload = [
+            (aid, ts, 1, i * 1000, i * 10)
+            for aid in ids
+            for i in range(rows_per_account)
+        ]
+        conn.executemany(
+            "INSERT INTO usage_samples (account_id, ts, online, sum_bytes, sum_seconds) "
+            "VALUES (?, ?, ?, ?, ?)",
+            payload,
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    data = usage.daily_usage(store)
+    assert len(data["items"]) == accounts
+    for item in data["items"]:
+        assert item["samples"] == rows_per_account
+        assert item["used_bytes"] == (rows_per_account - 1) * 1000
+
+
+def test_daily_usage_marks_truncated_when_retention_window_small(store: Store) -> None:
+    """审查 storage-config-9：max_usage_samples 很小时响应要标明截断与覆盖窗口。"""
+    aid = store.add_account(_account(name="A"))
+    for i in range(10):
+        store.add_usage_sample(
+            aid, {"online": True, "sum_bytes": i * 1000, "sum_seconds": i * 10}
+        )
+    full = usage.daily_usage(store)
+    item = full["items"][0]
+    assert item["samples"] == 10 and item["used_bytes"] == 9000
+    assert item["truncated"] is False and full["truncated"] is False
+    assert item["retention_samples"] == 2000
+
+    store.set_setting("max_usage_samples", 5)
+    store.prune_usage_samples(5)
+    trimmed = usage.daily_usage(store)
+    item = trimmed["items"][0]
+    assert item["samples"] == 5 and item["used_bytes"] == 4000
+    assert item["truncated"] is True and trimmed["truncated"] is True
+    assert item["retention_samples"] == 5
+    assert item["window_start"] == item["first_ts"]
+    assert "保留" in trimmed["note"]
+
+
+def test_collect_sanitizes_overflow_int_from_portal(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:  # noqa: ANN001
+    """审查 storage-config-2：collect 层就把越界整数清成 None，可读单位也不乱算。"""
+    account = _account(name="A")
+    monkeypatch.setattr(
+        usage.portal,
+        "srun_config_for",
+        lambda account, timeout=6.0: object(),
+    )
+    monkeypatch.setattr(
+        usage.srun,
+        "session_info",
+        lambda config: {
+            "online": True,
+            "user_name": "u",
+            "online_ip": "10.0.0.2",
+            "client_ip": "10.0.0.2",
+            "devices": 2**70,
+            "sum_bytes": 10**20,
+            "sum_seconds": 1,
+            "user_balance": 5,
+            "wallet_balance": 6,
+        },
+    )
+    item = usage.collect(account)
+    assert item["ok"] is True
+    assert item["sum_bytes"] is None and item["devices"] is None
+    assert "used_human" not in item
+    assert item["sum_seconds"] == 1 and item["user_balance"] == 5

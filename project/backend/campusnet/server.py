@@ -68,6 +68,23 @@ HEADER_READ_TIMEOUT = 10.0
 # 线程且来者不拒，不设上限时一批慢连接就能把线程/内存耗尽。超出上限的新连接
 # 直接关闭，不排队也不开线程。
 MAX_CONNECTIONS = 64
+# 审查 security-core-1：单来源 IP 最多同时占用的连接数，以及给回环来源预留的槽位数。
+# 不设每 IP 上限时，一个局域网客户端开满 64 条慢连接就能让所有合法请求被直接关掉；
+# 预留一半槽位给回环（本机控制台、健康检查、Docker HEALTHCHECK）作为保底。
+# 每 IP 上限 16 高于浏览器同源并发（HTTP/1.1 约 6 条）与 SSE，不会误伤正常控制台。
+MAX_CONNECTIONS_PER_IP = 16
+LOOPBACK_RESERVED_SLOTS = MAX_CONNECTIONS // 2
+# 审查 security-core-1：响应写出的总截止时间。读路径已有总时限，但响应写以前直接
+# 走 stdlib 的 wfile（socket 超时只是逐次 send），慢读客户端可以无限占住线程。
+WRITE_TIMEOUT = 10.0
+WRITE_CHUNK = 16 * 1024
+# 审查 security-core-1：keep-alive 空闲等下一请求的超时。首请求仍用 HEADER_READ_TIMEOUT，
+# 已服务过的连接空闲等下一请求时压到 2.5 秒，连接不能白占 10 秒槽位。
+KEEPALIVE_IDLE_TIMEOUT = 2.5
+# 审查 security-core-2：请求头总字节上限。stdlib 的 parse_headers 只限单行 64KB
+# （_MAXLINE）与 100 行（_MAXHEADERS），没有任何总字节上限：90 个 65KB 的头就能让
+# 单个未认证请求塞进约 6MB，并在 keep-alive 空闲期一直留在 self.headers 里。
+MAX_HEADER_BYTES = 64 * 1024
 
 
 class _DeadlineReader:
@@ -151,14 +168,130 @@ class _DeadlineReader:
         return data
 
 
+class _DeadlineWriter:
+    """带「总截止时间」的 socket 写出器，替代 stdlib 无截止的 wfile（审查 security-core-1）。
+
+    socket 超时只是「本次 send 的最长阻塞」：慢读客户端收一点停一会儿，每次 send
+    都能重新等满超时，整段响应可以被无限拖住。这里给整段响应设 time.monotonic()
+    总截止时间（第一次 write 起算），每次 send 前把 socket 超时收紧到剩余时间并
+    分块写出；超时抛 TimeoutError（handle_one_request 会关闭连接释放线程）。
+    """
+
+    def __init__(self, sock: socket.socket, total_timeout: float) -> None:
+        self._sock = sock
+        self._timeout = total_timeout
+        self._deadline: float | None = None
+        self._closed = False
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    def close(self) -> None:
+        self._closed = True
+
+    def flush(self) -> None:
+        """无缓冲写出，没有待刷的数据（stdlib 在请求末尾会调 wfile.flush()）。"""
+        return
+
+    def start_response(self) -> None:
+        """下一个请求：在第一次 write 时重新起算整段响应的总截止时间。"""
+        self._deadline = None
+
+    def write(self, data: bytes) -> int:
+        view = memoryview(data)
+        if not view:
+            return 0
+        if self._deadline is None:
+            self._deadline = time.monotonic() + self._timeout
+        while view:
+            remaining = self._deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("响应写出超过总时限")
+            self._sock.settimeout(min(self._timeout, remaining))
+            sent = self._sock.send(view[:WRITE_CHUNK])
+            if sent <= 0:
+                raise ConnectionError("连接已关闭")
+            view = view[sent:]
+        return len(data)
+
+
+class _HeaderTooLarge(Exception):
+    """请求头总字节数超过上限（审查 security-core-2）。"""
+
+
+class _HeaderBudgetReader:
+    """请求头阶段给 rfile 套一层字节预算，超出即抛 _HeaderTooLarge（审查 security-core-2）。
+
+    只在 parse_request 期间替换 self.rfile；解析完（或出错）立即还原成
+    _DeadlineReader，后续请求体读取不受这层预算影响。
+    """
+
+    def __init__(self, inner: _DeadlineReader, budget: int) -> None:
+        self._inner = inner
+        self._remaining = budget
+
+    @property
+    def closed(self) -> bool:
+        return self._inner.closed
+
+    def close(self) -> None:
+        self._inner.close()
+
+    def _consume(self, data: bytes) -> bytes:
+        self._remaining -= len(data)
+        if self._remaining < 0:
+            raise _HeaderTooLarge()
+        return data
+
+    def readline(self, limit: int = -1) -> bytes:
+        # 最多多读 1 字节：刚好越过预算就能判超限，又不会把整行超大内容读进内存。
+        cap = self._remaining + 1
+        if limit is None or limit <= 0 or limit > cap:
+            limit = cap
+        return self._consume(self._inner.readline(limit))
+
+    def read(self, size: int = -1) -> bytes:
+        cap = self._remaining + 1
+        if size is None or size < 0 or size > cap:
+            size = cap
+        return self._consume(self._inner.read(size))
+
+
+def _client_ip_of(client_address: Any) -> str:
+    """取来源 IP 字符串；地址形状不对时统一归到 '?'。"""
+    try:
+        return str(client_address[0])
+    except (TypeError, IndexError, KeyError):
+        return "?"
+
+
+def _is_loopback_ip(ip: str) -> bool:
+    """来源是否回环地址（IPv4 127.0.0.0/8、IPv6 ::1，含 IPv4 映射地址）。"""
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return addr.is_loopback
+
+
 class _QuietServer(ThreadingHTTPServer):
     """客户端半路断开、或往 TLS 端口发明文 HTTP 时，不打整段 traceback。"""
 
     max_connections = MAX_CONNECTIONS
+    max_connections_per_ip = MAX_CONNECTIONS_PER_IP
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._connection_slots = threading.BoundedSemaphore(self.max_connections)
+        # 审查 security-core-1：按来源 IP 与回环保留位分配槽位，一个来源 IP 的
+        # 未认证慢连接不能占满全部槽位、把合法请求挡在门外。
+        self._slots_lock = threading.Lock()
+        self._active_total = 0
+        self._active_by_ip: dict[str, int] = {}
+        self._loopback_reserved = self.max_connections // 2
 
     def handle_error(self, request: Any, client_address: Any) -> None:
         import ssl as _ssl
@@ -168,22 +301,56 @@ class _QuietServer(ThreadingHTTPServer):
             return
         super().handle_error(request, client_address)
 
+    def _try_admit(self, client_address: Any) -> str | None:
+        """按来源 IP、总槽位与回环保留位判断是否放行；放行时占住一个槽位。
+
+        返回来源 IP（释放时按同一个键归还）；不放行返回 None。
+        """
+        ip = _client_ip_of(client_address)
+        loopback = _is_loopback_ip(ip)
+        with self._slots_lock:
+            if self._active_by_ip.get(ip, 0) >= self.max_connections_per_ip:
+                return None
+            if self._active_total >= self.max_connections:
+                return None
+            if (
+                not loopback
+                and self._active_total >= self.max_connections - self._loopback_reserved
+            ):
+                return None
+            if not self._connection_slots.acquire(blocking=False):
+                return None
+            self._active_total += 1
+            self._active_by_ip[ip] = self._active_by_ip.get(ip, 0) + 1
+        return ip
+
+    def _release_slot(self, ip: str) -> None:
+        with self._slots_lock:
+            self._active_total = max(0, self._active_total - 1)
+            count = self._active_by_ip.get(ip, 0) - 1
+            if count > 0:
+                self._active_by_ip[ip] = count
+            else:
+                self._active_by_ip.pop(ip, None)
+            self._connection_slots.release()
+
     def process_request(self, request: Any, client_address: Any) -> None:
-        """并发连接已满时直接关掉新连接，不为它新建线程（审查 security-core-5）。"""
-        if not self._connection_slots.acquire(blocking=False):
+        """并发连接已满或同一来源 IP 超过上限时直接关掉新连接，不为它新建线程。"""
+        ip = self._try_admit(client_address)
+        if ip is None:
             self.close_request(request)
             return
         try:
             super().process_request(request, client_address)
         except BaseException:
-            self._connection_slots.release()
+            self._release_slot(ip)
             raise
 
     def process_request_thread(self, request: Any, client_address: Any) -> None:
         try:
             super().process_request_thread(request, client_address)
         finally:
-            self._connection_slots.release()
+            self._release_slot(_client_ip_of(client_address))
 
 
 class ApiError(Exception):
@@ -417,6 +584,10 @@ def _finite_json_value(value: Any) -> Any:
 
 class ApiHandler(BaseHTTPRequestHandler):
     server_version = f"campusnet/{__version__}"
+    # 审查 security-core-5：stdlib 的 version_string() 会把 sys_version 拼进 Server
+    # 头，默认是宿主 Python 的精确版本（如 Python/3.13.9），未认证的 401/404/501
+    # 也带。清空并覆写 version_string()，只回产品名与版本。
+    sys_version = ""
     protocol_version = "HTTP/1.1"
     # 连接级读超时，由 StreamRequestHandler.setup() 落到 socket 上，
     # 覆盖请求行与请求头的读取（请求体另有 BODY_READ_TIMEOUT 单独收口）。
@@ -428,6 +599,9 @@ class ApiHandler(BaseHTTPRequestHandler):
     auth: ApiAuth | None
     auth_required: bool
     trust_proxy: bool = False
+
+    def version_string(self) -> str:
+        return self.server_version
 
     # ---------- 基础工具 ----------
     def setup(self) -> None:
@@ -441,13 +615,55 @@ class ApiHandler(BaseHTTPRequestHandler):
             original.close()
         except Exception:  # noqa: BLE001 - 关闭旧流失败不影响后续读取
             pass
+        # 审查 security-core-1：响应写出同样换成带总截止时间的写出器。
+        self.wfile = _DeadlineWriter(self.connection, WRITE_TIMEOUT)
+        self._served_requests = 0
 
     def handle_one_request(self) -> None:
-        # 每条请求（keep-alive 复用同一连接时也一样）重新起算请求头总时限。
         reader = self.rfile
         if isinstance(reader, _DeadlineReader):
-            reader.start_request(HEADER_READ_TIMEOUT)
-        super().handle_one_request()
+            # 每条请求（keep-alive 复用同一连接时也一样）重新起算请求头总时限；
+            # 已服务过的连接空闲等下一请求时用更短的 KEEPALIVE_IDLE_TIMEOUT。
+            total = (
+                HEADER_READ_TIMEOUT
+                if self._served_requests == 0
+                else KEEPALIVE_IDLE_TIMEOUT
+            )
+            reader.start_request(total)
+        writer = self.wfile
+        if isinstance(writer, _DeadlineWriter):
+            writer.start_response()
+        self._served_requests += 1
+        try:
+            super().handle_one_request()
+        finally:
+            # 审查 security-core-2：keep-alive 空闲期不能留着上一请求的 Message
+            # （全部头行）与请求体缓存，否则空闲连接也能长期占住数 MB 内存。
+            self.headers = None
+            self.__dict__.pop("_request_body", None)
+
+    def parse_request(self) -> bool:
+        """给请求头加总字节上限（审查 security-core-2）；超限回 431 并关连接。"""
+        reader = self.rfile
+        if not isinstance(reader, _DeadlineReader):
+            return super().parse_request()
+        budget = _HeaderBudgetReader(reader, MAX_HEADER_BYTES)
+        self.rfile = budget
+        try:
+            return super().parse_request()
+        except _HeaderTooLarge:
+            self.close_connection = True
+            try:
+                self.send_error(
+                    HTTPStatus.REQUEST_HEADER_FIELDS_TOO_LARGE,
+                    "Request headers too large",
+                    f"请求头总字节数超过 {MAX_HEADER_BYTES} 字节上限",
+                )
+            except (ConnectionError, TimeoutError):
+                pass
+            return False
+        finally:
+            self.rfile = reader
 
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002, D102
         return  # 静默，避免刷屏
@@ -598,9 +814,12 @@ class ApiHandler(BaseHTTPRequestHandler):
             parsed = safe_urlsplit(self.path)
         except ValueError:
             self.close_connection = True
-            self._send(
-                HTTPStatus.BAD_REQUEST, {"ok": False, "error": "请求路径格式不合法"}
-            )
+            try:
+                self._send(
+                    HTTPStatus.BAD_REQUEST, {"ok": False, "error": "请求路径格式不合法"}
+                )
+            except (ConnectionError, TimeoutError):
+                pass
             return
         path = parsed.path.rstrip("/") or "/"
         query = urllib.parse.parse_qs(parsed.query)
@@ -608,14 +827,19 @@ class ApiHandler(BaseHTTPRequestHandler):
         if handler is None:
             # 审查 P3-35：模板路由（如 /api/accounts/{id}）也要参与方法判断。
             allowed = _allowed_methods(self.__class__, path)
-            if allowed:
-                self._send(
-                    HTTPStatus.METHOD_NOT_ALLOWED,
-                    {"ok": False, "error": f"{path} 只支持 {'/'.join(allowed)}"},
-                    extra_headers={"Allow": ", ".join(allowed)},
-                )
-            else:
-                self._serve_static(path)
+            try:
+                if allowed:
+                    self._send(
+                        HTTPStatus.METHOD_NOT_ALLOWED,
+                        {"ok": False, "error": f"{path} 只支持 {'/'.join(allowed)}"},
+                        extra_headers={"Allow": ", ".join(allowed)},
+                    )
+                else:
+                    self._serve_static(path)
+            except (ConnectionError, TimeoutError):
+                # 审查 security-core-1：写出有总时限后，客户端提前断开/慢读超时会在
+                # 写响应或静态文件时抛 ConnectionError/TimeoutError，不是 API 异常。
+                self.close_connection = True
             return
         try:
             handler({"query": query, "path": path}, self)
@@ -2270,7 +2494,11 @@ def routes_quality(
         flag = (query.get("mtu") or ["0"])[0].strip().lower()
         with_mtu = flag in ("1", "true", "yes")
         mtu_target = (query.get("mtu_target") or [""])[0].strip()
-        probe_url = str(store.get_setting("probe_url", "") or "")
+        # 审查 storage-config-8：settings 里从来没有写入点叫 probe_url（也不在
+        # _SETTING_KINDS 白名单里），以前读的是死配置。改为与 monitor.sample_quality
+        # 同口径：取首个启用账号的 probe_url。
+        accounts = store.list_accounts(enabled_only=True)
+        probe_url = str(accounts[0].probe_url or "") if accounts else ""
         diag = diagnose_mod.diagnose(
             probe_url, with_mtu=with_mtu, mtu_target=mtu_target
         )
@@ -2602,14 +2830,19 @@ def _install_dispatch(handler: type[ApiHandler]) -> None:
         if fn is None:
             # 审查 P3-35：模板路由（/api/accounts/{id} 等）也参与方法与 Allow 判断。
             allowed = _allowed_methods(handler, path)
-            if allowed:
-                self._send(
-                    HTTPStatus.METHOD_NOT_ALLOWED,
-                    {"ok": False, "error": f"{path} 只支持 {'/'.join(allowed)}"},
-                    extra_headers={"Allow": ", ".join(allowed)},
-                )
-            else:
-                self._serve_static(path)
+            try:
+                if allowed:
+                    self._send(
+                        HTTPStatus.METHOD_NOT_ALLOWED,
+                        {"ok": False, "error": f"{path} 只支持 {'/'.join(allowed)}"},
+                        extra_headers={"Allow": ", ".join(allowed)},
+                    )
+                else:
+                    self._serve_static(path)
+            except (ConnectionError, TimeoutError):
+                # 审查 security-core-1：写出有总时限后，客户端提前断开/慢读超时会在
+                # 写响应或静态文件时抛 ConnectionError/TimeoutError，不是 API 异常。
+                self.close_connection = True
             return
         if (
             getattr(handler, "auth_required", False)
@@ -2617,11 +2850,14 @@ def _install_dispatch(handler: type[ApiHandler]) -> None:
             and (route_method, path) not in public_api
             and (self.auth is None or not self.auth.authenticated(self.headers))
         ):
-            self._send(
-                HTTPStatus.UNAUTHORIZED,
-                {"ok": False, "error": "需要先登录控制台"},
-                extra_headers={"WWW-Authenticate": "Bearer"},
-            )
+            try:
+                self._send(
+                    HTTPStatus.UNAUTHORIZED,
+                    {"ok": False, "error": "需要先登录控制台"},
+                    extra_headers={"WWW-Authenticate": "Bearer"},
+                )
+            except (ConnectionError, TimeoutError):
+                self.close_connection = True
             return
         try:
             # 免令牌（服务绑在回环上）时，唯一的信任锚是「请求确实发向本机」。

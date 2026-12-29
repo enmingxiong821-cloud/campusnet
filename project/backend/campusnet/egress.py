@@ -144,21 +144,55 @@ def _resolve(host: str, port: int) -> tuple[int, Any]:
     return infos[0][0], infos[0][4]
 
 
+def _matches_stun_reply(data: bytes, txid: bytes, source: Any, addr: Any) -> bool:
+    """这个数据报是不是本次 STUN 请求的响应（来源地址 + 事务 ID 都对上）。"""
+    if len(data) < 20:
+        return False
+    if struct.unpack("!I", data[4:8])[0] != STUN_MAGIC or data[8:20] != txid:
+        return False
+    try:
+        if source and addr and (
+            str(source[0]) != str(addr[0]) or int(source[1]) != int(addr[1])
+        ):
+            return False
+    except (TypeError, ValueError, IndexError):
+        return False
+    return True
+
+
 def stun_exchange(
     sock: socket.socket, host: str, port: int = 3478, timeout: float = DEFAULT_TIMEOUT
 ) -> dict[str, Any]:
-    """在给定 UDP socket 上做一次 Binding；返回映射与耗时。"""
+    """在给定 UDP socket 上做一次 Binding；返回映射与耗时。
+
+    审查 monitor-concurrency-6：nat_mapping 复用同一个 socket 依次问多台服务器，
+    上一台超时后的迟到响应（或窗口内其它来源的 UDP 包）会先到达。这里在
+    deadline 内循环 recvfrom，来源地址/事务 ID 对不上的数据报丢弃后继续等，
+    直到收到本次请求的响应或超时。
+    """
     _, addr = _resolve(host, port)
     packet, txid = _binding_request()
     started = time.perf_counter()
-    sock.settimeout(max(0.2, timeout))
+    budget = max(0.2, timeout)
+    deadline = started + budget
+    sock.settimeout(budget)
     try:
         sock.sendto(packet, addr)
-        data, _ = sock.recvfrom(2048)
-    except socket.timeout as exc:
-        raise EgressError(f"{host}:{port} 超时（UDP 可能被网络拦截）") from exc
     except OSError as exc:
         raise EgressError(f"{host}:{port} 失败：{type(exc).__name__}") from exc
+    while True:
+        try:
+            data, source = sock.recvfrom(2048)
+        except socket.timeout as exc:
+            raise EgressError(f"{host}:{port} 超时（UDP 可能被网络拦截）") from exc
+        except OSError as exc:
+            raise EgressError(f"{host}:{port} 失败：{type(exc).__name__}") from exc
+        if _matches_stun_reply(data, txid, source, addr):
+            break
+        remaining = deadline - time.perf_counter()
+        if remaining <= 0:
+            raise EgressError(f"{host}:{port} 超时（未收到匹配的 STUN 响应）")
+        sock.settimeout(max(0.01, remaining))
     mapped = parse_binding_response(data, txid)
     mapped["server"] = f"{host}:{port}"
     mapped["latency_ms"] = round((time.perf_counter() - started) * 1000, 1)

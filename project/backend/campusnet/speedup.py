@@ -27,6 +27,7 @@ import sys
 import threading
 import time
 import urllib.request
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path, PureWindowsPath
 from typing import Any
@@ -112,6 +113,53 @@ class FixResult:
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+# 审查 monitor-concurrency-9：apply_fixes / restore_defaults 无互斥时，HTTP
+# （ThreadingHTTPServer）与 CLI 两个进程可能交错执行 netsh/注册表命令，DNS
+# 备份的整表读-改-写也会互相覆盖。照 failover.py：进程内 RLock + 基于数据库
+# 路径的跨进程文件锁。拿不到跨进程锁不抛异常，按本模块惯例返回一条失败结果。
+_TUNE_LOCK = threading.RLock()
+CROSS_PROCESS_LOCK_TIMEOUT = 30.0
+
+
+def _tune_lock_path() -> Path | None:
+    """跨进程锁文件路径：与数据库同目录（CAMPUSNET_DB 对其生效）。"""
+    try:
+        from .paths import db_path
+
+        db = Path(str(db_path()))
+    except Exception:  # noqa: BLE001 - 路径解析失败时只做进程内互斥
+        return None
+    if not str(db):
+        return None
+    return db.with_name(db.name + ".tune.lock")
+
+
+@contextmanager
+def _tune_process_lock():
+    """跨进程文件锁；等待超时 yield False，调用方给出明确「正在执行」结果。"""
+    path = _tune_lock_path()
+    if path is None:
+        yield True
+        return
+    from .lockfile import SingleInstance
+
+    lock = SingleInstance(path)
+    deadline = time.monotonic() + max(0.0, float(CROSS_PROCESS_LOCK_TIMEOUT))
+    while not lock.acquire():
+        if time.monotonic() >= deadline:
+            yield False
+            return
+        time.sleep(0.05)
+    try:
+        yield True
+    finally:
+        lock.release()
+
+
+def _tune_busy_result(key: str) -> FixResult:
+    return FixResult(key, "网速调优", "", False, "另一个 tune 正在执行，请稍后重试")
 
 
 def is_windows() -> bool:
@@ -610,8 +658,12 @@ def _qos_policy_command(remove: bool) -> list[str]:
             "-ErrorAction SilentlyContinue }"
         )
     else:
+        # 审查 security-surface-5：单引号转义与 bootstart.ps_quote 同一份实现（含弯引号
+        # U+2018–U+201B，PowerShell 会把弯引号也当字符串定界符）。
+        from .bootstart import ps_quote
+
         names = _qos_app_names()
-        quoted = ",".join("'" + name.replace("'", "''") + "'" for name in names)
+        quoted = ",".join(ps_quote(name) for name in names)
         # 已存在的策略若正好按序号逐个匹配这些进程名就什么都不做；否则先清掉前缀下的
         # 旧策略（含旧版只匹配 python.exe 的 CampusNet-Priority），再逐个重建。
         script = (
@@ -914,7 +966,29 @@ def apply_fixes(
     include_dns=True 时（审查 P2-57）：改前把原接口的 DNS 配置（自动获取还是
     静态列表）记进 settings 供 restore 回滚；接口当前是静态 DNS 时必须显式
     传 allow_static_dns_overwrite=True 才覆盖，避免悄悄换掉校内 DNS。
+    审查 monitor-concurrency-9：与 restore_defaults/CLI 串行执行。
     """
+    with _TUNE_LOCK:
+        with _tune_process_lock() as acquired:
+            if not acquired:
+                return [_tune_busy_result("tune_busy")]
+            return _apply_fixes_locked(
+                include_dns=include_dns,
+                dry_run=dry_run,
+                dns_servers_to_set=dns_servers_to_set,
+                aggressive=aggressive,
+                allow_static_dns_overwrite=allow_static_dns_overwrite,
+            )
+
+
+def _apply_fixes_locked(
+    include_dns: bool = False,
+    dry_run: bool = False,
+    *,
+    dns_servers_to_set: list[str] | None = None,
+    aggressive: bool = False,
+    allow_static_dns_overwrite: bool = False,
+) -> list[FixResult]:
     results: list[FixResult] = []
 
     def run_cmd(key: str, name: str, args: list[str]) -> None:
@@ -1013,7 +1087,23 @@ def restore_defaults(
     恢复静态列表，只有原本是自动获取才 source=dhcp。没有记录 `dns_interface`
     时也不再碰本机其他手动配置的静态 DNS 接口（审查 P2-57 复核补充），只恢复
     自己改过、留有备份的接口；旧版本只记了接口名没备份时保留 source=dhcp 兜底。
+    审查 monitor-concurrency-9：与 apply_fixes/CLI 串行执行。
     """
+    with _TUNE_LOCK:
+        with _tune_process_lock() as acquired:
+            if not acquired:
+                return [_tune_busy_result("tune_busy")]
+            return _restore_defaults_locked(
+                dry_run=dry_run, dns_interface=dns_interface, aggressive=aggressive
+            )
+
+
+def _restore_defaults_locked(
+    dry_run: bool = False,
+    *,
+    dns_interface: str = "",
+    aggressive: bool = False,
+) -> list[FixResult]:
     results: list[FixResult] = []
 
     def run_cmd(key: str, name: str, args: list[str]) -> None:

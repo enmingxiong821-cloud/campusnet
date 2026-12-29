@@ -195,6 +195,12 @@ String normalizeBaseUrl(String input, {int defaultPort = 2268}) {
   // Uri.host 会把 IPv6 字面量的方括号去掉（`[::1]` → `::1`），直接拼回去
   // 得到的是 `http://::1:2268`，既不是合法 URL，也连不上。
   final host = uri.host;
+  // 审查 extension-mobile-8：`192.168.01.5` 这类前导零 IPv4 段 InternetAddress.tryParse
+  // 不认（返回 null），后续算广播地址会静默失败；保存时就拒绝。
+  if (RegExp(r'^\d{1,3}(\.\d{1,3}){3}$').hasMatch(host) &&
+      host.split('.').any((part) => part.length > 1 && part.startsWith('0'))) {
+    throw FormatException('IPv4 地址不能有前导零：$host');
+  }
   final authority = host.contains(':') ? '[$host]' : host;
   final buffer = StringBuffer('${uri.scheme}://$authority:$port');
   if (uri.path.isNotEmpty && uri.path != '/') {

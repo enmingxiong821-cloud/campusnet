@@ -750,3 +750,62 @@ def test_restrict_permissions_covers_journal_sidecar(tmp_db, monkeypatch) -> Non
     )
     store._restrict_permissions()
     assert (str(journal), 0o600) in seen
+
+
+# ------ review4 security-surface-4 / storage-config-2 ------
+
+
+def test_delete_account_anonymizes_its_events(store: Store) -> None:
+    """security-surface-4：删号不删 events；留在表里的账号名/学号前缀要打码。"""
+    from campusnet import stealth as stealth_mod
+
+    account_id = store.add_account(
+        Account(
+            name="张三",
+            portal_url="http://10.0.0.1/",
+            username="20231234567",
+            password="p",
+        )
+    )
+    store.add_event(
+        "张三(20231234567): 探活失败 offline - x",
+        level="warning",
+        stage="probe",
+        account_id=account_id,
+    )
+    store.add_event("其它事件", level="info", account_id=None)
+
+    assert store.delete_account(account_id) is True
+
+    messages = [item["message"] for item in store.list_events(limit=10)]
+    joined = "\n".join(messages)
+    assert "张三" not in joined and "20231234567" not in joined
+    assert stealth_mod.mask_name("张三") in joined
+    assert "其它事件" in messages  # 不分账号的系统事件不受影响
+
+
+def test_add_usage_sample_clamps_out_of_range_integers(store: Store, account: Account) -> None:
+    """storage-config-2：超 SQLite 64 位范围的整数字段按未知落 NULL，不能抛 OverflowError。"""
+    account_id = store.add_account(account)
+    sample_id = store.add_usage_sample(
+        account_id,
+        {
+            "online": True,
+            "sum_bytes": 10**20,
+            "sum_seconds": 2**63,
+            "user_balance": -(2**63) - 1,
+            "wallet_balance": float("inf"),
+            "devices": 10**30,
+        },
+    )
+    assert sample_id > 0
+    latest = store.latest_usage_sample(account_id)
+    assert latest is not None
+    assert latest["sum_bytes"] is None and latest["sum_seconds"] is None
+    assert latest["user_balance"] is None and latest["wallet_balance"] is None
+    assert latest["devices"] is None
+    # 边界值本身仍可落库
+    store.add_usage_sample(account_id, {"online": True, "sum_bytes": 2**63 - 1, "devices": 0})
+    latest = store.latest_usage_sample(account_id)
+    assert latest is not None
+    assert latest["sum_bytes"] == 2**63 - 1 and latest["devices"] == 0

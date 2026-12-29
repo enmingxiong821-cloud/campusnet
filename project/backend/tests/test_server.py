@@ -35,7 +35,7 @@ def api(store: Store):  # noqa: ANN001
 
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     httpd.daemon_threads = True
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thread.start()
     out = _Api(f"http://127.0.0.1:{httpd.server_address[1]}")
     out.manager = manager
@@ -61,7 +61,7 @@ def auth_api(store: Store):  # noqa: ANN001
 
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     httpd.daemon_threads = True
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thread.start()
     out = _Api(f"http://127.0.0.1:{httpd.server_address[1]}")
     out.manager = manager
@@ -86,7 +86,7 @@ def proxy_api(store: Store):  # noqa: ANN001
 
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     httpd.daemon_threads = True
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thread.start()
     out = _Api(f"http://127.0.0.1:{httpd.server_address[1]}")
     out.manager = manager
@@ -1498,23 +1498,49 @@ def test_unknown_api_path_returns_json_404(api: _Api) -> None:
     assert status == 404 and data["ok"] is False
 
 
-def test_probe_endpoint(api: _Api) -> None:
+def test_probe_endpoint(api: _Api, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: ANN001
+    # 不真连 127.0.0.1:9：Windows 连死端口被拒要 ~1s，这里只验路由接线与响应形状。
+    monkeypatch.setattr(
+        server_mod.probe_mod,
+        "probe",
+        lambda url, timeout=5.0, insecure=False: server_mod.probe_mod.ProbeResult(
+            False, "unreachable", "stub", url
+        ),
+    )
     status, data = call(f"{api}/api/probe?url=http://127.0.0.1:9/x&timeout=2")
     assert status == 200
-    assert "result" in data and isinstance(data["result"]["online"], bool)
+    assert data["result"]["online"] is False and data["result"]["status"] == "unreachable"
 
 
-def test_detect_portal_endpoint(api: _Api) -> None:
+def test_detect_portal_endpoint(api: _Api, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: ANN001
+    monkeypatch.setattr(server_mod.probe_mod, "detect_portal_url", lambda url: "")
     status, data = call(f"{api}/api/detect-portal?url=http://127.0.0.1:9/x")
     assert status == 200
-    assert "portal_url" in data
+    assert data["portal_url"] == "" and data["hint"]
 
 
-def test_discover_endpoint_without_scan(api: _Api) -> None:
+def test_discover_endpoint_without_scan(api: _Api, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: ANN001
+    seen: dict = {}
+
+    def fake_discover(seed: str = "", timeout: float = 4.0, include_gateway_scan: bool = True):
+        seen.update(seed=seed, timeout=timeout, include_gateway_scan=include_gateway_scan)
+        return {
+            "ok": False,
+            "candidates": [],
+            "probe_candidates": ["http://probe.test/"],
+            "hints": ["未能自动发现门户"],
+        }
+
+    monkeypatch.setattr(server_mod.discovery, "discover", fake_discover)
     status, data = call(
         f"{api}/api/discover?seed=http://127.0.0.1:9/x&timeout=1&scan=0"
     )
     assert status == 200
+    assert seen == {
+        "seed": "http://127.0.0.1:9/x",
+        "timeout": 1.0,
+        "include_gateway_scan": False,
+    }
     assert data["ok"] is True
     assert data["report"]["ok"] is False
     assert data["report"]["probe_candidates"]
@@ -2264,7 +2290,7 @@ def test_base_dispatch_handles_all_methods(
     handler = server_mod.build_handler(store, MonitorManager())
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     httpd.daemon_threads = True
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thread.start()
     base = f"http://127.0.0.1:{httpd.server_address[1]}"
     try:
@@ -2918,7 +2944,7 @@ def test_idle_connection_is_closed_by_header_read_timeout(store: Store) -> None:
 
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     httpd.daemon_threads = True
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thread.start()
     base = f"http://127.0.0.1:{httpd.server_address[1]}"
     sock = socket.create_connection(httpd.server_address, timeout=5)
@@ -3286,7 +3312,7 @@ def test_tls_server_marks_cookie_secure(store: Store, tmp_path: Path) -> None:  
     httpd.socket = ctx.wrap_socket(
         httpd.socket, server_side=True, do_handshake_on_connect=False
     )
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thread.start()
     body = json.dumps({"token": "t" * 43}).encode()
     request = (
@@ -3902,7 +3928,7 @@ def test_quiet_server_caps_concurrent_connections(store: Store) -> None:
     server_mod._install_dispatch(handler)
     httpd = _OneConnectionServer(("127.0.0.1", 0), handler)
     httpd.daemon_threads = True
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thread.start()
     port = httpd.server_address[1]
     try:

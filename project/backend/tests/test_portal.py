@@ -544,7 +544,7 @@ def test_fetch_non_http_response_returns_error() -> None:
             return
 
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), _BannerHandler)
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thread.start()
     try:
         url = f"http://127.0.0.1:{httpd.server_address[1]}/"
@@ -597,3 +597,30 @@ def test_drcom_and_ruijie_login_convert_http_exception(monkeypatch: pytest.Monke
     ruijie_result = portal_mod.ruijie_login(Account(**base, login_mode="ruijie"))
     assert drcom_result.state == "error"
     assert ruijie_result.state == "error"
+
+
+# ---------- 审查 review4 login-protocols-6：script/style 文案不参与判定 ----------
+
+
+def test_classify_ignores_failure_marker_inside_script() -> None:
+    """成功页内联脚本里的「密码错误」不能把登录判成终态失败。"""
+    body = (
+        '<html><script>var msgMap={1:"密码错误",2:"登录成功"};</script>'
+        "<div>登录成功</div></html>"
+    )
+    r = classify_response(body, 200, "http://10.0.0.1/srun_portal_success?ac_id=1")
+    assert r.state == "success" and r.ok
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "<div>当前已在线设备数：2</div>",
+        "<div>已在线时长 02:13:45</div>",
+        "<div>当前已在线用户：3</div>",
+    ],
+)
+def test_classify_online_device_count_is_not_already_online(body: str) -> None:
+    """「已在线」必须按短语匹配，不能命中「已在线设备数 / 已在线时长」。"""
+    r = classify_response(body, 200, "http://10.0.0.1/eportal/portal/login")
+    assert r.state == "failed"

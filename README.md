@@ -234,7 +234,7 @@ python utils/run.py bind                 # 列出账号绑定与当前解析到�
 python utils/run.py bind 2 WLAN          # 给 2 号账号绑定 WLAN（支持名字子串或本机 IPv4）
 python utils/run.py bind 2 --clear       # 解绑，恢复默认路由
 
-# 自动识别门户类型（先按规则与页面特征给候选，依次尝试 srun / eportal / drcom / ruijie / http，最多 3 个）
+# 自动识别门户类型（先按规则与页面特征给候选，依次尝试 srun / ruijie / eportal / drcom / http，最多 3 个）
 python utils/run.py add --name 自动识别 --portal http://10.0.0.1/eportal/portal/login \
   --username 20240003 --password 你的密码 --login-mode auto
 # 逃生舱：任意附加字段直接注入（可重复，优先于 --extra），如旧版 Dr.COM 的 R1/R3/para
@@ -401,6 +401,8 @@ python utils/run.py repair --all
 python utils/run.py repair --reset
 
 # 插件扩展点：列出 / 手动执行（插件目录见 plugins/README.md）
+# 示例插件 notify_echo 默认 enabled=false（只列出不执行，手动 run 也会拒绝）；
+# 要先跑它，先把 plugins/notify_echo/plugin.json 的 enabled 改成 true
 python utils/run.py plugin list
 python utils/run.py plugin run notify_echo --payload '{"hello":"world"}'
 
@@ -425,7 +427,7 @@ python utils/run.py serve
 | 一键提速 | `tune --fix`；`POST /api/speed/fix {confirm:true}` | 应用 netsh / 注册表 / powercfg 可逆设置；`--dns` 额外把承载默认路由的接口首选 / 备用 DNS 换成实测最快的两个公网 DNS（仅对自动获取 DNS 的接口生效；接口当前是静态 DNS 时该项会失败并提示，不会改动）；`--max` 激进档再关网卡电源管理、调网卡高级属性（关中断合并 / 节能以太网 / 环保节能 / Power Saving Mode，RSS 队列与收发缓冲区调到驱动允许的上限，驱动没暴露的项自动跳过）、给本机 python 流量加 QoS DSCP 46（EF），并在活动的物理网卡接口上写 `TcpAckFrequency=1` / `TCPNoDelay=1` / `TcpDelAckTicks=0`，同时开 `pacingprofile=always`、`maxsynretransmissions=2` |
 | 恢复默认 | `tune --restore`；`POST /api/speed/fix {confirm:true, restore:true}` | TCP 参数回 default、删除写过的注册表值、无线节能回 1；DNS 只恢复 `tune --fix --dns` 记录且有备份的那张网卡（从未跑过 `--dns` 时不碰任何 DNS），不再把所有网卡一起清成 DHCP；`--max` 同时删除低延迟注册表值、把网卡高级属性重置回驱动默认（`Reset-NetAdapterAdvancedProperty`），并恢复网卡电源管理、pacing 与 SYN 重试次数 |
 | 多网卡多拨 | `add --iface`；`bind`；`GET/POST/PUT /api/accounts`；`GET /api/network/interfaces` | 账号可绑定网卡名（精确 / 子串）或本机 IPv4；HTTP 系登录（http / srun / drcom / ruijie）、探活、SRUN 的 `ip` 参数、手动登录与注销全部从该网卡的源地址发出（urllib `source_address`），一块网卡一个账号互不顶号；浏览器登录与 PPPoE/802.1X 不走这条链路；网卡解析失败直接判 `failed` 并跳过登录，绝不退回默认路由；留空行为与旧版完全一致；schema v9 新增 `accounts.interface`，控制台账号表单带网卡下拉、列表显示绑定 |
-| 自动识别登录 | `login_mode=auto`；`add --login-mode auto`；控制台登录方式选「自动识别」 | 打开门户页按 profiles + 正文特征识别厂商，候选顺序（最多 3 个）逐个尝试：srun / eportal / drcom / ruijie / http，命中即停；凭据被拒（terminal）立即停手；按规则自动采用建议的密码编码；注销同理按 URL 特征挑协议并退回通用注销；CLI `--option KEY=VALUE`（可重复）任意注入附加字段（如 Dr.COM 旧版 `R1/R3/para`），优先于 `--extra` |
+| 自动识别登录 | `login_mode=auto`；`add --login-mode auto`；控制台登录方式选「自动识别」 | 打开门户页按 profiles + 正文特征识别厂商，候选顺序（最多 3 个）逐个尝试：srun / ruijie / eportal / drcom / http，命中即停；凭据被拒（terminal）立即停手；按规则自动采用建议的密码编码；注销同理按 URL 特征挑协议并退回通用注销；CLI `--option KEY=VALUE`（可重复）任意注入附加字段（如 Dr.COM 旧版 `R1/R3/para`），优先于 `--extra` |
 | 经典 ePortal（ACSetting） | `login-mode eportal`；profile `eportal-acsetting` | 旧一代 Dr.COM / 华为 AC：`POST {origin}/eportal/?c=ACSetting&a=Login&wlanuserip=…&mac=…`，表单 `DDDDD/upass/R1/R2/R3/R6/para/0MKKey`（`R1/R3/para` 可用 `--option` 覆盖）；`Msg=00` 成功、`msga` 为原因；门户地址未写端口时按 80 → 801 → 803 依次尝试；`discover`/`auto` 命中 `acsetting`/`DDDDD` 时建议 `eportal` |
 | 暂停时段 | 设置项 `quiet_hours`；控制台「暂停时段」输入框 | 形如 `23:30-07:00`（可跨午夜）；窗口内掉线只探活不自动登录，状态记 unknown 不计失败，一天一条事件；窗口结束自动恢复；`--force-login` 与手动登录不受限制；`PUT /api/settings` 校验格式 |
 | Dr.COM 旧版兼容 | `login-mode drcom` | 取不到 `loadConfig` 的 `rcn` 令牌时不再直接判死：按旧版 ePortal JSONP 直接请求 `portal/login`（不带 rcn 参数），响应判定沿用 `result/ret_code/msg`；`detail` 标注 `rcn=yes/no` |
@@ -949,9 +951,10 @@ python -m pytest project/backend/tests detection audit -q
 node project/frontend/extension/test-background.js
 ```
 
-测试命令必须带上 `project/backend/tests detection audit`：请显式列出测试目录，避免把
-临时目录/子模块里的测试也收集进来；`detection` 与 `audit` 是仓库里的另外两个测试
-目录，漏掉它们会少跑工装用例（与 CI 一致）。
+`pyproject.toml` 的 `testpaths` 已把裸 `python -m pytest -q` 限定到
+`project/backend/tests`、`detection`、`audit`，与上面显式写目录的命令等价；显式写出来
+更醒目。`detection` 与 `audit` 是仓库里的另外两个测试目录，漏掉它们会少跑工装用例
+（与 CI 一致）。
 
 合并前，把「用户能感知到的变化」补进 [CHANGELOG.md](CHANGELOG.md) 顶部的「未发布」一节
 （新版本打 tag 前先记在那里，打 tag 时再整体挪到新版本号的 `## [x.y.z]` 段下）。
@@ -998,7 +1001,7 @@ project/frontend/
 |---|---|---|
 | `CAMPUSNET_API_PORT` | 2268 | 服务端口 |
 | `CAMPUSNET_DB` | `database/campusnet.db` | 数据库路径 |
-| `CAMPUSNET_HOME` | 系统用户数据目录 | 数据根目录（数据库、日志、密钥）；**仅冻结版（单文件程序）生效**，源码运行请用 `CAMPUSNET_DB` |
+| `CAMPUSNET_HOME` | 系统用户数据目录 | 数据根目录（数据库、日志、令牌）；**仅冻结版（单文件程序）生效**，源码运行请用 `CAMPUSNET_DB`。加密密钥不在这个目录：默认固定在 `~/.campusnet_obf.key`，可用 `CAMPUSNET_KEY_FILE` 覆盖 |
 | `CAMPUSNET_OBF_KEY` | 自动生成 | 密码混淆密钥 |
 | `CAMPUSNET_TRUST_PROXY` | 关 | 服务前面放了反向代理时才设 `1`（见 [SECURITY.md](SECURITY.md)） |
 | `CAMPUSNET_STEALTH_PROFILE` | `chrome` | 浏览器指纹档位：`chrome` / `edge` / `firefox` / `random` |
@@ -1009,7 +1012,8 @@ project/frontend/
 
 ### 控制台 API
 
-网页控制台、命令行与浏览器扩展都走同一套 HTTP 接口。接口有**版本化路径**
+网页控制台与浏览器扩展走同一套 HTTP 接口；命令行（`utils/run.py`）直接调用同一套后端
+模块，不经过 HTTP。接口有**版本化路径**
 `/api/v1/...`（不带 v1 的旧路径仍然可用，老客户端不受影响）：
 
 ```

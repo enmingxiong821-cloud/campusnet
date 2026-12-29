@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 from campusnet import cli
 from campusnet import paths as paths_mod
-from campusnet.storage import Store
+from campusnet.storage import Account, Store
 
 
 def _isolated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Store:
@@ -540,27 +540,446 @@ def test_install_ps1_iterates_python_candidates(tmp_path: Path) -> None:
     (bindir / "py.cmd").write_text("@echo off\r\necho Python 3.9.7\r\nexit /b 0\r\n", encoding="ascii")
     (bindir / "python.cmd").write_text("@echo off\r\necho Python was not found\r\nexit /b 9009\r\n", encoding="ascii")
     (bindir / "python3.cmd").write_text("@echo off\r\necho Python 3.12.4\r\nexit /b 0\r\n", encoding="ascii")
-    from campusnet.charset import decode_bytes
-
-    def probe(path_dir: Path) -> tuple[int, str]:
-        proc = subprocess.run(
-            [
-                exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script),
-                "-DryRun", "-InstallDir", str(tmp_path / "inst"),
-            ],
-            capture_output=True,
-            timeout=60,
-            env=dict(os.environ, PATH=str(path_dir)),
-        )
-        return proc.returncode, decode_bytes((proc.stdout or b"") + (proc.stderr or b""))
-
-    rc, out = probe(bindir)
-    assert rc == 0, out
-    assert "[OK]  Python：Python 3.12.4" in out
-
     bad = tmp_path / "bad"
     bad.mkdir()
     (bad / "py.cmd").write_text("@echo off\r\necho Python 3.8.1\r\nexit /b 0\r\n", encoding="ascii")
-    rc, out = probe(bad)
-    assert rc == 1, out
-    assert "没找到 Python 3.10+" in out
+
+    # 两次预演塞进同一个 PowerShell 进程（原来各起一次 powershell.exe，冷启动占 4s+）。
+    # install.ps1 的 exit 1 在 & 调用下只结束该脚本并设置 $LASTEXITCODE，外层继续。
+    out1 = tmp_path / "good.txt"
+    out2 = tmp_path / "bad.txt"
+
+    def ps_sq(value: Path | str) -> str:
+        return str(value).replace("'", "''")
+
+    wrapper = tmp_path / "run_two.ps1"
+    wrapper.write_text(
+        "$ErrorActionPreference = 'Continue'\n"
+        f"$env:PATH = '{ps_sq(bindir)}'\n"
+        f"$out1 = & '{ps_sq(script)}' -DryRun -InstallDir '{ps_sq(tmp_path / 'inst1')}' *>&1 | Out-String\n"
+        "$code1 = $LASTEXITCODE\n"
+        f"[IO.File]::WriteAllText('{ps_sq(out1)}', $out1, [Text.Encoding]::UTF8)\n"
+        f"$env:PATH = '{ps_sq(bad)}'\n"
+        f"$out2 = & '{ps_sq(script)}' -DryRun -InstallDir '{ps_sq(tmp_path / 'inst2')}' *>&1 | Out-String\n"
+        "$code2 = $LASTEXITCODE\n"
+        f"[IO.File]::WriteAllText('{ps_sq(out2)}', $out2, [Text.Encoding]::UTF8)\n"
+        "Write-Output ('CODES|' + $code1 + '|' + $code2)\n",
+        encoding="utf-8-sig",
+    )
+    proc = subprocess.run(
+        [exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(wrapper)],
+        capture_output=True,
+        timeout=120,
+    )
+    assert proc.returncode == 0, (proc.stdout or b"") + (proc.stderr or b"")
+    codes = [
+        line.decode("utf-8", errors="replace").strip()
+        for line in (proc.stdout or b"").splitlines()
+    ]
+    code_line = next(line for line in codes if line.startswith("CODES|"))
+    rc1, rc2 = (int(part) for part in code_line.split("|")[1:3])
+    text1 = out1.read_text(encoding="utf-8-sig", errors="replace")
+    text2 = out2.read_text(encoding="utf-8-sig", errors="replace")
+
+    assert rc1 == 0, text1
+    assert "[OK]  Python：Python 3.12.4" in text1
+    assert rc2 == 1, text2
+    assert "没找到 Python 3.10+" in text2
+
+
+# ---------- review4 G5_cli：审查 cli-api-* 回归 ----------
+
+
+def _add_account(store: Store, **kwargs) -> int:  # noqa: ANN003
+    base = dict(
+        name="账号",
+        portal_url="http://10.0.0.1/login",
+        username="u1",
+        password="p1",
+    )
+    base.update(kwargs)
+    return store.add_account(Account(**base))
+
+
+# ---------- cli-api-1：口令文件编码 ----------
+
+
+def test_cred_passphrase_file_accepts_gbk_and_utf16(
+    tmp_path: Path, monkeypatch, capsys: pytest.CaptureFixture
+) -> None:
+    """审查 cli-api-1：GBK 与 PowerShell 5.1 默认的 UTF-16LE 口令文件都要能读。"""
+    from campusnet import credentials as cred_mod
+    from campusnet.cli.account import _decode_passphrase_bytes
+
+    assert _decode_passphrase_bytes("口令".encode("gbk")) == "口令"
+    assert _decode_passphrase_bytes("pw\n".encode("utf-16")) == "pw\n"
+    assert _decode_passphrase_bytes("pw\n".encode("utf-8-sig")) == "pw\n"
+
+    source = _isolated(tmp_path, monkeypatch)
+    _add_account(source)
+    envelope = cred_mod.export_accounts(source, "迁移口令", iterations=1000)
+    creds = cred_mod.write_export(envelope, tmp_path / "creds.json")
+    assert creds.exists()
+
+    for name, encoding in (
+        ("gbk.txt", "gbk"),
+        ("utf16.txt", "utf-16"),
+        ("utf8bom.txt", "utf-8-sig"),
+    ):
+        passfile = tmp_path / name
+        passfile.write_bytes("迁移口令\n".encode(encoding))
+        monkeypatch.setenv("CAMPUSNET_DB", str(tmp_path / f"target-{name}.db"))
+        rc = cli.main(
+            ["cred", "import", "--file", str(creds), "--passphrase-file", str(passfile)]
+        )
+        captured = capsys.readouterr()
+        assert rc == 0, (name, captured.err)
+        assert "Traceback" not in captured.err + captured.out
+        assert len(Store().list_accounts()) == 1
+
+
+# ---------- cli-api-4：logout --all --json 空集 ----------
+
+
+def test_logout_all_json_without_enabled_accounts_is_pure_json(
+    tmp_path: Path, monkeypatch, capsys: pytest.CaptureFixture
+) -> None:
+    """审查 cli-api-4：没有启用账号时 logout --all --json 的 stdout 必须是合法 JSON。"""
+    _isolated(tmp_path, monkeypatch)
+    rc = cli.main(["logout", "--all", "--json"])
+    payload = json.loads(capsys.readouterr().out)
+    assert rc == 0 and payload == {
+        "ok": True,
+        "results": [],
+        "message": "没有启用中的账号。",
+    }
+
+    rc = cli.main(["logout", "--all", "--resume", "--json"])
+    payload = json.loads(capsys.readouterr().out)
+    assert rc == 0 and payload == {
+        "ok": True,
+        "resumed": 0,
+        "accounts": [],
+        "message": "没有启用中的账号。",
+    }
+
+    store = Store()
+    _add_account(store, name="停用", enabled=False)
+    rc = cli.main(["logout", "--all", "--json"])
+    payload = json.loads(capsys.readouterr().out)
+    assert rc == 0 and payload["results"] == []
+
+
+# ---------- cli-api-5：ddns --json 退出码与错误体 ----------
+
+
+def test_ddns_status_json_exit_code_and_update_error_json(
+    tmp_path: Path, monkeypatch, capsys: pytest.CaptureFixture
+) -> None:
+    """审查 cli-api-5：未配置时 ddns --json 退 1；--update --json 失败也输出 JSON 错误体。"""
+    from campusnet import ddns as ddns_mod
+
+    _isolated(tmp_path, monkeypatch)
+    status_payload = {
+        "ok": False,
+        "enabled": True,
+        "configured": False,
+        "provider": "cloudflare",
+        "domain": "",
+        "domains": [],
+        "record_type": "A",
+        "zone_set": False,
+        "token_set": False,
+        "key_id_set": False,
+        "source": "local",
+        "source_arg_set": False,
+        "interface": "",
+        "ttl": 600,
+        "interval": 300,
+        "last": {},
+        "current": None,
+        "error": "",
+    }
+    monkeypatch.setattr(ddns_mod, "status", lambda store: dict(status_payload))
+    rc = cli.main(["ddns", "--json"])
+    payload = json.loads(capsys.readouterr().out)
+    assert rc == 1 and payload["configured"] is False
+
+    monkeypatch.setattr(
+        ddns_mod, "status", lambda store: {**status_payload, "ok": True, "configured": True}
+    )
+    rc = cli.main(["ddns", "--json"])
+    assert rc == 0
+    capsys.readouterr()
+
+    def boom(*a, **k):  # noqa: ANN002, ANN003, ANN202
+        raise ddns_mod.DdnsError("DDNS 未配置")
+
+    monkeypatch.setattr(ddns_mod, "update", boom)
+    rc = cli.main(["ddns", "--update", "--json"])
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert rc == 1 and payload == {"ok": False, "error": "DDNS 未配置"}
+    assert "DDNS 更新失败" in captured.err
+
+    rc = cli.main(["ddns", "--update"])
+    captured = capsys.readouterr()
+    assert rc == 1 and captured.out == "" and "DDNS 更新失败" in captured.err
+
+
+# ---------- cli-api-6：wifi --connect 空白规则 ----------
+
+
+def test_wifi_connect_whitespace_rules_fail_like_best(
+    tmp_path: Path, monkeypatch, capsys: pytest.CaptureFixture
+) -> None:
+    """审查 cli-api-6：--connect 纯空白规则不能走「跳过无线连接」的成功路径。"""
+    from campusnet import wifi as wifi_mod
+
+    _isolated(tmp_path, monkeypatch)
+    called: list = []
+    monkeypatch.setattr(wifi_mod, "connect_campus_wifi", lambda *a, **k: called.append(1))
+    monkeypatch.setattr(wifi_mod, "connect_best", lambda *a, **k: called.append(2))
+
+    rc = cli.main(["wifi", "--connect", "   ", "--json"])
+    payload = json.loads(capsys.readouterr().out)
+    assert rc == 1 and payload["ok"] is False
+    assert "SSID 规则为空" in payload["detail"]
+
+    rc = cli.main(["wifi", "--connect", "   "])
+    captured = capsys.readouterr()
+    assert rc == 1 and "SSID 规则为空" in captured.err and captured.out == ""
+    assert called == []
+
+
+# ---------- cli-api-7：curl --apply 校验对齐 ----------
+
+
+def test_curl_apply_rejects_bad_landing_url_without_writing(
+    tmp_path: Path, monkeypatch, capsys: pytest.CaptureFixture
+) -> None:
+    """审查 cli-api-7：Referer 无主机的落地页不能让 curl --apply 写入坏 portal_url。"""
+    from campusnet.credentials import validate_account
+
+    _isolated(tmp_path, monkeypatch)
+    assert cli.main(_add_argv([])) == 0
+    capsys.readouterr()
+    curl_text = (
+        "curl 'http://10.0.0.1/eportal/InterFace.do?method=login' -X POST "
+        "-H 'Referer: http:///x' --data 'userId=u1&upass=p1'"
+    )
+    rc = cli.main(["curl", "--text", curl_text, "--account", "1", "--apply"])
+    captured = capsys.readouterr()
+    assert rc == 0, captured.err
+    account = Store().list_accounts()[0]
+    assert account.portal_url == "http://10.0.0.1/login"
+    assert validate_account(account) is None
+
+    # validate_account 拒绝时把错误写进 stderr 并退 2，库里的账号不被改坏
+    monkeypatch.setattr(
+        "campusnet.credentials.validate_account",
+        lambda account: "门户地址必须是 http:// 或 https:// 开头的绝对地址",
+    )
+    rc = cli.main(["curl", "--text", curl_text, "--account", "1", "--apply"])
+    captured = capsys.readouterr()
+    assert rc == 2 and "campusnet curl: error" in captured.err
+    assert Store().list_accounts()[0].portal_url == "http://10.0.0.1/login"
+
+
+# ---------- cli-api-8：add 空白密码 ----------
+
+
+def test_add_rejects_whitespace_only_password_like_api(
+    tmp_path: Path, monkeypatch, capsys: pytest.CaptureFixture
+) -> None:
+    """审查 cli-api-8：纯空白 --密码 不能当真实密码入库；非空白保留原文。"""
+    _isolated(tmp_path, monkeypatch)
+    rc = cli.main(
+        [
+            "add", "--name", "a", "--portal", "http://10.0.0.1/login",
+            "--username", "u", "--password", "   ",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == 2 and "认证密码不能为空" in captured.err
+    assert Store().list_accounts() == []
+
+    rc = cli.main(
+        [
+            "add", "--name", "a", "--portal", "http://10.0.0.1/login",
+            "--username", "u", "--password", " p ",
+        ]
+    )
+    assert rc == 0
+    assert Store().list_accounts()[0].password == " p "
+
+
+# ---------- cli-api-9：提权重放分路 stdout / stderr ----------
+
+
+def test_relaunch_elevated_keeps_child_stderr_off_stdout_in_json(
+    monkeypatch, tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
+    """审查 cli-api-9：子进程 stdout/stderr 分开重定向，--json 下 stderr 文本不污染 stdout。"""
+    import subprocess as subprocess_mod
+    import sys
+
+    from campusnet.cli import net as net_mod
+
+    log = tmp_path / "campusnet_tune_elevated.log"
+    err_log = tmp_path / "campusnet_tune_elevated.log.err"
+    monkeypatch.setattr("tempfile.gettempdir", lambda: str(tmp_path))
+    monkeypatch.setattr("shutil.which", lambda name: "/usr/bin/powershell")
+    monkeypatch.setattr(sys, "argv", ["run.py", "tune", "--fix", "--json"])
+    seen: dict = {}
+
+    class _Proc:
+        returncode = 0
+
+    def fake_run(cmd, timeout=None, **kwargs):  # noqa: ANN001, ANN003, ANN202
+        seen["cmd"] = cmd
+        log.write_text('{"ok": false}\n', encoding="utf-8")
+        err_log.write_text("失败：需要管理员\n", encoding="utf-8")
+        return _Proc()
+
+    monkeypatch.setattr(subprocess_mod, "run", fake_run)
+    rc = net_mod._relaunch_elevated("campusnet_tune_elevated.log", "tune", as_json=True)
+    captured = capsys.readouterr()
+    assert rc == 0
+    assert json.loads(captured.out) == {"ok": False}
+    assert "失败：需要管理员" not in captured.out
+    assert "失败：需要管理员" in captured.err
+    assert " 2> " in seen["cmd"][3]
+
+
+# ---------- cli-api-10：failover --auto 校验先于提权 ----------
+
+
+def test_failover_auto_missing_primary_backup_does_not_elevate(
+    monkeypatch, capsys: pytest.CaptureFixture
+) -> None:
+    """审查 cli-api-10：--auto 缺 --primary/--backup 时先报参数错退 2，不触发 UAC 提权。"""
+    from campusnet.cli import net as net_mod
+
+    elevated: list = []
+    monkeypatch.setattr(net_mod, "_failover_needs_elevation", lambda args: True)
+    monkeypatch.setattr(
+        net_mod, "_relaunch_elevated", lambda *a, **k: elevated.append((a, k)) or 0
+    )
+    rc = cli.main(["failover", "--auto", "--json"])
+    err = capsys.readouterr().err
+    assert rc == 2 and "--auto 至少需要 --primary 或 --backup 之一" in err
+    assert elevated == []
+
+
+# ---------- cli-api-11：账号 ID 溢出 ----------
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["check", "--account", "{huge}"],
+        ["logout", "--account", "{huge}"],
+        ["usage", "--account", "{huge}"],
+        ["idle-probe", "--account", "{huge}"],
+        ["curl", "--text", "curl 'http://10.0.0.1/login' --data 'a=b'", "--account", "{huge}"],
+        ["bind", "{huge}"],
+    ],
+)
+def test_cli_account_id_overflow_is_rejected_without_traceback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture,
+    argv: list[str],
+) -> None:
+    """审查 cli-api-11：超过 2^63-1 的账号 ID 退 2，不让 sqlite3 抛 OverflowError。"""
+    store = _isolated(tmp_path, monkeypatch)
+    _add_account(store)
+    huge = str(2**63)
+    rc = cli.main([part.format(huge=huge) for part in argv])
+    captured = capsys.readouterr()
+    assert rc == 2, (argv, captured.err)
+    assert "Traceback" not in captured.err + captured.out
+    assert "超出" in captured.err
+
+
+# ---------- cli-api-12：discover --timeout 校验 ----------
+
+
+@pytest.mark.parametrize("value", ["-1", "0", "nan", "inf", "601"])
+def test_discover_rejects_bad_timeout(
+    monkeypatch, capsys: pytest.CaptureFixture, value: str
+) -> None:
+    """审查 cli-api-12：discover --timeout 拒绝负值 / NaN / inf / 过大值，退 2。"""
+    from campusnet import discovery as discovery_mod
+
+    called: list = []
+    monkeypatch.setattr(discovery_mod, "discover", lambda **k: called.append(k) or {})
+    rc = cli.main(["discover", "--timeout", value])
+    err = capsys.readouterr().err
+    assert rc == 2 and "--timeout" in err
+    assert called == []
+
+
+# ---------- cli-api-16：--out 写盘失败 ----------
+
+
+def test_portal_report_and_openapi_out_to_directory_fail_friendly(
+    tmp_path: Path, monkeypatch, capsys: pytest.CaptureFixture
+) -> None:
+    """审查 cli-api-16：--out 指向已存在目录时给一行错误 + 退出码 2，无 traceback。"""
+    _isolated(tmp_path, monkeypatch)
+    source = tmp_path / "page.html"
+    source.write_text(
+        "<html><body><form><input name='username'></form></body></html>",
+        encoding="utf-8",
+    )
+    outdir = tmp_path / "outdir"
+    outdir.mkdir()
+
+    rc = cli.main(["portal-report", "--from-file", str(source), "--out", str(outdir)])
+    captured = capsys.readouterr()
+    assert rc == 2 and "写不了" in captured.err
+    assert "Traceback" not in captured.err + captured.out
+
+    rc = cli.main(["openapi", "--out", str(outdir)])
+    captured = capsys.readouterr()
+    assert rc == 2 and "写不了" in captured.err
+    assert "Traceback" not in captured.err + captured.out
+
+
+# ---------- cli-api-17：plugin run 错误走 stderr ----------
+
+
+def test_plugin_run_errors_go_to_stderr(capsys: pytest.CaptureFixture) -> None:
+    """审查 cli-api-17：plugin run 的参数/查找错误走 stderr，--json 时 stdout 保持空。"""
+    rc = cli.main(["plugin", "run", "foo", "--payload", "bad", "--json"])
+    captured = capsys.readouterr()
+    assert rc == 2 and captured.out == "" and "--payload 不是合法 JSON" in captured.err
+
+    rc = cli.main(["plugin", "run", "foo", "--payload", "[1, 2]", "--json"])
+    captured = capsys.readouterr()
+    assert rc == 2 and captured.out == "" and "必须是 JSON 对象" in captured.err
+
+    rc = cli.main(["plugin", "run", "nosuch-plugin-xyz", "--json"])
+    captured = capsys.readouterr()
+    assert rc == 2 and captured.out == "" and "找不到插件" in captured.err
+
+
+# ---------- cli-api-19：_quote_arg 尾部换行 ----------
+
+
+def test_quote_arg_quotes_trailing_newline() -> None:
+    """审查 cli-api-19：以换行结尾的参数不能因为 `$` 匹配串尾换行而被跳过引号。"""
+    import os
+
+    from campusnet.cli.net import _WIN_SAFE_ARG, _quote_arg, _shell_line
+
+    assert _WIN_SAFE_ARG.fullmatch("abc") is not None
+    assert _WIN_SAFE_ARG.fullmatch("abc\n") is None
+    assert _WIN_SAFE_ARG.fullmatch("abc\r") is None
+    if os.name == "nt":
+        assert _quote_arg("abc\n") == '"abc\n"'
+    else:
+        assert _quote_arg("abc\n") == "'abc\n'"
+    assert "abc\ndef" in _shell_line(["--x", "abc\ndef"])

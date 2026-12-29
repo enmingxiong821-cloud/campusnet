@@ -695,3 +695,61 @@ def test_find_logout_targets_rejects_external_host() -> None:
     targets = logout._find_logout_targets(page, "http://10.0.0.1/")
     urls = [t[0] for t in targets]
     assert urls == ["http://10.0.0.1/logout"]
+
+
+# ---------- 审查 review4 login-protocols-7：302 回登录页算注销成功 ----------
+
+
+def test_looks_logged_out_accepts_302_to_login() -> None:
+    assert logout._looks_logged_out(302, "", "http://10.0.0.1/login?from=logout") is True
+    assert logout._looks_logged_out(302, "", "http://10.0.0.1/logout/done") is True
+    assert logout._looks_logged_out(302, "", "http://10.0.0.1/home") is False
+    assert logout._looks_logged_out(200, "", "http://10.0.0.1/login") is False
+
+
+def test_logout_generic_302_to_login_is_success(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    account = _make_account(store, login_mode="http")
+    monkeypatch.setattr(portal, "_opener", lambda cookies, insecure=False: object())
+    monkeypatch.setattr(
+        portal,
+        "_fetch_follow",
+        lambda opener, url, timeout=8.0: (
+            200,
+            '<html><a href="/logout">注销</a></html>',
+            "http://10.0.0.1/index",
+            {},
+        ),
+    )
+
+    def fake_fetch(opener, url, data=None, referer="", timeout=8.0):  # noqa: ANN001
+        return 302, "", "http://10.0.0.1/login", {"location": "login"}
+
+    monkeypatch.setattr(portal, "_fetch", fake_fetch)
+    monkeypatch.setattr(probe, "probe_configured", lambda url: _probe(True))
+    result = logout.logout_account(account, store=store, pause_seconds=0)
+    assert result["ok"] is True
+    assert result["state"] == logout.STATE_SUCCESS
+
+
+# ---------- 审查 review4 login-protocols-10：注销入口同主机也要同端口 ----------
+
+
+def test_same_host_compares_endpoint_with_default_ports() -> None:
+    assert logout._same_host("http://10.0.0.1:80/logout", "http://10.0.0.1/") is True
+    assert logout._same_host("http://10.0.0.1:8080/logout", "http://10.0.0.1/") is False
+    assert logout._same_host("https://10.0.0.1/logout", "http://10.0.0.1/") is False
+
+
+def test_find_logout_targets_rejects_same_host_other_port() -> None:
+    page = """
+    <a href="http://10.0.0.1:8080/reboot">注销</a>
+    <a href="http://10.0.0.1/logout">退出登录</a>
+    <form action="http://10.0.0.1:8443/bye" method="post">
+      <input name="action" value="logout">
+    </form>
+    """
+    targets = logout._find_logout_targets(page, "http://10.0.0.1/")
+    urls = [t[0] for t in targets]
+    assert urls == ["http://10.0.0.1/logout"]

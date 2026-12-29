@@ -132,12 +132,22 @@ def guided_add(ask: Ask, out: Out) -> int:
     first = candidates[0]
     candidate = first if isinstance(first, dict) else first.as_dict()
     out(f"最佳候选：{candidate.get('vendor', '未知厂商')} / {candidate.get('url', '')}")
-    name = ask("账号备注名（回车用「我的校园网」）: ").strip() or "我的校园网"
-    username = ask("学号 / 账号: ").strip()
+    try:
+        name = ask("账号备注名（回车用「我的校园网」）: ").strip() or "我的校园网"
+        username = ask("学号 / 账号: ").strip()
+    except (EOFError, KeyboardInterrupt):
+        # 审查 cli-api-2：非交互场景（stdin 结束 / 被重定向 / 计划任务拉起）下
+        # ask 抛 EOFError，按取消返回 2，不把 traceback 甩出调用方。
+        out("\n已取消。")
+        return 2
     if not username:
         out("没填账号，已取消。")
         return 2
-    password = getpass("密码（不回显，也不会进 shell 历史）: ")
+    try:
+        password = getpass("密码（不回显，也不会进 shell 历史）: ")
+    except (EOFError, KeyboardInterrupt):
+        out("\n已取消。")
+        return 2
     if not password:
         out("没填密码，已取消。")
         return 2
@@ -376,7 +386,16 @@ def run_menu(ask: Ask = input, out: Out = print) -> int:
         if choice in ("0", "", "q", "quit"):
             return 0
         section = ""  # 重新打印时再分节
-        if not choice.isdigit() or not 1 <= int(choice) <= len(ITEMS):
+        # 审查 cli-api-3：isdigit() 对 '²' / '①' 也为真、int() 抛 ValueError；超长
+        # 数字串（4300 位以上）还会撞 Python 的 int 转换上限，同样抛 ValueError。
+        # 菜单只有几十项，限死为 1-3 位 ASCII 十进制即可。
+        valid_choice = (
+            choice.isascii()
+            and choice.isdigit()
+            and len(choice) <= 3
+            and 1 <= int(choice) <= len(ITEMS)
+        )
+        if not valid_choice:
             out("输入无效，请重新选择。")
             continue
         item = ITEMS[int(choice) - 1]
@@ -386,6 +405,12 @@ def run_menu(ask: Ask = input, out: Out = print) -> int:
                 code = item.handler(ask, out)
             else:
                 code = cli.main(list(item.args))
+        except (EOFError, KeyboardInterrupt):
+            # 审查 cli-api-2：handler 里的 ask()/getpass()（configure_notify、
+            # install_browser、register_bootstart…）在 EOF / Ctrl+C 时会把
+            # EOFError 抛出来；统一接住按取消（退出码 2）处理，菜单不带着栈崩掉。
+            out("")
+            code = 2
         except SystemExit as exc:
             # 菜单里的动作会 SystemExit：`serve` 发现「已有实例在跑」或端口被占时
             # 就是这么退的。不接住的话整个菜单进程跟着结束——桌面快捷方式双击进来的

@@ -181,3 +181,49 @@ def test_scrub_redacts_password_and_user_password() -> None:
     out = stealth.scrub("user_password: hunter2 password=abc123 user_pass=xyz")
     assert "hunter2" not in out and "abc123" not in out and "xyz" not in out
     assert out.count("[REDACTED]") == 3
+
+
+# ------ review4 security-surface-2 / storage-config-1 ------
+
+
+def test_redact_quoted_json_keys_and_short_key_names() -> None:
+    """security-surface-2：JSON 引号键与 pass/pw/upwd/0mkkey/secretKey 等短键名同样打码。"""
+    cases = (
+        ('{"token": "TK99"}', "TK99"),
+        ('{"passwd": "PW88"}', "PW88"),
+        ("{'passwd': 'PW77'}", "PW77"),
+        ("?pass=PASS66", "PASS66"),
+        ("?upwd=UPWD55", "UPWD55"),
+        ("0mkkey=MK44 secretKey=SK33", "SK33"),
+        ("session=SESS22 auth=AUTH11 credential=CRED00 key=KEY99", "KEY99"),
+    )
+    for text, secret in cases:
+        out = stealth.redact(text)
+        assert secret not in out, text
+        assert "REDACTED" in out, text
+    # 保留 JSON 引号形态
+    assert stealth.redact('{"token":"TK99"}') == '{"token":"[REDACTED]"}'
+    assert stealth.redact("{'token': 'TK99'}") == "{'token': '[REDACTED]'}"
+
+
+def test_storage_add_event_masks_json_quoted_and_short_keys(store) -> None:  # noqa: ANN001
+    """security-surface-2：events 落盘时 JSON 引号键与 pass/upwd/secretKey 等同样打码。"""
+    store.add_event(
+        'resp {"token":"TK99"} ?pass=pw1 ?upwd=up2 0mkkey=mk3 '
+        "secretKey=sk4 session=ss5 auth=aa6 credential=cc7 key=kk8"
+    )
+    msg = store.list_events(limit=1)[0]["message"]
+    for leaked in ("TK99", "pw1", "up2", "mk3", "sk4", "ss5", "aa6", "cc7", "kk8"):
+        assert leaked not in msg, leaked
+    assert "REDACTED" in msg
+
+
+def test_configure_from_store_tolerates_huge_jitter_pct(store) -> None:  # noqa: ANN001
+    """storage-config-1：存量超大整数 stealth_jitter_pct 不能让 configure_from_store 抛 OverflowError。"""
+    store.set_setting("stealth_jitter_pct", 10**400)
+    stealth.configure(jitter=0.25)
+    stealth.configure_from_store(store)  # 不该抛 OverflowError
+    assert stealth.config()["jitter"] == 0.25  # 脏值忽略，保持当前值
+    assert stealth._jitter_from_percent(10**400) is None
+    assert stealth._jitter_from_percent(True) is None
+    assert stealth._jitter_from_percent(25) == 0.25

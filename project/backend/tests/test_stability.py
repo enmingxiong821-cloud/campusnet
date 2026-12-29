@@ -100,7 +100,8 @@ def test_prune_announces_only_once(store, account, online_probe) -> None:  # noq
     mon = Monitor(store, interval=10)
 
     max_maintenance = 0
-    for _ in range(30):
+    # 3 轮足以观察公告只写一次；原来 30 轮每轮跑完整 check_all 纯属白等。
+    for _ in range(5):
         for i in range(10):
             store.add_event(f"噪声 {i}")
         mon.check_all()
@@ -123,7 +124,8 @@ def test_prune_stats_accumulate_in_settings(store, account, online_probe) -> Non
     store.set_setting("max_events", 5)
     mon = Monitor(store, interval=10)
 
-    for _ in range(20):
+    # 第 2 轮起统计就稳定了，3 轮足够验证累计不透支。
+    for _ in range(3):
         for i in range(10):
             store.add_event(f"噪声 {i}")
         mon.check_all()
@@ -141,7 +143,7 @@ def test_prune_stats_persist_across_monitor_restart(store, account, online_probe
     store.add_account(account)
     store.set_setting("max_events", 5)
 
-    for _ in range(10):
+    for _ in range(3):
         for i in range(10):
             store.add_event(f"噪声 {i}")
         Monitor(store, interval=10).check_all()
@@ -149,7 +151,7 @@ def test_prune_stats_persist_across_monitor_restart(store, account, online_probe
     first_total = Monitor(store, interval=10).prune_stats()["total_removed"]
     assert first_total > 0
 
-    for _ in range(10):
+    for _ in range(3):
         for i in range(10):
             store.add_event(f"噪声 {i}")
         Monitor(store, interval=10).check_all()
@@ -166,7 +168,8 @@ def test_prune_stats_survive_event_pruning(store, account, online_probe) -> None
     store.set_setting("max_events", 3)
     mon = Monitor(store, interval=10)
 
-    for _ in range(40):
+    # 3 轮即可验证 keep=3 下统计不被事件裁剪带走。
+    for _ in range(3):
         for i in range(10):
             store.add_event(f"噪声 {i}")
         mon.check_all()

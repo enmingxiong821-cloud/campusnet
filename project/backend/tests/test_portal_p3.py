@@ -57,6 +57,18 @@ def test_p3_11_classic_acsetting_still_prefers_eportal() -> None:
     assert portal._auto_mode_candidates(acc, page, acc.portal_url) == ["eportal", "http"]
 
 
+def test_auto_login_modes_order_matches_candidate_append_order() -> None:
+    """审查 docs-consistency-5：_AUTO_LOGIN_MODES 的顺序与实际候选追加顺序一致。"""
+    assert portal._AUTO_LOGIN_MODES == ("srun", "ruijie", "eportal", "drcom", "http")
+    acc = _acc(portal_url="http://10.0.0.1/x?wlanuserip=1.2.3.4")
+    modes = portal._auto_mode_candidates(
+        acc, "<html>srun_portal querystring loadconfig</html>", acc.portal_url
+    )
+    assert modes == ["srun", "ruijie", "eportal"]
+    only_ep = portal._auto_mode_candidates(acc, "<html>loadconfig</html>", acc.portal_url)
+    assert only_ep == ["eportal", "drcom", "http"]
+
+
 # ---------- P3-13：auto_login 保留最具体失败原因，不拿最后一个候选覆盖 ----------
 
 

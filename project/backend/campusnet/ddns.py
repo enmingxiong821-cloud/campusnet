@@ -17,12 +17,15 @@ import json
 import os
 import re
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from . import access, crypto, diagnose, egress, ipv6
@@ -43,10 +46,58 @@ PROVIDERS = ("cloudflare", "aliyun", "dnspod")
 SOURCES = ("local", "public", "interface", "api", "command")
 COMMAND_TIMEOUT_MAX = 10.0
 CREATE_NO_WINDOW = 0x08000000
+# 审查 monitor-concurrency-7：监控后台 worker、POST /api/ddns/update 与 CLI
+# 可能同时触发更新。进程内 RLock + 基于 store.db_path 的跨进程文件锁串行化
+# update/maybe_update（照 failover.py 的写法），避免并发调服务商 API 与
+# LAST_KEY/节流键的读-改-写互相覆盖。
+_DDNS_LOCK = threading.RLock()
+CROSS_PROCESS_LOCK_TIMEOUT = 30.0
+_ddns_lock_state = threading.local()
 
 
 class DdnsError(Exception):
     pass
+
+
+def _process_lock_path(store: Any) -> Path | None:
+    """跨进程锁文件路径：跟 store 的数据库放在一起；无数据库路径时不加锁。"""
+    db = getattr(store, "db_path", None) if store is not None else None
+    if not db:
+        return None
+    path = Path(str(db))
+    return path.with_name(path.name + ".ddns.lock")
+
+
+@contextmanager
+def _ddns_lock(store: Any):
+    """进程内 RLock + 跨进程文件锁；同线程重入（maybe_update → update）直接放行。"""
+    with _DDNS_LOCK:
+        depth = getattr(_ddns_lock_state, "depth", 0)
+        if depth:
+            _ddns_lock_state.depth = depth + 1
+            try:
+                yield
+            finally:
+                _ddns_lock_state.depth = depth
+            return
+        path = _process_lock_path(store)
+        if path is None:
+            yield
+            return
+        from .lockfile import SingleInstance
+
+        lock = SingleInstance(path)
+        deadline = time.monotonic() + max(0.0, float(CROSS_PROCESS_LOCK_TIMEOUT))
+        while not lock.acquire():
+            if time.monotonic() >= deadline:
+                raise DdnsError("另一个进程正在执行 DDNS 更新，请稍后重试")
+            time.sleep(0.05)
+        _ddns_lock_state.depth = 1
+        try:
+            yield
+        finally:
+            _ddns_lock_state.depth = 0
+            lock.release()
 
 
 def _now_iso() -> str:
@@ -912,7 +963,22 @@ def update(
 
     stop（threading.Event 或 None）置位后不再发起后续域名请求、不写库
     （审查 monitor-concurrency-3）。
+    审查 monitor-concurrency-7：与 maybe_update/HTTP/CLI 共用 _ddns_lock 串行执行。
     """
+    with _ddns_lock(store):
+        return _update_locked(
+            store, dry_run=dry_run, force=force, timeout=timeout, stop=stop
+        )
+
+
+def _update_locked(
+    store: Store,
+    *,
+    dry_run: bool = False,
+    force: bool = False,
+    timeout: float = 10.0,
+    stop: Any = None,
+) -> dict[str, Any]:
     config = load_config(store)
     if not configured(config):
         raise DdnsError("DDNS 未配置：先跑 `campusnet ddns --configure ...`")
@@ -1015,6 +1081,22 @@ def update(
         item["detail"] = current["detail"]
         item["type"] = record_type
         results.append(item)
+    if stop is not None and stop.is_set():
+        # 审查 monitor-concurrency-3：stop 在最后一个（默认唯一的）域名更新途中
+        # 置位时，循环顶部的检查不再命中——这里补一次复查，已完成的 results 照常
+        # 交给调用方，但不再写 LAST_KEY、写事件或发通知。
+        return {
+            "ok": False,
+            "stopped": True,
+            "provider": provider,
+            "domain": domains[0],
+            "domains": domains,
+            "ip": current["ip"],
+            "type": record_type,
+            "source": current["source"],
+            "ttl": ttl,
+            "results": results,
+        }
     if not results and errors:
         # 单域名全失败保持旧行为：直接抛，让 CLI/监控走原来的错误路径。
         raise DdnsError("; ".join(f"{e['domain']}: {e['error']}" for e in errors))
@@ -1083,7 +1165,19 @@ def maybe_update(
 
     stop（threading.Event 或 None）置位时不写节流键、不再发起更新请求
     （审查 monitor-concurrency-3）。
+    审查 monitor-concurrency-7：整个节流判断与更新在 _ddns_lock 内完成，
+    与手动更新/CLI 串行；跨进程锁等待超时返回结构化错误而不写库。
     """
+    try:
+        with _ddns_lock(store):
+            return _maybe_update_locked(store, timeout=timeout, stop=stop)
+    except DdnsError as exc:
+        return {"ok": False, "error": str(exc)}
+
+
+def _maybe_update_locked(
+    store: Store, timeout: float = 6.0, stop: Any = None
+) -> dict[str, Any] | None:
     config = load_config(store)
     if not config.get("enabled") or not configured(config):
         return None

@@ -85,7 +85,7 @@ class _Handler(BaseHTTPRequestHandler):
 def server():
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
     httpd.daemon_threads = True
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thread.start()
     yield f"http://127.0.0.1:{httpd.server_address[1]}"
     httpd.shutdown()
@@ -170,9 +170,15 @@ def test_probe_http_error(server: str) -> None:
 
 
 def test_probe_connection_refused_is_offline() -> None:
-    result = probe_mod.probe("http://127.0.0.1:9/never", timeout=2)
+    import urllib.error
+
+    class _RefusedOpener:
+        def open(self, request, timeout=None):  # noqa: ANN001, ANN201
+            raise urllib.error.URLError(ConnectionRefusedError(111, "Connection refused"))
+
+    result = probe_mod.probe("http://127.0.0.1:9/never", timeout=2, _opener=_RefusedOpener())
     assert not result.online
-    assert result.status in ("unreachable", "timeout", "error")
+    assert result.status == "unreachable"
 
 
 def test_probe_empty_url_uses_default() -> None:
@@ -241,9 +247,20 @@ def test_probe_canary_allows_empty_body_only_for_204_probes(server: str) -> None
     )
 
 
-def test_probe_any_stops_on_first_online(server: str) -> None:
-    result = probe_mod.probe_any(("http://127.0.0.1:9/dead", f"{server}/online"), timeout=3)
+def test_probe_any_stops_on_first_online(server: str, monkeypatch) -> None:  # noqa: ANN001
+    calls: list[str] = []
+    original = probe_mod.probe
+
+    def counting(url, *a, **k):  # noqa: ANN001, ANN002, ANN003
+        calls.append(url)
+        return original(url, *a, **k)
+
+    monkeypatch.setattr(probe_mod, "probe", counting)
+    result = probe_mod.probe_any(
+        ("ht!tp://%%%", f"{server}/online", "ht!tp://%%%"), timeout=3
+    )
     assert result.online
+    assert calls == ["ht!tp://%%%", f"{server}/online"]
 
 
 def test_probe_any_reports_failure(server: str) -> None:
@@ -370,3 +387,23 @@ def test_decode_body_caps_gzip_bomb() -> None:
     bomb = gzip.compress(b"0" * (6 * 1024 * 1024), 9)
     text = probe_mod._decode_body(bomb, headers={"Content-Encoding": "gzip"})
     assert len(text) == charset_mod.MAX_DECOMPRESSED
+
+
+# ---------- 审查 review4 login-protocols-5：https probe_url 默认跳过证书校验 ----------
+
+
+def test_probe_configured_https_probe_url_skips_cert_verify_by_default(monkeypatch) -> None:  # noqa: ANN001
+    """probe_url 是 https（校园自签成功页）时复检默认 insecure，与门户同口径。"""
+    seen: list[bool] = []
+
+    def fake_probe(url: str, timeout: float = 5.0, insecure: bool = False):
+        seen.append(insecure)
+        return probe_mod.ProbeResult(True, "online", "", url)
+
+    monkeypatch.setattr(probe_mod, "probe", fake_probe)
+    probe_mod.probe_configured("https://10.0.0.1/success.html")
+    probe_mod.probe_configured("http://10.0.0.1/success.html")
+    probe_mod.probe_configured("https://a.example/x, http://b.example/y")
+    # 显式传 False 时仍以调用方为准
+    probe_mod.probe_configured("https://a.example/x", insecure=False)
+    assert seen == [True, False, True, False]

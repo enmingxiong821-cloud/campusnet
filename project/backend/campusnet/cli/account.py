@@ -10,6 +10,16 @@ from ..paths import stdout_ready
 from ..storage import Account, Store
 from ..urlsafe import safe_urlsplit
 
+#: SQLite INTEGER 的上界；账号 ID 超过它时 sqlite3 绑参直接抛 OverflowError。
+MAX_ACCOUNT_ID = 2**63 - 1
+
+
+def account_id_error(value: int) -> str | None:
+    """账号 ID 的 CLI 统一边界（审查 cli-api-11）：0..2^63-1，越界返回中文说明。"""
+    if value < 0 or value > MAX_ACCOUNT_ID:
+        return f"账号 ID 超出范围（0..{MAX_ACCOUNT_ID}）：{value}"
+    return None
+
 
 def _interface_error(interface: str) -> str | None:
     """网卡名校验：与 credentials.validate_account / API 的约束同口径。
@@ -67,6 +77,12 @@ def cmd_add(args: argparse.Namespace) -> int:
         return 2
     if not username:
         print("campusnet add: error: 认证账号不能为空", file=sys.stderr)
+        return 2
+    # 审查 cli-api-8：密码不能只判原文非空——纯空白与 API 同口径按「没提供」处理，
+    # 不能把 '   ' 当真实密码入库（非空白值保留原文，不 strip，避免改动真实密码）。
+    password_value = str(args.password or "")
+    if not password_value.strip():
+        print("campusnet add: error: 认证密码不能为空", file=sys.stderr)
         return 2
     # 审查 cli-api-2：纯空白 --portal 在 strip 后要按空值拒绝（API 同值 400），
     # 不能因为上面 required 判的是非空原文就跳过整段格式校验、静默入库。
@@ -157,7 +173,7 @@ def cmd_add(args: argparse.Namespace) -> int:
         # 空探活地址与 API 一致回落到默认探活地址，不落空串。
         probe_url=probe or "http://www.msftconnecttest.com/connecttest.txt",
         username=username,
-        password=args.password,
+        password=password_value,
         username_field=username_field,
         password_field=pw_field,
         password_mode=args.password_mode,
@@ -239,6 +255,12 @@ def cmd_bind(args: argparse.Namespace) -> int:
             )
         return 0
 
+    # 审查 cli-api-11：--account/位置参数可能是超过 2^63-1 的大整数，
+    # 直接 get_account 会让 sqlite3 抛 OverflowError，先按统一边界拦住。
+    account_id_err = account_id_error(args.account)
+    if account_id_err:
+        print(f"campusnet bind: error: {account_id_err}", file=sys.stderr)
+        return 2
     account = store.get_account(args.account)
     if account is None:
         print(f"账号 #{args.account} 不存在", file=sys.stderr)
@@ -288,17 +310,51 @@ def cmd_token(_: argparse.Namespace) -> int:
     return 0
 
 
+def _decode_passphrase_bytes(raw: bytes) -> str:
+    """口令文件字节 → 文本（审查 cli-api-1）。
+
+    Windows 记事本/PowerShell 写出的口令文件编码很杂：UTF-8 可能带 BOM，
+    PowerShell 5.1 的 Out-File / 重定向默认写 UTF-16LE(BOM)，中文记事本常见 GBK。
+    以前只按 utf-8-sig 读，GBK 与 UTF-16 文件会抛 UnicodeDecodeError traceback。
+    顺序：带 BOM 的 UTF-16 → UTF-8 BOM → 无 BOM UTF-16（NUL 字节嗅探）
+    → UTF-8 / GB18030 / latin-1（charset.decode_bytes）。
+    """
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            return raw.decode("utf-16")
+        except UnicodeDecodeError:
+            pass
+    if raw.startswith(b"\xef\xbb\xbf"):
+        try:
+            return raw.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            pass
+    if len(raw) >= 2 and len(raw) % 2 == 0 and raw.count(b"\x00") >= len(raw) // 4:
+        for name in ("utf-16-le", "utf-16-be"):
+            try:
+                return raw.decode(name)
+            except UnicodeDecodeError:
+                continue
+    from ..charset import decode_bytes
+
+    return decode_bytes(raw)
+
+
 def _read_passphrase(path: str, prompt: str, *, confirm: bool = False) -> str:
     """取口令：优先从文件读（脚本/无人值守用），否则交互输入。"""
     from pathlib import Path
 
     if path:
         try:
-            # utf-8-sig：Windows 记事本/PowerShell 写出来的口令文件常带 BOM，
-            # 用 utf-8 读会把 BOM 当成口令的第一个字符，导致「口令不对」。
-            value = Path(path).read_text(encoding="utf-8-sig").strip()
+            raw = Path(path).read_bytes()
         except OSError as exc:
             print(f"读不到口令文件 {path}：{exc}", file=sys.stderr)
+            raise SystemExit(2) from exc
+        try:
+            value = _decode_passphrase_bytes(raw).strip()
+        except UnicodeDecodeError as exc:
+            # decode_bytes 兜底 latin-1 理论上不会抛；仍按「编码不支持」给可读错误。
+            print(f"口令文件 {path} 的编码不支持：{exc}", file=sys.stderr)
             raise SystemExit(2) from exc
         if not value:
             print(f"口令文件 {path} 是空的。", file=sys.stderr)

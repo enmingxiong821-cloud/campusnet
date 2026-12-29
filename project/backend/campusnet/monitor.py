@@ -388,7 +388,12 @@ class Monitor:
                 if self._thread.is_alive():
                     return False
                 self._thread = None
-            self._stop.clear()
+            # 审查 monitor-concurrency-1：不要复用一个仍被在途 worker 引用的 Event。
+            # stop() 给 _run_stoppable 的 worker 只留 0.5s 宽限期，超时后旧 worker
+            # 还持有旧 Event；旧写法 clear() 会把它的停止标志一并抹掉，旧 worker
+            # 复活与新监控线程并发写库。每次 start() 换一个新 Event，旧 worker
+            # 持有的旧 Event 保持 set，在下一个检查点自行退出。
+            self._stop = threading.Event()
             self._wake.clear()
             self._thread = threading.Thread(
                 target=self._loop, name="campusnet-monitor", daemon=True
@@ -579,8 +584,11 @@ class Monitor:
             return
         if self._stop.is_set():
             return
-        self._quality_last_at = now
-        self.sample_quality(stop=self._stop)
+        result = self.sample_quality(stop=self._stop)
+        # 审查 monitor-concurrency-2：采样被 stop 打断（返回 None 且停止标志已置位）
+        # 时不推进节流时间，否则停止→启动后质量采样会被白挡一个 quality_interval。
+        if result is not None or not self._stop.is_set():
+            self._quality_last_at = now
 
     def sample_quality(self, stop: Any = None) -> dict[str, Any] | None:
         """采样一次网络质量：入库、更新 last_quality、按阈值写告警事件与通知。
@@ -1961,7 +1969,9 @@ class Monitor:
         裁剪失败静默吞掉：修表不是本轮检测的主业，更不能让它把检测带崩；
         也不写事件（每轮写会把 events 刷满）。
         """
-        now = time.time()
+        # 审查 monitor-concurrency-5：改用单调时钟记录节流时刻，系统墙钟回拨后
+        # 差值不再为负（旧写法 `now - last < 3600` 在回拨后恒成立、裁剪长期停摆）。
+        now = time.monotonic()
         if self._last_aux_pruned_at and now - self._last_aux_pruned_at < AUX_PRUNE_INTERVAL:
             return
         self._last_aux_pruned_at = now

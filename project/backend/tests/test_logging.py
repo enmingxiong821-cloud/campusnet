@@ -326,3 +326,70 @@ def test_tee_stream_scrubs_only_sink(tmp_path) -> None:  # noqa: ANN001
     logged = sink.current_path().read_text(encoding="utf-8")
     assert "abc123" not in logged
     assert "token=[REDACTED]" in logged
+
+
+# ------ review4 storage-config-3 / storage-config-10 ------
+
+
+def test_prune_keeps_foreign_log_names(tmp_path, monkeypatch) -> None:  # noqa: ANN001
+    """storage-config-3：名字不是严格 YYYY-MM-DD 的 campusnet-*.log 是别人的文件，不能删。"""
+    monkeypatch.setenv("CAMPUSNET_LOG_DIR", str(tmp_path))
+    old = (datetime.now() - timedelta(days=30)).strftime("%Y-%m-%d")
+    expired = tmp_path / f"campusnet-{old}.log"
+    notes = tmp_path / "campusnet-notes.log"
+    bogus = tmp_path / "campusnet-2026-13-45.log"
+    mine = tmp_path / "other-2000-01-01.log"
+    for path in (expired, notes, bogus, mine):
+        path.write_text("x", encoding="utf-8")
+
+    logging_setup.setup_logging(keep_days=7)
+
+    assert not expired.exists()
+    assert notes.exists() and bogus.exists() and mine.exists()
+
+
+def test_daily_sink_day_rollover_is_thread_safe(tmp_path, monkeypatch) -> None:  # noqa: ANN001
+    """storage-config-10：跨天切换与写入在同一把锁里，多线程并发不拿关掉的句柄、不丢行。"""
+    import threading
+    import time
+
+    state = {"day": 1}
+
+    class _FakeDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):  # noqa: ANN001, ANN003
+            return cls(2026, 1, state["day"], 12, 0, 0)
+
+    monkeypatch.setattr(logging_setup, "datetime", _FakeDatetime)
+    sink = logging_setup._DailySink(tmp_path, 7)
+    real_current = sink.current_path
+
+    def slow_current():  # noqa: ANN202
+        # 拉大「关旧流 → 开新流」之间的窗口，让无锁实现的竞态必然暴露。
+        time.sleep(0.002)
+        return real_current()
+
+    monkeypatch.setattr(sink, "current_path", slow_current)
+
+    errors: list[BaseException] = []
+
+    def worker(index: int) -> None:
+        for step in range(15):
+            try:
+                state["day"] = 1 + ((index + step) % 2)
+                sink.write(f"line-{index}-{step}\n")
+            except BaseException as exc:  # noqa: BLE001 - 记下来给主线程断言
+                errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert errors == []
+    lines: list[str] = []
+    for path in sorted(tmp_path.glob("campusnet-*.log")):
+        lines.extend(path.read_text(encoding="utf-8").splitlines())
+    assert len(lines) == 4 * 15
+    sink.close()

@@ -335,3 +335,59 @@ def test_mock_portal_auto_shift_survives_conflict() -> None:
                 proc.kill()
                 out, err = proc.communicate(timeout=10)
     assert "自动改用" in out or "自动改用" in err
+
+
+# ---------- review4 G3_monitor：IPv6 监听地址 ----------
+
+
+def test_ipv6_loopback_free_port_detected_as_free() -> None:
+    """审查 monitor-concurrency-4：IPv6 回环的空闲端口不能被误判为占用。"""
+    try:
+        with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as probe:
+            probe.bind(("::1", 0))
+            port = probe.getsockname()[1]
+    except OSError:
+        pytest.skip("本机不支持 IPv6 回环")
+    assert ports.is_port_free(port, "::1") is True
+    assert ports.resolve_ports({port: "服务"}, host="::1") == {port: port}
+
+
+def test_ipv6_listening_port_detected_as_busy() -> None:
+    """审查 monitor-concurrency-4：IPv6 地址上真的被占用时要判占用并报冲突。"""
+    try:
+        sock = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+        sock.bind(("::1", 0))
+    except OSError:
+        pytest.skip("本机不支持 IPv6 回环")
+    sock.listen(1)
+    try:
+        port = sock.getsockname()[1]
+        assert ports.is_port_free(port, "::1") is False
+        with pytest.raises(OSError, match="已被占用"):
+            ports.resolve_ports({port: "门户"}, host="::1")
+    finally:
+        sock.close()
+
+
+def test_who_holds_queries_matching_address_family(monkeypatch) -> None:  # noqa: ANN001
+    """审查 monitor-concurrency-4：IPv6 监听地址查 TCPv6，不报无关 IPv4 进程 PID。"""
+    import subprocess
+
+    calls: list[list[str]] = []
+
+    class _Done:
+        def __init__(self, stdout: bytes) -> None:
+            self.stdout = stdout
+
+    def fake_run(argv, **kwargs):  # noqa: ANN001, ANN003, ANN202
+        calls.append(list(argv))
+        if "TCPv6" in argv:
+            return _Done(b"  TCP    [::1]:2268    [::]:0    LISTENING    4321\r\n")
+        return _Done(b"  TCP    127.0.0.1:2268    0.0.0.0:0    LISTENING    1111\r\n")
+
+    monkeypatch.setattr(socket, "SO_EXCLUSIVEADDRUSE", 4, raising=False)
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    assert ports._who_holds(2268, "::1") == "PID 4321（多半是上一个没关掉的实例）"  # noqa: SLF001
+    assert "TCPv6" in calls[0]
+    assert ports._who_holds(2268, "127.0.0.1") == "PID 1111（多半是上一个没关掉的实例）"  # noqa: SLF001
+    assert "TCP" in calls[1] and "TCPv6" not in calls[1]

@@ -203,7 +203,12 @@ def download_asset(
             "（确需保存请显式传 allow_unverified=True）"
         )
     dest = Path(dest_dir)
-    dest.mkdir(parents=True, exist_ok=True)
+    try:
+        dest.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        # 审查 cli-api-15：--download 指到已存在的文件时 mkdir 抛 FileExistsError
+        # （不是 UpdateError），cmd_update 只接 UpdateError，会直出 traceback。
+        raise UpdateError(f"下载目录不可用（{dest}）：{exc}") from exc
     target = dest / name
     partial = dest / (name + ".part")
     request = urllib.request.Request(url, headers={"User-Agent": "campusnet"})
@@ -235,17 +240,34 @@ def download_asset(
         except OSError:
             pass
         raise UpdateError(f"下载失败：{type(exc).__name__}: {exc}") from exc
-    digest = sha256_file(partial)
+    try:
+        digest = sha256_file(partial)
+    except OSError as exc:
+        try:
+            partial.unlink()
+        except OSError:
+            pass
+        raise UpdateError(f"下载文件读不了：{exc}") from exc
     if want and digest != want:
         try:
             partial.unlink()
         except OSError:
             pass
         raise UpdateError(f"sha256 校验失败：期望 {want[:12]}… 实际 {digest[:12]}…")
-    os.replace(partial, target)
+    try:
+        os.replace(partial, target)
+        size = target.stat().st_size
+    except OSError as exc:
+        # 审查 cli-api-15：目标被同名目录占住时 os.replace 抛 IsADirectoryError、
+        # 无权限时 PermissionError，同样收进 UpdateError 给一行可读错误。
+        try:
+            partial.unlink()
+        except OSError:
+            pass
+        raise UpdateError(f"保存下载文件失败（{target}）：{exc}") from exc
     return {
         "path": str(target),
-        "size": target.stat().st_size,
+        "size": size,
         "sha256": digest,
         "verified": bool(want),
     }

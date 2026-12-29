@@ -16,7 +16,7 @@ from campusnet.storage import Account
 @contextmanager
 def _server(handler_cls):
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thread.start()
     try:
         yield f"http://127.0.0.1:{httpd.server_address[1]}"
@@ -583,7 +583,14 @@ def test_http_login_no_form_returns_error(monkeypatch: pytest.MonkeyPatch) -> No
 def test_http_login_unrecognized_fields_returns_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    page = '<form action="/do" method="post"><input name="foo" value="1"></form>'
+    # 审查 login-protocols-3：带密码框的表单才算登录表单；这里密码框认得、
+    # 账号框字段名毫无规律，应报「未能识别账号/密码字段」。
+    page = (
+        '<form action="/do" method="post">'
+        '<input name="foo" value="1">'
+        '<input type="password" name="p">'
+        "</form>"
+    )
     monkeypatch.setattr(
         portal, "_fetch_follow", lambda *a, **k: (200, page, "http://10.0.0.1/login", {})
     )
@@ -751,3 +758,448 @@ def test_capture_login_probe_overrides_nonterminal_failed(monkeypatch: pytest.Mo
     )
     result = portal.capture_login(acc, capture, timeout=2.0)
     assert result.state == "success" and "探活通过" in result.message
+
+
+# ---------- 审查 review4 login-protocols-1/2：相对多段 Location 与 scheme 白名单 ----------
+
+
+class _RedirectHandler(BaseHTTPRequestHandler):
+    seen: list = []
+
+    def do_GET(self):  # noqa: N802
+        type(self).seen.append(self.path)
+        targets = {
+            "/multi": "login/index.jsp",
+            "/sub": "sub/",
+            "/query": "?q=1",
+            "/abs": "/login/index.jsp",
+        }
+        if self.path in targets:
+            self.send_response(302)
+            self.send_header("Location", targets[self.path])
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if self.path in ("/login/index.jsp", "/sub/", "/query?q=1"):
+            body = f"<html>page {self.path}</html>".encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        body = f"not found {self.path}".encode("utf-8")
+        self.send_response(404)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):  # noqa: ANN002
+        return
+
+
+@pytest.mark.parametrize(
+    ("start", "expect_path"),
+    [
+        ("/multi", "/login/index.jsp"),
+        ("/sub", "/sub/"),
+        ("/query", "/query"),
+        ("/abs", "/login/index.jsp"),
+    ],
+)
+def test_fetch_follow_relative_multisegment_location(start: str, expect_path: str) -> None:
+    """审查 login-protocols-1：相对多段 Location 只能叠加一次目录。"""
+    from http.cookiejar import CookieJar
+
+    handler = type("H", (_RedirectHandler,), {"seen": []})
+    with _server(handler) as base:
+        status, body, final_url, _hdrs = portal._fetch_follow(
+            portal._opener(CookieJar()), base + start, timeout=3.0
+        )
+    parts = urllib.parse.urlsplit(final_url)
+    assert status == 200, (status, body, final_url)
+    assert parts.path == expect_path, final_url
+    assert f"page {parts.path}" in body
+    assert "/login/login/" not in final_url
+    if start == "/query":
+        assert parts.query == "q=1"
+
+
+def test_fetch_rejects_non_http_scheme(tmp_path) -> None:
+    """审查 login-protocols-2：file:// 不能交给 FileHandler 读出本地文件。"""
+    from http.cookiejar import CookieJar
+
+    secret = tmp_path / "local.txt"
+    secret.write_text("<html>local file content</html>", encoding="utf-8")
+    url = secret.as_uri()
+    status, body, final_url, hdrs = portal._fetch(
+        portal._opener(CookieJar()), url, timeout=2.0
+    )
+    assert status == 0 and body == "" and final_url == url
+    assert hdrs.get("error") == "unsupported scheme"
+    assert "local file content" not in body
+
+
+def test_fetch_follow_does_not_follow_file_location(tmp_path) -> None:
+    """审查 login-protocols-2：302 Location: file:// 不能读出本地文件。"""
+    from http.cookiejar import CookieJar
+
+    secret = tmp_path / "local.txt"
+    secret.write_text("<html>local file content</html>", encoding="utf-8")
+    file_url = secret.as_uri()
+
+    class _ToFileHandler(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            self.send_response(302)
+            self.send_header("Location", file_url)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *args):  # noqa: ANN002
+            return
+
+    with _server(_ToFileHandler) as base:
+        status, body, final_url, hdrs = portal._fetch_follow(
+            portal._opener(CookieJar()), base + "/", timeout=3.0
+        )
+    assert "local file content" not in body
+    assert final_url == base + "/"
+    assert status == 302 and "location" not in hdrs
+
+
+def test_http_login_file_location_does_not_raise_typeerror(tmp_path) -> None:
+    """审查 login-protocols-2：file:// 响应不能变成 status=None 让 status>=400 抛 TypeError。"""
+    secret = tmp_path / "local.txt"
+    secret.write_text("<html>local file content</html>", encoding="utf-8")
+    file_url = secret.as_uri()
+
+    class _ToFileHandler(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            self.send_response(302)
+            self.send_header("Location", file_url)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *args):  # noqa: ANN002
+            return
+
+    with _server(_ToFileHandler) as base:
+        acc = Account(
+            name="fileloc",
+            portal_url=base + "/",
+            probe_url="http://probe.invalid/ok",
+            username="u",
+            password="p",
+            login_mode="http",
+        )
+        result = portal.http_login(acc, timeout=3.0)
+    assert result.state == "error"
+    assert "local file content" not in result.detail
+
+
+def test_http_login_rejects_file_scheme_form_action(tmp_path, monkeypatch) -> None:
+    """审查 login-protocols-2：<form action=file://...> 不发请求也不读本地文件。"""
+    secret = tmp_path / "local.txt"
+    secret.write_text("<html>local file content</html>", encoding="utf-8")
+    page = (
+        f'<form action="{secret.as_uri()}" method="post">'
+        '<input name="username" type="text">'
+        '<input type="password" name="password"></form>'
+    )
+    monkeypatch.setattr(
+        portal, "_fetch_follow", lambda *a, **k: (200, page, "http://10.0.0.1/login", {})
+    )
+    called: list[int] = []
+    monkeypatch.setattr(
+        portal, "_fetch", lambda *a, **k: called.append(1) or (200, "", "", {})
+    )
+    result = portal.http_login(_http_acc(), timeout=2.0)
+    assert result.state == "error" and "http/https" in result.message
+    assert called == []
+
+
+# ---------- 审查 review4 login-protocols-3：无密码框表单不是登录表单 ----------
+
+
+def test_pick_login_form_prefers_password_form_over_search_form() -> None:
+    page = (
+        '<form action="/search" method="get">'
+        '<input type="text" name="q"><input name="a"><input name="b"></form>'
+        '<form action="/login" method="post">'
+        '<input type="text" name="user"><input type="password" name="pwd"></form>'
+    )
+    form = portal.pick_login_form(portal.parse_forms(page))
+    assert form is not None and form.action == "/login"
+
+
+class _SearchShellHandler(BaseHTTPRequestHandler):
+    seen: list = []
+    posted: dict = {}
+
+    def _send(self, status: int, body: str, location: str = "") -> None:
+        raw = body.encode("utf-8")
+        self.send_response(status)
+        if location:
+            self.send_header("Location", location)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def do_GET(self):  # noqa: N802
+        parsed = urllib.parse.urlsplit(self.path)
+        type(self).seen.append(("GET", parsed.path))
+        if parsed.path == "/":
+            self._send(
+                200,
+                '<html><body><form action="/search"><input type="text" name="q">'
+                "<button>搜索</button></form><iframe src=\"/login\"></iframe></body></html>",
+            )
+        elif parsed.path == "/login":
+            self._send(
+                200,
+                '<html><body><form action="/do" method="post">'
+                '<input name="username" type="text">'
+                '<input type="password" name="password"></form></body></html>',
+            )
+        else:
+            self._send(404, "not found")
+
+    def do_POST(self):  # noqa: N802
+        parsed = urllib.parse.urlsplit(self.path)
+        type(self).seen.append(("POST", parsed.path))
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(length).decode("utf-8")
+        type(self).posted.update(
+            {k: v[0] for k, v in urllib.parse.parse_qs(raw).items()}
+        )
+        self._send(302, "", "/portal_success")
+
+    def log_message(self, *args):  # noqa: ANN002
+        return
+
+
+def test_http_login_search_form_falls_through_to_nested_login(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """审查 login-protocols-3：页面同时有搜索表单与 iframe 登录框时要进嵌套页登录。"""
+    handler = type("H", (_SearchShellHandler,), {"seen": [], "posted": {}})
+    with _server(handler) as base:
+        acc = Account(
+            name="search-shell",
+            portal_url=base + "/",
+            probe_url="http://probe.invalid/x",
+            username="u1",
+            password="pw1",
+            login_mode="http",
+        )
+        monkeypatch.setattr(
+            portal.probe_mod,
+            "probe",
+            lambda url, **_k: ProbeResult(True, "online", "ok", url),
+        )
+        result = portal.http_login(acc, timeout=3.0)
+    assert result.ok, result
+    assert handler.posted["username"] == "u1" and handler.posted["password"] == "pw1"
+    assert ("GET", "/login") in handler.seen
+    assert ("POST", "/do") in handler.seen
+
+
+def test_session_state_ignores_search_form_on_authenticated_page(
+    monkeypatch: pytest.MonkeyPatch, account: Account
+) -> None:
+    """审查 login-protocols-3：已登录页上的普通表单不能判成「仍返回登录表单」。"""
+    html = '<html><form action="/search"><input name="q"></form><div>登录成功</div></html>'
+    monkeypatch.setattr(
+        portal, "_fetch", lambda *a, **k: (200, html, "http://10.0.0.1/eportal/index.jsp", {})
+    )
+    ok, detail = portal.session_state(account)
+    assert ok is True and "已认证" in detail
+
+
+# ---------- 审查 review4 login-protocols-5：https 自签 probe_url 复检跳过证书校验 ----------
+
+
+@pytest.mark.parametrize(
+    ("probe_url", "expect_insecure"),
+    [
+        ("https://10.0.0.1/success.html", True),
+        ("http://10.0.0.1/success.html", False),
+    ],
+)
+def test_probe_login_passes_insecure_for_https_probe_url(
+    probe_url: str, expect_insecure: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured: dict = {}
+
+    def fake_probe_configured(raw, **kwargs):  # noqa: ANN001, ANN202
+        captured.update(kwargs)
+        return ProbeResult(True, "online", "ok", raw)
+
+    acc = Account(name="p", portal_url="", probe_url=probe_url, username="u", password="p")
+    monkeypatch.setattr(portal.probe_mod, "probe_configured", fake_probe_configured)
+    portal._probe_login(acc, 5.0)
+    assert bool(captured.get("insecure")) is expect_insecure
+
+
+def test_manual_mode_https_probe_url_skips_cert_verify(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict = {}
+
+    def fake_probe(url, timeout=5.0, insecure=False):  # noqa: ANN001, ANN202
+        seen.update(url=url, insecure=insecure)
+        return ProbeResult(False, "redirected", "d", url)
+
+    acc = Account(
+        name="手动",
+        portal_url="http://x",
+        probe_url="https://10.0.0.1/success.html",
+        username="u",
+        password="p",
+        login_mode="manual",
+    )
+    monkeypatch.setattr(portal.probe_mod, "probe", fake_probe)
+    portal._login_by_mode("manual", acc)
+    assert seen["insecure"] is True
+
+
+# ---------- 审查 review4 login-protocols-9：stop 贯通嵌套抓取 / 重定向链 / 协议模式 ----------
+
+
+def test_fetch_follow_honors_stop_between_hops(monkeypatch: pytest.MonkeyPatch) -> None:
+    stop = threading.Event()
+    calls: list[str] = []
+
+    def fake_fetch(opener, url, **kwargs):  # noqa: ANN001, ANN202
+        calls.append(url)
+        if len(calls) == 1:
+            stop.set()
+            return 302, "", "http://10.0.0.1/two", {"location": "/two"}
+        return 200, "never", url, {}
+
+    monkeypatch.setattr(portal, "_fetch", fake_fetch)
+    status, _body, final_url, _hdrs = portal._fetch_follow(
+        object(), "http://10.0.0.1/one", timeout=1.0, stop=stop
+    )
+    assert calls == ["http://10.0.0.1/one"]
+    assert status == 302 and final_url == "http://10.0.0.1/two"
+
+
+def test_nested_login_page_returns_none_when_stopped(monkeypatch: pytest.MonkeyPatch) -> None:
+    stop = threading.Event()
+    stop.set()
+    calls: list[str] = []
+
+    def fake_fetch(opener, url, **kwargs):  # noqa: ANN001, ANN202
+        calls.append(url)
+        return 200, "<html>login</html>", url, {}
+
+    monkeypatch.setattr(portal, "_fetch", fake_fetch)
+    got = portal._nested_login_page(
+        object(), '<iframe src="/login"></iframe>', "http://10.0.0.1/", timeout=1.0, stop=stop
+    )
+    assert got is None and calls == []
+
+
+def test_nested_login_page_stops_after_current_target(monkeypatch: pytest.MonkeyPatch) -> None:
+    stop = threading.Event()
+    calls: list[str] = []
+
+    def fake_fetch(opener, url, **kwargs):  # noqa: ANN001, ANN202
+        calls.append(url)
+        stop.set()
+        return 200, "<html>shell</html>", url, {}
+
+    monkeypatch.setattr(portal, "_fetch", fake_fetch)
+    page = '<iframe src="/a"></iframe><iframe src="/b"></iframe>'
+    got = portal._nested_login_page(
+        object(), page, "http://10.0.0.1/", timeout=1.0, stop=stop
+    )
+    assert got is None and calls == ["http://10.0.0.1/a"]
+
+
+def test_nested_login_page_respects_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    import time
+
+    calls: list[str] = []
+
+    def fake_fetch(opener, url, **kwargs):  # noqa: ANN001, ANN202
+        calls.append(url)
+        return 200, "<html>empty</html>", url, {}
+
+    monkeypatch.setattr(portal, "_fetch", fake_fetch)
+    page = '<iframe src="/a"></iframe><iframe src="/b"></iframe>'
+    got = portal._nested_login_page(
+        object(),
+        page,
+        "http://10.0.0.1/",
+        timeout=1.0,
+        deadline=time.monotonic() - 1.0,
+    )
+    assert got is None and calls == []
+
+
+@pytest.mark.parametrize(
+    "mode", ["srun", "drcom", "eportal", "ruijie", "pppoe", "dot1x", "manual", "http"]
+)
+def test_login_by_mode_stops_before_protocol_call(mode: str) -> None:
+    stop = threading.Event()
+    stop.set()
+    acc = Account(
+        name="m",
+        portal_url="http://10.0.0.1/eportal/",
+        probe_url="http://p/x",
+        username="u",
+        password="p",
+        login_mode=mode,
+    )
+    result = portal._login_by_mode(mode, acc, stop=stop)
+    assert result.state == "error" and "中断" in result.message
+
+
+def test_protocol_wrappers_accept_stop_and_interrupt() -> None:
+    stop = threading.Event()
+    stop.set()
+    acc = Account(
+        name="m",
+        portal_url="http://10.0.0.1/eportal/",
+        probe_url="http://p/x",
+        username="u",
+        password="p",
+    )
+    for fn in (
+        portal.srun_login,
+        portal.drcom_login,
+        portal.eportal_login,
+        portal.ruijie_login,
+        portal.pppoe_login,
+        portal.dot1x_login,
+    ):
+        result = fn(acc, stop=stop)
+        assert result.state == "error" and "中断" in result.message, fn.__name__
+
+
+def test_srun_login_stop_after_submit_skips_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from campusnet import srun as srun_mod
+
+    stop = threading.Event()
+
+    def fake_srun(config, on_progress=None, stop=None):  # noqa: ANN001, ANN202
+        stop_event.set()
+        return True, "登录成功"
+
+    stop_event = stop
+    monkeypatch.setattr(srun_mod, "srun_login", fake_srun)
+    monkeypatch.setattr(portal, "srun_config_for", lambda *a, **k: SimpleNamespace(ip="10.0.0.9"))
+    monkeypatch.setattr(
+        portal.probe_mod, "probe", lambda *a, **k: pytest.fail("停止后不应探活")
+    )
+    acc = Account(
+        name="s",
+        portal_url="http://10.0.0.1/srun_portal_pc?ac_id=8",
+        username="u",
+        password="p",
+    )
+    result = portal.srun_login(acc, stop=stop)
+    assert result.state == "error" and "中断" in result.message

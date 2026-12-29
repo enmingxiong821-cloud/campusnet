@@ -15,9 +15,13 @@ permissions:
   contents: read
 
 # 同一分支连着推两次时，前一轮已经没意义了：让位给新的，省 runner 也省等待。
+# 但 rerun 旧 run 会沿用同一个 group：v2.17.0 发布当天实测，重跑旧 run 把同分支最新
+# 提交的 run 取消了（审查 dev-process-3），最新提交以 cancelled 收尾而非红/绿。
+# 所以两条约束：① 只有 pull_request 的新推送才取消（push main 改为排队，每个提交
+# 都拿到完整 CI）；② rerun（run_attempt > 1）的 group 带上 run_id，不参与取消/排队。
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.ref }}-${{ github.run_attempt > 1 && github.run_id || 'live' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   lint:

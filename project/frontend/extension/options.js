@@ -89,7 +89,17 @@ function isHttpUrl(raw) {
 async function refreshPermissionNotice(s) {
   const box = $('permNotice');
   if (!box || !chrome.permissions || !chrome.permissions.contains) return;
-  const origins = originPatterns([s.portalUrl || '', ...(s.probeUrls || [])]);
+  const probeUrls = Array.isArray(s.probeUrls) ? s.probeUrls : [];
+  // 审查 extension-mobile-3：v2.15 及更早版本可存下无 scheme 的探测地址，
+  // originPatterns 会静默跳过它（不产生缺权限提示）；这里明确点名「探测地址无效」。
+  const invalid = probeUrls.filter(url => !isHttpUrl(url));
+  if (invalid.length) {
+    box.hidden = false;
+    $('permNoticeText').textContent =
+      `探测地址无效，请修正（需以 http:// 或 https:// 开头）：${invalid.join('、')}`;
+    return;
+  }
+  const origins = originPatterns([s.portalUrl || '', ...probeUrls]);
   if (!origins.length) {
     box.hidden = true;
     return;
@@ -108,25 +118,30 @@ async function refreshPermissionNotice(s) {
 }
 
 $('btnRegrant').onclick = async () => {
-  const stored = await chrome.storage.local.get(['portalUrl', 'probeUrls']);
-  const origins = originPatterns([
-    stored.portalUrl || '',
-    ...(Array.isArray(stored.probeUrls) ? stored.probeUrls : []),
-  ]);
-  if (!origins.length) {
-    $('permNotice').hidden = true;
-    return;
-  }
+  // 审查 extension-mobile-5：扩展重载后 chrome.storage 会 reject，处理器要有可见提示。
   try {
-    const granted = await chrome.permissions.request({ origins });
-    if (granted === false) {
-      toast('未授予访问门户/探活地址的权限，探活与登录仍会被拦截', 'err');
+    const stored = await chrome.storage.local.get(['portalUrl', 'probeUrls']);
+    const origins = originPatterns([
+      stored.portalUrl || '',
+      ...(Array.isArray(stored.probeUrls) ? stored.probeUrls : []),
+    ]);
+    if (!origins.length) {
+      $('permNotice').hidden = true;
       return;
     }
-    $('permNotice').hidden = true;
-    toast('已重新授权');
+    try {
+      const granted = await chrome.permissions.request({ origins });
+      if (granted === false) {
+        toast('未授予访问门户/探活地址的权限，探活与登录仍会被拦截', 'err');
+        return;
+      }
+      $('permNotice').hidden = true;
+      toast('已重新授权');
+    } catch (e) {
+      toast('无法请求权限: ' + ((e && e.message) || e), 'err');
+    }
   } catch (e) {
-    toast('无法请求权限: ' + ((e && e.message) || e), 'err');
+    toast('重新授权失败: ' + ((e && e.message) || e), 'err');
   }
 };
 
@@ -175,24 +190,51 @@ async function saveSettings() {
     }
   }
 
-  await chrome.storage.local.set({
-    portalUrl,
-    username: $('username').value.trim(),
-    password: $('password').value,
-    fields: {
-      usernameField: $('usernameField').value.trim(),
-      passwordField: $('passwordField').value.trim(),
-      ...extra,
-    },
-    passwordMode: $('passwordMode').value,
-    extraFieldsRaw: $('extraFields').value.trim(),
-    intervalMinutes: interval,
-    probeUrls,
-    apiToken: $('apiToken').value.trim(),
-  });
-  await refreshPermissionNotice({ portalUrl, probeUrls });
-  toast('设置已保存');
-  await applyScheduleRefresh();
+  // 审查 extension-mobile-5/7：storage 读写与权限回收都要有兜底——扩展重载后
+  // chrome.storage.* 会 reject('Extension context invalidated.')，不能静默无反应；
+  // 保存成功后还要按新旧源差集回收不再使用的可选主机权限。
+  try {
+    let oldOrigins = [];
+    try {
+      const old = await chrome.storage.local.get(['portalUrl', 'probeUrls']);
+      oldOrigins = originPatterns([
+        old.portalUrl || '',
+        ...(Array.isArray(old.probeUrls) ? old.probeUrls : []),
+      ]);
+    } catch {
+      oldOrigins = [];
+    }
+    await chrome.storage.local.set({
+      portalUrl,
+      username: $('username').value.trim(),
+      password: $('password').value,
+      fields: {
+        usernameField: $('usernameField').value.trim(),
+        passwordField: $('passwordField').value.trim(),
+        ...extra,
+      },
+      passwordMode: $('passwordMode').value,
+      extraFieldsRaw: $('extraFields').value.trim(),
+      intervalMinutes: interval,
+      probeUrls,
+      apiToken: $('apiToken').value.trim(),
+    });
+    // 审查 extension-mobile-7：换掉门户/探测地址后，旧源的可选权限要主动释放，
+    // 否则扩展对已弃用的源长期保留跨源访问授权（权限面只增不减）。
+    const stale = oldOrigins.filter(o => !origins.includes(o));
+    if (stale.length && chrome.permissions && chrome.permissions.remove) {
+      try {
+        await chrome.permissions.remove({ origins: stale });
+      } catch {
+        /* 回收失败不阻断保存 */
+      }
+    }
+    await refreshPermissionNotice({ portalUrl, probeUrls });
+    toast('设置已保存');
+    await applyScheduleRefresh();
+  } catch (e) {
+    toast('保存失败: ' + ((e && e.message) || e), 'err');
+  }
 }
 
 /**
@@ -267,22 +309,50 @@ $('btnSave').onclick = saveSettings;
 
 $('btnReset').onclick = async () => {
   if (!confirm('恢复默认设置？已保存的账号信息会被清空。')) return;
-  await chrome.storage.local.remove(Object.keys(DEFAULTS));
-  await loadSettings();
-  toast('已恢复默认');
-  applyScheduleRefresh();
+  // 审查 extension-mobile-5：扩展重载后 storage 会 reject，回到默认设置也要给可见提示。
+  try {
+    // 审查 extension-mobile-7：恢复默认前记下旧配置的源，清完存储后回收可选主机权限。
+    let oldOrigins = [];
+    try {
+      const old = await chrome.storage.local.get(['portalUrl', 'probeUrls']);
+      oldOrigins = originPatterns([
+        old.portalUrl || '',
+        ...(Array.isArray(old.probeUrls) ? old.probeUrls : []),
+      ]);
+    } catch {
+      oldOrigins = [];
+    }
+    await chrome.storage.local.remove(Object.keys(DEFAULTS));
+    if (oldOrigins.length && chrome.permissions && chrome.permissions.remove) {
+      try {
+        await chrome.permissions.remove({ origins: oldOrigins });
+      } catch {
+        /* 回收失败不阻断重置 */
+      }
+    }
+    await loadSettings();
+    toast('已恢复默认');
+    applyScheduleRefresh();
+  } catch (e) {
+    toast('恢复默认失败: ' + ((e && e.message) || e), 'err');
+  }
 };
 
 $('btnExport').onclick = async () => {
-  const stored = await chrome.storage.local.get(Object.keys(DEFAULTS));
-  const blob = new Blob([JSON.stringify(stored, null, 2)], { type: 'application/json' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = 'campusnet-settings.json';
-  a.click();
-  URL.revokeObjectURL(url);
-  toast('已导出（含明文密码，请妥善保管）');
+  // 审查 extension-mobile-5：导出读存储在扩展重载后同样可能 reject。
+  try {
+    const stored = await chrome.storage.local.get(Object.keys(DEFAULTS));
+    const blob = new Blob([JSON.stringify(stored, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'campusnet-settings.json';
+    a.click();
+    URL.revokeObjectURL(url);
+    toast('已导出（含明文密码，请妥善保管）');
+  } catch (e) {
+    toast('导出失败: ' + ((e && e.message) || e), 'err');
+  }
 };
 
 $('btnProbe').onclick = async () => {
@@ -311,6 +381,10 @@ $('btnProbe').onclick = async () => {
     }
   }
   $('probeResult').textContent = '检测中…';
+  // 审查 extension-mobile-4：未放行/重定向分支不能直接 return——后台 probeAll 的口径是
+  // 「任一探测地址放行即在线」，这里第一个地址被重定向就收工，会把明明可放行的配置
+  // 报成未放行。逐个测，命中放行立刻返回；全部未放行时汇总显示每个地址的结果。
+  const failures = [];
   for (const url of urls) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 5000);
@@ -321,26 +395,27 @@ $('btnProbe').onclick = async () => {
       // status 恒为 0、headers 为空，下面两条分支一条都不命中，界面只会显示
       // 「HTTP 0」，让人以为是探测本身出错——其实「被重定向」正是未放行的表现。
       if (resp.type === 'opaqueredirect' || resp.status === 0) {
-        $('probeResult').textContent = `${url} → 未放行（被重定向到门户，读不到跳转目标）`;
-        return;
+        failures.push(`${url} → 未放行（被重定向到门户，读不到跳转目标）`);
+        continue;
       }
       if ([301, 302, 303, 307, 308].includes(resp.status)) {
         const loc = resp.headers.get('location') || '';
-        $('probeResult').textContent = `${url} → 未放行（跳转 ${resp.status}）${loc ? ' 到 ' + loc : ''}`;
-        return;
+        failures.push(`${url} → 未放行（跳转 ${resp.status}）${loc ? ' 到 ' + loc : ''}`);
+        continue;
       }
       if (resp.ok || resp.status === 204) {
         $('probeResult').textContent = `${url} → 已放行（HTTP ${resp.status}）`;
         return;
       }
-      $('probeResult').textContent = `${url} → HTTP ${resp.status}`;
+      failures.push(`${url} → HTTP ${resp.status}`);
     } catch (err) {
       clearTimeout(timer);
       const reason = err.name === 'AbortError' ? '超时' : err.message;
       const hint = err.name === 'TypeError' ? '（若尚未保存授权，请先点「保存设置」并允许访问这些地址）' : '';
-      $('probeResult').textContent = `${url} → ${reason}${hint}`;
+      failures.push(`${url} → ${reason}${hint}`);
     }
   }
+  $('probeResult').textContent = failures.join('；');
 };
 
 loadSettings();

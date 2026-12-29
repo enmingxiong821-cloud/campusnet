@@ -14,8 +14,42 @@ from campusnet.storage import Account
 def test_next_wait_linear_and_geometric() -> None:
     assert idleprobe.next_wait(1800, step=900, factor=1.0) == 2700
     assert idleprobe.next_wait(1800, step=0, factor=2.0) == 3600
-    # 不被零步长卡死
-    assert idleprobe.next_wait(1800, step=0, factor=1.0) == 1801
+    # 审查 cli-api-20：零步长 + 不变乘数无法再增长，按 docstring「视为到达上限」
+    # 原样返回当前值（旧实现回退成 +1 秒，默认区间会拖成 9001 轮 / 约 656 天）。
+    assert idleprobe.next_wait(1800, step=0, factor=1.0) == 1800
+    assert idleprobe.next_wait(1800, step=-900, factor=1.0) == 1800
+
+
+def test_ladder_zero_step_stops_at_cap_instead_of_slow_loop() -> None:
+    """审查 cli-api-20：step<=0 且 factor<=1 时 ladder 判定到达上限、不会每轮 +1 秒。"""
+    waits: list[float] = []
+    result = idleprobe.ladder(
+        lambda: True,
+        start=1800,
+        step=0,
+        factor=1.0,
+        max_wait=10800,
+        sleep=waits.append,
+    )
+    assert waits == [1800]
+    assert result["capped"] is True and result["timeout_false"] is True
+    assert "无法继续增长" in idleprobe.format_range(result)
+
+
+def test_cli_idle_probe_rejects_non_positive_step_and_factor(
+    store, account, capsys: pytest.CaptureFixture
+) -> None:  # noqa: ANN001
+    """审查 cli-api-20：--step<=0 / --factor<=0 / NaN 在 CLI 入口就退 2。"""
+    _add_account(store)
+    for argv in (
+        ["idle-probe", "--step", "0"],
+        ["idle-probe", "--step", "-900"],
+        ["idle-probe", "--factor", "0"],
+        ["idle-probe", "--factor", "-1"],
+        ["idle-probe", "--factor", "nan"],
+    ):
+        assert cli.main(argv) == 2, argv
+        assert "--step" in capsys.readouterr().err
 
 
 def test_ladder_first_round_offline() -> None:

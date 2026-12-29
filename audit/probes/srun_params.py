@@ -9,6 +9,9 @@
 用法: python audit/probes/srun_params.py <srun.py 路径>
 
 只做源码 AST 静态解析，不导入被测模块、不发任何网络请求——审计命令应当可重复、无副作用。
+结果只反映源码里的字面量 / SrunConfig 字段默认值（审查 detection-audit-10）：
+portal.py 会用账号 extra_fields 覆盖 double_stack，门户是否开启验证码校验也无法静态判定，
+这两项由 checks.spec.json 的 C2-03 人工/实登确认，不应把本探针输出当作已经覆盖。
 """
 
 from __future__ import annotations

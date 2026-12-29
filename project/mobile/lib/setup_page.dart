@@ -51,6 +51,11 @@ class _SetupPageState extends State<SetupPage> {
     if (token.isEmpty) {
       throw const FormatException('填了中转地址，就得把它的令牌一起填上');
     }
+    // 审查 extension-mobile-10：令牌含中文/全角/控制字符时，HTTP 头里放不下，等到
+    // 唤醒时才报「连不上中转设备」；这里提前校验并说清原因。
+    if (!isValidRelayToken(token)) {
+      throw const FormatException('中转令牌只能是可见 ASCII 字符，不能含空格、中文或换行');
+    }
     return (url: normalizeBaseUrl(rawUrl), token: token);
   }
 

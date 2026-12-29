@@ -4,10 +4,37 @@ from __future__ import annotations
 
 import ipaddress
 import threading
+import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 from campusnet import discovery
+
+
+class _RefusingOpener:
+    """立即失败的门户抓取 opener：Windows 连死端口要 ~1s，单测不等这个。"""
+
+    def open(self, request, timeout=None):  # noqa: ANN001, ANN201
+        raise urllib.error.URLError(ConnectionRefusedError(111, "Connection refused"))
+
+
+def _stub_failing_fetch(monkeypatch) -> None:  # noqa: ANN001
+    monkeypatch.setattr(discovery, "_fetch_opener", lambda: _RefusingOpener())
+
+
+def _stub_discover(monkeypatch, detected: str = "") -> None:  # noqa: ANN001
+    """把 discover 的探活/跳转/DNS 检查换成固定结果，避免真连外网或死端口。"""
+    monkeypatch.setattr(
+        discovery.probe_mod,
+        "probe",
+        lambda url, timeout=5.0, **k: discovery.probe_mod.ProbeResult(
+            False, "redirected", "portal", ""
+        ),
+    )
+    monkeypatch.setattr(
+        discovery.probe_mod, "detect_portal_url", lambda url, timeout=4.0: detected
+    )
+    monkeypatch.setattr(discovery, "detect_dns_hijack", lambda host: None)
 
 DRCOM_HTML = """
 <html><head><title>Dr.COM 认证系统</title></head><body>
@@ -113,7 +140,7 @@ def portal_server():
     handler = type("H", (_Handler,), {"pages": {}})
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     httpd.daemon_threads = True
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thread.start()
     host, port = httpd.server_address[0], httpd.server_address[1]
     yield f"http://{host}:{port}", handler
@@ -431,12 +458,13 @@ def test_scan_urls_finds_portal(portal_server) -> None:  # noqa: ANN001
     assert vendors == {"Dr.COM", "华为"}
 
 
-def test_scan_urls_skips_dead_address(portal_server) -> None:  # noqa: ANN001
-    base, _ = portal_server
+def test_scan_urls_skips_dead_address(monkeypatch) -> None:  # noqa: ANN001
+    _stub_failing_fetch(monkeypatch)
     assert discovery.scan_urls(("http://127.0.0.1:9/nope",)) == []
 
 
-def test_scan_urls_ignores_empty_input() -> None:
+def test_scan_urls_ignores_empty_input(monkeypatch) -> None:  # noqa: ANN001
+    _stub_failing_fetch(monkeypatch)
     assert discovery.scan_urls(["", "http://127.0.0.1:9/x"]) == []
 
 
@@ -641,7 +669,8 @@ def test_discover_uses_portal_seed(portal_server) -> None:  # noqa: ANN001
     assert report["hints"]
 
 
-def test_discover_never_raises_on_garbage_seed() -> None:
+def test_discover_never_raises_on_garbage_seed(monkeypatch) -> None:  # noqa: ANN001
+    _stub_discover(monkeypatch)
     report = discovery.discover(seed="ht!tp://%%%", timeout=1.0, include_gateway_scan=False)
     assert isinstance(report, dict)
     assert report["ok"] is False
@@ -697,7 +726,7 @@ def test_analyze_deep_ignores_file_redirect_in_nested_page(portal_server, tmp_pa
     assert "file:" not in candidates[0].url
 
 
-def test_malformed_urls_never_raise() -> None:
+def test_malformed_urls_never_raise(monkeypatch) -> None:  # noqa: ANN001
     """审查 P2-10：带方括号的畸形 URL / 非法端口不能把发现流程抛崩。"""
     assert discovery.is_url("http://[::1") is False
     assert discovery.is_url("http://[::1/") is False
@@ -707,6 +736,7 @@ def test_malformed_urls_never_raise() -> None:
     assert discovery._tcp_reachable("http://127.0.0.1:notaport/", 0.1) is False
     assert discovery.scan_urls(("http://[::1",)) == []
 
+    _stub_discover(monkeypatch)
     report = discovery.discover(seed="http://[::1", timeout=1.0, include_gateway_scan=False)
     assert isinstance(report, dict)
     assert any("忽略非 http/https" in hint for hint in report["hints"])
@@ -732,11 +762,7 @@ def test_discover_candidates_sorted_by_credibility(
     )
     duplicate = discovery.PortalCandidate(url="http://10.0.0.1/login", status=200)
 
-    monkeypatch.setattr(
-        discovery.probe_mod,
-        "detect_portal_url",
-        lambda url, timeout=4.0: "http://10.0.0.1/portal",
-    )
+    _stub_discover(monkeypatch, detected="http://10.0.0.1/portal")
     monkeypatch.setattr(
         discovery,
         "scan_urls",
@@ -754,9 +780,10 @@ def test_discover_candidates_sorted_by_credibility(
     ]
 
 
-def test_dump_is_json() -> None:
+def test_dump_is_json(monkeypatch) -> None:  # noqa: ANN001
     import json
 
+    _stub_discover(monkeypatch)
     report = discovery.discover(seed="http://127.0.0.1:9/x", timeout=1.0, include_gateway_scan=False)
     assert json.loads(discovery.dump(report))["ok"] is False
 
@@ -789,8 +816,9 @@ def test_detect_dns_hijack_ignores_loopback() -> None:
     assert discovery.detect_dns_hijack("localhost") is None
 
 
-def test_discover_ignores_non_http_seed() -> None:
+def test_discover_ignores_non_http_seed(monkeypatch) -> None:  # noqa: ANN001
     """种子来自 API 参数，file:// 这类不能拿去发请求。"""
+    _stub_discover(monkeypatch)
     report = discovery.discover(
         seed="file:///etc/hosts", timeout=1.0, include_gateway_scan=False
     )
@@ -829,7 +857,7 @@ def raw_server():
     handler = type("H", (_RawHandler,), {"routes": {}})
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
     httpd.daemon_threads = True
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thread.start()
     host, port = httpd.server_address[0], httpd.server_address[1]
     yield f"http://{host}:{port}", handler
@@ -921,3 +949,10 @@ def test_analyze_deep_first_level_302_hops_share_budget(portal_server, monkeypat
 
     assert candidate.username_field == ""
     assert len(calls) == portal.NESTED_PAGE_LIMIT
+
+
+def test_tcp_reachable_rejects_bad_timeout_without_valueerror() -> None:
+    """审查 cli-api-12：负值 / NaN / inf 超时在 settimeout 抛 ValueError / OverflowError，
+    _tcp_reachable 按不可达返回 False，不把异常甩给发现流程。"""
+    for bad in (-1.0, float("nan"), float("inf")):
+        assert discovery._tcp_reachable("http://127.0.0.1:9/", bad) is False

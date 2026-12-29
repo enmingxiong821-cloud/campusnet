@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any, Iterable
 
 from . import __version__
@@ -17,6 +18,11 @@ from . import __version__
 PREFIX = "/api/v1"
 
 _JSON = {"application/json": {"schema": {"type": "object"}}}
+
+_PATH_PARAM_RE = re.compile(r"\{([^{}]+)\}")
+
+#: 带 JSON 请求体的写方法；GET / DELETE 不声明 requestBody。
+_BODY_METHODS = frozenset({"post", "put", "patch"})
 
 #: 主要接口的中文说明；没列到的自动回落成「METHOD 路径」。
 _SUMMARIES: dict[tuple[str, str], str] = {
@@ -166,16 +172,45 @@ def _tag(path: str) -> str:
     return "system"
 
 
+def _path_parameters(path: str) -> list[dict[str, Any]]:
+    """路径模板里的 {name} → path 参数对象（in: path, required: true）。
+
+    审查 cli-api-18：/api/v1/accounts/{id}、/api/v1/power/{action} 这类模板路径
+    以前没有任何 parameters，OpenAPI 3.1 的 Path Templating 要求每个模板段都有
+    对应参数声明，否则规范校验器 / 代码生成器会报 "path parameter id is not defined"。
+    """
+    names: list[str] = []
+    for name in _PATH_PARAM_RE.findall(path):
+        if name not in names:
+            names.append(name)
+    return [
+        {"name": name, "in": "path", "required": True, "schema": {"type": "string"}}
+        for name in names
+    ]
+
+
 def build(routes: Iterable[tuple[str, str]]) -> dict[str, Any]:
     """按路由表生成契约；routes 是 (方法, 路径) 的集合。"""
     paths: dict[str, dict[str, Any]] = {}
     for method, path in routes:
-        entry = paths.setdefault(versioned(path), {})
-        entry[method.lower()] = {
+        target = versioned(path)
+        entry = paths.setdefault(target, {})
+        operation: dict[str, Any] = {
             "summary": _SUMMARIES.get((method, path), f"{method} {path}"),
             "tags": [_tag(path)],
             "responses": _responses(method, path),
         }
+        parameters = _path_parameters(target)
+        if parameters:
+            operation["parameters"] = parameters
+        if method.lower() in _BODY_METHODS:
+            # 最简请求体契约：POST/PUT/PATCH 接受 JSON 对象（是否必填因路由而异，
+            # 不写 required=true，避免空体 POST（如 /api/check）被工具判成不合规）。
+            operation["requestBody"] = {
+                "required": False,
+                "content": {"application/json": {"schema": {"type": "object"}}},
+            }
+        entry[method.lower()] = operation
     return {
         "openapi": "3.1.0",
         "info": {

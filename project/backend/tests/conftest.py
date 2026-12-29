@@ -63,3 +63,40 @@ def _reset_stealth_config():
     stealth.reset()
     yield
     stealth.reset()
+
+
+class _PortalDefaults:
+    """monitor.portal 的按用例代理：默认桩掉通用会话复核。
+
+    monitor 在探活失败后会调 ``portal.session_state(account, store=..., timeout=1.5)``
+    复核门户会话。单元测试里账号门户指向 http://10.0.0.1，不桩的话每个离线用例
+    都真发一次 HTTP 等满 1.5s 超时（且结果随宿主网络里 10.0.0.1 上有没有门户而变）。
+    这里只替换 monitor 看到的 portal 对象，不碰 campusnet.portal 模块本身：
+    - 用例 monkeypatch ``monitor.portal.session_state`` 时落在代理实例上，照常生效；
+    - 用例 monkeypatch 真实 ``portal.session_state`` 时，代理检测到它已变化并转调；
+    - test_session / test_portal_p2 等直接测 portal.session_state 的用例不受影响。
+    """
+
+    def __init__(self, real, original_session_state):  # noqa: ANN001
+        self._real = real
+        self._original_session_state = original_session_state
+
+    def __getattr__(self, name: str):  # noqa: ANN204
+        return getattr(self._real, name)
+
+    def session_state(self, account, store=None, timeout: float = 1.5):  # noqa: ANN001, ANN201
+        current = self._real.session_state
+        if current is not self._original_session_state:
+            return current(account, store=store, timeout=timeout)
+        return False, "无会话"
+
+
+@pytest.fixture(autouse=True)
+def _default_portal_session_stub(monkeypatch: pytest.MonkeyPatch) -> None:
+    """离线路径默认不真连门户：需要真实会话复核语义的用例自行 monkeypatch 覆盖。"""
+    from campusnet import monitor as monitor_mod
+
+    real = monitor_mod.portal
+    monkeypatch.setattr(
+        monitor_mod, "portal", _PortalDefaults(real, real.session_state)
+    )

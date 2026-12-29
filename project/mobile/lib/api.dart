@@ -173,12 +173,22 @@ enum RelayOutcome {
   /// 令牌不对或没填。
   unauthorized,
 
+  /// 令牌含非可见 ASCII 字符（中文/全角/控制字符等），HTTP 头根本发不出去。
+  /// 审查 extension-mobile-10：与「连不上中转设备」分开报，别把排查方向带偏。
+  invalidToken,
+
   /// 连不上中转设备本身。
   unreachable,
 
   /// 连上了但没发成功。
   failed,
 }
+
+/// 审查 extension-mobile-10：HTTP 头值只接受可见 ASCII；中文/全角字符或 CR/LF 会让
+/// HttpHeaders.set 抛 FormatException，旧代码把它归成「发不出去」，用户看到的是
+/// 「连不上中转设备，地址或网络不对」而不是令牌问题。这里单独校验。
+bool isValidRelayToken(String token) =>
+    RegExp(r'^[\x21-\x7E]*$').hasMatch(token);
 
 /// 请中转设备替我们发一次唤醒包。
 ///
@@ -194,6 +204,7 @@ Future<RelayOutcome> relayWake(
 }) async {
   final target = relayUrl.trim();
   if (target.isEmpty) return RelayOutcome.unreachable;
+  if (!isValidRelayToken(token)) return RelayOutcome.invalidToken;
   // 审查 extension-mobile-8：与 ping 同一套路径策略——在接口前缀后追加 api
   // 路径，不再整串拼接（带 `/index.html` 的中转地址会拼出
   // `/index.html/api/devices` 吃 404；带反代前缀的地址则要保留前缀）。

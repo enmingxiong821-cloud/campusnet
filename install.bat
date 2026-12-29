@@ -26,5 +26,8 @@ if not defined PYCMD (
 )
 
 %PYCMD% utils\run.py setup %*
+REM 审查 ops-platform-6：pause 会把 errorlevel 重置为 0，先存下 setup 的退出码，整批按它结束。
+set "RC=%ERRORLEVEL%"
 echo.
 pause
+exit /b %RC%

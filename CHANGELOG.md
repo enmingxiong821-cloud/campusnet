@@ -10,6 +10,16 @@
 
 <!-- 发版前的改动先记在这里；打 tag 时改成对应版本的 `## [x.y.z] - YYYY-MM-DD` 段。 -->
 
+### 修复（v2.17.0 全量审查 review4：P1 1 条 + P2 17 条 + P3 112 条）
+- **发布源码包（P1）**：zip 恢复 `database/` 目录层级，解压后首次运行 `doctor` / `serve` 不再报
+  `database/schema.sql` FileNotFoundError。
+- **P2 17 条**：服务端响应写时限与请求头上限；portal 相对多段 Location 与 file:// 拦截、登录表单
+  识别、gzip 解压、自签 https 探活；install.ps1 候选探测、bootstart 开机自启判定、WakeOnMagicPacket
+  判定；脱敏词表并集、通知文本脱敏、bundle/doctor 路径脱敏；计划任务密码框仅 HTTPS / 回环可见；
+  移动端 wake 异常与非法广播；测试夹具提速（poll_interval / 离线桩）等。
+- **P3 112 条**：CLI 参数校验与 JSON 契约、前端交互、扩展、移动端、检测规则与审计工具、文档与
+  workflow 守卫等。
+
 ## [2.17.0] - 2026-12-29
 
 ### 安全与修复（v2.16.0 全量审查：P1 1 条 + P2 14 条 + P3 53 条）

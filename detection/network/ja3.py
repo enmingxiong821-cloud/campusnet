@@ -160,15 +160,31 @@ def load_baseline(path: Path | str | None = None) -> dict[str, list[str]]:
 
 
 def load_python_baseline(path: Path | str | None = None) -> list[str]:
-    """读实测的 Python/OpenSSL JA3 列表；文件缺失或损坏时返回空表。"""
+    """读实测的 Python/OpenSSL JA3 列表。
+
+    审查 detection-audit-7：文件缺失/坏 JSON/顶层非对象/_fixture_only=true 一律抛
+    ValueError（由 verify_network 映射为输入错误 2），不能静默吞成空表只报「缺少基线」；
+    仅当列表合法但为空时返回空表，由调用方给出覆盖失败提示。
+    """
     if path is None:
         path = PYTHON_BASELINE_FILE
     try:
         data = json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"{path}: 读取失败：{exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"{path}: 基线顶层必须是对象")
+    if data.get("_fixture_only") is True:
+        raise ValueError(
+            f"{path}: _fixture_only=true，夹具基线不能用于判定；"
+            "请按 detection/README.md 实测后改为 false"
+        )
+    values = data.get("python")
+    if values is None:
         return []
-    values = data.get("python", []) if isinstance(data, dict) else data
-    return [str(v).strip().lower() for v in (values or []) if str(v).strip()]
+    if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
+        raise ValueError(f"{path}: python 必须是字符串数组")
+    return [v.strip().lower() for v in values if v.strip()]
 
 
 def python_hashes(python: str | Iterable[str] | None = None) -> set[str]:

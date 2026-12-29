@@ -72,10 +72,15 @@ String? guessBroadcast(String host) {
   final parts = host.split('.');
   if (parts.length != 4) return null;
   for (final part in parts) {
+    // 审查 extension-mobile-8：带前导零的段（'001'）会被 int.tryParse 接受，但拼出的
+    // 广播地址 InternetAddress 会抛 ArgumentError；这里先拒掉。
+    if (part.isEmpty || (part.length > 1 && part.startsWith('0'))) return null;
     final value = int.tryParse(part);
     if (value == null || value < 0 || value > 255) return null;
   }
-  return '${parts[0]}.${parts[1]}.${parts[2]}.255';
+  final guess = '${parts[0]}.${parts[1]}.${parts[2]}.255';
+  // 输出前再按 InternetAddress 的口径校验一次，保证后续发包不会抛 ArgumentError。
+  return InternetAddress.tryParse(guess) == null ? null : guess;
 }
 
 /// 挑出该往哪个定向广播地址发包。
@@ -107,6 +112,13 @@ String formatMac(String mac) {
 /// 每次都用新 socket：绑定时会占用一个随机端口，随用随关最省心，也避免
 /// 上一次的 socket 还在收包时把这次的状态搅乱。
 Future<int> _sendOnce(Uint8List packet, String broadcast, int port) async {
+  // 审查 extension-mobile-8：InternetAddress(broadcast) 对非法/带前导零的 IPv4 会抛
+  // ArgumentError，穿出 wake() 会让离线页卡在「等它开机」。先用 tryParse 校验并转成
+  // WolError，由 wake() 按目标单独记为失败、继续发下一个（含全局广播兜底）。
+  final address = InternetAddress.tryParse(broadcast);
+  if (address == null || address.type != InternetAddressType.IPv4) {
+    throw WolError('广播地址不合法：$broadcast');
+  }
   final RawDatagramSocket socket;
   try {
     socket = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
@@ -119,7 +131,7 @@ Future<int> _sendOnce(Uint8List packet, String broadcast, int port) async {
   try {
     // 不发这一句，Android/Linux 会把发往广播地址的包直接拒掉。
     socket.broadcastEnabled = true;
-    return socket.send(packet, InternetAddress(broadcast), port);
+    return socket.send(packet, address, port);
   } on SocketException catch (error) {
     throw WolError('往 $broadcast 发包失败：${error.message}');
   } finally {
@@ -155,6 +167,10 @@ Future<List<String>> wake(
       }
     } on WolError catch (error) {
       failures.add(error.message);
+    } catch (error) {
+      // 审查 extension-mobile-8：任何非 WolError 异常也只记这一个目标的失败，
+      // 不能中断整轮——排在前面的定向广播非法时，后面的全局广播仍要发出去。
+      failures.add('$target：$error');
     }
   }
   if (succeeded.isEmpty) {

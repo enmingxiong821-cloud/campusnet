@@ -118,8 +118,10 @@ def main(argv: list[str] | None = None) -> int:
     except RuleError as exc:
         print(f"[规则错误] {exc}", file=sys.stderr)
         return 2
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, TypeError, AttributeError) as exc:
         # 审查 P3-99：坏 JSON 夹具 / 夹具缺失按 docstring 返回 2，不抛 traceback
+        # 审查 detection-audit-1/2：TypeError/AttributeError 兜底映射为输入错误 2，
+        # 不再以 traceback 退出 1 被误读成夹具比对失败
         print(f"[输入错误] {exc}", file=sys.stderr)
         return 2
 

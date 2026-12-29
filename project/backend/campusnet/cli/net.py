@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import shlex
@@ -16,6 +17,7 @@ from ..monitor import MonitorManager
 from ..paths import stdout_ready
 from ..storage import STATE_PAUSED, Store
 from ..urlsafe import safe_urlsplit
+from .account import MAX_ACCOUNT_ID, account_id_error
 
 # CodeQL 的敏感数据启发式会把「名字/字面量里带 pass word 的字符串」一律当机密，
 # 可下面打印的只是表单字段名（如 upass）、编码方式名（plain/base64）或 CLI 选项名，
@@ -45,6 +47,11 @@ def cmd_check(args: argparse.Namespace) -> int:
     monitor.headless = not args.headful
 
     if args.account:
+        # 审查 cli-api-11：超过 2^63-1 的 ID 会让 sqlite3 抛 OverflowError。
+        account_id_err = account_id_error(args.account)
+        if account_id_err:
+            print(f"campusnet check: error: {account_id_err}", file=sys.stderr)
+            return 2
         account = store.get_account(args.account)
         if account is None:
             print(f"账号 #{args.account} 不存在", file=sys.stderr)
@@ -80,7 +87,7 @@ def cmd_check(args: argparse.Namespace) -> int:
     return 0 if failed == 0 else 1
 
 
-_WIN_SAFE_ARG = re.compile(r"^[\w@+=:,./\\-]+$", re.UNICODE)
+_WIN_SAFE_ARG = re.compile(r"\A[\w@+=:,./\\-]+\Z", re.UNICODE)
 
 
 def _quote_arg(part: str) -> str:
@@ -92,7 +99,9 @@ def _quote_arg(part: str) -> str:
     参数一律加双引号，内层引号按 CommandLineToArgvW 的规则反斜杠转义。
     """
     if os.name == "nt":
-        if _WIN_SAFE_ARG.match(part):
+        # 审查 cli-api-19：旧正则用 `$` + match，Python 的 `$` 也匹配串尾换行之前，
+        # `abc\n` 会通过安全检查而不加引号、把粘贴命令断成两行。改用 \A…\Z + fullmatch。
+        if _WIN_SAFE_ARG.fullmatch(part):
             return part
         return '"' + part.replace('"', '\\"') + '"'
     return shlex.quote(part)
@@ -115,6 +124,10 @@ def _logout_targets(args: argparse.Namespace, store: Store) -> tuple[list, int]:
         return targets, 0
     account_id = int(getattr(args, "account", 0) or 0)
     if account_id:
+        account_id_err = account_id_error(account_id)
+        if account_id_err:
+            print(f"campusnet logout: error: {account_id_err}", file=sys.stderr)
+            return [], 2
         account = store.get_account(account_id)
         if account is None:
             print(f"账号 #{account_id} 不存在", file=sys.stderr)
@@ -142,7 +155,24 @@ def cmd_logout(args: argparse.Namespace) -> int:
     if code:
         return code
     if not targets:
-        print("没有启用中的账号。")
+        # 审查 cli-api-4：--json 下 stdout 只能是合法 JSON，不能打一行纯文本。
+        if getattr(args, "json", False):
+            if getattr(args, "resume", False):
+                payload = {
+                    "ok": True,
+                    "resumed": 0,
+                    "accounts": [],
+                    "message": "没有启用中的账号。",
+                }
+            else:
+                payload = {
+                    "ok": True,
+                    "results": [],
+                    "message": "没有启用中的账号。",
+                }
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            print("没有启用中的账号。")
         return 0
 
     if getattr(args, "resume", False):
@@ -198,9 +228,15 @@ def cmd_logout(args: argparse.Namespace) -> int:
 
 def cmd_discover(args: argparse.Namespace) -> int:
     stdout_ready()
+    # 审查 cli-api-12：argparse 的 float 接受负数 / nan / inf，交给 socket 超时
+    # 会在 settimeout 抛 ValueError traceback；这里只接受 (0, 600] 的正数。
+    timeout = args.timeout
+    if not math.isfinite(timeout) or not 0 < timeout <= 600:
+        print(f"--timeout 必须是 0–600 秒之间的正数：{timeout}", file=sys.stderr)
+        return 2
     report = discovery_mod.discover(
         seed=args.seed or "",
-        timeout=args.timeout,
+        timeout=timeout,
         include_gateway_scan=not args.no_scan,
     )
     print(f"探活状态: {report['probe_status']} ({report['probe_detail'][:60]})")
@@ -308,6 +344,18 @@ def cmd_wifi(args: argparse.Namespace) -> int:
     connect = getattr(args, "connect", "") or ""
     if best or connect:
         patterns = [p for p in re.split(r"[,\s]+", best or connect) if p]
+        if not patterns:
+            # 审查 cli-api-6：--connect '   ' 以前切出空规则，默认参数下走
+            # connect_campus_wifi 的「未配置 SSID 规则，跳过无线连接」返回 ok:true、
+            # 退出码 0，与 --best 的空规则失败相反。显式给空的连接规则一律算失败。
+            detail = "SSID 规则为空，无法选择要连接的无线网"
+            if getattr(args, "json", False):
+                print(json.dumps(
+                    {"ok": False, "detail": detail, "ssid": ""}, ensure_ascii=False
+                ))
+            else:
+                print(detail, file=sys.stderr)
+            return 1
         if best or min_signal > 0 or not prefer_5g:
             # 审查 P3-34：--connect 以前固定调 connect_campus_wifi，它没有
             # min_signal/prefer_5g 参数，用户显式给了 --min-signal / --no-prefer-5g
@@ -488,6 +536,10 @@ def cmd_usage(args: argparse.Namespace) -> int:
         account_id = -1
     if account_id < 0:
         print(f"--account 必须是非负整数（0 表示全部账号）：{raw_account}", file=sys.stderr)
+        return 2
+    if account_id > MAX_ACCOUNT_ID:
+        # 审查 cli-api-11：超过 SQLite INTEGER 上界的 ID 绑参直接抛 OverflowError。
+        print(f"--account 超出账号 ID 范围（最大 {MAX_ACCOUNT_ID}）：{raw_account}", file=sys.stderr)
         return 2
     if getattr(args, "summary", False):
         data = usage_mod.daily_usage(store, account_id=account_id)
@@ -679,6 +731,10 @@ def cmd_ddns(args: argparse.Namespace) -> int:
             )
         except ddns_mod.DdnsError as exc:
             print(f"DDNS 更新失败：{exc}", file=sys.stderr)
+            if getattr(args, "json", False):
+                # 审查 cli-api-5：与 --configure --json 的错误契约一致，stdout 也给出
+                # ok:false 的 JSON 错误体，机器消费者不再拿到空 stdout。
+                print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
             return 1
         if getattr(args, "json", False):
             print(json.dumps(result, ensure_ascii=False, indent=2))
@@ -714,7 +770,8 @@ def cmd_ddns(args: argparse.Namespace) -> int:
     status = ddns_mod.status(store)
     if getattr(args, "json", False):
         print(json.dumps(status, ensure_ascii=False, indent=2))
-        return 0
+        # 审查 cli-api-5：与文本分支同口径，未配置退 1（以前 JSON 分支固定 0）。
+        return 0 if status.get("configured") else 1
     print(
         f"状态：{'已配置' if status['configured'] else '未配置'} · "
         f"{'启用' if status['enabled'] else '停用'}"
@@ -834,9 +891,15 @@ def cmd_portal_report(args: argparse.Namespace) -> int:
 
     clean = fixtures_mod.sanitize_html(html)
     target = Path(args.out) if args.out else Path("_tmp") / "portal-report.html"
-    fixtures_mod.write_fixture(
-        fixtures_mod.Fixture(html=clean, url=url), target
-    )
+    try:
+        fixtures_mod.write_fixture(
+            fixtures_mod.Fixture(html=clean, url=url), target
+        )
+    except OSError as exc:
+        # 审查 cli-api-16：--out 指到目录 / 只读位置时 write_fixture 的 mkdir /
+        # write_text 抛 OSError，以前直出 traceback。
+        print(f"写不了 {target}：{exc}", file=sys.stderr)
+        return 2
     print(f"已写出脱敏 fixture：{target}")
     print("（已删除输入值、脚本正文、注释、URL 查询串、学号、手机号、内网地址与长令牌）")
     info = fixtures_mod.replay(target)
@@ -1113,11 +1176,19 @@ def _relaunch_elevated(log_name: str, label: str, as_json: bool = False) -> int:
         print("找不到 powershell，无法自动提权；请用管理员身份重跑本条命令。", file=sys.stderr)
         return 1
     log = Path(tempfile.gettempdir()) / log_name
-    try:
-        log.unlink(missing_ok=True)
-    except OSError:
-        pass
-    inner = launch_command_line(active_argv(), console=True) + f' > "{log}" 2>&1'
+    err_log = log.with_name(log.name + ".err")
+    for path in (log, err_log):
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+    # 审查 cli-api-9：stdout 与 stderr 分开落盘——以前 `> log 2>&1` 把子进程的
+    # 错误/校验文本也合并进同一个日志再整段打到 stdout，--json 下 stdout 不再是
+    # 可解析 JSON。现在 stdout 日志回 stdout、stderr 日志回 stderr。
+    inner = (
+        launch_command_line(active_argv(), console=True)
+        + f' > "{log}" 2> "{err_log}"'
+    )
     script = (
         "$ErrorActionPreference = 'Stop'; try { $p = "
         + elevate_command_line("/c " + inner)
@@ -1142,8 +1213,14 @@ def _relaunch_elevated(log_name: str, label: str, as_json: bool = False) -> int:
         text = log.read_text(encoding="utf-8", errors="replace")
     except OSError:
         text = ""
+    try:
+        err_text = err_log.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        err_text = ""
     if text.strip():
         print(text.rstrip())
+    if err_text.strip():
+        print(err_text.rstrip(), file=sys.stderr)
     return proc.returncode
 
 
@@ -1260,6 +1337,13 @@ def _failover_needs_elevation(args: argparse.Namespace) -> bool:
 def cmd_failover(args: argparse.Namespace) -> int:
     """双网卡主备：查看出口、探测、按度量切换 / 恢复。"""
     stdout_ready()
+    # 审查 cli-api-10：参数校验必须在 UAC 提权之前——--auto 缺 --primary/--backup
+    # 时以前会先弹一次 UAC、提权后的子进程才报用法错误退出 2。
+    if getattr(args, "auto", False) and not (
+        getattr(args, "primary", "") or getattr(args, "backup", "")
+    ):
+        print("--auto 至少需要 --primary 或 --backup 之一", file=sys.stderr)
+        return 2
     if _failover_needs_elevation(args):
         return _relaunch_elevated(
             "campusnet_failover_elevated.log",
@@ -1285,9 +1369,6 @@ def cmd_failover(args: argparse.Namespace) -> int:
             return 0
         if getattr(args, "switch", "") or getattr(args, "auto", False):
             if args.auto:
-                if not args.primary and not args.backup:
-                    print("--auto 至少需要 --primary 或 --backup 之一", file=sys.stderr)
-                    return 2
                 chosen, reason = failover_mod.select(
                     args.primary, args.backup, target=target_spec, include_virtual=include_virtual
                 )
@@ -1463,6 +1544,10 @@ def cmd_idle_probe(args: argparse.Namespace) -> int:
     store = Store()
     account = None
     if args.account:
+        account_id_err = account_id_error(args.account)
+        if account_id_err:
+            print(f"campusnet idle-probe: error: {account_id_err}", file=sys.stderr)
+            return 2
         account = store.get_account(args.account)
         if account is None:
             print(f"账号 #{args.account} 不存在", file=sys.stderr)
@@ -1480,6 +1565,14 @@ def cmd_idle_probe(args: argparse.Namespace) -> int:
 
     if args.start < 1 or args.max_wait < args.start:
         print(f"--start（{args.start}）必须 ≥1 且不大于 --max-wait（{args.max_wait}）", file=sys.stderr)
+        return 2
+    # 审查 cli-api-20：--step 0/负数以前不报错，next_wait 退化成每轮 +1 秒，
+    # 默认区间 9001 轮、累计等待约 656 天；--factor 也不能是负数 / NaN / inf。
+    if args.step < 1 or not math.isfinite(args.factor) or args.factor <= 0:
+        print(
+            f"--step（{args.step}）必须 ≥1，--factor（{args.factor}）必须是正数",
+            file=sys.stderr,
+        )
         return 2
     # 与 Monitor._check_account 一致：绑定了网卡的账号，探活也从该网卡发出。
     from .. import bind as bind_mod
@@ -1549,6 +1642,10 @@ def cmd_curl(args: argparse.Namespace) -> int:
     store = Store()
     account = None
     if args.account:
+        account_id_err = account_id_error(args.account)
+        if account_id_err:
+            print(f"campusnet curl: error: {account_id_err}", file=sys.stderr)
+            return 2
         account = store.get_account(args.account)
         if account is None:
             print(f"账号 #{args.account} 不存在", file=sys.stderr)
@@ -1579,8 +1676,22 @@ def cmd_curl(args: argparse.Namespace) -> int:
         if args.password and account.password != args.password:
             account.password = args.password
             changed.append("密码")
-        if draft.landing_url and account.portal_url != draft.landing_url:
-            account.portal_url = draft.landing_url
+        # 审查 cli-api-7：Referer 形如 http:///x 时 capture._landing_from 会回一个
+        # 没有主机的地址，直接写进 portal_url 就是 API 明确 400 的坏账号。
+        landing = draft.landing_url
+        if landing:
+            try:
+                landing_parts = safe_urlsplit(landing)
+            except ValueError:
+                landing_parts = None
+            if (
+                landing_parts is None
+                or landing_parts.scheme not in ("http", "https")
+                or not landing_parts.netloc
+            ):
+                landing = ""
+        if landing and account.portal_url != landing:
+            account.portal_url = landing
             changed.append("portal_url")
         if draft.username_field and account.username_field != draft.username_field:
             account.username_field = draft.username_field
@@ -1592,6 +1703,14 @@ def cmd_curl(args: argparse.Namespace) -> int:
         extra["capture"] = json.dumps(draft.capture, ensure_ascii=False)
         account.extra_fields = extra
         account.login_mode = "http"
+        # 审查 cli-api-7：与 add / bind / API 同口径，写入前过一遍 validate_account，
+        # 不能让 curl --apply 把 API 400 拒绝的账号落库。
+        from ..credentials import validate_account
+
+        account_error = validate_account(account)
+        if account_error:
+            print(f"campusnet curl: error: {account_error}", file=sys.stderr)
+            return 2
         store.update_account(account.id, account)
         store.add_event(
             f"{account.name}: 已写入抓包回放模板（{draft.method} {draft.url.split('?')[0]}）",
@@ -1685,7 +1804,9 @@ def cmd_update(args: argparse.Namespace) -> int:
                 timeout=max(30.0, args.timeout * 4),
                 assets=assets,
             )
-        except updater_mod.UpdateError as exc:
+        except (updater_mod.UpdateError, OSError) as exc:
+            # 审查 cli-api-15：download_asset 已把目录/写盘错误包成 UpdateError，
+            # 这里再兜一层 OSError，保证 --download 写错位置只有一行错误。
             print(str(exc), file=sys.stderr)
             return 1
         if args.json:

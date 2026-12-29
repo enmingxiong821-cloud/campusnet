@@ -166,6 +166,46 @@ def test_ps_quote_escapes_single_quotes() -> None:
     assert shortcuts_mod._ps_quote("it's") == "'it''s'"
 
 
+def test_ps_quote_escapes_curly_single_quotes() -> None:
+    """审查 security-surface-5：PowerShell 把 U+2018–U+201B 也当单引号定界符，
+    不双写的话值里的弯引号会提前闭合字符串，后面的文本被当代码执行。"""
+    for quote in ("\u2018", "\u2019", "\u201a", "\u201b"):
+        assert shortcuts_mod._ps_quote("a" + quote + "b") == "'a" + quote * 2 + "b'"
+
+
+def test_cmd_command_escapes_percent_expansion() -> None:
+    """审查 security-surface-6：cmd 在双引号内照样展开 %VAR%，_cmd_command 要写 %%。"""
+    command = '"C:\\100%TEMP%\\python.exe" "C:\\repo\\utils\\run.py" menu'
+    assert shortcuts_mod._cmd_command("/k", command) == (
+        '/k "' + command.replace("%", "%%") + '"'
+    )
+
+
+def test_create_windows_escapes_percent_in_lnk_arguments(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """审查 security-surface-6：安装/解释器路径含 %VAR% 形态时，写进 .lnk 的
+    cmd /k 参数要把 % 写成 %%，否则 cmd 会把命令行展开改写。"""
+    command = '"C:\\100%TEMP%\\python.exe" "C:\\repo\\utils\\run.py" menu'
+    scripts: list[str] = []
+    monkeypatch.setattr(
+        shortcuts_mod,
+        "_run_powershell",
+        lambda script: (scripts.append(script) or (True, "")),
+    )
+    monkeypatch.setattr(
+        shortcuts_mod, "launch_command_line", lambda args, console=False: command
+    )
+
+    ok, _ = shortcuts_mod.create_windows(shortcuts_mod.DEFAULT_SHORTCUTS, tmp_path)
+
+    assert ok is True
+    arguments = _extract_lnk_arguments(scripts[0])
+    assert "100%%TEMP%%" in arguments
+    assert "100%TEMP%" not in arguments
+    assert arguments == '/k "' + command.replace("%", "%%") + '"'
+
+
 def test_run_powershell_without_exe(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(shortcuts_mod.shutil, "which", lambda _name: None)
 
@@ -308,6 +348,9 @@ def test_elevate_command_line_wraps_k_and_leaves_other_arguments() -> None:
     assert shortcuts_mod._ps_quote('/k "' + command + '"') in line
     plain = "Start-Process foo"
     assert shortcuts_mod._ps_quote(plain) in shortcuts_mod.elevate_command_line(plain)
+    # 审查 security-surface-6：走这条路的 cmd 命令同样要转义 %
+    percent = shortcuts_mod.elevate_command_line("/k cmd %TEMP%")
+    assert "%%TEMP%%" in percent
 
 
 def _extract_lnk_arguments(script: str) -> str:

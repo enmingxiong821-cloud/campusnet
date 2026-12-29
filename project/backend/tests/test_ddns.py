@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import threading
+import time
+
 import pytest
 
 from campusnet import ddns
@@ -957,3 +960,111 @@ def test_status_does_not_execute_command_or_api_source(
     )
     status4 = ddns.status(store, probe=True)
     assert status4["current"]["ip"] == "198.51.100.1"
+
+
+# ---------- review4 G3_monitor：stop 复查与并发互斥 ----------
+
+
+def test_update_stop_during_last_domain_skips_last_events_and_notify(
+    store: Store, monkeypatch
+) -> None:  # noqa: ANN001
+    """审查 monitor-concurrency-3：默认单域名更新途中 stop 置位后不再写库/事件/通知。"""
+    _configure(store)
+    monkeypatch.setattr(
+        ddns,
+        "current_ip",
+        lambda source="local", timeout=3.0, record_type="A": {
+            "ip": "10.1.2.3",
+            "source": source,
+            "detail": "x",
+            "type": record_type,
+        },
+    )
+    stop = threading.Event()
+    notified: list[tuple] = []
+    monkeypatch.setattr(ddns, "_notify_ddns", lambda *a, **k: notified.append(a))
+
+    def fake_update(config, ip, timeout=10.0):  # noqa: ANN001
+        stop.set()
+        return {
+            "provider": "cloudflare",
+            "action": "created",
+            "domain": config["domain"],
+            "ip": ip,
+        }
+
+    monkeypatch.setattr(ddns, "cloudflare_update", fake_update)
+    result = ddns.update(store, stop=stop)
+
+    assert result.get("stopped") is True and result.get("ok") is False
+    assert [item["domain"] for item in result["results"]] == ["home.example.com"]
+    assert store.get_setting(ddns.LAST_KEY) is None
+    assert store.list_events(limit=10) == []
+    assert notified == []
+
+
+def test_update_is_serialized_under_concurrency(store: Store, monkeypatch) -> None:  # noqa: ANN001
+    """审查 monitor-concurrency-7：并发 update 不重叠调用服务商。"""
+    _configure(store)
+    monkeypatch.setattr(
+        ddns,
+        "current_ip",
+        lambda source="local", timeout=3.0, record_type="A": {
+            "ip": "10.1.2.3",
+            "source": source,
+            "detail": "x",
+            "type": record_type,
+        },
+    )
+    active = {"n": 0, "max": 0}
+    done = {"n": 0}
+    guard = threading.Lock()
+
+    def fake_update(config, ip, timeout=10.0):  # noqa: ANN001
+        with guard:
+            active["n"] += 1
+            active["max"] = max(active["max"], active["n"])
+        time.sleep(0.15)
+        with guard:
+            active["n"] -= 1
+            done["n"] += 1
+        return {
+            "provider": "cloudflare",
+            "action": "updated",
+            "domain": config["domain"],
+            "ip": ip,
+        }
+
+    monkeypatch.setattr(ddns, "cloudflare_update", fake_update)
+    results: list[dict] = []
+    threads = [
+        threading.Thread(target=lambda: results.append(ddns.update(store, force=True)))
+        for _ in range(2)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=5)
+
+    assert len(results) == 2 and all(item["ok"] for item in results)
+    assert active["max"] == 1 and done["n"] == 2
+
+
+def test_update_lock_busy_raises_clear_error(store: Store, monkeypatch) -> None:  # noqa: ANN001
+    """审查 monitor-concurrency-7：跨进程锁被占用且等待超时时给出明确错误。"""
+    from campusnet.lockfile import SingleInstance
+
+    _configure(store)
+    path = ddns._process_lock_path(store)  # noqa: SLF001
+    assert path is not None
+    holder = SingleInstance(path)
+    assert holder.acquire()
+    try:
+        monkeypatch.setattr(ddns, "CROSS_PROCESS_LOCK_TIMEOUT", 0.05)
+        with pytest.raises(ddns.DdnsError, match="另一个进程"):
+            ddns.update(store)
+        result = ddns.maybe_update(store)
+        assert result is not None and result["ok"] is False
+        assert "另一个进程" in result["error"]
+    finally:
+        holder.release()

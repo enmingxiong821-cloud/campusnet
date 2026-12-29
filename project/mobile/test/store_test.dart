@@ -146,5 +146,16 @@ void main() {
         throwsA(isA<FormatException>()),
       );
     });
+
+    test('前导零 IPv4 段拒绝保存（InternetAddress.tryParse 不认）', () {
+      expect(
+        () => normalizeBaseUrl('192.168.01.5'),
+        throwsA(isA<FormatException>()),
+      );
+      expect(
+        () => normalizeBaseUrl('010.0.0.1:2268'),
+        throwsA(isA<FormatException>()),
+      );
+    });
   });
 }

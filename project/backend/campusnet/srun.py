@@ -621,12 +621,19 @@ def get_challenge(config: SrunConfig) -> str:
     return token
 
 
-def srun_login(config: SrunConfig, on_progress=None) -> tuple[bool, str]:
-    """完整三步登录。返回 (是否成功, 中文原因)。"""
+def srun_login(config: SrunConfig, on_progress=None, stop=None) -> tuple[bool, str]:
+    """完整三步登录。返回 (是否成功, 中文原因)。
+
+    stop（threading.Event 或 None）置位后在下一步请求前收手（审查 login-protocols-9）。
+    """
     emit = on_progress or (lambda stage, msg: None)
+    if stop is not None and stop.is_set():
+        return False, "登录已中断：收到停止指令"
 
     emit("connect", f"正在向 {config.base_url} 取 challenge")
     token = get_challenge(config)
+    if stop is not None and stop.is_set():
+        return False, "登录已中断：收到停止指令"
     emit("parse", f"已取到 challenge（前 8 位 {token[:8]}…）")
 
     h = hmd5(config.password, token)
@@ -708,16 +715,25 @@ def srun_logout(config: SrunConfig, on_progress=None) -> tuple[bool, str]:
     return ok, "已注销" if ok else "门户拒绝注销"
 
 
+# SQLite 的 INTEGER 是 64 位有符号整数：超过 2**63-1 的整数绑定时抛
+# OverflowError，会让整批用量采样一起失败（审查 storage-config-2）。
+_SQLITE_INT_MAX = 2**63 - 1
+
+
 def _positive_int(value: object) -> int:
     """把门户回的设备数解析成正整数；解析不了或非正数一律 0。
 
     门户这个字段有时是 int，有时是字符串 "0"。空串、None、
     "0"、0 都要归成 0，否则真值判断会把「无会话」当成「有会话」。
+    超出 SQLite INTEGER 上界的值夹到上界（审查 storage-config-2）。
     """
     try:
-        return max(0, int(str(value).strip() or "0"))
+        parsed = int(str(value).strip() or "0")
     except (TypeError, ValueError):
         return 0
+    if parsed < 0:
+        return 0
+    return min(parsed, _SQLITE_INT_MAX)
 
 
 def auth_state(config: SrunConfig) -> tuple[bool | None, str]:
@@ -776,13 +792,22 @@ def auth_state(config: SrunConfig) -> tuple[bool | None, str]:
 
 
 def _optional_int(data: dict[str, Any], key: str) -> int | None:
-    """字段缺失或解析不了返回 None；负值归 0。"""
+    """字段缺失、解析不了或超出 SQLite INTEGER 范围返回 None；负值归 0。
+
+    审查 storage-config-2：门户返回超大整数（异常 JSON 或被劫持页）时照单全收
+    会在 SQLite 绑定时抛 OverflowError，整批用量采样一起失败；上界之外按无效处理。
+    """
     if key not in data or data.get(key) is None:
         return None
     try:
-        return max(0, int(str(data.get(key)).strip() or "0"))
+        value = int(str(data.get(key)).strip() or "0")
     except (TypeError, ValueError):
         return None
+    if value < 0:
+        return 0
+    if value > _SQLITE_INT_MAX:
+        return None
+    return value
 
 
 def session_info(config: SrunConfig) -> dict[str, Any]:

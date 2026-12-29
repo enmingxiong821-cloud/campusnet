@@ -199,6 +199,20 @@ void main() {
       );
     });
 
+    test('令牌含非 ASCII 字符时返回 invalidToken，不是「连不上中转设备」', () async {
+      final relay = _FakeRelay(devices: const []);
+      await relay.start();
+      addTearDown(relay.stop);
+
+      for (final bad in ['中文令牌', '令牌', 'good-token\r\nX-Evil: 1']) {
+        final outcome = await relayWake(relay.url, bad, 'AA:BB:CC:DD:EE:FF');
+        expect(outcome, RelayOutcome.invalidToken, reason: bad);
+      }
+      expect(relay.paths, isEmpty, reason: '令牌非法时不该发出任何请求');
+      expect(isValidRelayToken('good-token'), isTrue);
+      expect(isValidRelayToken(''), isTrue, reason: '空令牌交给服务端按 401 判定');
+    });
+
     test('中转地址带 /index.html 时走根路径接口，不再拼出 /index.html/api', () async {
       final relay = _FakeRelay(
         devices: [

@@ -52,7 +52,7 @@ def mock_net():
         server.daemon_threads = True
     threads = []
     for server in (portal, probe):
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         thread.start()
         threads.append(thread)
 
@@ -156,7 +156,15 @@ def test_login_with_wrong_username_fails(mock_net) -> None:  # noqa: ANN001
     assert result.state == "failed"
 
 
-def test_login_against_unreachable_portal_errors() -> None:
+def test_login_against_unreachable_portal_errors(monkeypatch) -> None:  # noqa: ANN001
+    from campusnet import portal as portal_mod
+
+    # 不真连 127.0.0.1:9（Windows 拒绝要 ~1s）：直接模拟连接层失败（status=0）。
+    monkeypatch.setattr(
+        portal_mod,
+        "_fetch_follow",
+        lambda *a, **k: (0, "", "http://127.0.0.1:9/login", {"error": "Connection refused"}),
+    )
     account = Account(
         name="x",
         portal_url="http://127.0.0.1:9/login",
@@ -164,7 +172,7 @@ def test_login_against_unreachable_portal_errors() -> None:
         password="p",
     )
     result = http_login(account, timeout=2)
-    assert result.state in ("error", "failed")
+    assert result.state == "error" and "连不上门户" in result.message
 
 
 def test_login_requires_all_hidden_fields(mock_net) -> None:  # noqa: ANN001

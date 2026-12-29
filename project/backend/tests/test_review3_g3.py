@@ -64,7 +64,8 @@ def test_web2_account_skip_text_respects_reason_and_state() -> None:
     assert "return '';" in body
     assert "'已跳过'" not in body, "interrupted 等结果应返回空串，让 STATE_TEXT 生效"
     cards = _slice(src, "function renderCards()", "function acctTime(a)")
-    assert "const skippedIds = new Set(enabled.filter(a => accountSkipText(a, results)).map(a => a.id));" in cards
+    # 审查 frontend-web-3：掉线/在线/跳过统计改在排除暂停账号后的 active 上算
+    assert "const skippedIds = new Set(active.filter(a => accountSkipText(a, results)).map(a => a.id));" in cards
 
 
 # ---------------------------------------------------------------- frontend-web-3
@@ -215,27 +216,35 @@ def test_ext5_setup_connect_guards_reentry() -> None:
 
 
 def test_ext6_options_popup_behavior_coverage() -> None:
-    """test-background.js 要有 permissions/DOM stub 与 options/popup 行为用例。"""
+    """扩展 options/popup 行为用例文件存在且关键辅助存在；有 node 就跑真行为测试。
+
+    原来逐条 grep test-background.js 里的 15 条中文用例标题：既不执行 node、也不
+    验证行为，只是跨测试文件的文本耦合（改个标题名就红，行为坏了却可能照样绿）。
+    """
+    assert TEST_BG.is_file(), f"缺少扩展行为测试文件：{TEST_BG}"
     t = _read(TEST_BG)
     assert "permissions," in t
     assert "async request(opts)" in t and "async contains(opts)" in t and "async remove(opts)" in t
     assert "function loadUiScript(file, storage, opts = {})" in t
     assert "function makeDom()" in t
-    for needle in (
-        "saveSettings 合法配置写入 storage 并申请对应源权限",
-        "saveSettings 拒绝无 scheme 的探测地址且不保存",
-        "saveSettings 拒绝非 http/https 门户地址",
-        "saveSettings 权限被拒时不保存并提示",
-        "saveSettings 把过小间隔夹到 0.5 分钟并写回输入框",
-        "loadSettings 检测到已存配置缺权限时显示常驻提示",
-        "点「重新授权」按已存地址申请权限，成功后隐藏提示",
-        "btnProbe 未授权时提示先保存授权且不发 fetch",
-        "btnReset 清空 DEFAULTS 配置并回填默认值",
-        "refresh 后台无响应时提示「后台未响应」",
-        "btnCheck 在 sendMessage 同步抛错时不产生未捕获拒绝并提示失败",
-        "btnCheck 被 skipped 时提示「已有检测正在进行」",
-        "btnToggle 切换失败时显示原因并解锁",
-        "onInstalled(update) 保留旧日志并写入缺主机权限提示",
-        "alarm 并发命中 skipped 时不会弹掉线通知",
-    ):
-        assert needle in t, f"test-background.js 缺少行为用例：{needle}"
+
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if not node:
+        return  # CI 的 extension 作业单独跑 node；这里没有 node 时只做静态检查
+    proc = subprocess.run(
+        [node, str(TEST_BG)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=120,
+    )
+    assert proc.returncode == 0, (
+        "node test-background.js 失败：\n"
+        + (proc.stdout or "")[-1000:]
+        + "\n"
+        + (proc.stderr or "")[-1000:]
+    )

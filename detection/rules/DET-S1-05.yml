@@ -1,0 +1,31 @@
+id: DET-S1-05
+title: Linux 自启目录被写入 campusnet systemd 单元或 XDG 启动项
+status: experimental
+author: campusnet detection engineering
+date: 2026/12/27
+description: bootstart 在 Linux 上写 systemd 用户单元（~/.config/systemd/user/campusnet.service，系统级 /etc/systemd/system/campusnet.service）或 XDG autostart（~/.config/autostart/campusnet.desktop），ExecStart 指向 python 或冻结程序拉起 serve。审查 detection-audit-8：主机侧自启规则原先只覆盖 Windows，补齐 Linux 载体。
+references:
+- https://attack.mitre.org/techniques/T1547/013/
+- https://attack.mitre.org/techniques/T1543/002/
+tags:
+- attack.persistence
+- attack.t1547.013
+- attack.t1543.002
+logsource:
+  product: linux
+  category: file_event
+detection:
+  selection:
+    TargetFilename|endswith:
+    - campusnet.service
+    - campusnet.desktop
+    Image|endswith:
+    - python
+    - python3
+    - python3.*
+    - campusnet
+  condition: selection
+falsepositives:
+- 管理员手工安装 packaging/campusnet.service 系统级单元
+- 开发者在仓库里生成/覆盖启动项文件
+level: medium

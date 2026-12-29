@@ -59,16 +59,28 @@ def load_rule(path: Path | str) -> dict[str, Any]:
 
 
 def validate_rule(rule: dict[str, Any]) -> list[str]:
+    if not isinstance(rule, dict):
+        return ["规则顶层必须是映射"]
     issues: list[str] = []
     for key in REQUIRED_FIELDS:
         if key not in rule or rule[key] in (None, "", {}):
             issues.append(f"缺少 {key}")
     if issues:
         return issues
-    if rule["level"] not in LEVELS:
+    # 审查 detection-audit-1：id/title/level 必须为字符串——id 会被当 dict key
+    #（list/dict 不可哈希，evaluate_all 会抛 TypeError），level 要能查 LEVELS。
+    for key in ("id", "title", "level"):
+        if not isinstance(rule[key], str) or not rule[key].strip():
+            issues.append(f"{key} 必须是字符串")
+    if isinstance(rule["level"], str) and rule["level"] not in LEVELS:
         issues.append(f"level 非法：{rule['level']}")
-    tags = rule.get("tags") or []
-    if not any(ATTACK_TAG.match(str(tag)) for tag in tags):
+    tags = rule.get("tags")
+    if tags is None:
+        tags = []
+    if not isinstance(tags, list) or not all(isinstance(tag, str) for tag in tags):
+        issues.append("tags 必须是字符串列表")
+        tags = [tag for tag in tags if isinstance(tag, str)] if isinstance(tags, list) else []
+    if not any(ATTACK_TAG.match(tag) for tag in tags):
         issues.append("tags 至少包含一个 attack.tXXXX[.XXX]")
     if not isinstance(rule["logsource"], dict) or not rule["logsource"]:
         issues.append("logsource 必须是非空映射")
@@ -107,25 +119,57 @@ def validate_rule(rule: dict[str, Any]) -> list[str]:
         else:
             if not tokens:
                 issues.append("condition 条件不能为空")
-    # 审查 P2-68：token 正则必须含 `*`，否则 `1 of selection_*` 会被截成
-    # `selection_` 而误报不存在；量词模式本身也要能匹配到至少一个 selection。
-    # 审查 detection-audit-3：关键字按大小写不敏感剔除，与求值器 .lower() 一致。
-    referenced = {
-        token
-        for token in re.findall(r"[A-Za-z_][A-Za-z0-9_*]*", base_condition)
-        if token.casefold() not in CONDITION_KEYWORDS
-    }
-    for token in referenced:
-        if token in names:
-            continue
-        if token.isdigit():
-            continue
-        if any(fnmatch(name, token) for name in names):
-            continue
-        issues.append(f"condition 引用了不存在的 selection：{token}")
+            else:
+                _validate_condition_tokens(tokens, names, issues)
     if rule.get("falsepositives") in (None, []):
         issues.append("缺少 falsepositives")
     return issues
+
+
+def _validate_condition_tokens(
+    tokens: list[str], names: set[str], issues: list[str]
+) -> None:
+    """校验 condition 的 selection 引用，与求值器 _resolve/_expand_quantifiers 对齐。
+
+    审查 detection-audit-1：
+    - `1 of pat` / `all of pat` 的 pat 是量词模式，允许命中多个 selection（至少 1 个）；
+    - 其余裸通配 token 在 _resolve 里要求恰好命中一个 selection，校验阶段同样拦下多命中，
+      否则规则过校验、回放时才抛 RuleError。
+    """
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        lowered = token.casefold()
+        if (
+            lowered in ("1", "all")
+            and index + 1 < len(tokens)
+            and tokens[index + 1].casefold() == "of"
+        ):
+            if index + 2 >= len(tokens):
+                issues.append("condition 的量词缺少 selection 模式")
+                break
+            pattern = tokens[index + 2]
+            if pattern.casefold() != "them" and not any(
+                fnmatch(name, pattern) for name in names
+            ):
+                issues.append(f"condition 引用了不存在的 selection：{pattern}")
+            index += 3
+            continue
+        index += 1
+        if token in ("(", ")") or token.isdigit() or lowered in CONDITION_KEYWORDS:
+            continue
+        if token in names:
+            continue
+        matches = [name for name in names if fnmatch(name, token)]
+        if len(matches) == 1:
+            continue
+        if len(matches) > 1:
+            issues.append(
+                f"condition 的裸通配 {token} 命中多个 selection（{', '.join(sorted(matches))}）："
+                "请写成 1 of / all of 或改成无歧义名称"
+            )
+        else:
+            issues.append(f"condition 引用了不存在的 selection：{token}")
 
 
 def _validate_selection(name: str, body: Any, issues: list[str]) -> None:
@@ -152,6 +196,18 @@ def _validate_selection(name: str, body: Any, issues: list[str]) -> None:
             )
         if len([m for m in modifiers if m != "all"]) > 1:
             issues.append(f"selection {name} 字段 {spec_str} 修饰符过多")
+        if "re" in modifiers:
+            # 审查 detection-audit-1：|re 求值走 re.search，坏正则必须在结构校验
+            # 阶段就编译拦下，不能等回放时抛 re.PatternError traceback
+            expected = body[spec]
+            values = expected if isinstance(expected, (list, tuple)) else [expected]
+            for value in values:
+                try:
+                    re.compile(str(value))
+                except re.error as exc:
+                    issues.append(
+                        f"selection {name} 字段 {spec_str} 的 |re 正则非法：{value!r} ({exc})"
+                    )
 
 
 def fnmatch(name: str, pattern: str) -> bool:
@@ -449,6 +505,20 @@ def load_events(path: Path | str) -> list[dict[str, Any]]:
         # 审查 detection-audit-12：合法 JSON 但不是对象（如 [1,2]）也是坏夹具
         if not isinstance(event, dict):
             raise ValueError(f"{path}:{lineno} 每行必须是 JSON 对象")
+        # 审查 detection-audit-2：logsource/fields/expect 类型在这里就拦下，
+        # 不能等求值或覆盖统计抛 AttributeError / TypeError traceback（退出 1）
+        logsource = event.get("logsource")
+        if logsource is not None and not isinstance(logsource, dict):
+            raise ValueError(f"{path}:{lineno} logsource 必须是 JSON 对象")
+        fields = event.get("fields")
+        if fields is not None and not isinstance(fields, dict):
+            raise ValueError(f"{path}:{lineno} fields 必须是 JSON 对象")
+        expect = event.get("expect")
+        if expect is not None and (
+            not isinstance(expect, list)
+            or not all(isinstance(item, str) for item in expect)
+        ):
+            raise ValueError(f"{path}:{lineno} expect 必须是字符串数组")
         events.append(event)
     return events
 

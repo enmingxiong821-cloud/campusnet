@@ -102,9 +102,10 @@ def test_p3_37_poll_inflight_and_auth_guards() -> None:
     # 轮询在途锁
     assert "let _pollBusy = false;" in src
     assert "if (_pollBusy) return;" in src
-    # 令牌未通过前暂停业务轮询
+    # 令牌未通过前暂停业务轮询（审查 frontend-web-5 已把令牌框守卫与配对补试拆开）
     assert "let authAuthenticated = false;" in src
-    assert "if (authPending || (authRequired && !authAuthenticated)) return;" in src
+    assert "if (authPending) return;" in src
+    assert "if (authRequired && !authAuthenticated && !location.hash.includes('pair=')) return;" in src
     # 令牌弹窗打开时不挂过期错误 toast
     assert "if (authPending) return;" in src
     # 登录/配对成功后置位
@@ -409,20 +410,33 @@ def test_web6_pair_failure_without_auth_never_opens_auth_modal() -> None:
 
 
 def test_web7_pair_claim_retried_from_poll_and_hash_kept_on_network_error() -> None:
-    """启动时服务未就绪要由轮询补试 #pair= 配对；只有 400/401 才清 hash。"""
+    """启动时服务未就绪要由轮询补试 #pair= 配对；只有 4xx 才清 hash。
+
+    审查 frontend-web-5：429（尝试次数过多/已锁定）也是终态，必须清 hash；
+    轮询里的配对补试排在令牌框守卫（authPending）之后，令牌框开着不再每 10 秒打一次。
+    """
     src = _read(INDEX)
     body = _slice_between(
         src, "async function claimPairFromHash()", "$('btnGenPair').onclick = generatePair;"
     )
-    assert "const dead = !!(e && (e.status === 400 || e.status === 401));" in body
-    assert "if (dead) location.hash = '';" in body, "只有码失效（400/401）才清除 hash"
+    assert "const dead = !!(e && e.status >= 400 && e.status < 500);" in body
+    assert "if (dead) location.hash = '';" in body, "4xx（含 429）都按终态清除 hash"
     assert "location.hash = '';" in body[: body.index("} catch (e) {")], "成功路径仍要清 hash"
     timer_body = _slice_between(src, "state.timer = setInterval(async () => {", "}, 10000);")
+    assert "if (authPending) return;" in timer_body
     assert "if (location.hash.includes('pair=') && await claimPairFromHash()) return;" in timer_body
     init_at = timer_body.index("if (!authReady)")
+    pending_at = timer_body.index("if (authPending) return;")
     pair_at = timer_body.index("claimPairFromHash()")
-    auth_at = timer_body.index("if (authPending || (authRequired && !authAuthenticated)) return;")
-    assert init_at < pair_at < auth_at, "配对补试要排在 initAuth 之后、令牌守卫之前"
+    auth_at = timer_body.index(
+        "if (authRequired && !authAuthenticated && !location.hash.includes('pair=')) return;"
+    )
+    assert init_at < pending_at < pair_at < auth_at, (
+        "配对补试要排在 initAuth 之后、令牌框守卫之后、业务轮询守卫之前"
+    )
+    # 令牌框弹出时不挡配对：有 #pair= 时 initAuth 不先弹令牌框
+    init_body = _slice_between(src, "async function initAuth()", "/* ---------------- 实时进度")
+    assert "if (authRequired && !data.authenticated && !location.hash.includes('pair=')) showAuth();" in init_body
 
 
 # ---------------------------------------------------------------- 审查 v2.15.0 frontend-web-8
@@ -469,10 +483,10 @@ def test_web10_disabled_accounts_excluded_from_status_and_counts() -> None:
     assert "if (a.enabled) best = Math.max(best, tsToMs(a.last_checked_at));" in checked_body
     cards_body = _slice_between(src, "function renderCards()", "function acctTime(a)")
     assert "const enabled = list.filter(a => a.enabled);" in cards_body
-    assert "const online = enabled.filter(" in cards_body
-    assert "const offline = enabled.filter(" in cards_body
-    assert "Math.round(online.length / enabled.length * 100)" in cards_body
-    assert "enabled.filter(a => a.last_state === 'unknown' && a.last_checked_at" in cards_body
+    assert "const online = active.filter(" in cards_body
+    assert "const offline = active.filter(" in cards_body
+    assert "Math.round(online.length / active.length * 100)" in cards_body
+    assert "active.filter(a => a.last_state === 'unknown' && a.last_checked_at" in cards_body
     sig_body = _slice_between(src, "function accountSig()", "function renderAccounts()")
     assert "a.enabled ? 1 : 0," in sig_body
     acct_body = _slice_between(src, "function renderAccounts()", "function esc(s)")

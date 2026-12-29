@@ -23,7 +23,7 @@ import verify_signatures as sig  # noqa: E402
 def test_all_sigma_rules_pass_fixture_replay() -> None:
     result = sig.run(sig.DEFAULT_RULES, sig.DEFAULT_FIXTURES)
     assert result["ok"], result["event_failures"]
-    assert result["rules"] == 18
+    assert result["rules"] == 20
     assert all(item["ok"] for item in result["coverage"])
 
 
@@ -902,3 +902,230 @@ def test_verify_network_bad_fixture_shapes_are_input_errors(tmp_path, monkeypatc
     assert net.main([]) == 2
     err = capsys.readouterr().err
     assert "输入错误" in err and "timestamps" in err
+
+
+# ---------------------------------------------------------------- G9 审查（detection-audit）
+
+
+def _base_rule(**over) -> dict:
+    rule = {
+        "id": "T-1",
+        "title": "t",
+        "description": "d",
+        "logsource": {"category": "web", "product": "proxy"},
+        "detection": {"selection": {"method": "GET"}, "condition": "selection"},
+        "level": "low",
+        "tags": ["attack.t1071.001"],
+        "falsepositives": ["none"],
+    }
+    rule.update(over)
+    return rule
+
+
+def test_validate_rule_rejects_bad_re_and_non_string_metadata() -> None:
+    """detection-audit-1：|re 坏正则、非字符串 id/level、非字符串列表 tags 在校验阶段拦下。"""
+    bad_re = _base_rule(detection={
+        "selection": {"Host|re": "(unclosed"},
+        "condition": "selection",
+    })
+    assert any("|re 正则非法" in m for m in sigma_lite.validate_rule(bad_re))
+    bad_re_list = _base_rule(detection={
+        "selection": {"Host|re": ["^ok$", "(bad"]},
+        "condition": "selection",
+    })
+    assert any("|re 正则非法" in m for m in sigma_lite.validate_rule(bad_re_list))
+    assert any("id 必须是字符串" in m for m in sigma_lite.validate_rule(_base_rule(id=["a", "b"])))
+    assert any("level 必须是字符串" in m for m in sigma_lite.validate_rule(_base_rule(level=5)))
+    assert any("tags 必须是字符串列表" in m for m in sigma_lite.validate_rule(
+        _base_rule(tags=["attack.t1071.001", 5])
+    ))
+    ok = _base_rule(detection={
+        "selection": {"Host|re": r"^www\.example\.com$"},
+        "condition": "selection",
+    })
+    assert sigma_lite.validate_rule(ok) == []
+
+
+def test_validate_rule_rejects_ambiguous_bare_wildcard() -> None:
+    """detection-audit-1：裸通配命中多个 selection 在校验阶段拦下；量词仍允许 1+。"""
+    rule = _base_rule(detection={
+        "selection_a": {"method": "GET"},
+        "selection_b": {"method": "POST"},
+        "filter": {"host": "ok.example"},
+        "condition": "selection_*",
+    })
+    assert any("命中多个 selection" in m for m in sigma_lite.validate_rule(rule))
+    quantified = _base_rule(detection=dict(
+        rule["detection"], condition="1 of selection_* and not filter"
+    ))
+    assert sigma_lite.validate_rule(quantified) == []
+    # 只有一个匹配的裸通配仍合法（与 _resolve 一元匹配一致）
+    single = _base_rule(detection={
+        "selection_a": {"method": "GET"},
+        "filter": {"host": "ok.example"},
+        "condition": "selection_* and not filter",
+    })
+    assert sigma_lite.validate_rule(single) == []
+
+
+def test_verify_signatures_bad_regex_rule_exits_2(tmp_path, capsys) -> None:
+    """detection-audit-1：坏 |re 规则按 [规则错误] 退出 2，不再抛 PatternError traceback。"""
+    bad_dir = tmp_path / "re_rules"
+    bad_dir.mkdir()
+    (bad_dir / "bad.yml").write_text(
+        "id: T-1\ntitle: t\ndescription: d\nlogsource:\n  category: web\n"
+        "detection:\n  selection:\n    Host|re: \"(unclosed\"\n  condition: selection\n"
+        "level: low\ntags: [attack.t1071.001]\nfalsepositives: [none]\n",
+        encoding="utf-8",
+    )
+    assert sig.main(["--rules", str(bad_dir)]) == 2
+    err = capsys.readouterr().err
+    assert "规则错误" in err and "|re 正则非法" in err
+
+
+def test_load_events_rejects_bad_logsource_fields_and_expect(tmp_path) -> None:
+    """detection-audit-2：logsource/fields 非对象、expect 非字符串数组抛 ValueError。"""
+    bad_events = [
+        {"logsource": ["linux"], "fields": {}},
+        {"logsource": {"product": "windows"}, "fields": ["not", "dict"]},
+        {"logsource": {"product": "windows"}, "fields": {}, "expect": "DET-S1-01"},
+        {"logsource": {"product": "windows"}, "fields": {}, "expect": [1]},
+    ]
+    for idx, event in enumerate(bad_events):
+        p = tmp_path / f"bad_{idx}.jsonl"
+        p.write_text(json.dumps(event, ensure_ascii=False) + "\n", encoding="utf-8")
+        with pytest.raises(
+            ValueError, match="logsource 必须是 JSON 对象|fields 必须是 JSON 对象|expect 必须是字符串数组"
+        ):
+            sigma_lite.load_events(p)
+
+
+def test_verify_signatures_bad_fixture_shape_exits_2(tmp_path, capsys) -> None:
+    """detection-audit-2：夹具 logsource/fields/expect 类型错按 [输入错误] 退出 2。"""
+    bad = tmp_path / "bad_shape.jsonl"
+    bad.write_text(
+        json.dumps({"logsource": ["x"], "fields": {}, "expect": []}) + "\n",
+        encoding="utf-8",
+    )
+    assert sig.main(["--fixtures", str(bad)]) == 2
+    err = capsys.readouterr().err
+    assert "输入错误" in err and "logsource" in err
+
+
+def test_validate_match_rejects_wrong_value_types_and_bad_regex() -> None:
+    """detection-audit-3：字符串值不得被逐字符迭代，path_re 坏正则按输入错误报错。"""
+    request = {"method": "POST", "path": "/eportal/portal/login"}
+    with pytest.raises(ValueError, match="path_suffix 必须是字符串数组"):
+        net.match_request({"path_suffix": "/login"}, request)
+    with pytest.raises(ValueError, match="host_suffix 必须是字符串数组"):
+        net.validate_match({"host_suffix": "example.com"})
+    with pytest.raises(ValueError, match="headers_contains"):
+        net.validate_match({"headers_contains": ["X-Foo"]})
+    with pytest.raises(ValueError, match="headers_contains"):
+        net.validate_match({"headers_contains": {"X-Foo": "bar"}})
+    with pytest.raises(ValueError, match="headers_absent 必须是字符串数组"):
+        net.validate_match({"headers_absent": "X-Foo"})
+    with pytest.raises(ValueError, match="path_re 不是合法正则"):
+        net.validate_match({"path_re": "(unclosed"})
+    with pytest.raises(ValueError, match="path_re 必须是非空字符串"):
+        net.validate_match({"path_re": 5})
+    # 正常值仍通过
+    net.validate_match({
+        "method": ["POST"],
+        "path_re": r"^/eportal/portal/login$",
+        "headers_contains": {"X-Requested-With": ["XMLHttpRequest"]},
+        "headers_absent": ["Cookie"],
+    })
+
+
+def test_verify_network_bad_match_value_is_input_error(tmp_path, monkeypatch, capsys) -> None:
+    """detection-audit-3：signatures.json 的 match 值类型错/坏正则返回 2，不抛 traceback。"""
+    payload = {"signatures": [{
+        "id": "X-1", "title": "x", "level": "low",
+        "match": {"path_re": "(unclosed"},
+    }]}
+    p = tmp_path / "sig_bad_re.json"
+    p.write_text(json.dumps(payload), encoding="utf-8")
+    monkeypatch.setattr(net, "SIGNATURES", p)
+    assert net.main([]) == 2
+    assert "path_re" in capsys.readouterr().err
+
+    payload2 = {"signatures": [{
+        "id": "X-2", "title": "x", "level": "low",
+        "match": {"path_suffix": "/login"},
+    }]}
+    p2 = tmp_path / "sig_bad_type.json"
+    p2.write_text(json.dumps(payload2), encoding="utf-8")
+    monkeypatch.setattr(net, "SIGNATURES", p2)
+    assert net.main([]) == 2
+    assert "path_suffix" in capsys.readouterr().err
+
+
+def test_python_baseline_corrupt_or_fixture_only_is_input_error(tmp_path, monkeypatch, capsys) -> None:
+    """detection-audit-7：python_baseline 损坏/_fixture_only 按输入错误 2，不静默吞成空表。"""
+    corrupt = tmp_path / "py_corrupt.json"
+    corrupt.write_text("{not json", encoding="utf-8")
+    with pytest.raises(ValueError):
+        ja3_mod.load_python_baseline(corrupt)
+    list_top = tmp_path / "py_list.json"
+    list_top.write_text(json.dumps(["abc"]), encoding="utf-8")
+    with pytest.raises(ValueError, match="顶层必须是对象"):
+        ja3_mod.load_python_baseline(list_top)
+    fixture_only = tmp_path / "py_fixture.json"
+    fixture_only.write_text(
+        json.dumps({"_fixture_only": True, "python": ["abc"]}), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="_fixture_only"):
+        ja3_mod.load_python_baseline(fixture_only)
+    monkeypatch.setattr(ja3_mod, "PYTHON_BASELINE_FILE", corrupt)
+    assert net.main([]) == 2
+    assert "输入错误" in capsys.readouterr().err
+
+
+def test_empty_python_baseline_stays_coverage_failure(tmp_path, monkeypatch, capsys) -> None:
+    """detection-audit-7：列表为空时保留退出 1 的覆盖失败提示（区别于输入错误 2）。"""
+    empty = tmp_path / "py_empty.json"
+    empty.write_text(json.dumps({"python": []}), encoding="utf-8")
+    monkeypatch.setattr(ja3_mod, "PYTHON_BASELINE_FILE", empty)
+    assert net.main(["--json"]) == 1
+    out = capsys.readouterr().out
+    assert "缺少 Python/OpenSSL 基线" in out
+
+
+def test_det_linux_and_macos_autostart_rules_hit_carriers() -> None:
+    """detection-audit-8：Linux systemd/XDG 与 macOS LaunchAgent/Daemon 自启载体有规则。"""
+    rules = {r["id"]: r for r in sigma_lite.load_rules(sig.DEFAULT_RULES)}
+    assert "DET-S1-05" in rules and "DET-S1-06" in rules
+    linux = {"logsource": {"product": "linux", "category": "file_event"}}
+
+    def ev(base: dict, image: str, target: str) -> dict:
+        return dict(base, fields={"EventID": 11, "Image": image, "TargetFilename": target})
+
+    assert sigma_lite.evaluate_rule(rules["DET-S1-05"], [
+        ev(linux, "/usr/bin/python3", "/home/bob/.config/systemd/user/campusnet.service"),
+    ]) == {0}
+    assert sigma_lite.evaluate_rule(rules["DET-S1-05"], [
+        ev(linux, "/usr/local/bin/python3.12", "/home/bob/.config/autostart/campusnet.desktop"),
+    ]) == {0}
+    assert sigma_lite.evaluate_rule(rules["DET-S1-05"], [
+        ev(linux, "/usr/bin/vim", "/home/bob/.config/systemd/user/campusnet.service"),
+    ]) == set()
+    mac = {"logsource": {"product": "macos", "category": "file_event"}}
+    assert sigma_lite.evaluate_rule(rules["DET-S1-06"], [
+        ev(mac, "/usr/bin/python3", "/Users/bob/Library/LaunchAgents/com.campusnet.autostart.plist"),
+    ]) == {0}
+    assert sigma_lite.evaluate_rule(rules["DET-S1-06"], [
+        ev(mac, "/Applications/campusnet", "/Library/LaunchDaemons/com.campusnet.daemon.plist"),
+    ]) == {0}
+    assert sigma_lite.evaluate_rule(rules["DET-S1-06"], [
+        ev(mac, "/usr/bin/plutil", "/Users/bob/Library/LaunchAgents/com.campusnet.autostart.plist"),
+    ]) == set()
+
+
+def test_det_s2_01_description_matches_default_probes() -> None:
+    """detection-audit-13：DET-S2-01 描述与 probe.py 的 DEFAULT_PROBES 一致（默认仅两条）。"""
+    rule = next(r for r in sigma_lite.load_rules(sig.DEFAULT_RULES) if r["id"] == "DET-S2-01")
+    desc = rule["description"]
+    assert "DEFAULT_PROBES" in desc and "只有两条" in desc
+    assert "msftconnecttest" in desc and "generate_204" in desc
+    assert "额外覆盖" in desc and "captive.apple.com" in desc

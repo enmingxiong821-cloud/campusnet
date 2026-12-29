@@ -134,3 +134,50 @@ def test_replay_bundled_fixture() -> None:
     assert info["username_field"] == "DDDDD"
     assert info["password_field"] == "upass"
     assert "0MKKey" in info["hidden_fields"]  # type: ignore[operator]
+
+
+# ---------- 审查 review4 login-protocols-4：fetch_page 解压 gzip 响应 ----------
+
+
+def test_fetch_page_decompresses_gzip_body() -> None:
+    import gzip
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    seen_encoding: list[str] = []
+    page = (
+        '<html><body><form action="/eportal/portal/login" method="post">'
+        '<input name="DDDDD" type="text">'
+        '<input type="password" name="upass"></form></body></html>'
+    )
+
+    class _GzipHandler(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            seen_encoding.append(self.headers.get("Accept-Encoding", ""))
+            body = gzip.compress(page.encode("utf-8"))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):  # noqa: ANN002
+            return
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), _GzipHandler)
+    thread = threading.Thread(
+        target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    )
+    thread.start()
+    try:
+        url = f"http://127.0.0.1:{httpd.server_address[1]}/"
+        html = fixtures_mod.fetch_page(url, timeout=3.0)
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=5)
+
+    assert seen_encoding and "gzip" in seen_encoding[0].lower()
+    assert "<form" in html and 'name="DDDDD"' in html, html[:80]
+    assert "\x1f\x8b" not in html

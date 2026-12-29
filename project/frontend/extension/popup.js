@@ -60,6 +60,23 @@ function why(resp, fallback) {
   return (resp && resp.error) || fallback;
 }
 
+/**
+ * 审查 extension-mobile-2：与 options.js 的 originPatterns 同口径，把门户/探活地址
+ * 转成可选主机权限的源模式。
+ */
+function originPatterns(urls) {
+  const out = new Set();
+  for (const raw of urls) {
+    try {
+      const u = new URL(raw);
+      if (u.protocol === 'http:' || u.protocol === 'https:') out.add(`${u.protocol}//${u.host}/*`);
+    } catch {
+      /* 非法地址由设置页校验拦下 */
+    }
+  }
+  return [...out];
+}
+
 async function refresh() {
   try {
     const resp = await send({ type: 'getState' });
@@ -109,6 +126,27 @@ $('btnToggle').onclick = async () => {
     if (!cur || !cur.ok) {
       say(why(cur, '后台未响应，无法切换'), 'err', 5000);
       return;
+    }
+    // 审查 extension-mobile-2：新装时 http/https 在 optional_host_permissions 里且
+    // 未授予，默认探测地址的跨源 fetch 必被拦成 Failed to fetch。点「开启监控」
+    // 本身就是用户手势，在这里按当前配置申请一次权限；没授权就别把监控打开。
+    if (!cur.settings.enabled) {
+      const origins = originPatterns([
+        cur.settings.portalUrl || '',
+        ...(Array.isArray(cur.settings.probeUrls) ? cur.settings.probeUrls : []),
+      ]);
+      if (origins.length && chrome.permissions && chrome.permissions.request) {
+        try {
+          const granted = await chrome.permissions.request({ origins });
+          if (granted === false) {
+            say('未授予访问门户/探活地址的权限，无法开启监控；请到设置页保存并允许授权', 'err', 5000);
+            return;
+          }
+        } catch (e) {
+          say('无法请求访问权限：' + ((e && e.message) || e) + '，请到设置页保存并授权', 'err', 5000);
+          return;
+        }
+      }
     }
     const r = await send({ type: 'setEnabled', enabled: !cur.settings.enabled });
     if (!r || !r.ok) {

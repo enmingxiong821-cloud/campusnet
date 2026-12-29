@@ -29,7 +29,7 @@ def relay_server(monkeypatch: pytest.MonkeyPatch):  # noqa: ANN201
 
     monkeypatch.setattr("campusnet.relay.power.wake", fake_wake)
     httpd = relay.make_server("127.0.0.1", 0, TOKEN, (MAC,))
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thread.start()
     try:
         yield f"http://127.0.0.1:{httpd.server_address[1]}", calls
@@ -274,7 +274,7 @@ def test_server_normalizes_whitelist_entries(monkeypatch: pytest.MonkeyPatch) ->
         relay.power, "wake", lambda mac, broadcast, port: (calls.append((mac, broadcast, port)), "t")[1]
     )
     httpd = relay.make_server("127.0.0.1", 0, TOKEN, ("aa-bb-cc-dd-ee-ff",))
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thread.start()
     try:
         url = f"http://127.0.0.1:{httpd.server_address[1]}"
@@ -312,7 +312,7 @@ def stub_server():  # noqa: ANN201
 
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     httpd.daemon_threads = True
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thread.start()
     try:
         yield f"http://127.0.0.1:{httpd.server_address[1]}", state

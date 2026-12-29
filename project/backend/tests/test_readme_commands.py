@@ -11,15 +11,13 @@
 
 from __future__ import annotations
 
-import os
 import re
-import subprocess
-import sys
 from pathlib import Path
+
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 README = REPO_ROOT / "README.md"
-RUN_PY = REPO_ROOT / "utils" / "run.py"
 
 # 抽 `python utils/run.py <子命令>` 的第一个词（子命令名）。命令带多行续行或
 # 一堆参数都不影响——我们只关心子命令名，`--help` 由它自己解析。
@@ -36,38 +34,32 @@ def _readme_subcommands() -> set[str]:
     return {match.group(1) for match in _CMD_RE.finditer(text)}
 
 
-def _run_help(sub: str) -> subprocess.CompletedProcess[str]:
-    env = os.environ.copy()
-    # argparse 的 --help 会直接退出、不走到 stdout_ready()，Windows 下默认 GBK；
-    # 统一 UTF-8，避免断言信息里解码炸掉，CI（ubuntu）本就是 UTF-8。
-    env["PYTHONIOENCODING"] = "utf-8"
-    return subprocess.run(
-        [sys.executable, str(RUN_PY), sub, "--help"],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=60,
-        env=env,
-    )
-
-
 def test_readme_lists_expected_commands() -> None:
     """防呆：正则失效或 README 被清空时，抽取结果不能缩水成空集。"""
     subs = _readme_subcommands()
     assert {"serve", "doctor", "add", "check"} <= subs, subs
 
 
-def test_every_readme_command_help_exits_zero() -> None:
-    """README 里每个 `python utils/run.py <子命令>` 都能 `--help` 成功退出。"""
+def test_every_readme_command_help_exits_zero(capsys: pytest.CaptureFixture[str]) -> None:
+    """README 里每个 `python utils/run.py <子命令>` 都能 `--help` 成功退出。
+
+    进程内直接调 cli.main：[sub, "--help"] 与 utils/run.py 的 sys.argv 等价，
+    argparse 打印帮助后抛 SystemExit(0)；省掉每个子命令一次 Python 冷启动
+    （40 个子命令约 10 秒，单条用例占该文件九成时长）。
+    """
+    from campusnet import cli
+
     subs = sorted(_readme_subcommands())
     assert subs, "README 里没抽到任何 `python utils/run.py <子命令>`"
     for sub in subs:
-        proc = _run_help(sub)
-        assert proc.returncode == 0, (
-            f"`python utils/run.py {sub} --help` 退出码 {proc.returncode}\n"
-            f"stdout:\n{proc.stdout[-500:]}\nstderr:\n{proc.stderr[-500:]}"
+        with pytest.raises(SystemExit) as exc:
+            cli.main([sub, "--help"])
+        out = capsys.readouterr().out
+        assert exc.value.code == 0, (
+            f"`python utils/run.py {sub} --help` 退出码 {exc.value.code}\n"
+            f"stdout:\n{out[-500:]}"
         )
+        assert out, f"`python utils/run.py {sub} --help` 没有输出帮助文本"
 
 
 def test_readme_has_no_uncopyable_invocation() -> None:
