@@ -238,11 +238,25 @@ def load_spec(path: Path) -> dict:
         _config_error(f"模板顶层必须是对象: {path}")
     errors: list[str] = []
     seen: set[str] = set()
-    for cat in spec.get("categories", []):
+    categories = spec.get("categories")
+    total_checks = 0
+    # 审查 detection-audit-6：categories 非数组、类别缺 checks 或 checks 为空/非数组
+    # 都在这里拦下，不留到 main 抛 TypeError/KeyError 或静默 0 检查项 PASS
+    if not isinstance(categories, list):
+        errors.append("categories 必须是数组")
+        categories = []
+    elif not categories:
+        errors.append("没有类别")
+    for cat in categories:
         if not isinstance(cat, dict):
             errors.append("类别必须是对象")
             continue
-        for ck in cat.get("checks", []):
+        cat_checks = cat.get("checks")
+        if not isinstance(cat_checks, list) or not cat_checks:
+            errors.append(f"类别 {cat.get('id', '?')}: checks 必须是非空数组")
+            continue
+        total_checks += len(cat_checks)
+        for ck in cat_checks:
             if not isinstance(ck, dict):
                 errors.append("检查项必须是对象")
                 continue
@@ -288,8 +302,8 @@ def load_spec(path: Path) -> dict:
             effects = ck.get("side_effects")
             if effects is not None and not isinstance(effects, (str, list)):
                 errors.append(f"{cid}: side_effects 需为字符串或数组")
-    if not spec.get("categories"):
-        errors.append("没有类别")
+    if categories and total_checks == 0:
+        errors.append("没有任何检查项")
     if errors:
         _config_error("配置校验失败:\n- " + "\n- ".join(errors))
     return spec
@@ -558,6 +572,25 @@ def main(argv: list[str] | None = None) -> int:
     }
 
     checks = [(cat, ck) for cat in spec["categories"] for ck in cat["checks"]]
+    only = _split_ids(args.only)
+    skip = _split_ids(args.skip)
+    # 审查 detection-audit-8 / detection-audit-5：--only（以及 --skip）前缀一个都
+    # 匹配不到时按配置错误退出 2，不能静默输出 PASS 0/0 并照常重写 evidence/_meta；
+    # 校验在 args.run 判断之前，dry-run / 默认模式同样生效。
+    if only:
+        unmatched = [
+            prefix for prefix in only
+            if not any(ck["id"].startswith(prefix) for _cat, ck in checks)
+        ]
+        if unmatched:
+            _config_error(f"--only 前缀未匹配任何检查项: {', '.join(unmatched)}")
+    if skip:
+        unmatched_skip = [
+            prefix for prefix in skip
+            if not any(ck["id"].startswith(prefix) for _cat, ck in checks)
+        ]
+        if unmatched_skip:
+            _config_error(f"--skip 前缀未匹配任何检查项: {', '.join(unmatched_skip)}")
 
     if args.list:
         for _cat, ck in checks:
@@ -596,17 +629,6 @@ def main(argv: list[str] | None = None) -> int:
 
     results = dict(previous)
     if args.run:
-        only = _split_ids(args.only)
-        skip = _split_ids(args.skip)
-        # 审查 detection-audit-8：--only 前缀一个都匹配不到时按配置错误退出 2，
-        # 不能静默输出 PASS 0/0 并照常重写 evidence/_meta
-        if only:
-            unmatched = [
-                prefix for prefix in only
-                if not any(ck["id"].startswith(prefix) for _cat, ck in checks)
-            ]
-            if unmatched:
-                _config_error(f"--only 前缀未匹配任何检查项: {', '.join(unmatched)}")
         # 审查 P2-66：全量 --run 整份重生成，不把旧 commit 的条目混写进来；
         # 只有 --only 局部执行才合并已有 evidence（--fresh 强制清空）。
         if not only and not args.fresh:

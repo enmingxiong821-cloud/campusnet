@@ -368,21 +368,29 @@ def _check_wake_armed(fix: bool = False) -> PowerItem:
             fixable=True,
             undo=undo,
         )
-    allowed, denied = _wake_magic_adapters()
-    names = list(dict.fromkeys(allowed + denied))
-    # powercfg /devicequery wake_programmable 里的设备名才是 /deviceenablewake
-    # 认识的名字（通常是设备描述，而非适配器别名）；把其中的网卡条目也列入。
+    # 审查 ops-platform-4：powercfg /deviceenablewake 只认 wake_programmable
+    # 列出的设备描述，不认 Get-NetAdapter 的适配器别名（「以太网」「WLAN」）。
+    # 把别名送进去必然失败、已允许的也会被重复处理，最后误报「修改失败」；
+    # 这里只取 wake_programmable 中匹配到网卡、且还不在 wake_armed 名单里的设备名。
     ok_prog, prog_text = _run(["powercfg", "/devicequery", "wake_programmable"])
-    if ok_prog and prog_text.strip():
-        programmable = [line.strip() for line in prog_text.splitlines() if line.strip()]
-        for name in _match_wake_devices(programmable, identifiers):
-            if name not in names:
-                names.append(name)
+    programmable = (
+        [line.strip() for line in prog_text.splitlines() if line.strip()]
+        if ok_prog and prog_text.strip()
+        else []
+    )
+    armed_names = {device.strip().lower() for device in devices if device.strip()}
+    names = list(
+        dict.fromkeys(
+            name
+            for name in _match_wake_devices(programmable, identifiers)
+            if name.strip().lower() not in armed_names
+        )
+    )
     if not names:
         return PowerItem(
             "可唤醒设备", MANUAL,
-            "没有读到可唤醒的物理网卡；请手动在设备管理器 → 网卡 → 电源管理里"
-            "勾选「允许此设备唤醒计算机」",
+            "没有在 powercfg 的可唤醒设备名单（wake_programmable）里读到物理网卡；"
+            "请手动在设备管理器 → 网卡 → 电源管理里勾选「允许此设备唤醒计算机」",
             fixable=False,
         )
     if not _is_admin():

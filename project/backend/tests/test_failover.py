@@ -214,7 +214,10 @@ def test_load_saved_dirty_and_store_error(store: Store, monkeypatch: pytest.Monk
             raise RuntimeError("x")
 
     assert failover._load_saved(Bad()) == {}
-    assert failover.restore(Store(), dry_run=True)["restored"] == []
+    monkeypatch.setattr(failover, "adapters", lambda include_virtual=True: [])
+    result = failover.restore(store, dry_run=True)
+    assert result["restored"] == []
+    assert result["missing"] == ["2"]
 
 
 def test_restore_skips_missing_adapter(store: Store, monkeypatch: pytest.MonkeyPatch) -> None:

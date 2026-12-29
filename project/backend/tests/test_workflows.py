@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -259,14 +260,15 @@ def test_docs_test_commands_match_ci() -> None:
     stale = "python -m pytest project/backend/tests -q"
     ci = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
     assert full in ci, "ci.yml 的 Python 测试步骤应带 detection audit 两个目录"
-    for rel in ("AGENTS.md", ".github/pull_request_template.md", "CONTRIBUTING.md"):
+    for rel in ("AGENTS.md", ".github/pull_request_template.md", "CONTRIBUTING.md", "README.md"):
         text = (ROOT / rel).read_text(encoding="utf-8")
         assert full in text, f"{rel} 的测试命令缺 detection/audit 目录"
         assert stale not in text, f"{rel} 仍是缺 detection/audit 的旧测试命令"
-    agents = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
-    # 公开文档不再以本机 _tmp/ 参考项目为理由；改成通用措辞
-    assert "参考项目源码" not in agents
-    assert "请显式列出测试目录" in agents
+    # dev-process-3：公开文档不再以本机 _tmp/ 参考项目为理由；通用措辞扩到 CONTRIBUTING/README
+    for rel in ("AGENTS.md", "CONTRIBUTING.md", "README.md"):
+        text = (ROOT / rel).read_text(encoding="utf-8")
+        assert "参考项目源码" not in text, f"{rel} 仍以本机 _tmp/ 参考项目源码为理由"
+        assert "请显式列出测试目录" in text, f"{rel} 缺少通用的测试目录说明"
 
 
 def test_release_notes_come_from_changelog_section() -> None:
@@ -300,3 +302,133 @@ def test_release_notes_come_from_changelog_section() -> None:
         if active:
             section.append(line)
     assert "\n".join(section).strip(), f"CHANGELOG.md 的 {header} 段截出来是空的"
+
+
+def _git(repo: Path, *args: str) -> str:
+    proc = subprocess.run(
+        [
+            "git",
+            "-c", "user.name=test",
+            "-c", "user.email=test@example.com",
+            "-c", "commit.gpgsign=false",
+            "-c", "core.autocrlf=false",
+            *args,
+        ],
+        cwd=str(repo),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    assert proc.returncode == 0, f"git {' '.join(args)} 失败: {proc.stderr}"
+    return proc.stdout
+
+
+def test_host_identifier_history_scan_is_per_commit_not_net_diff(tmp_path: Path) -> None:
+    """dev-process-1 回归：主机标识历史扫描必须逐提交看 `+` 行，不能只比两端净 diff。
+
+    净 diff 的盲区：提交 A 加入含 SID 形态串的文件、提交 B 再删掉，`git diff A..B`
+    的 `+` 行命中 0，但泄漏 blob 仍留在公开历史里。这里先在临时仓库复现该场景，
+    再断言 ci.yml（以及 release.yml 同款步骤）不再用净 diff、基线已推到 9e00518。
+    """
+    ci = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
+    assert 'git diff "${legacy_base}..HEAD"' not in ci, "主机标识历史扫描不能退回两端净 diff"
+    assert "legacy_base='9e00518'" in ci, "基线应推到 9e00518（避开 32259e8 的已知假阳性）"
+    assert 'git log -p --format= "${legacy_base}..HEAD"' in ci, "应按提交扫 git log -p 的新增行"
+    release = (WORKFLOWS / "release.yml").read_text(encoding="utf-8")
+    if "扫描当前树与历史中的主机标识" in release:
+        assert 'git diff "${legacy_base}..HEAD"' not in release
+        assert 'git log -p --format= "${legacy_base}..HEAD"' in release
+
+    pattern = r"S-1-5-21-[0-9-]{6,}|<UserId>[^<]*\\user</UserId>"
+    leak = "-".join(["S-1-5-21", "1001", "1002", "1003", "500"])  # 合成值，不落整串字面量
+    repo = tmp_path / "hostscan_repo"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    (repo / "base.txt").write_text("base\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "base")
+    base = _git(repo, "rev-parse", "HEAD").strip()
+    leak_file = repo / "leak.txt"
+    leak_file.write_text(leak + "\n", encoding="utf-8")
+    _git(repo, "add", "leak.txt")
+    _git(repo, "commit", "-q", "-m", "add leak")
+    leak_file.unlink()
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "remove leak")
+
+    def plus_hits(patch: str) -> int:
+        return sum(1 for line in patch.splitlines() if line.startswith("+") and re.search(pattern, line))
+
+    net = _git(repo, "diff", f"{base}..HEAD", "--", ".", ":!audit/test_audit_verify.py")
+    per_commit = _git(repo, "log", "-p", "--format=", f"{base}..HEAD", "--", ".", ":!audit/test_audit_verify.py")
+    assert plus_hits(net) == 0, "前提核对：净 diff 本来就看不见先加后删"
+    assert plus_hits(per_commit) >= 1, "逐提交 git log -p 必须仍能看到后来被删掉的 `+` 行"
+
+
+def test_release_verify_covers_every_ci_job_gate() -> None:
+    """dev-process-2：发布前 verify 必须覆盖 ci.yml 每个作业的门禁，不只是六格矩阵。
+
+    上次只同步了 python 矩阵：tag 推上去不触发 ci.yml（只监听 push main），
+    ruff lint 与 console-browser 真浏览器交互就成了发布门禁的缺口。
+    """
+    yaml = pytest.importorskip("yaml")
+    ci = yaml.safe_load((WORKFLOWS / "ci.yml").read_text(encoding="utf-8"))
+    release = yaml.safe_load((WORKFLOWS / "release.yml").read_text(encoding="utf-8"))
+    steps = release["jobs"]["verify"]["steps"]
+    runs = "\n".join(str(step.get("run", "")) for step in steps)
+    names = "\n".join(str(step.get("name", "")) for step in steps)
+    gates = {
+        "lint": [
+            "python -m ruff check project/backend/campusnet utils detection audit",
+            "python utils/run.py profiles --validate",
+        ],
+        "python": [
+            "python -m compileall -q project/backend/campusnet utils",
+            "python -m pytest project/backend/tests detection audit -q",
+            "--cov-fail-under=90",
+        ],
+        "console-browser": [
+            "python -m playwright install --with-deps chromium",
+            "python -m pytest project/backend/tests/test_console_browser.py -q",
+        ],
+        "extension": [
+            "node --check project/frontend/extension/background.js",
+            "project/frontend/extension/manifest.json",
+            "node project/frontend/extension/test-background.js",
+        ],
+        "secrets": [
+            "git ls-files --error-unmatch",
+            "legacy_base='9e00518'",
+            "python utils/check_distribution.py --repo .",
+        ],
+    }
+    assert set(gates) == set(ci["jobs"]), "ci.yml 新增作业时，release verify 要补上对应门禁并更新本表"
+    for job, commands in gates.items():
+        for command in commands:
+            assert command in runs, f"release.yml 的 verify 缺 ci.yml {job} 作业的门禁：{command}"
+    assert "扫描当前树与历史中的主机标识" in names
+    # 控制台浏览器交互那步必须显式设 CAMPUSNET_BROWSER_CHANNEL，否则 4 个用例全 skip
+    browser = [step for step in steps if "test_console_browser.py" in str(step.get("run", ""))]
+    assert browser, "release verify 缺 test_console_browser.py 步骤"
+    assert any(str(step.get("env", {}).get("CAMPUSNET_BROWSER_CHANNEL")) == "chromium" for step in browser)
+
+
+def test_contributing_redline_lists_collab_memory_like_agents() -> None:
+    """docs-consistency-4：CONTRIBUTING 的入库红线要与 AGENTS.md/.gitignore 同口径。"""
+    contributing = (ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
+    agents = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
+    gitignore = (ROOT / ".gitignore").read_text(encoding="utf-8")
+    for item in ("`_tmp/`", "`交付文件/`", "`协作记忆/`"):
+        assert item in agents, f"AGENTS.md 红线清单缺 {item}"
+        assert item in contributing, f"CONTRIBUTING 入库红线缺 {item}"
+    assert "协作记忆/" in gitignore
+
+
+def test_readme_changelog_unreleased_wording_matches_changelog() -> None:
+    """dev-process-3：README 不能指向 CHANGELOG 里不存在的 `## 未发布` 段头。"""
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    assert "`## 未发布`" not in readme, "README 仍指向不存在的 `## 未发布` 段头"
+    assert "「未发布」一节" in readme, "README 应使用 CHANGELOG 开头的「未发布」一节口径"
+    assert "**未发布**" in changelog, "CHANGELOG 开头的口径应与 README 一致"

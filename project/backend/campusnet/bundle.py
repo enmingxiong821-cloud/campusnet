@@ -18,7 +18,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlunsplit
 
-from . import __version__
+from . import __version__, stealth
+from . import capture as capture_mod
 from .logging_setup import log_dir
 from .urlsafe import safe_urlsplit
 
@@ -131,10 +132,33 @@ def _redact_event_text(text: str, name_map: dict[str, str]) -> str:
         if raw and raw in out:
             out = out.replace(raw, name_map[raw])
     out = _URL_RE.sub(lambda match: str(_strip_url_secrets(match.group(0))), out)
-    from . import capture as capture_mod
-
     out, _hit = capture_mod._scrub_kv(out)
     return out
+
+
+def _redact_log_text(text: str) -> str:
+    """security-surface-2：日志尾部落包前再脱敏一遍（兜住直写/旧日志的明文）。"""
+    out = stealth.scrub(text)
+    out, _hit = capture_mod._scrub_kv(out)
+    return out
+
+
+def _redact_extra_value(key: str, value: Any) -> Any:
+    """security-surface-7：附加字段里的 URL/查询串值同样去查询串与打码敏感参数。"""
+    low = str(key).lower()
+    if any(hint in low for hint in _EXTRA_SECRET_HINTS):
+        return "***"
+    if isinstance(value, dict):
+        return {str(k): _redact_extra_value(str(k), v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_redact_extra_value(key, item) for item in value]
+    if not isinstance(value, str):
+        return value
+    text_value = value
+    if text_value.lower().startswith(("http://", "https://")):
+        text_value = _strip_url_secrets(text_value)
+    text_value, _hit = capture_mod._scrub_kv(text_value)
+    return text_value
 
 
 def _redact_event(event: Any, name_map: dict[str, str]) -> Any:
@@ -158,14 +182,9 @@ def _redact_account(public: dict[str, Any]) -> dict[str, Any]:
         if key in out:
             out[key] = _strip_url_secrets(out.get(key))
     extra = out.get("extra_fields") if isinstance(out.get("extra_fields"), dict) else {}
-    redacted: dict[str, Any] = {}
-    for key, value in extra.items():
-        low = str(key).lower()
-        if any(hint in low for hint in _EXTRA_SECRET_HINTS):
-            redacted[key] = "***"
-        else:
-            redacted[key] = value
-    out["extra_fields"] = redacted
+    out["extra_fields"] = {
+        key: _redact_extra_value(key, value) for key, value in extra.items()
+    }
     return out
 
 
@@ -247,7 +266,7 @@ def build_bundle(
         except Exception as exc:  # noqa: BLE001
             entries["settings.json"] = json.dumps({"error": str(exc)})
     for path in _latest_logs(max(0, int(log_files))):
-        entries[f"logs/{path.name}"] = _tail(path, lines)
+        entries[f"logs/{path.name}"] = _redact_log_text(_tail(path, lines))
     with zipfile.ZipFile(target, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         for name, text in entries.items():
             archive.writestr(name, text.encode("utf-8"))

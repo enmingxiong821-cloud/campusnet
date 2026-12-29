@@ -204,8 +204,10 @@ def _int_setting(store: Any, key: str, default: int) -> int:
         raw = store.get_setting(key, default)
         if raw is None:
             return default
-        return int(raw)
-    except (TypeError, ValueError):
+        # 审查 storage-config-3：存量 Infinity/NaN 这类脏值 int() 会抛
+        # OverflowError/ValueError，与类型错误一样退回默认值。
+        return int(float(raw))
+    except (TypeError, ValueError, OverflowError):
         return default
 
 
@@ -377,7 +379,15 @@ class Monitor:
     def start(self) -> bool:
         with self._lifecycle_lock:
             if self._thread and self._thread.is_alive():
-                return False
+                if not self._stop.is_set():
+                    return False
+                # 审查 monitor-concurrency-1：stop() 超时后旧线程仍在收尾时，
+                # 不能静默返回 False 让调用方以为「已在运行」（旧线程其实
+                # 已收到停止指令、马上会退出）。等旧线程退出后再起新线程。
+                self._thread.join(timeout=DEFAULT_STOP_TIMEOUT)
+                if self._thread.is_alive():
+                    return False
+                self._thread = None
             self._stop.clear()
             self._wake.clear()
             self._thread = threading.Thread(
@@ -781,7 +791,13 @@ class Monitor:
                 self.emit_progress(
                     account, "wifi", f"尝试连回校园网 Wi-Fi：{check.detail}"
                 )
-                check = wifi_mod.connect_campus_wifi(wanted)
+                stop = self._loop_stop_event()
+                if stop is not None:
+                    check = wifi_mod.connect_campus_wifi(wanted, stop=stop)
+                    if stop.is_set():
+                        return
+                else:
+                    check = wifi_mod.connect_campus_wifi(wanted)
                 if check.ok:
                     # 审查 P3-21：身份检查里的写事件全部走 _safe_add_event，
                     # 写库失败也不能把异常抛进检测主流程。
@@ -974,7 +990,7 @@ class Monitor:
             # 否则登录成功了监控仍会跳过这个账号，界面也继续显示「已下线」。
             try:
                 if logout_mod.clear_pause(self.store, account.id):
-                    self.store.add_event(
+                    self._safe_add_event(
                         f"{account.name}: --force-login 清除手动下线暂停",
                         level="info",
                         stage="logout",
@@ -1071,6 +1087,9 @@ class Monitor:
             if auto_connect:
                 self._check_network_identity(account)
                 identity_checked = True
+                if self._loop_stop_requested():
+                    self.emit_progress(account, "abort", "收到停止指令，跳过本轮检测")
+                    return self._skip_interrupted(account, time.perf_counter())
             verdict = netmatch_mod.evaluate(
                 account.extra_fields,
                 portal_url=account.portal_url,
@@ -1083,7 +1102,7 @@ class Monitor:
         except bind_mod.BindError as exc:
             message = f"网卡绑定失败：{exc}"
             self.store.set_state(account.id, STATE_FAILED)
-            self.store.add_event(
+            self._safe_add_event(
                 f"{account.name}: {message}",
                 level="error",
                 stage="bind",
@@ -1126,7 +1145,7 @@ class Monitor:
             if len(self._match_announced) > 256:
                 self._match_announced.clear()
             self._match_announced.add(key)
-            self.store.add_event(
+            self._safe_add_event(
                 f"{account.name}: {message}",
                 level="info",
                 stage="match",
@@ -1271,8 +1290,15 @@ class Monitor:
         worker.start()
         while worker.is_alive():
             if stop.is_set():
+                # 审查 monitor-concurrency-3：stop 置位后给 worker 一个短宽限期
+                # （ddns/usage 收到同一个 stop 会在下一个域名/账号前自行退出，
+                # 不再写库），超时仍不退出就放弃等待，不能拖住 stop()。
+                worker.join(0.5)
                 return None
             worker.join(0.1)
+        if stop.is_set():
+            # worker 恰好在 stop 置位的同时跑完：结果同样丢弃，不当作完成。
+            return None
         if "error" in holder:
             raise holder["error"]
         return holder.get("value")
@@ -1302,6 +1328,9 @@ class Monitor:
         # _check_account 为 match_* 提前跑过自动连回时不再重复。
         if not identity_checked:
             self._check_network_identity(account)
+            if self._loop_stop_requested():
+                self.emit_progress(account, "abort", "收到停止指令，跳过本轮检测")
+                return self._skip_interrupted(account, started)
 
         # Captive Portal API（RFC 8908；RFC 8910 option 114 指向的就是它）：
         # 配了 captive_api 就先问它。captive=false 是权威的「已放行」；captive=true
@@ -1322,7 +1351,7 @@ class Monitor:
                     self._session_keepalive(account)
                 self.emit_progress(account, "done", "Captive Portal API 报告网络已放行")
                 self.store.set_state(account.id, STATE_ONLINE)
-                self.store.add_event(
+                self._safe_add_event(
                     f"{account.name}: Captive Portal API 报告已放行（captive=false）",
                     level="info",
                     stage="capport",
@@ -1415,7 +1444,7 @@ class Monitor:
                 account.id, account.name, True, STATE_ONLINE, "网络已放行", check.detail
             )
             self.store.set_state(account.id, STATE_ONLINE)
-            self.store.add_event(
+            self._safe_add_event(
                 f"{account.name}: 网络已放行（{check.status}）",
                 level="info",
                 stage="probe",
@@ -1426,7 +1455,7 @@ class Monitor:
 
         if forced and check.online:
             self.store.set_state(account.id, STATE_ONLINE)
-            self.store.add_event(
+            self._safe_add_event(
                 f"{account.name}: 探活已放行，按 --force-login 强制验证登录链路",
                 level="info",
                 stage="probe",
@@ -1445,7 +1474,7 @@ class Monitor:
                 if quiet_outcome is not None:
                     return quiet_outcome
             self.store.set_state(account.id, STATE_OFFLINE)
-            self.store.add_event(
+            self._safe_add_event(
                 f"{account.name}: 探活失败 {check.status} - {check.detail}",
                 level="warning",
                 stage="probe",
@@ -1480,7 +1509,7 @@ class Monitor:
                     reason=UNKNOWN_REASON_PORTAL_SESSION,
                 )
                 self.store.set_state(account.id, STATE_UNKNOWN)
-                self.store.add_event(
+                self._safe_add_event(
                     f"{account.name}: 门户会话存在，跳过重复登录；探活失败（{check.status}）— {auth_detail}",
                     level="warning",
                     stage="portal_state",
@@ -1509,7 +1538,7 @@ class Monitor:
             cooldown_until = self._credential_cooldown.get(account.id)
         now = time.monotonic()
         if forced and cooldown_until and now < cooldown_until:
-            self.store.add_event(
+            self._safe_add_event(
                 f"{account.name}: --force-login 绕过凭据冷却（剩 {int(cooldown_until - now)} 秒）",
                 level="warning",
                 stage="login",
@@ -1530,7 +1559,7 @@ class Monitor:
             )
             self.store.set_state(account.id, STATE_OFFLINE)
             self.emit_progress(account, "wait", outcome.message)
-            self.store.add_event(
+            self._safe_add_event(
                 f"{account.name}: 凭据失败冷却中，跳过登录（{remaining} 秒后重试）",
                 level="warning",
                 stage="login",
@@ -1557,7 +1586,7 @@ class Monitor:
                 )
                 self.store.set_state(account.id, STATE_OFFLINE)
                 self.emit_progress(account, "wait", outcome.message)
-                self.store.add_event(
+                self._safe_add_event(
                     f"{account.name}: 今日登录尝试已达上限（{used_today}/{daily_limit}），跳过登录",
                     level="warning",
                     stage="login",
@@ -1613,7 +1642,7 @@ class Monitor:
                     # 上限是「硬」的：进循环前查过一次，循环里每发一次请求前再扣预算，
                     # 否则 used==limit-1 时一轮重试还能多打 max_retries-1 次。
                     self.emit_progress(account, "wait", "今日登录尝试已达上限，停止本轮重试")
-                    self.store.add_event(
+                    self._safe_add_event(
                         f"{account.name}: 本轮重试已达今日上限（{daily_limit}），停止重试",
                         level="warning",
                         stage="login",
@@ -1630,14 +1659,28 @@ class Monitor:
                 self.emit_progress(_acc, stage, message)
 
             self.store.record_login_attempt(account.id)
-            last = portal.login(login_account, headless=self.headless, on_progress=_progress, store=self.store)
-            self.store.add_event(
+            login_kwargs: dict[str, Any] = {
+                "headless": self.headless,
+                "on_progress": _progress,
+                "store": self.store,
+            }
+            stop = self._loop_stop_event()
+            if stop is not None:
+                login_kwargs["stop"] = stop
+            last = portal.login(login_account, **login_kwargs)
+            self._safe_add_event(
                 f"{account.name}: 第 {attempt} 次登录 -> {last.state} ({last.message})",
                 level="info" if last.ok else "warning",
                 stage="login",
                 state=last.state,
                 account_id=account.id,
             )
+            if not last.ok and self._loop_stop_requested():
+                # 审查 monitor-concurrency-1：登录在途收到停止指令，按已中断处理，
+                # 不再走后续重试/失败分支。
+                self.emit_progress(account, "abort", "收到停止指令，中断重连")
+                aborted = True
+                break
             if last.ok:
                 self.emit_progress(account, "verify", "门户已受理，复检网络状态")
                 confirm = self._probe_account(account.probe_url)
@@ -1678,7 +1721,7 @@ class Monitor:
                 self._credential_cooldown[account.id] = (
                     time.monotonic() + CREDENTIAL_BACKOFF_SECONDS
                 )
-            self.store.add_event(
+            self._safe_add_event(
                 f"{account.name}: 凭据被门户拒绝（{last.message}），"
                 f"进入 {CREDENTIAL_BACKOFF_SECONDS} 秒冷却，不再反复提交登录",
                 level="warning",
@@ -1688,6 +1731,11 @@ class Monitor:
             )
 
         elapsed = time.perf_counter() - started
+        # 审查 monitor-concurrency-4：登录已受理但复检探活被停止指令打断时，
+        # 不能落到「门户已受理，但网络复检仍未放行」的 OFFLINE 结果——按中断
+        # 跳过返回（保留前态、不计失败）。
+        if last.ok and not network_confirmed and self._loop_stop_requested():
+            return self._skip_interrupted(account, started, detail=last.detail)
         if last.ok:
             # 登录成功即清掉冷却：可能是用户改了密码，也可能是上次的拒绝已过期。
             with self._cooldown_lock:
@@ -1719,7 +1767,7 @@ class Monitor:
         state = STATE_FAILED if last.state == "failed" else STATE_OFFLINE
         self.store.set_state(account.id, state)
         self.emit_progress(account, "fail", f"重连未成功：{last.message}")
-        self.store.add_event(
+        self._safe_add_event(
             f"{account.name}: 重连未成功 - {last.message}",
             level="error",
             stage="login",
@@ -1820,7 +1868,11 @@ class Monitor:
             try:
                 from . import ddns as ddns_mod
 
-                self._run_stoppable(ddns_mod.maybe_update, self.store)
+                stop = self._loop_stop_event()
+                if stop is not None:
+                    self._run_stoppable(ddns_mod.maybe_update, self.store, stop=stop)
+                else:
+                    self._run_stoppable(ddns_mod.maybe_update, self.store)
             except Exception:  # noqa: BLE001
                 pass
             if self._loop_stop_requested():
@@ -1833,7 +1885,11 @@ class Monitor:
                 try:
                     from . import usage as usage_mod
 
-                    self._run_stoppable(usage_mod.maybe_sample, self.store)
+                    stop = self._loop_stop_event()
+                    if stop is not None:
+                        self._run_stoppable(usage_mod.maybe_sample, self.store, stop=stop)
+                    else:
+                        self._run_stoppable(usage_mod.maybe_sample, self.store)
                 except Exception:  # noqa: BLE001
                     pass
             return results, True

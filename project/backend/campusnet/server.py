@@ -511,15 +511,21 @@ class ApiHandler(BaseHTTPRequestHandler):
             # json.loads 默认放行非标准常量）；ValueError 同时覆盖 JSONDecodeError
             # 与 UnicodeDecodeError。
             data = json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
-        except ValueError as exc:
+        except (ValueError, RecursionError) as exc:
+            # 审查 security-core-1：超深嵌套（约 6 KB 即可）会让 json.loads 抛
+            # RecursionError（不是 ValueError），漏出去就是 500 + 逐请求写 events。
             raise ApiError(
                 HTTPStatus.BAD_REQUEST, f"请求体不是合法 JSON: {exc}"
             ) from exc
         if not isinstance(data, dict):
             raise ApiError(HTTPStatus.BAD_REQUEST, "请求体必须是 JSON 对象")
-        # 审查 security-core-2：孤立代理项在这里统一安全化，后面任何
-        # encode("utf-8")（令牌校验、配对码哈希、事件文本）都不会再炸成 500。
-        return _sanitize_json_value(data)
+        try:
+            # 审查 security-core-2：孤立代理项在这里统一安全化，后面任何
+            # encode("utf-8")（令牌校验、配对码哈希、事件文本）都不会再炸成 500。
+            # 审查 security-core-1：能通过 loads 的千层嵌套会在这里再抛 RecursionError。
+            return _sanitize_json_value(data)
+        except RecursionError as exc:
+            raise ApiError(HTTPStatus.BAD_REQUEST, "请求体 JSON 嵌套过深") from exc
 
     def _is_https(self) -> bool:
         """当前连接是否 HTTPS：TLS 直连，或反代声明了 X-Forwarded-Proto: https。"""
@@ -1527,9 +1533,10 @@ def routes_wake(store: Store) -> dict[tuple[str, str], Handler]:
             return False
 
     def _plan_from_payload(payload: dict[str, Any]) -> WakePlan:
-        name = str(payload.get("name", "")).strip()
-        mac = str(payload.get("mac", "")).strip()
-        schedule = str(payload.get("schedule", "")).strip()
+        # 审查 cli-api-5：显式 JSON null 按缺省处理，str(None) 会变成字面量 "None"。
+        name = str(payload.get("name") or "").strip()
+        mac = str(payload.get("mac") or "").strip()
+        schedule = str(payload.get("schedule") or "").strip()
         if not name or not mac or not schedule:
             raise ApiError(HTTPStatus.BAD_REQUEST, "唤醒计划需要 name / mac / schedule")
         if not _mac_valid(mac):
@@ -1541,7 +1548,13 @@ def routes_wake(store: Store) -> dict[tuple[str, str], Handler]:
                 HTTPStatus.BAD_REQUEST,
                 f"时间表格式不对：{schedule}（形如 07:30 或 mon-fri 07:30）",
             )
-        broadcast = str(payload.get("broadcast", "")).strip() or "255.255.255.255"
+        broadcast = str(payload.get("broadcast") or "").strip() or "255.255.255.255"
+        try:
+            ipaddress.IPv4Address(broadcast)
+        except ValueError:
+            raise ApiError(
+                HTTPStatus.BAD_REQUEST, f"广播地址格式不对：{broadcast}"
+            ) from None
         try:
             port = int(payload.get("port", 9))
         except (TypeError, ValueError, OverflowError):
@@ -1591,13 +1604,16 @@ def routes_wake(store: Store) -> dict[tuple[str, str], Handler]:
 
     # ---------- 设备清单 ----------
     def _device_from_payload(payload: dict[str, Any]) -> Device:
-        name = str(payload.get("name", "")).strip()
-        mac = str(payload.get("mac", "")).strip()
+        # 审查 cli-api-5：显式 JSON null 按缺省处理，避免 str(None) 变成 "None"。
+        name = str(payload.get("name") or "").strip()
+        mac = str(payload.get("mac") or "").strip()
         if not name or not mac:
             raise ApiError(HTTPStatus.BAD_REQUEST, "设备需要 name / mac")
         if not _mac_valid(mac):
             raise ApiError(HTTPStatus.BAD_REQUEST, f"MAC 地址格式不对：{mac}")
-        return Device(name=name, mac=mac, note=str(payload.get("note", "")).strip())
+        return Device(
+            name=name, mac=mac, note=str(payload.get("note") or "").strip()
+        )
 
     def list_devices(_: dict[str, Any], h: ApiHandler) -> None:
         h._send(
@@ -2546,6 +2562,9 @@ def _install_dispatch(handler: type[ApiHandler]) -> None:
     }
 
     def _dispatch(self: ApiHandler, method: str) -> None:
+        # 审查 cli-api-7：HEAD 按 GET 路由分发（_send 已按 self.command 抑制 body），
+        # 鉴权 / 同源 / public_api 的判断也用映射后的方法。
+        route_method = "GET" if method == "HEAD" else method
         # 每个请求重置缓存，不能把 keep-alive 上一请求的正文重复使用。
         self.__dict__.pop("_request_body", None)
         try:
@@ -2579,7 +2598,7 @@ def _install_dispatch(handler: type[ApiHandler]) -> None:
             # 老前端与扩展继续用不带版本的路径，互不影响。
             path = "/api/" + path[len("/api/v1/") :]
         query = urllib.parse.parse_qs(parsed.query)
-        fn, params = _match_route(handler, method, path)
+        fn, params = _match_route(handler, route_method, path)
         if fn is None:
             # 审查 P3-35：模板路由（/api/accounts/{id} 等）也参与方法与 Allow 判断。
             allowed = _allowed_methods(handler, path)
@@ -2595,7 +2614,7 @@ def _install_dispatch(handler: type[ApiHandler]) -> None:
         if (
             getattr(handler, "auth_required", False)
             and path.startswith("/api/")
-            and (method, path) not in public_api
+            and (route_method, path) not in public_api
             and (self.auth is None or not self.auth.authenticated(self.headers))
         ):
             self._send(
@@ -2624,7 +2643,7 @@ def _install_dispatch(handler: type[ApiHandler]) -> None:
             # HEALTHCHECK、扩展的存活探测、控制台启动前的「服务起来了没」都走它们，
             # 而扩展的 fetch 也会带上 cross-site 标记。
             if method in ("POST", "PUT", "DELETE", "PATCH") or (
-                path.startswith("/api/") and (method, path) not in public_api
+                path.startswith("/api/") and (route_method, path) not in public_api
             ):
                 require_same_origin(
                     self,
@@ -2657,6 +2676,7 @@ def _install_dispatch(handler: type[ApiHandler]) -> None:
     handler.do_POST = lambda self: _dispatch(self, "POST")  # type: ignore[method-assign]
     handler.do_PUT = lambda self: _dispatch(self, "PUT")  # type: ignore[method-assign]
     handler.do_DELETE = lambda self: _dispatch(self, "DELETE")  # type: ignore[method-assign]
+    handler.do_HEAD = lambda self: _dispatch(self, "HEAD")  # type: ignore[method-assign]
 
     def _options(self: ApiHandler) -> None:
         """处理浏览器或代理发出的预检，避免 BaseHTTPRequestHandler 返回 501。"""
@@ -2678,9 +2698,9 @@ def _install_dispatch(handler: type[ApiHandler]) -> None:
         self.send_response(HTTPStatus.NO_CONTENT)
         self.send_header("Content-Length", "0")
         self.send_header("Cache-Control", "no-store")
-        self.send_header("Allow", "GET, POST, PUT, DELETE, OPTIONS")
+        self.send_header("Allow", "GET, HEAD, POST, PUT, DELETE, OPTIONS")
         self.send_header(
-            "Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS"
+            "Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, DELETE, OPTIONS"
         )
         self.send_header(
             "Access-Control-Allow-Headers",

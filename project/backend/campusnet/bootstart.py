@@ -314,16 +314,15 @@ def register_task(host: str, port: int, password: str) -> tuple[bool, str]:
     if password:
         child_env["CAMPUSNET_TASK_PASSWORD"] = password
         script = shared + (
-            # 用 .NET 直接构造 SecureString：不依赖任何需要自动加载的模块，
-            # 这样 PSModulePath 被改坏时也不会失败。
-            "$sec = New-Object System.Security.SecureString;"
-            "foreach ($ch in $env:CAMPUSNET_TASK_PASSWORD.ToCharArray())"
-            " { $sec.AppendChar($ch) };"
-            "$sec.MakeReadOnly();"
+            # Register-ScheduledTask 的 -Password 是 [string] 参数（TaskScheduler
+            # CDXML），不是 SecureString：传 SecureString 过去时 PowerShell 会调它的
+            # ToString() 得到字面量 "System.Security.SecureString" 存进任务（PS 5.1 / pwsh 7 实测），
+            # 开机登录必失败（审查 ops-platform-1）。直接传子进程环境变量里的明文——
+            # 它本来就不进命令行，只在环境里。
             f"Register-ScheduledTask -TaskName {_ps_quote(TASK_NAME)} -Action $act"
             # Windows PowerShell 5.1 的参数名是 -User（-UserId 属于 New-ScheduledTaskPrincipal）
             f" -Trigger $trg -Settings $set -User {_ps_quote(account)}"
-            " -Password $sec -Force | Out-Null;"
+            " -Password $env:CAMPUSNET_TASK_PASSWORD -Force | Out-Null;"
         )
     else:
         script = shared + (

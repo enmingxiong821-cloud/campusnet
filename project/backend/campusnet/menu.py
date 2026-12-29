@@ -7,7 +7,6 @@
 
 from __future__ import annotations
 
-import shutil
 import subprocess
 from dataclasses import dataclass
 from datetime import datetime
@@ -28,11 +27,14 @@ class MenuItem:
 
 def _relaunch_elevated(args: list[str]) -> int:
     """用 UAC 提权重跑自己：注册「无需登录」的任务必须管理员权限。"""
-    exe = shutil.which("powershell") or shutil.which("pwsh")
+    # 审查 ops-platform-8：PowerShell 探测与 PSModulePath 统一走 bootstart
+    # （powershell → pwsh 回退 + 补回自带模块目录），不再各自 which。
+    from .bootstart import launch_command_line, powershell_env, powershell_exe
+    from .shortcuts import elevate_command_line
+
+    exe = powershell_exe()
     if not exe:
         return 1
-    from .bootstart import launch_command_line
-    from .shortcuts import elevate_command_line
 
     # 必须带 /c：cmd.exe 收到不带开关的参数时只开一个交互式窗口并忽略它们，
     # 用户看到的是一闪而过的空窗口、命令根本没执行（快捷方式那边用的是 /k）。
@@ -47,6 +49,7 @@ def _relaunch_elevated(args: list[str]) -> int:
         proc = subprocess.run(
             [exe, "-NoProfile", "-Command", script],
             timeout=600,
+            env=powershell_env(),
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except (OSError, subprocess.SubprocessError):

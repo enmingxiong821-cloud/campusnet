@@ -78,7 +78,6 @@ SUCCESS_MARKERS = ("login_ok", "e0000")
 ALREADY_ONLINE_MARKERS = ("ip_already_online",)
 # 明确可读的失败原因
 FAILURE_MARKERS = {
-    "E0000": "门户返回成功但同时报错",
     "E2620": "超出允许的在线设备数",
     "user_denied": "账号或密码错误",
     "password_error": "密码错误",
@@ -468,7 +467,13 @@ def interpret(data: dict[str, Any]) -> tuple[bool, str]:
         if marker in text.lower():
             return True, "该 IP 已在在线设备列表中"
 
-    if any(marker in text for marker in SUCCESS_MARKERS):
+    # 审查 login-protocols-4：SRUN 的 ecode 常见大写 E0000，成功标记要大小写
+    # 不敏感；E0000 是成功码，不再留在 FAILURE_MARKERS 里反向判失败。
+    # error 明确非 ok 时 E0000 不算成功（同时报错仍按失败处理）。
+    low_text = text.lower()
+    if any(
+        marker in low_text for marker in SUCCESS_MARKERS if marker != "e0000"
+    ) or (error in ("", "ok") and "e0000" in low_text):
         return True, str(data.get("ploy_msg") or data.get("suc_msg") or "登录成功")
 
     # error 字段本身就是「ok」时也算成功。

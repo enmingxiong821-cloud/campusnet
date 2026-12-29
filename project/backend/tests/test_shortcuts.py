@@ -267,9 +267,12 @@ def test_create_windows_elevated_wraps_cmd_k_command(
     )
 
     assert ok is True
-    assert shortcuts_mod.elevate_command_line("/k " + command) in _extract_lnk_arguments(
-        scripts[0]
-    )
+    arguments = _extract_lnk_arguments(scripts[0])
+    # 审查 ops-platform-3：.lnk 的 Arguments 改走 -EncodedCommand，解码后要还是
+    # 同一条提权脚本（内层 cmd /k 的双引号不能经 Shell 命令行解析丢一次）。
+    decoded = _decode_encoded_arguments(arguments)
+    assert decoded == shortcuts_mod.elevate_command_line("/k " + command)
+    assert '""C:\\Program Files' in decoded
 
 
 def test_elevate_command_line_wraps_c_cmd_with_spaces() -> None:
@@ -313,6 +316,46 @@ def _extract_lnk_arguments(script: str) -> str:
     return match.group(1).replace("''", "'")
 
 
+def _decode_encoded_arguments(arguments: str) -> str:
+    """把 -NoProfile -EncodedCommand <base64> 还原成 PowerShell 脚本文本。"""
+    import base64
+
+    prefix = "-NoProfile -EncodedCommand "
+    assert arguments.startswith(prefix), arguments[:60]
+    return base64.b64decode(arguments[len(prefix):].strip()).decode("utf-16-le")
+
+
+def test_elevated_shortcut_arguments_survive_raw_powershell_command_line(
+    tmp_path: Path,
+) -> None:
+    """审查 ops-platform-3：Shell 启动 .lnk 的 powershell.exe 时把 Arguments 原样
+    拼到命令行（不经 list2cmdline 转义），旧的 -Command 写法会把脚本里的双引号剥掉。
+    用真实 powershell.exe 以原始命令行跑 -EncodedCommand，验证含空格路径的双引号
+    原样到达脚本。"""
+    import shutil
+
+    exe = shutil.which("powershell") or shutil.which("pwsh")
+    if not exe or os.name != "nt":
+        pytest.skip("需要 Windows PowerShell 才能复现原始命令行解析")
+    out = tmp_path / "parsed.txt"
+    expected = (
+        "Start-Process -Verb RunAs -FilePath 'cmd.exe' -ArgumentList "
+        "'/k \"\"C:\\Program Files\\Python312\\python.exe\"\" "
+        "\"\"C:\\Users\\A B\\Desktop\\校园网自连\\utils\\run.py\"\" menu\"'"
+    )
+    script = (
+        "$x = '" + expected.replace("'", "''") + "'; [IO.File]::WriteAllText('"
+        + str(out).replace("'", "''") + "', $x, [Text.Encoding]::UTF8)"
+    )
+    arguments = shortcuts_mod.elevated_powershell_arguments(script)
+    assert " " not in arguments.split(" ", 2)[2]  # 载荷只有 base64，没有可被剥的引号
+
+    proc = subprocess.run(f'"{exe}" {arguments}', capture_output=True, timeout=60)
+
+    assert proc.returncode == 0, proc.stderr.decode("mbcs", errors="replace")
+    assert out.read_text(encoding="utf-8-sig").strip() == expected
+
+
 def test_run_powershell_reports_empty_output_on_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -352,7 +395,9 @@ def test_create_windows_elevated_uses_runas(
 
     assert ok is True
     assert "管理员" in message
-    assert "RunAs" in scripts[0]
+    assert "-EncodedCommand" in scripts[0]
+    arguments = _extract_lnk_arguments(scripts[0])
+    assert "RunAs" in _decode_encoded_arguments(arguments)
 
 
 def test_create_windows_elevated_propagates_failure(

@@ -86,6 +86,42 @@ def test_local_ipv6_addresses_windows_and_errors(monkeypatch: pytest.MonkeyPatch
     assert ipv6.local_ipv6_addresses() == []
 
 
+def test_powershell_exe_delegates_to_bootstart(monkeypatch) -> None:  # noqa: ANN001
+    """审查 ops-platform-8：ipv6 不再自己 which，统一走 bootstart 的回退探测。"""
+    from campusnet import bootstart as boot_mod
+
+    monkeypatch.setattr(
+        boot_mod.shutil, "which", lambda name: "/usr/bin/pwsh" if name == "pwsh" else None
+    )
+    assert ipv6._powershell_exe() == "/usr/bin/pwsh"
+    monkeypatch.setattr(boot_mod.shutil, "which", lambda name: None)
+    assert ipv6._powershell_exe() == "powershell"
+
+
+def test_run_injects_psmodulepath_only_for_powershell(monkeypatch) -> None:  # noqa: ANN001
+    """审查 ops-platform-8：PowerShell 子进程要补回自带模块目录，ip/ifconfig 不动 env。"""
+    from types import SimpleNamespace
+
+    seen: dict = {}
+
+    def fake_run(args, **kwargs):  # noqa: ANN001, ANN003, ANN202
+        seen["args"] = args
+        seen["kwargs"] = kwargs
+        return SimpleNamespace(returncode=0, stdout=b"ok", stderr=b"")
+
+    monkeypatch.setattr(ipv6.subprocess, "run", fake_run)
+
+    ok, _ = ipv6._run(["powershell", "-NoProfile", "-Command", "Get-NetIPAddress"])
+    assert ok is True
+    assert "PowerShell\\v1.0\\Modules" in seen["kwargs"]["env"]["PSModulePath"]
+
+    ok, _ = ipv6._run(["/usr/bin/pwsh", "-NoProfile", "-Command", "x"])
+    assert ok is True and "env" in seen["kwargs"]
+
+    ok, _ = ipv6._run(["ip", "-o", "-6", "addr", "show"])
+    assert ok is True and "env" not in seen["kwargs"]
+
+
 def test_local_ipv6_addresses_posix_parsing(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(ipv6.os, "name", "posix")
 

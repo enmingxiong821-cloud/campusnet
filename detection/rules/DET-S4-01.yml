@@ -17,6 +17,8 @@ detection:
     Image|endswith:
     - \python.exe
     - \pythonw.exe
+    - \campusnet.exe
+    - \campusnet-*.exe
     DestinationPort:
     - 80
     - 443

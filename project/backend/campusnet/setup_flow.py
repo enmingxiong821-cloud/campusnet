@@ -12,10 +12,12 @@ import os
 import subprocess
 import sys
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from . import bootstart as bootstart_mod
 from . import doctor as doctor_mod
 from . import shortcuts as shortcuts_mod
+from .charset import decode_bytes
 
 MIN_PYTHON = (3, 10)
 _MARKS = {"ok": "✓", "warn": "!", "fail": "✗"}
@@ -24,6 +26,39 @@ _MARKS = {"ok": "✓", "warn": "!", "fail": "✗"}
 def _no_window_flags() -> int:
     """pythonw 宿主安装依赖时不弹控制台窗（审查 ops-platform-3）。"""
     return 0x08000000 if os.name == "nt" else 0
+
+
+def _browser_interpreter() -> str:
+    """安装浏览器依赖用的 Python 解释器。
+
+    审查 ops-platform-5：单文件冻结版里 sys.executable 是打包出来的 campusnet.exe，
+    拿它跑 `-m pip` 会被主 CLI 的 argparse 拒掉；即使把 playwright 装进别的 Python，
+    冻结进程里的 importlib.util.find_spec 也找不到。冻结版只认 CAMPUSNET_PYTHON
+    指定的外部解释器（与 plugins._plugin_interpreter 同口径）；非冻结时优先
+    CAMPUSNET_PYTHON，否则用当前解释器，并避开 pythonw.exe（同目录 python.exe
+    才是配套的控制台解释器）。
+    """
+    override = os.environ.get("CAMPUSNET_PYTHON", "").strip()
+    if getattr(sys, "frozen", False):
+        return override
+    exe = override or sys.executable
+    path = Path(exe)
+    if path.name.lower() == "pythonw.exe":
+        console = path.with_name("python.exe")
+        if console.exists():
+            return str(console)
+    return exe
+
+
+def _stderr_tail(raw: bytes | None, limit: int = 200) -> str:
+    """把子进程 stderr 解码后取尾部（审查 ops-platform-6）。
+
+    不能按字节截 [-200:] 再硬解 UTF-8：中文 Windows 上 pip / playwright 按控制台
+    代码页（GBK）写 stderr，按字节截还可能切在多字节字符中间，整段变乱码。与项目
+    其它系统命令（powercfg / netsh / PowerShell）一致，先过 charset.decode_bytes
+    （UTF-8 严格 → GB18030 → latin-1），再按字符截尾。
+    """
+    return decode_bytes(raw or b"").strip()[-limit:].strip()
 
 
 @dataclass
@@ -59,25 +94,32 @@ def browser_ready() -> bool:
 
 def install_browser_deps() -> tuple[bool, str]:
     """安装 Playwright 与 Chromium（只在用户显式要求时装）。"""
+    interpreter = _browser_interpreter()
+    if not interpreter:
+        return (
+            False,
+            "单文件冻结版不支持浏览器登录模式；请用源码运行，或设置 "
+            "CAMPUSNET_PYTHON 指定 Python 解释器后重试",
+        )
     try:
         pip = subprocess.run(
-            [sys.executable, "-m", "pip", "install", "playwright"],
+            [interpreter, "-m", "pip", "install", "playwright"],
             capture_output=True,
             timeout=600,
             creationflags=_no_window_flags(),
         )
         if pip.returncode != 0:
-            tail = (pip.stderr or b"")[-200:].decode("utf-8", "replace")
-            return False, f"pip 安装 playwright 失败：{tail.strip()}"
+            tail = _stderr_tail(pip.stderr)
+            return False, f"pip 安装 playwright 失败：{tail}"
         chromium = subprocess.run(
-            [sys.executable, "-m", "playwright", "install", "chromium"],
+            [interpreter, "-m", "playwright", "install", "chromium"],
             capture_output=True,
             timeout=900,
             creationflags=_no_window_flags(),
         )
         if chromium.returncode != 0:
-            tail = (chromium.stderr or b"")[-200:].decode("utf-8", "replace")
-            return False, f"下载 chromium 失败：{tail.strip()}"
+            tail = _stderr_tail(chromium.stderr)
+            return False, f"下载 chromium 失败：{tail}"
     except (OSError, subprocess.SubprocessError) as exc:
         return False, f"{type(exc).__name__}: {exc}"
     return True, "已安装 Playwright 与 Chromium（浏览器登录模式可用）"

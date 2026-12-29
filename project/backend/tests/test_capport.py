@@ -315,11 +315,16 @@ def test_monitor_capport_captive_true_skips_portal_recheck(
         "session_state",
         lambda *a, **k: pytest.fail("captive=true 不需要再向门户复核会话"),
     )
-    monkeypatch.setattr(
-        monitor_mod.portal, "login", lambda *a, **k: LoginResult("failed", "密码错误", "")
-    )
+    login_calls: list[int] = []
+
+    def fake_login(*a, **k):
+        login_calls.append(1)
+        return LoginResult("failed", "密码错误", "", terminal=True)
+
+    monkeypatch.setattr(monitor_mod.portal, "login", fake_login)
     outcome = monitor_mod.Monitor(store, interval=10).check_account(store.get_account(acc_id))
     assert outcome.online is False
+    assert login_calls == [1], "terminal 失败不应重试"
 
 
 # ---------- 评审发现的边界 ----------

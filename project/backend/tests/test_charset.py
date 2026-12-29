@@ -171,3 +171,25 @@ def test_decompress_gzip_and_deflate_roundtrip() -> None:
     assert charset.decompress(raw, "identity") == raw
     # 解不开时原样返回，不丢正文
     assert charset.decompress(b"not-gzip", "gzip") == b"not-gzip"
+
+
+def test_decompress_caps_gzip_and_deflate_bombs() -> None:
+    """security-surface-5：高压缩比响应解压有上限，不会被小压缩体放成大内存。"""
+    import gzip
+    import zlib
+
+    from campusnet import charset
+
+    bomb = b"0" * (6 * 1024 * 1024)
+    packed_gzip = gzip.compress(bomb, 9)
+    out = charset.decompress(packed_gzip, "gzip")
+    assert len(out) == charset.MAX_DECOMPRESSED
+    assert out == b"0" * charset.MAX_DECOMPRESSED
+
+    out2 = charset.decompress(zlib.compress(bomb, 9), "deflate")
+    assert len(out2) == charset.MAX_DECOMPRESSED
+
+    # 小正文不受影响；上限可显式指定
+    small = "门户".encode("utf-8")
+    assert charset.decompress(gzip.compress(small), "gzip") == small
+    assert len(charset.decompress(packed_gzip, "gzip", max_size=1024)) == 1024

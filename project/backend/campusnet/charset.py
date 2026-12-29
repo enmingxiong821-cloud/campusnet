@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import gzip
+import io
 import re
 import zlib
 
@@ -95,28 +96,40 @@ def sniff(raw: bytes, content_type: str | None = None, declared: str = "") -> st
     return "latin-1"
 
 
-def decompress(raw: bytes, content_encoding: str | None = None) -> bytes:
+# security-surface-5：单次解压上限。高压缩比响应（200KB gzip 可膨胀到 200MB）
+# 不能整块解进内存，超过上限只留前 MAX_DECOMPRESSED 字节。
+MAX_DECOMPRESSED = 4 * 1024 * 1024
+
+
+def decompress(
+    raw: bytes,
+    content_encoding: str | None = None,
+    max_size: int = MAX_DECOMPRESSED,
+) -> bytes:
     """按 Content-Encoding 解压 gzip/deflate；解不开就原样返回（不丢正文）。
 
     声明了 `Accept-Encoding: gzip, deflate` 之后门户/服务端可能回压缩体，
     所有读响应的地方都要先过这一道，否则会把压缩字节当文本解析。
+    解压结果最多 max_size 字节（security-surface-5：防压缩炸弹）。
     """
     if not raw:
         return raw
     encoding = (content_encoding or "").lower()
     if not encoding or "identity" in encoding:
         return raw
+    limit = max(0, int(max_size))
     if "gzip" in encoding:
         try:
-            return gzip.decompress(raw)
+            with gzip.GzipFile(fileobj=io.BytesIO(raw)) as handle:
+                return handle.read(limit)
         except (OSError, EOFError, zlib.error):
             return raw
     if "deflate" in encoding:
         try:
-            return zlib.decompress(raw)
+            return zlib.decompressobj().decompress(raw, limit)
         except zlib.error:
             try:
-                return zlib.decompress(raw, -zlib.MAX_WBITS)
+                return zlib.decompressobj(-zlib.MAX_WBITS).decompress(raw, limit)
             except zlib.error:
                 return raw
     return raw

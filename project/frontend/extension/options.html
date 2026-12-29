@@ -57,6 +57,11 @@
   <div class="sub">浏览器插件设置 · 数据保存在本地 chrome.storage</div>
 
   <div class="state" id="currentState">读取中…</div>
+  <!-- 审查 extension-mobile-1：升级后可选主机权限被收回时在设置页顶部常驻提示并可一键重新授权 -->
+  <div class="state" id="permNotice" hidden style="border-left:3px solid #e2a336;color:var(--txt)">
+    <span id="permNoticeText"></span>
+    <button class="ghost" id="btnRegrant" style="margin-left:8px">重新授权</button>
+  </div>
 
   <div class="card">
     <h2>门户与账号</h2>

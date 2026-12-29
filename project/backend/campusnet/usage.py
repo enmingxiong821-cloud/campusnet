@@ -111,7 +111,9 @@ def _int_setting(store: Store, key: str, default: int) -> int:
         return default
     try:
         return int(float(raw))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        # 审查 storage-config-3：存量 Infinity/NaN 这类非有限值 int() 会抛
+        # OverflowError/ValueError，与类型错误一样退回默认值。
         return default
 
 
@@ -233,17 +235,18 @@ def _finish_sample(store: Store, items: list[dict[str, Any]]) -> dict[str, Any]:
                 pass
     result["alerts"] = alerts
     result["saved"] = saved
-    if items and not result["ok"]:
-        # 审查 storage-config-2：所有账号都查询失败时补上 error 汇总，让
-        # maybe_sample 的「定时用量采样失败」事件分支真正可达（此前结果里
-        # 从不出现 error 键，失败事件永不触发）。
+    # 审查 storage-config-2：supported=False（登录方式 http 等没有通用用量接口）
+    # 是「不支持」而不是「采样失败」，不能汇总成 error 让 maybe_sample 每 30 分钟
+    # 写一条误报 warning。只有 supported 项全部失败且至少有一个 supported 项时才算失败。
+    supported_items = [item for item in items if item.get("supported", True)]
+    if supported_items and not any(item.get("ok") for item in supported_items):
         errors = [
             str(item.get("error") or item.get("message") or "").strip()
-            for item in items
+            for item in supported_items
             if not item.get("ok")
         ]
         first = next((text for text in errors if text), "")
-        result["error"] = first or f"{len(items)} 个账号查询失败"
+        result["error"] = first or f"{len(supported_items)} 个账号查询失败"
     return result
 
 
@@ -255,12 +258,21 @@ def sample(store: Store, account_id: int = 0, timeout: float = 6.0) -> dict[str,
     return _finish_sample(store, result["items"])
 
 
-def sample_enabled(store: Store, timeout: float = 6.0) -> dict[str, Any]:
-    """只采启用中的账号：监控线程不该为停用账号去敲门户。"""
-    items = [
-        collect(account, timeout=timeout)
-        for account in store.list_accounts(enabled_only=True)
-    ]
+def sample_enabled(
+    store: Store, timeout: float = 6.0, stop: Any = None
+) -> dict[str, Any]:
+    """只采启用中的账号：监控线程不该为停用账号去敲门户。
+
+    stop（threading.Event 或 None）置位后不再采后续账号、也不落库
+    （审查 monitor-concurrency-3）。
+    """
+    items: list[dict[str, Any]] = []
+    for account in store.list_accounts(enabled_only=True):
+        if stop is not None and stop.is_set():
+            return {"ok": True, "skipped": "stopped", "items": []}
+        items.append(collect(account, timeout=timeout))
+    if stop is not None and stop.is_set():
+        return {"ok": True, "skipped": "stopped", "items": []}
     return _finish_sample(store, items)
 
 
@@ -272,15 +284,21 @@ def sample_interval(store: Store) -> int:
     return max(MIN_SAMPLE_INTERVAL, value)
 
 
-def maybe_sample(store: Store, timeout: float = 6.0) -> dict[str, Any]:
+def maybe_sample(
+    store: Store, timeout: float = 6.0, stop: Any = None
+) -> dict[str, Any]:
     """监控每轮调用；按 usage_sample_interval 节流。
 
     先落尝试时间再采样：门户不通时如果只在成功后记账，每一轮检测都会
     再等一个 6 秒超时，检测循环被拖垮，采样也永远等不到「成功」。
+    stop（threading.Event 或 None）置位后不再采样、不写节流键和事件
+    （审查 monitor-concurrency-3）。
     """
     interval = sample_interval(store)
     if interval <= 0:
         return {"ok": True, "skipped": "disabled", "items": []}
+    if stop is not None and stop.is_set():
+        return {"ok": True, "skipped": "stopped", "items": []}
     now = time.time()
     try:
         last = float(store.get_setting(SAMPLE_LAST_KEY, 0) or 0)
@@ -294,7 +312,10 @@ def maybe_sample(store: Store, timeout: float = 6.0) -> dict[str, Any]:
         store.set_setting(SAMPLE_LAST_KEY, now)
     except Exception:  # noqa: BLE001 - 写节流时间失败也要继续这一次采样
         pass
-    result = sample_enabled(store, timeout=timeout)
+    if stop is not None:
+        result = sample_enabled(store, timeout=timeout, stop=stop)
+    else:
+        result = sample_enabled(store, timeout=timeout)
     if result.get("error"):
         try:
             store.add_event(

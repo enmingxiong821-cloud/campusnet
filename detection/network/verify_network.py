@@ -137,11 +137,23 @@ def match_request(match: dict[str, Any], request: dict[str, Any]) -> bool:
 def evaluate_http(signatures: list[dict[str, Any]], fixtures: list[dict[str, Any]]) -> list[dict]:
     failures = []
     for idx, row in enumerate(fixtures, 1):
-        request = row.get("request") or {}
+        request = row.get("request")
+        # 审查 detection-audit-4：request/headers/expect 类型错按输入错误抛出，由 main 映射为退出 2
+        if not isinstance(request, dict):
+            raise ValueError(f"http_fixtures.jsonl:{idx}: request 必须是对象")
+        headers = request.get("headers")
+        if headers is not None and not isinstance(headers, dict):
+            raise ValueError(f"http_fixtures.jsonl:{idx}: request.headers 必须是对象")
+        expect_raw = row.get("expect")
+        if expect_raw is not None and (
+            not isinstance(expect_raw, list)
+            or not all(isinstance(item, str) for item in expect_raw)
+        ):
+            raise ValueError(f"http_fixtures.jsonl:{idx}: expect 必须是字符串数组")
         actual = sorted(
             {sig["id"] for sig in signatures if match_request(sig.get("match") or {}, request)}
         )
-        expected = sorted(row.get("expect") or [])
+        expected = sorted(expect_raw or [])
         if actual != expected:
             failures.append(
                 {"line": idx, "case": row.get("_case", ""), "expected": expected, "actual": actual}
@@ -181,7 +193,13 @@ def beacon_analysis(timestamps: list[float]) -> dict[str, Any]:
 def evaluate_beacon(fixtures: list[dict[str, Any]]) -> list[dict]:
     failures = []
     for idx, row in enumerate(fixtures, 1):
-        result = beacon_analysis(row.get("timestamps") or [])
+        timestamps = row.get("timestamps")
+        # 审查 detection-audit-4：timestamps 非数值数组按输入错误抛出，由 main 映射为退出 2
+        if not isinstance(timestamps, list) or not all(
+            isinstance(t, (int, float)) and not isinstance(t, bool) for t in timestamps
+        ):
+            raise ValueError(f"beacon_fixtures.jsonl:{idx}: timestamps 必须是数值数组")
+        result = beacon_analysis(timestamps)
         expected = bool(row.get("expect"))
         if result["is_beacon"] != expected:
             failures.append(
@@ -256,16 +274,37 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        signatures = json.loads(SIGNATURES.read_text(encoding="utf-8"))["signatures"]
+        payload = json.loads(SIGNATURES.read_text(encoding="utf-8"))
+        signatures = payload["signatures"]
     except (OSError, ValueError, KeyError, TypeError) as exc:
         # 审查 P3-99：signatures.json 缺失/坏 JSON/结构不对按 docstring 返回 2
         print(f"[输入错误] signatures.json: {exc}", file=sys.stderr)
         return 2
+    # 审查 detection-audit-4：签名条目结构在入口校验，坏条目不再抛
+    # KeyError/AttributeError/TypeError traceback（退出码 1 被误读成比对失败）
+    if not isinstance(signatures, list):
+        print("[输入错误] signatures.json: signatures 必须是数组", file=sys.stderr)
+        return 2
     for sig in signatures:
+        if not isinstance(sig, dict):
+            print("[输入错误] signatures.json: 每条签名必须是对象", file=sys.stderr)
+            return 2
+        bad_fields = [
+            key for key in ("id", "title", "level")
+            if not isinstance(sig.get(key), str) or not sig[key].strip()
+        ]
+        if not isinstance(sig.get("match"), dict):
+            bad_fields.append("match")
+        if bad_fields:
+            print(
+                f"[输入错误] signatures.json: 签名条目缺少/非法字段：{', '.join(bad_fields)}",
+                file=sys.stderr,
+            )
+            return 2
         try:
-            validate_match(sig.get("match") or {})
+            validate_match(sig["match"])
         except ValueError as exc:
-            print(f"signatures.json {sig.get('id', '?')}: {exc}", file=sys.stderr)
+            print(f"signatures.json {sig['id']}: {exc}", file=sys.stderr)
             return 2
     ids = [sig["id"] for sig in signatures]
     duplicates = sorted({sid for sid in ids if ids.count(sid) > 1})
@@ -286,9 +325,14 @@ def main(argv: list[str] | None = None) -> int:
         # 审查 P3-99：夹具缺失/坏 JSON 行、基线文件损坏均按「输入有问题」返回 2
         print(f"[输入错误] {exc}", file=sys.stderr)
         return 2
-    http_failures = evaluate_http(signatures, http_rows)
-    beacon_failures = evaluate_beacon(beacon_rows)
-    tls_failures = evaluate_tls(tls_rows, baseline)
+    try:
+        http_failures = evaluate_http(signatures, http_rows)
+        beacon_failures = evaluate_beacon(beacon_rows)
+        tls_failures = evaluate_tls(tls_rows, baseline)
+    except (ValueError, TypeError, AttributeError, KeyError) as exc:
+        # 审查 detection-audit-4：夹具结构/类型错按「输入有问题」返回 2，不抛 traceback
+        print(f"[输入错误] {exc}", file=sys.stderr)
+        return 2
     missing_baseline = [name for name in ("chrome", "edge", "firefox") if not baseline.get(name)]
     if missing_baseline:
         tls_failures.append(

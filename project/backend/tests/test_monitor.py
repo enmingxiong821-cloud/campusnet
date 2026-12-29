@@ -262,6 +262,9 @@ def test_clear_credential_cooldown_allows_immediate_retry(store, account, offlin
         return LoginResult("failed", "密码错误", terminal=True)
 
     monkeypatch.setattr(monitor_mod.portal, "login", fake_login)
+    monkeypatch.setattr(
+        monitor_mod.portal, "session_state", lambda *a, **k: (False, "无会话")
+    )
     monkeypatch.setattr(time, "sleep", lambda *_a: None)
 
     mon = Monitor(store, interval=10)
@@ -423,6 +426,8 @@ def test_loop_catches_exception_from_iteration(store, account, monkeypatch) -> N
         return []
 
     monkeypatch.setattr(mon, "check_all", check_all_then_stop)
+    monkeypatch.setattr(mon, "_maybe_sample_quality", lambda: None)
+    monkeypatch.setattr(mon, "_dispatch_wake_plans", lambda: None)
     mon._loop()
 
     assert calls["n"] == 2

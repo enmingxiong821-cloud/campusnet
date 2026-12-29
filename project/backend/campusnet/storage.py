@@ -218,8 +218,16 @@ class Store:
         for suffix in ("", "-wal", "-shm", "-journal"):
             target = Path(f"{self.db_path}{suffix}")
             try:
-                if target.exists():
-                    os.chmod(target, 0o600)
+                if not target.exists():
+                    continue
+                mode = os.stat(target).st_mode & 0o777
+                # 审查 storage-config-1：只收紧、不放大。用户把库设为只读
+                # （0444/0400）后 0600 会给属主补回写位，只读保持失效并被
+                # _switch_to_wal 改写库头。无任何写位的只读文件、以及已经没有
+                # 组/其他位的文件都原样保留。
+                if mode & 0o222 == 0 or mode & 0o077 == 0:
+                    continue
+                os.chmod(target, 0o600)
             except OSError:  # 只读挂载、权限不足等：收紧失败不该让服务起不来
                 pass
 

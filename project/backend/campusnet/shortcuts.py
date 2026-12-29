@@ -7,6 +7,7 @@ Windows 生成 .lnk（PowerShell + WScript.Shell），macOS/Linux 生成可执�
 
 from __future__ import annotations
 
+import base64
 import os
 import shlex
 import shutil
@@ -144,6 +145,22 @@ def _ps_quote(text: str) -> str:
     return "'" + str(text).replace("'", "''") + "'"
 
 
+def _encoded_command(script: str) -> str:
+    """把 PowerShell 脚本编码成 -EncodedCommand 的参数（UTF-16LE + base64）。
+
+    审查 ops-platform-3：.lnk 的 Arguments 由 Shell 原样拼到 powershell.exe 命令行
+    后面，不经过 list2cmdline 转义；脚本里 cmd /k 需要的双引号会在 powershell.exe
+    的命令行解析里被剥掉，带空格路径的提权命令被打散。-EncodedCommand 的参数只有
+    base64 字符，没有引号可剥。
+    """
+    return base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+
+
+def elevated_powershell_arguments(script: str) -> str:
+    """自我提权快捷方式里 powershell.exe 的命令行参数（-EncodedCommand 载荷）。"""
+    return "-NoProfile -EncodedCommand " + _encoded_command(script)
+
+
 def _cmd_command(switch: str, command: str) -> str:
     """把一条命令拼成 cmd.exe 的 /c 或 /k 参数，并再包一层双引号。
 
@@ -261,7 +278,7 @@ def create_windows_elevated(
             + "$s.TargetPath = "
             + _ps_quote("powershell.exe")
             + ";$s.Arguments = "
-            + _ps_quote("-NoProfile -Command " + inner)
+            + _ps_quote(elevated_powershell_arguments(inner))
             + ";$s.WorkingDirectory = "
             + _ps_quote(str(ROOT))
             + ";$s.Description = "

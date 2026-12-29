@@ -269,8 +269,10 @@ class Notifier:
         key = str(store.get_setting("notify_key", "") or "").strip()
         raw = store.get_setting("notify_after_failures", DEFAULT_AFTER_FAILURES)
         try:
-            after = int(raw)
-        except (TypeError, ValueError):
+            # 审查 storage-config-3：存量 Infinity/NaN 这类脏值 int() 会抛
+            # OverflowError/ValueError，与类型错误一样退回默认值。
+            after = int(float(raw))
+        except (TypeError, ValueError, OverflowError):
             after = DEFAULT_AFTER_FAILURES
         raw_events = store.get_setting("notify_events", None)
         events = [str(e) for e in raw_events] if isinstance(raw_events, list) else None

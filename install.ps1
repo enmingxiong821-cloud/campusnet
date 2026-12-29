@@ -35,20 +35,33 @@ if ($DryRun) {
 }
 
 # ---- 1. 找 Python ----
+# 审查 ops-platform-7：和 install.sh 一样逐个候选探测并验版本，取第一个 >= 3.10
+# 且能跑起来的。原来只要第一个候选（如 py 指向旧版、或 python 是 Microsoft Store
+# 占位）存在就定死，后面明明有 python3 3.12 也不用，直接 Die。
 $Py = $null
+$verOut = ""
+$seen = $false
 foreach ($candidate in @("py", "python", "python3")) {
     $found = Get-Command $candidate -ErrorAction SilentlyContinue
-    if ($found) { $Py = $candidate; break }
+    if (-not $found) { continue }
+    $seen = $true
+    $out = & $candidate --version 2>$null
+    if ($LASTEXITCODE -ne 0) { continue }
+    $text = ((@($out) -join " ")).Trim()
+    if ($text -match "Python (\d+)\.(\d+)") {
+        if ([int]$Matches[1] -gt 3 -or ([int]$Matches[1] -eq 3 -and [int]$Matches[2] -ge 10)) {
+            $Py = $candidate
+            $verOut = $text
+            break
+        }
+    }
+    $verOut = $text
 }
 if (-not $Py) {
-    Die "没找到 Python。请先安装 Python 3.10 或更高版本：https://www.python.org/downloads/（勾选 Add python.exe to PATH）"
-}
-$verOut = & $Py --version 2>$null
-if ($LASTEXITCODE -ne 0) { Die "python --version 失败" }
-if ($verOut -match "Python (\d+)\.(\d+)") {
-    if ([int]$Matches[1] -lt 3 -or ([int]$Matches[1] -eq 3 -and [int]$Matches[2] -lt 10)) {
-        Die "Python 版本 $verOut 过低，需要 3.10 或更高"
+    if (-not $seen) {
+        Die "没找到 Python。请先安装 Python 3.10 或更高版本：https://www.python.org/downloads/（勾选 Add python.exe to PATH）"
     }
+    Die "没找到 Python 3.10+（已探测 py / python / python3，最后一个输出：$verOut）"
 }
 Say "[OK]  Python：$verOut"
 

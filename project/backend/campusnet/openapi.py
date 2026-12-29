@@ -155,9 +155,14 @@ def versioned(path: str) -> str:
 
 
 def _tag(path: str) -> str:
+    """按资源段（/api/<资源>/...）打 tag；不足两段或非 /api 路径归 system。
+
+    审查 cli-api-1：旧实现取 parts[2]，/api/accounts/{id}/login 的 tag 变成
+    "{id}"、/api/ddns/update 变成 "update"，/api/accounts 反而归 system。
+    """
     parts = [item for item in path.strip("/").split("/") if item]
     if len(parts) >= 2 and parts[0] == "api":
-        return parts[2] if len(parts) > 2 else "system"
+        return parts[1]
     return "system"
 
 

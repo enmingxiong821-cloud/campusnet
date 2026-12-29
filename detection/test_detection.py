@@ -719,3 +719,186 @@ def test_real_request_constructors_hit_rules_and_signatures(monkeypatch) -> None
     assert len(fake.requests) == 2
     replay(fake.requests[0], ["DET-S3-02"], ["NET-S3-02A"])
     replay(fake.requests[1], ["DET-S3-02", "DET-S3-04"], ["NET-S3-02B", "NET-S3-04"])
+
+# ---------------------------------------------------------------- G5 审查（detection-audit）
+
+
+def test_det_frozen_exe_covers_host_rules() -> None:
+    """detection-audit-1：PyInstaller 单文件发行时 Image/ParentImage 是 campusnet-<版本>-windows-x64.exe。"""
+    rules = {r["id"]: r for r in sigma_lite.load_rules(sig.DEFAULT_RULES)}
+    frozen = r"C:\Tools\campusnet-2.16.0-windows-x64.exe"
+    plain = r"C:\Tools\dist\campusnet.exe"
+    similar = r"C:\Tools\notcampusnet-2.16.0-windows-x64.exe"
+
+    def ev(category: str, fields: dict) -> dict:
+        return {"logsource": {"product": "windows", "category": category}, "fields": fields}
+
+    startup = (
+        r"C:\Users\bob\AppData\Roaming\Microsoft\Windows\Start Menu\Programs"
+        r"\Startup\campusnet-autostart.cmd"
+    )
+    assert sigma_lite.evaluate_rule(rules["DET-S1-03"], [
+        ev("file_event", {"EventID": 11, "Image": frozen, "TargetFilename": startup}),
+    ]) == {0}
+    assert sigma_lite.evaluate_rule(rules["DET-S1-03"], [
+        ev("file_event", {"EventID": 11, "Image": similar, "TargetFilename": startup}),
+    ]) == set()
+    assert sigma_lite.evaluate_rule(rules["DET-S1-04"], [ev("process_creation", {
+        "Image": r"C:\Windows\System32\schtasks.exe",
+        "ParentImage": frozen,
+        "CommandLine": "schtasks /Query /TN campusnet",
+    })]) == {0}
+    assert sigma_lite.evaluate_rule(rules["DET-S2-01"], [ev("dns_query", {
+        "EventID": 22, "Image": frozen, "QueryName": "www.msftconnecttest.com",
+    })]) == {0}
+    beacon_events = [
+        ev("network_connection", {
+            "EventID": 3, "Image": frozen, "DestinationIp": "10.9.9.9", "DestinationPort": 443,
+        })
+        for _ in range(16)
+    ]
+    assert sigma_lite.evaluate_rule(rules["DET-S4-01"], beacon_events) == set(range(16))
+    temp_file = r"C:\Users\bob\AppData\Local\Temp\campusnet_tmp.log"
+    assert sigma_lite.evaluate_rule(rules["DET-S5-01"], [
+        ev("file_event", {"EventID": 23, "Image": frozen, "TargetFilename": temp_file}),
+    ]) == {0}
+    hiberboot = r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Power\HiberbootEnabled"
+    assert sigma_lite.evaluate_rule(rules["DET-S5-02"], [
+        ev("registry_set", {"EventID": 13, "Image": frozen, "TargetObject": hiberboot}),
+    ]) == {0}
+    creds = r"C:\Users\bob\Desktop\campusnet-credentials.json"
+    assert sigma_lite.evaluate_rule(rules["DET-S5-03"], [
+        ev("file_event", {"EventID": 11, "Image": frozen, "TargetFilename": creds}),
+    ]) == {0}
+    assert sigma_lite.evaluate_rule(rules["DET-S5-03"], [
+        ev("file_event", {"EventID": 11, "Image": plain, "TargetFilename": creds}),
+    ]) == {0}
+    assert sigma_lite.evaluate_rule(rules["DET-S5-03"], [
+        ev("file_event", {"EventID": 11, "Image": similar, "TargetFilename": creds}),
+    ]) == set()
+
+
+def test_endswith_modifier_supports_wildcards() -> None:
+    """detection-audit-1：|endswith 支持 * / ? 通配，带版本号的冻结 exe 文件名可命中。"""
+    assert sigma_lite._match_one(
+        r"C:\Tools\campusnet-2.16.0-windows-x64.exe", r"\campusnet-*.exe", "endswith"
+    )
+    assert sigma_lite._match_one(r"C:\Tools\campusnet.exe", r"\campusnet.exe", "endswith")
+    assert not sigma_lite._match_one(
+        r"C:\Tools\notcampusnet-2.16.0-windows-x64.exe", r"\campusnet-*.exe", "endswith"
+    )
+    assert not sigma_lite._match_one(
+        r"C:\Tools\campusnet-2.16.0-windows-x64.txt", r"\campusnet-*.exe", "endswith"
+    )
+    # 无通配时保持纯 endswith 语义
+    assert sigma_lite._match_one(r"C:\Python313\python.exe", r"\python.exe", "endswith")
+    assert not sigma_lite._match_one(r"C:\Python313\pythonw.exe", r"\python.exe", "endswith")
+
+
+def test_det_s6_02_covers_msedge_and_headless_shell() -> None:
+    """detection-audit-2：portal.browser_login 的 msedge 渠道与 Playwright 默认 headless_shell.exe。"""
+    rule = next(r for r in sigma_lite.load_rules(sig.DEFAULT_RULES) if r["id"] == "DET-S6-02")
+    base = {"logsource": {"product": "windows", "category": "process_creation"}}
+    node = r"C:\Python313\Lib\site-packages\playwright\driver\node.exe"
+
+    def ev(image: str, parent: str, cmd: str) -> dict:
+        return dict(base, fields={"Image": image, "ParentImage": parent, "CommandLine": cmd})
+
+    msedge = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
+    headless = (
+        r"C:\Users\bob\AppData\Local\ms-playwright\chromium_headless_shell-1148"
+        r"\chrome-win\headless_shell.exe"
+    )
+    assert sigma_lite.evaluate_rule(rule, [
+        ev(msedge, node, "msedge.exe --remote-debugging-pipe --headless=new"),
+    ]) == {0}
+    assert sigma_lite.evaluate_rule(rule, [
+        ev(headless, node, "headless_shell.exe --remote-debugging-pipe --headless"),
+    ]) == {0}
+    assert sigma_lite.evaluate_rule(rule, [
+        ev(msedge, r"C:\Windows\explorer.exe", "msedge.exe --restore-last-session"),
+    ]) == set()
+
+
+def test_validate_rule_rejects_empty_and_dangling_conditions() -> None:
+    """detection-audit-3：空 condition、悬空竖线、空基条件与坏字符在校验阶段就拦下。"""
+    base = {
+        "id": "T-BAD", "title": "bad", "description": "d",
+        "logsource": {"category": "web", "product": "proxy"},
+        "level": "low", "tags": ["attack.t1071.001"], "falsepositives": ["none"],
+    }
+
+    def issues(condition: str) -> list[str]:
+        return sigma_lite.validate_rule(dict(base, detection={
+            "selection": {"method": "GET"}, "filter": {"host": "blocked"},
+            "condition": condition,
+        }))
+
+    assert any("聚合条件" in m for m in issues("selection |"))
+    assert any("聚合条件" in m for m in issues("selection | count() ny host > 2"))
+    assert any("不能为空" in m for m in issues("| count() by host > 2"))
+    assert any("不能为空" in m for m in issues(""))
+    assert any("不能为空" in m for m in issues("   "))
+    assert any("无法解析" in m for m in issues("selection && filter"))
+    assert issues("selection and not filter") == []
+
+
+def test_validate_rule_condition_keywords_are_case_insensitive() -> None:
+    """detection-audit-3：求值器接受大写 AND/OR/NOT，校验器不能把关键字报成不存在的 selection。"""
+    rule = {
+        "id": "T-CASE", "title": "case", "description": "d",
+        "logsource": {"category": "web", "product": "proxy"},
+        "detection": {
+            "selection": {"method": "GET"}, "filter": {"host": "blocked"},
+            "condition": "selection AND NOT filter",
+        },
+        "level": "low", "tags": ["attack.t1071.001"], "falsepositives": ["none"],
+    }
+    assert sigma_lite.validate_rule(rule) == []
+    events = [
+        {"logsource": {"category": "web", "product": "proxy"},
+         "fields": {"method": "GET", "host": "ok.example"}},
+        {"logsource": {"category": "web", "product": "proxy"},
+         "fields": {"method": "GET", "host": "blocked"}},
+    ]
+    assert sigma_lite.evaluate_rule(rule, events) == {0}
+    with pytest.raises(sigma_lite.RuleError):
+        sigma_lite.evaluate_rule(
+            dict(rule, detection=dict(rule["detection"], condition="selection |")), events
+        )
+
+
+def test_verify_network_bad_structure_is_input_error(tmp_path, monkeypatch, capsys) -> None:
+    """detection-audit-4：signatures.json 条目结构错返回 2 且给出可读 [输入错误]。"""
+    bad_payloads = [
+        '{"signatures":[{"title":"x","match":{}}]}',
+        '{"signatures":["oops"]}',
+        '{"signatures":5}',
+        '{"signatures":[{"id":"X","title":"x","level":"low","match":"oops"}]}',
+    ]
+    for idx, payload in enumerate(bad_payloads):
+        p = tmp_path / f"signatures_{idx}.json"
+        p.write_text(payload, encoding="utf-8")
+        monkeypatch.setattr(net, "SIGNATURES", p)
+        assert net.main([]) == 2, payload
+        assert "输入错误" in capsys.readouterr().err
+
+
+def test_verify_network_bad_fixture_shapes_are_input_errors(tmp_path, monkeypatch, capsys) -> None:
+    """detection-audit-4：http request 非对象、beacon timestamps 非数值返回 2，不抛 traceback。"""
+    http_bad = tmp_path / "http_bad.jsonl"
+    http_bad.write_text('{"_case": "bad", "request": [1, 2], "expect": []}\n', encoding="utf-8")
+    monkeypatch.setattr(net, "HTTP_FIXTURES", http_bad)
+    assert net.main([]) == 2
+    err = capsys.readouterr().err
+    assert "输入错误" in err and "request" in err
+
+    monkeypatch.setattr(net, "HTTP_FIXTURES", net.HERE / "http_fixtures.jsonl")
+    beacon_bad = tmp_path / "beacon_bad.jsonl"
+    beacon_bad.write_text(
+        '{"_case": "bad", "timestamps": ["a", "b"], "expect": true}\n', encoding="utf-8"
+    )
+    monkeypatch.setattr(net, "BEACON_FIXTURES", beacon_bad)
+    assert net.main([]) == 2
+    err = capsys.readouterr().err
+    assert "输入错误" in err and "timestamps" in err

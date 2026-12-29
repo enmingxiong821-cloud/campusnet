@@ -81,13 +81,17 @@ _SENSITIVE_VALUE_HINTS = _SENSITIVE_KEY_HINTS
 
 # 文本（URL / 正文 / 请求头值）里 `token=...`、`pass: ...` 这类片段（审查 P2-8）。
 # 键名前后允许任意字母数字/_.- 前缀后缀：键里只要包含敏感词就整值打码（security-surface-3）。
+# security-surface-1：JSON 文本里被引号包住的键（"passwd":"..."、{'token': '...'}）同样识别：
+# prefix 放宽到 JSON 分隔符，键与值两侧允许成对引号，打码时保留原引号形态。
 _SENSITIVE_KV_RE = re.compile(
-    r"(?i)(?P<prefix>^|[?&\s;])"
+    r"(?i)(?P<prefix>^|[?&\s;,\{\}\[\]])"
+    r"(?P<q>[\"']?)"
     r"(?P<key>[A-Za-z0-9_.-]*(?:"
     + "|".join(re.escape(hint) for hint in _SENSITIVE_KEY_HINTS)
     + r")[A-Za-z0-9_.-]*)"
+    r"(?P=q)"
     r"(?P<sep>\s*[=:]\s*)"
-    r"(?P<val>\[\[[A-Za-z0-9_]+\]\]|[^\s&;,#\"']+)"
+    r"(?P<val>\[\[[A-Za-z0-9_]+\]\]|(?P<vq>[\"'])(?:\\.|(?!(?P=vq)).)*(?P=vq)|[^\s&;,#\"']+)"
 )
 
 _PLACEHOLDERS = (
@@ -148,11 +152,23 @@ def _scrub_kv(text: str) -> tuple[str, bool]:
 
     def repl(match: re.Match[str]) -> str:
         nonlocal changed
+        quote = match.group("q") or ""
+        val_quote = match.group("vq") or ""
         value = match.group("val")
-        if value.startswith("[[") or value == "***":
+        inner = value[1:-1] if val_quote else value
+        if inner.startswith("[[") or inner == "***":
             return match.group(0)
         changed = True
-        return match.group("prefix") + match.group("key") + match.group("sep") + "***"
+        return (
+            match.group("prefix")
+            + quote
+            + match.group("key")
+            + quote
+            + match.group("sep")
+            + val_quote
+            + "***"
+            + val_quote
+        )
 
     out = _SENSITIVE_KV_RE.sub(repl, text)
     return out, changed
@@ -832,7 +848,7 @@ def load(extra_fields: dict[str, Any] | None) -> dict[str, Any] | None:
     return data
 
 
-_FORM_BODY_RE = re.compile(r"^[^=&\s]+=[^&]*(?:&[^=&\s]+=[^&]*)*$")
+_FORM_SEGMENT_RE = re.compile(r"[^=&\s]+(?:=[^&]*)?")
 
 
 def _needs_url_encoding(text: str) -> bool:
@@ -842,7 +858,13 @@ def _needs_url_encoding(text: str) -> bool:
         return True
     if not stripped or stripped[0] in "{[":
         return False
-    return bool(_FORM_BODY_RE.fullmatch(stripped))
+    # security-surface-4：结尾多写的 & 与无等号的 flag 项（login&user=...）也是表单正文
+    if "=" not in stripped and "&" not in stripped:
+        return False
+    segments = stripped.split("&")
+    if segments and segments[-1] == "":
+        segments.pop()
+    return bool(segments) and all(_FORM_SEGMENT_RE.fullmatch(seg) for seg in segments)
 
 
 def render_value(

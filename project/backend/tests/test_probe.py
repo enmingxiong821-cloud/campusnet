@@ -361,3 +361,12 @@ def test_decode_body_survives_broken_compression(
         # 前两档是二进制，退回原文也读不出内容，只能要求不抛；这一档本就是可读
         # 文本，必须原样退回来——否则实现改成「解压坏了就返回空串」也照样绿。
         assert text == expect
+
+
+def test_decode_body_caps_gzip_bomb() -> None:
+    """security-surface-5：探活解压同样有上限，4KB 压缩体不会被放大到数 MB。"""
+    from campusnet import charset as charset_mod
+
+    bomb = gzip.compress(b"0" * (6 * 1024 * 1024), 9)
+    text = probe_mod._decode_body(bomb, headers={"Content-Encoding": "gzip"})
+    assert len(text) == charset_mod.MAX_DECOMPRESSED

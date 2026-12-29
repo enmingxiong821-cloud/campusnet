@@ -26,6 +26,8 @@ detection:
     - \pythonw.exe
     - \powershell.exe
     - \pwsh.exe
+    - \campusnet.exe
+    - \campusnet-*.exe
   condition: selection
 falsepositives:
 - 开发者在启动文件夹放自己的 .cmd/.lnk 脚本

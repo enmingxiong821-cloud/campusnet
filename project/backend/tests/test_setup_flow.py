@@ -12,6 +12,13 @@ from campusnet import doctor as doctor_mod
 from campusnet import setup_flow
 
 
+@pytest.fixture(autouse=True)
+def _clear_campusnet_python(monkeypatch):  # noqa: ANN001, ANN201
+    """隔离宿主环境里的 CAMPUSNET_PYTHON，解释器选择由各用例自己钉。"""
+    monkeypatch.delenv("CAMPUSNET_PYTHON", raising=False)
+    return None
+
+
 def _fake_doctor(**_kwargs: object) -> list[doctor_mod.Check]:
     return [
         doctor_mod.Check("运行环境", doctor_mod.OK, "ok"),
@@ -163,6 +170,90 @@ def test_install_browser_deps_chromium_failure(monkeypatch) -> None:  # noqa: AN
     assert ok is False
     assert message.startswith("下载 chromium 失败：")
     assert "SSL certificate problem" in message
+
+
+def test_install_browser_deps_frozen_without_override_fails_clearly(monkeypatch) -> None:  # noqa: ANN001
+    """审查 ops-platform-5：冻结版 sys.executable 是 campusnet.exe，不能拿它跑
+    -m pip；没配 CAMPUSNET_PYTHON 时直接给出明确提示，不启动子进程。"""
+    calls: list = []
+    monkeypatch.setattr(setup_flow.subprocess, "run", lambda *a, **k: calls.append(a))
+    monkeypatch.setattr(setup_flow.sys, "frozen", True, raising=False)
+
+    ok, message = setup_flow.install_browser_deps()
+
+    assert ok is False
+    assert "冻结版" in message and "CAMPUSNET_PYTHON" in message
+    assert calls == []
+
+
+def test_install_browser_deps_frozen_uses_campusnet_python(monkeypatch) -> None:  # noqa: ANN001
+    monkeypatch.setattr(setup_flow.sys, "frozen", True, raising=False)
+    monkeypatch.setenv("CAMPUSNET_PYTHON", r"C:\Py313\python.exe")
+    calls: list[tuple[list[str], dict]] = []
+
+    def fake_run(args, **kwargs):  # noqa: ANN001, ANN003, ANN202
+        calls.append((list(args), kwargs))
+        return _FakeProc()
+
+    monkeypatch.setattr(setup_flow.subprocess, "run", fake_run)
+
+    ok, _ = setup_flow.install_browser_deps()
+
+    assert ok is True
+    assert [args for args, _ in calls] == [
+        [r"C:\Py313\python.exe", "-m", "pip", "install", "playwright"],
+        [r"C:\Py313\python.exe", "-m", "playwright", "install", "chromium"],
+    ]
+
+
+def test_install_browser_deps_avoids_pythonw(monkeypatch, tmp_path) -> None:  # noqa: ANN001
+    """审查 ops-platform-5：非冻结时 pythonw 宿主改用同目录 python.exe。"""
+    pythonw = tmp_path / "pythonw.exe"
+    pythonw.write_bytes(b"")
+    (tmp_path / "python.exe").write_bytes(b"")
+    monkeypatch.setattr(setup_flow.sys, "executable", str(pythonw))
+    calls: list[list[str]] = []
+    monkeypatch.setattr(
+        setup_flow.subprocess,
+        "run",
+        lambda args, **k: calls.append(list(args)) or _FakeProc(),
+    )
+
+    ok, _ = setup_flow.install_browser_deps()
+
+    assert ok is True
+    assert calls[0][0] == str(tmp_path / "python.exe")
+
+
+def test_install_browser_deps_decodes_gbk_stderr_before_tail(monkeypatch) -> None:  # noqa: ANN001
+    """审查 ops-platform-6：中文 Windows 上 pip 按 GBK 写 stderr，先整段解码再
+    按字符截尾；不能按字节截 [-200:] 后硬解 UTF-8（会乱码/切半个字）。"""
+    text = "错误" * 120 + "网络超时"
+    stderr = text.encode("gbk")
+    monkeypatch.setattr(
+        setup_flow.subprocess,
+        "run",
+        lambda *a, **k: _FakeProc(returncode=1, stderr=stderr),
+    )
+
+    ok, message = setup_flow.install_browser_deps()
+
+    assert ok is False
+    assert "\ufffd" not in message
+    assert message.endswith("网络超时")
+    assert message == "pip 安装 playwright 失败：" + text[-200:]
+
+
+def test_install_browser_deps_chromium_decodes_gbk_tail(monkeypatch) -> None:  # noqa: ANN001
+    results = iter(
+        [_FakeProc(), _FakeProc(returncode=2, stderr="证书校验失败".encode("gbk"))]
+    )
+    monkeypatch.setattr(setup_flow.subprocess, "run", lambda *a, **k: next(results))
+
+    ok, message = setup_flow.install_browser_deps()
+
+    assert ok is False
+    assert message == "下载 chromium 失败：证书校验失败"
 
 
 @pytest.mark.parametrize(

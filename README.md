@@ -943,15 +943,19 @@ Report a vulnerability，或已有的私密联系方式），不要在公开 iss
 ```
 # 全部测试
 python -m pip install -r utils/requirements-dev.txt
-python -m pytest project/backend/tests -q
+python -m pytest project/backend/tests detection audit -q
 
 # 扩展测试（改了 background.js 后必跑，MV3 无法在 Node 直接跑）
 node project/frontend/extension/test-background.js
 ```
 
-合并前，把「用户能感知到的变化」补进 [CHANGELOG.md](CHANGELOG.md) 的 `## 未发布`
-一节；打 tag 时再整体挪到新版本号下。提交与 PR 的约定见
-[CONTRIBUTING.md](CONTRIBUTING.md)。
+测试命令必须带上 `project/backend/tests detection audit`：请显式列出测试目录，避免把
+临时目录/子模块里的测试也收集进来；`detection` 与 `audit` 是仓库里的另外两个测试
+目录，漏掉它们会少跑工装用例（与 CI 一致）。
+
+合并前，把「用户能感知到的变化」补进 [CHANGELOG.md](CHANGELOG.md) 顶部的「未发布」一节
+（新版本打 tag 前先记在那里，打 tag 时再整体挪到新版本号的 `## [x.y.z]` 段下）。
+提交与 PR 的约定见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
 ### 架构
 
@@ -994,6 +998,7 @@ project/frontend/
 |---|---|---|
 | `CAMPUSNET_API_PORT` | 2268 | 服务端口 |
 | `CAMPUSNET_DB` | `database/campusnet.db` | 数据库路径 |
+| `CAMPUSNET_HOME` | 系统用户数据目录 | 数据根目录（数据库、日志、密钥）；**仅冻结版（单文件程序）生效**，源码运行请用 `CAMPUSNET_DB` |
 | `CAMPUSNET_OBF_KEY` | 自动生成 | 密码混淆密钥 |
 | `CAMPUSNET_TRUST_PROXY` | 关 | 服务前面放了反向代理时才设 `1`（见 [SECURITY.md](SECURITY.md)） |
 | `CAMPUSNET_STEALTH_PROFILE` | `chrome` | 浏览器指纹档位：`chrome` / `edge` / `firefox` / `random` |

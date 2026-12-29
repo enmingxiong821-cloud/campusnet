@@ -158,7 +158,10 @@ def test_p2_web1_api_allow_not_ok_keeps_partial_results() -> None:
     api_body = src[src.index("async function api(path, opts = {})") : src.index("let authRequired = false;")]
     assert "allowNotOk = false" in api_body
     assert "const notOk = !!(data && data.ok === false);" in api_body
-    assert "if (!res.ok || (notOk && !allowNotOk))" in api_body
+    # 审查 frontend-web-1：响应不是 JSON 时 api() 合成的错误对象带 synth 标记，
+    # allowNotOk 调用点也必须把它当异常抛，不能拿 undefined 当业务结果继续算成功。
+    assert "synth: true," in api_body
+    assert "if (!res.ok || (notOk && (!allowNotOk || data.synth)))" in api_body
     assert "data.detail || data.message" in api_body
     assert "err.status = res.status;" in api_body
     assert "err.data = data;" in api_body
@@ -203,7 +206,7 @@ def test_p2_web2_settings_save_requires_loaded() -> None:
     src = _read(INDEX)
     assert "let settingsLoaded = false;" in src
 
-    load_body = src[src.index("async function loadSettings()") : src.index("function toggleNotifyFields()")]
+    load_body = src[src.index("async function loadSettings(") : src.index("function toggleNotifyFields()")]
     assert "if (settingsLoaded && settingsDirty)" in load_body, "未加载成功时不应被脏标记挡住重读"
     assert "settingsLoaded = true;" in load_body
     assert "$('btnSaveSettings').disabled = false;" in load_body

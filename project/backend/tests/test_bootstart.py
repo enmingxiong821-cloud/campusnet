@@ -113,8 +113,17 @@ def test_macos_plist_has_runatload(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_macos_plist_escapes_special_chars(monkeypatch: pytest.MonkeyPatch) -> None:
     _force(monkeypatch, "darwin")
+    monkeypatch.setattr(
+        boot_mod, "launch_command", lambda host="", port=0: ["/bin/a&b<c>"]
+    )
+    monkeypatch.setattr(boot_mod, "ROOT", Path("/tmp/a&b<c>"))
     text = boot_mod.macos_plist_text(port=2268)
-    assert "&" not in text.replace("&amp;", "").replace("&lt;", "").replace("&gt;", "")
+    assert "<string>/bin/a&amp;b&lt;c&gt;</string>" in text
+    assert text.count("a&amp;b&lt;c&gt;") == 2, "参数与工作目录都要转义"
+    assert "a&b<c>" not in text
+    assert str(boot_mod.ROOT) not in text
+    stripped = text.replace("&amp;", "").replace("&lt;", "").replace("&gt;", "")
+    assert "&" not in stripped
 
 
 # ---------- install / status / uninstall ----------
@@ -1843,3 +1852,37 @@ def test_powershell_env_adds_modules_dir() -> None:
     env = boot_mod.powershell_env({"PSModulePath": "C:\\bad\\path"})
     assert env["PSModulePath"].endswith(boot_mod.WINDOWS_PS_MODULES)
     assert env["PSModulePath"].startswith("C:\\bad\\path")
+
+
+# ---------- 审查 ops-platform-1：-Password 是 [string]，不能传 SecureString ----------
+
+
+def test_task_password_branch_passes_env_plaintext_not_secure_string(
+    fake_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Register-ScheduledTask 的 -Password 参数是 [string]（TaskScheduler CDXML）。
+
+    PowerShell 把 SecureString 绑到 [string] 参数上会调 ToString()，得到字面量
+    "System.Security.SecureString"——任务计划程序存下的就是这串字，开机登录必失败。
+    给了账户密码的分支必须把子进程环境变量里的明文直接交给 -Password。
+    """
+    _force(monkeypatch, "windows")
+    monkeypatch.setenv("USERNAME", "tester")
+    monkeypatch.setenv("USERDOMAIN", "TESTBOX")
+    captured: dict[str, str] = {}
+
+    def fake_run(script: str, env: dict[str, str] | None = None):
+        captured["script"] = script
+        captured["env"] = dict(env or {})
+        return True, ""
+
+    monkeypatch.setattr(boot_mod, "_run_powershell_script", fake_run)
+
+    ok, _ = boot_mod.register_task("127.0.0.1", 2268, "pw")
+
+    assert ok is True
+    script = captured["script"]
+    assert "-Password $env:CAMPUSNET_TASK_PASSWORD -Force | Out-Null;" in script
+    assert "New-Object SecureString" not in script
+    assert "$sec" not in script
+    assert captured["env"].get("CAMPUSNET_TASK_PASSWORD") == "pw"

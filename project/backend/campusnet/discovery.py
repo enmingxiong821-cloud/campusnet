@@ -465,6 +465,9 @@ def _analyze_deep(
         return candidate
 
     seen: set[str] = {_strip_fragment(url)}
+    # security-surface-6：首层 302 跟随与后续 BFS 共用同一份预算——docstring 承诺
+    # 整次嵌套抓取（含 302 跳）不超过 NESTED_PAGE_LIMIT 次请求。
+    budget = [portal_mod.NESTED_PAGE_LIMIT]
     # 首层响应本身是 302：发现流程拿到的重定向地址，登录页常在重定向链末端。
     hdrs = headers or {}
     hopped = 0
@@ -472,12 +475,14 @@ def _analyze_deep(
         status in (301, 302, 303, 307, 308)
         and hdrs.get("location")
         and hopped < 3
+        and budget[0] > 0
     ):
         jump = _strip_fragment(urljoin(url, hdrs["location"]))
         # 审查 P2-9：Location 可以是任意 scheme（file:// 等），非 http(s) 不跟
         if not is_url(jump) or jump in seen:
             break
         seen.add(jump)
+        budget[0] -= 1
         got = _fetch(jump, timeout=timeout)
         if got is None:
             break
@@ -491,7 +496,6 @@ def _analyze_deep(
         return candidate
 
     seen.add(_strip_fragment(url))
-    budget = [portal_mod.NESTED_PAGE_LIMIT]
     frontier: list[tuple[str, str, int]] = [(url, html_text, depth)]
     while frontier and budget[0] > 0:
         cur_url, body, level = frontier.pop(0)

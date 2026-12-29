@@ -21,6 +21,8 @@ import hmac
 import ipaddress
 import json
 import os
+import socket
+import sys
 import threading
 import time
 import urllib.error
@@ -40,6 +42,122 @@ MAX_BODY = 4096
 MAX_PER_MINUTE = 30
 # 回错误响应后排空 body 的上限：只服务正常客户端，超大 body 直接关连接（审查 P2-47）。
 DRAIN_LIMIT = 64 * 1024
+# 审查 security-core-2：请求头 / 请求体 / 错误路径排空的读取总时限。中继以前
+# 没有任何读超时，声明 Content-Length 却不发 body 的连接能把 worker 线程永久卡住。
+HEADER_READ_TIMEOUT = 10.0
+BODY_READ_TIMEOUT = 5.0
+DRAIN_TIMEOUT = 2.0
+# 并发连接（线程）上限（审查 security-core-2）：超出直接关连接，不开新线程。
+MAX_CONNECTIONS = 32
+
+
+class _DeadlineReader:
+    """带「总截止时间」的 socket 读取器（与 server._DeadlineReader 同款，保持中继零依赖）。
+
+    审查 security-core-2：socket.timeout 只是逐次 recv 超时，慢速滴流可以无限续命；
+    这里给每个读取阶段设 time.monotonic() 总截止时间，每次 recv 前取
+    min(单次上限, 剩余时间)，越过即抛 TimeoutError。
+    """
+
+    def __init__(self, sock: socket.socket, per_read_timeout: float) -> None:
+        self._sock = sock
+        self._per_read = per_read_timeout
+        self._deadline = time.monotonic() + per_read_timeout
+        self._buffer = bytearray()
+        self._closed = False
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    def close(self) -> None:
+        self._closed = True
+        self._buffer.clear()
+
+    def start_request(self, total_timeout: float) -> None:
+        self._deadline = time.monotonic() + total_timeout
+
+    def _fill(self) -> bool:
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("读取超过总时限")
+        self._sock.settimeout(min(self._per_read, remaining))
+        chunk = self._sock.recv(65536)
+        if not chunk:
+            return False
+        self._buffer.extend(chunk)
+        return True
+
+    def readline(self, limit: int = -1) -> bytes:
+        max_len = limit if limit is not None and limit > 0 else None
+        while True:
+            newline = self._buffer.find(b"\n")
+            if newline >= 0:
+                end = newline + 1
+                if max_len is not None and end > max_len:
+                    end = max_len
+                data = bytes(self._buffer[:end])
+                del self._buffer[:end]
+                return data
+            if max_len is not None and len(self._buffer) >= max_len:
+                data = bytes(self._buffer[:max_len])
+                del self._buffer[:max_len]
+                return data
+            if not self._fill():
+                data = bytes(self._buffer)
+                self._buffer.clear()
+                return data
+
+    def read(self, size: int = -1) -> bytes:
+        if size is None or size < 0:
+            chunks = [bytes(self._buffer)]
+            self._buffer.clear()
+            while self._fill():
+                chunks.append(bytes(self._buffer))
+                self._buffer.clear()
+            return b"".join(chunks)
+        if size == 0:
+            return b""
+        while len(self._buffer) < size:
+            if not self._fill():
+                break
+        data = bytes(self._buffer[:size])
+        del self._buffer[:size]
+        return data
+
+
+class _RelayServer(ThreadingHTTPServer):
+    """带并发连接上限的中继服务器（审查 security-core-2）。"""
+
+    daemon_threads = True
+    max_connections = MAX_CONNECTIONS
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._connection_slots = threading.BoundedSemaphore(self.max_connections)
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (ConnectionError, TimeoutError, OSError)):
+            return
+        super().handle_error(request, client_address)
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        """并发连接已满时直接关掉新连接，不为它新建线程。"""
+        if not self._connection_slots.acquire(blocking=False):
+            self.close_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._connection_slots.release()
+            raise
+
+    def process_request_thread(self, request: Any, client_address: Any) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._connection_slots.release()
 
 
 class RelayError(Exception):
@@ -162,6 +280,27 @@ def make_server(
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "campusnet-relay"
+        timeout = HEADER_READ_TIMEOUT
+
+        def setup(self) -> None:
+            super().setup()
+            # 审查 security-core-2：stdlib 的 rfile 是无时限缓冲流，换成带总截止
+            # 时间的读取器；先关掉 stdlib 建的那个 makefile，避免重复持有引用。
+            original = self.rfile
+            self.rfile = _DeadlineReader(
+                self.connection, self.timeout or HEADER_READ_TIMEOUT
+            )
+            try:
+                original.close()
+            except Exception:  # noqa: BLE001 - 关闭旧流失败不影响后续读取
+                pass
+
+        def handle_one_request(self) -> None:
+            # 每条请求（keep-alive 复用同一连接时也一样）重新起算请求头总时限。
+            reader = self.rfile
+            if isinstance(reader, _DeadlineReader):
+                reader.start_request(HEADER_READ_TIMEOUT)
+            super().handle_one_request()
 
         def log_message(self, fmt: str, *args: Any) -> None:  # noqa: A002
             return
@@ -181,6 +320,8 @@ def make_server(
 
             Windows 上带着未读 body 直接关连接会发 RST，客户端（含测试里的
             urllib）读到的是 ConnectionAbortedError 而不是 401/429 响应。
+            审查 security-core-2：排空同样有总截止时间（DRAIN_TIMEOUT），客户端
+            声明了长度却不发 body 时到点放弃并关连接，不会永久卡住线程。
             """
             if getattr(self, "_body_read", False):
                 return
@@ -191,10 +332,15 @@ def make_server(
                 self.close_connection = True
                 return
             if 0 < length <= DRAIN_LIMIT:
+                reader = self.rfile
+                if isinstance(reader, _DeadlineReader):
+                    reader.start_request(DRAIN_TIMEOUT)
+                else:
+                    self.connection.settimeout(DRAIN_TIMEOUT)
                 try:
-                    self.rfile.read(length)
-                except OSError:
-                    pass
+                    reader.read(length)
+                except (TimeoutError, OSError):
+                    self.close_connection = True
             elif length > 0:
                 self.close_connection = True
 
@@ -261,8 +407,21 @@ def make_server(
             if length <= 0 or length > MAX_BODY:
                 self._reject(HTTPStatus.BAD_REQUEST, "请求体为空或过大")
                 return
-            raw = self.rfile.read(length)
+            reader = self.rfile
+            if isinstance(reader, _DeadlineReader):
+                reader.start_request(BODY_READ_TIMEOUT)
             self._body_read = True
+            try:
+                raw = reader.read(length)
+            except (TimeoutError, OSError):
+                # 审查 security-core-2：body 读到一半超时/断开，不能把线程留在 read 上。
+                self.close_connection = True
+                self._reject(HTTPStatus.REQUEST_TIMEOUT, "请求体读取超时或连接中断")
+                return
+            if len(raw) != length:
+                self.close_connection = True
+                self._reject(HTTPStatus.BAD_REQUEST, "请求体长度不足")
+                return
             try:
                 payload = _parse_json(raw)
             except RelayError as exc:
@@ -300,8 +459,7 @@ def make_server(
                 return
             self._send(HTTPStatus.OK, {"ok": True, "mac": mac, "target": target})
 
-    httpd = ThreadingHTTPServer((host, port), Handler)
-    httpd.daemon_threads = True
+    httpd = _RelayServer((host, port), Handler)
     return httpd
 
 

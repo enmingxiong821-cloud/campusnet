@@ -442,6 +442,37 @@ async function checkViaLocalService(
 }
 
 
+/** 把门户/探活地址转成主机权限源模式（与 options.js 的 originPatterns 同口径）。 */
+function hostOriginPatterns(urls) {
+  const out = new Set();
+  for (const raw of urls) {
+    try {
+      const u = new URL(raw);
+      if (u.protocol === 'http:' || u.protocol === 'https:') out.add(`${u.protocol}//${u.host}/*`);
+    } catch {
+      /* 非法地址由设置页校验拦下 */
+    }
+  }
+  return [...out];
+}
+
+/**
+ * 审查 extension-mobile-1：v2.15.0 起 http/https 从必需主机权限改为可选。
+ * 老用户升级后 Chrome 会收回原授权、可选权限不会自动授予，storage 里的门户/探活
+ * 地址还在，但 service worker 的跨源 fetch 会被拦成 Failed to fetch。这里按已存
+ * 配置核对授权；缺了就返回缺的源，由调用方提示「到设置页重新保存」。
+ */
+async function missingHostPermissions(settings) {
+  if (!chrome.permissions || !chrome.permissions.contains) return [];
+  const origins = hostOriginPatterns([settings.portalUrl || '', ...(settings.probeUrls || [])]);
+  if (!origins.length) return [];
+  try {
+    return (await chrome.permissions.contains({ origins })) ? [] : origins;
+  } catch {
+    return [];
+  }
+}
+
 async function checkOnce(opts) {
   // 审查 P2-40：popup 的「立即检测」带 force 绕过 enabled 判断（保留 checking 互斥），
   // 定时/开启监控的调用不带参数，行为不变。
@@ -461,6 +492,10 @@ async function checkOnce(opts) {
     // 审查 P3-48：saveState 放进 try，写存储失败也能走 finally 复位 checking，
     // 不会让后续每轮都被「检测进行中」互斥挡死。
     await saveState();
+    const missingOrigins = await missingHostPermissions(settings);
+    const permHint = missingOrigins.length
+      ? `（缺少主机权限，请到设置页重新保存以授权：${missingOrigins.join('、')}）`
+      : '';
     const probe = await probeAll(settings.probeUrls);
     state.lastCheckedAt = Date.now();
 
@@ -473,11 +508,10 @@ async function checkOnce(opts) {
       return { online: true, probe };
     }
 
-    state.online = false;
-    state.lastMessage = `未放行：${probe.detail}`;
-    setBadge('offline');
-    await logEvent('warning', 'probe', `探活失败 ${probe.status} - ${probe.detail}`);
-    await saveState();
+    // 审查 extension-mobile-2：探活失败的结论先不写进 state.online——本轮可能交给
+    // 本地服务、最终结论由它给出（busy/undecided 沿用 prevOnline）。提前置 false 并
+    // 落盘会让并发轮询/通知读到「掉线」中间态；这里只记探测日志，最终结论出来再写。
+    await logEvent('warning', 'probe', `探活失败 ${probe.status} - ${probe.detail}${permHint}`);
 
     // 跑着 Python 版就优先交给它：认证逻辑与这些年踩过的坑都在那边。
     // 审查 extension-mobile-2：这一段必须在 !portalUrl 判断之前——设置页明示
@@ -512,9 +546,11 @@ async function checkOnce(opts) {
           // 本地服务里一个启用的账号都没有，它这一轮其实什么都没说。
           // 原来这里 `results.length > 0 && …` 恒为 false，于是「还没添加账号」
           // 被显示成「掉线」，日志还写着「本地服务已处理这一轮检测」。
-          // 探活确实没放行这个事实保留（state.online 此刻已经是 false），
+          // 探活确实没放行这个事实保留（此刻才把 state.online 落成 false），
           // 但话得说清楚是「没有账号可查」，不是「本地服务报了掉线」。
-          state.lastMessage = `探活未放行：${probe.detail}；本地服务里没有启用的账号`;
+          state.online = false;
+          state.lastMessage = `探活未放行：${probe.detail}${permHint}；本地服务里没有启用的账号`;
+          setBadge('offline');
           await logEvent('warning', 'service', '本地服务没有启用的账号，本轮未做认证');
           await saveState();
           return { online: false, via: 'local-service', results, reason: 'no_accounts' };
@@ -549,6 +585,13 @@ async function checkOnce(opts) {
         return { online: allOnline, via: 'local-service', results };
       }
     }
+
+    // 审查 extension-mobile-2：本地服务没接手（关掉联动或服务不可达）时，探活失败
+    // 的结论现在才落盘，最终结论与写盘之间不再有中间态。
+    state.online = false;
+    state.lastMessage = `未放行：${probe.detail}${permHint}`;
+    setBadge('offline');
+    await saveState();
 
     // 这里才轮到扩展自己的 fetch 登录，此时没有门户地址就无事可做。
     if (!settings.portalUrl) {
@@ -695,6 +738,16 @@ chrome.runtime.onInstalled.addListener(async (details) => {
   if (!details || details.reason === 'install') {
     await chrome.storage.local.set({ events: [] });
   }
+  // 审查 extension-mobile-1：更新后旧的可选主机权限被 Chrome 收回，补一条事件提示
+  // 用户到设置页重新保存授权（permissions.request 必须在用户手势里，后台不能弹框）。
+  if (details && details.reason === 'update') {
+    const settings = await load();
+    const missing = await missingHostPermissions(settings);
+    if (missing.length) {
+      await logEvent('warning', 'permission',
+        `扩展已更新：缺少访问 ${missing.join('、')} 的主机权限，探活与登录会被浏览器拦截；请到设置页重新保存设置并允许授权`);
+    }
+  }
   if (await applySchedule()) {
     await checkOnce();
   } else {
@@ -742,7 +795,10 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
   // 「只在首次掉线时通知」整个失效，用户被反复轰炸。
   await load();
   const before = state.online;
-  await checkOnce();
+  // 审查 extension-mobile-2：本轮被互斥跳过（已有检测在跑）时没有新结论，不能拿
+  // 进行中那一轮的中间态去判「刚刚掉线」并弹通知。
+  const r = await checkOnce();
+  if (r && r.skipped) return;
   await notifyOnTransition(before, state.online, state.lastMessage);
   await saveState();
 });

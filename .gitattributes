@@ -41,3 +41,13 @@ Dockerfile text eol=lf
 # 与平台无关。仓库内部仍按 LF 存，diff 不受影响。
 *.bat text eol=crlf
 *.cmd text eol=crlf
+
+# 文档统一 LF。
+#
+# 2026-12-28 发布 v2.16.0 后经 GitHub Contents API 提交存档：先按 CRLF 正文写一版、
+# 又用 LF 正文重提交一次，两条同消息提交把 工作状态存档.md 整份翻了两次
+# （各 5,400+ 行 diff，`git diff -w` 为空）。core.autocrlf=true 的 Windows 检出
+# 会把 .md 变成 CRLF，谁再经 API/别处写回 LF 就会整文件翻动。统一按 LF 存取。
+# 维护清单：API 提交一律 LF 正文；提交失败先比对树再决定是否重提交，避免同消息
+# 双提交；发版前把本地 main 与远端对齐（git fetch && git status）作为固定检查步骤。
+*.md text eol=lf

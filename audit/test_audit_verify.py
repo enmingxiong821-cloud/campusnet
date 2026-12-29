@@ -775,3 +775,82 @@ def test_cli_only_unmatched_prefix_is_config_error(tmp_path, capsys):
     err = capsys.readouterr().err
     assert "--only" in err and "Z-99" in err
     assert not (tmp_path / "evidence.json").exists()
+
+# ---------------------------------------------------------------- G5 审查（detection-audit）
+
+
+def test_cli_dry_run_only_unmatched_prefix_is_config_error(tmp_path, capsys):
+    """detection-audit-5：--only 前缀未匹配时 dry-run / 默认模式同样按配置错误退出 2。"""
+    spec_path = _write(tmp_path, "s.json", _spec(_check(id="A-01")))
+    for extra in ([], ["--dry-run"]):
+        with pytest.raises(SystemExit) as exc:
+            av.main([
+                "--spec", str(spec_path), "--target", str(tmp_path / "none.json"),
+                "--out-dir", str(tmp_path), "--only", "Z-99", *extra,
+            ])
+        assert exc.value.code == 2
+        err = capsys.readouterr().err
+        assert "--only" in err and "Z-99" in err
+        assert not (tmp_path / "workpaper.md").exists()
+        assert not (tmp_path / "evidence.json").exists()
+
+
+def test_cli_dry_run_matched_only_prefix_still_ok(tmp_path):
+    spec_path = _write(tmp_path, "s.json", _spec(_check(id="A-01"), _check(id="B-01")))
+    rc = av.main([
+        "--spec", str(spec_path), "--target", str(tmp_path / "none.json"),
+        "--out-dir", str(tmp_path), "--dry-run", "--only", "A-01",
+    ])
+    assert rc == 0
+    assert (tmp_path / "workpaper.md").is_file()
+
+
+def test_cli_unmatched_skip_prefix_is_config_error(tmp_path, capsys):
+    """detection-audit-5：--skip 前缀未匹配同样按配置错误退出 2（dry-run 也校验）。"""
+    spec_path = _write(tmp_path, "s.json", _spec(_check(id="A-01")))
+    with pytest.raises(SystemExit) as exc:
+        av.main([
+            "--spec", str(spec_path), "--target", str(tmp_path / "none.json"),
+            "--out-dir", str(tmp_path), "--skip", "Z-99",
+        ])
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert "--skip" in err and "Z-99" in err
+
+
+def test_load_spec_rejects_bad_categories_and_empty_checks(tmp_path, capsys):
+    """detection-audit-6：categories 非数组 / 类别缺 checks 或空 checks 按配置错误退出 2。"""
+    bad_specs = [
+        {"categories": 5},
+        {"categories": [{"id": "C", "name": "n"}]},
+        {"categories": [{"id": "C", "name": "n", "checks": []}]},
+        {"categories": [{"id": "C", "name": "n", "checks": 5}]},
+    ]
+    for idx, payload in enumerate(bad_specs):
+        p = _write(tmp_path, f"bad_{idx}.json", payload)
+        with pytest.raises(SystemExit) as exc:
+            av.load_spec(p)
+        assert exc.value.code == 2, payload
+        assert "配置校验失败" in capsys.readouterr().err
+
+    with pytest.raises(SystemExit) as exc:
+        av.load_spec(_write(tmp_path, "int_cat.json", {"categories": 5}))
+    assert exc.value.code == 2
+    assert "categories 必须是数组" in capsys.readouterr().err
+
+    with pytest.raises(SystemExit) as exc:
+        av.load_spec(_write(tmp_path, "no_checks.json", {"categories": [{"id": "C", "name": "n"}]}))
+    assert exc.value.code == 2
+    assert "非空数组" in capsys.readouterr().err
+
+
+def test_cli_empty_checks_spec_is_config_error(tmp_path, capsys):
+    """detection-audit-6：空模板不能以 PASS 0/0 退出 0，也不写 evidence。"""
+    spec_path = _write(tmp_path, "s.json", {"categories": [{"id": "C", "name": "n", "checks": []}]})
+    with pytest.raises(SystemExit) as exc:
+        av.main([
+            "--spec", str(spec_path), "--target", str(tmp_path / "none.json"),
+            "--out-dir", str(tmp_path), "--run",
+        ])
+    assert exc.value.code == 2
+    assert not (tmp_path / "evidence.json").exists()

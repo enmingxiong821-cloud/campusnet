@@ -977,3 +977,60 @@ def test_parse_curl_data_urlencode_and_url_option() -> None:
         "curl 'http://p/login' -H 'Content-Type: text/plain' --data-urlencode 'plainwords'"
     )
     assert parsed2.body == "plainwords" and parsed2.fields == {}
+
+
+# ---------- security-surface-1 / -4：引号 JSON 键脱敏与表单正文识别 ----------
+
+
+def test_scrub_kv_masks_quoted_json_keys() -> None:
+    """security-surface-1：双引号/单引号包住的 JSON 键同样打码，且保留引号形态。"""
+    out, changed = capture._scrub_kv('"passwd":"S3cret","api_key":"K"')
+    assert changed is True
+    assert out == '"passwd":"***","api_key":"***"'
+    out2, changed2 = capture._scrub_kv("{'token': 'TK99', 'user': 'u1'}")
+    assert changed2 is True and "TK99" not in out2 and "'token': '***'" in out2
+    # 占位符与已打码的值不动
+    same, hit = capture._scrub_kv('"passwd":"[[PW]]","upwd":"***"')
+    assert hit is False and same == '"passwd":"[[PW]]","upwd":"***"'
+
+
+def test_build_capture_masks_quoted_keys_in_raw_json_bodies() -> None:
+    """security-surface-1：顶层 JSON 数组 / 畸形 JSON / 单引号 JSON 的原始正文也要脱敏。"""
+    curls = (
+        "curl 'http://p/api' -H 'Content-Type: application/json' --data-raw "
+        '\'[{"username":"u1","passwd":"S3cret","upwd":"Other"}]\'',
+        "curl 'http://p/api' -H 'Content-Type: application/json' --data-raw "
+        '\'{username:"u1","passwd": "S3cret","upwd":"Other"}\'',
+        "curl 'http://p/api' -H 'Content-Type: application/json' --data-raw "
+        '"{\'username\':\'u1\',\'passwd\':\'S3cret\',\'upwd\':\'Other\'}"',
+    )
+    for text in curls:
+        draft = capture.build_capture(text)
+        out = draft.capture["body"]
+        assert "S3cret" not in out and "Other" not in out, text
+        assert "passwd" in out and "[[PW]]" not in out, text
+        assert any("打码" in note and "正文" in note for note in draft.notes), text
+
+
+def test_form_body_detection_accepts_trailing_amp_and_flag_items() -> None:
+    """security-surface-4：结尾 & 与无等号参数项仍是表单正文，占位符替换要走编码。"""
+    assert capture._needs_url_encoding("user=[[USER]]&pw=[[PW]]&") is True
+    assert capture._needs_url_encoding("login&user=[[USER]]&pw=[[PW]]") is True
+    assert capture._needs_url_encoding('{"passwd":"[[PW]]"}') is False
+    assert capture._needs_url_encoding("Bearer [[PW]]") is False
+
+    pw, user = "p&w=1", "u&1"
+    rendered = capture.render_value(
+        "user=[[USER]]&pw=[[PW]]&",
+        username=user,
+        password_encoded=pw,
+        password_raw=pw,
+    )
+    assert rendered == "user=u%261&pw=p%26w%3D1&"
+    rendered2 = capture.render_value(
+        "login&user=[[USER]]&pw=[[PW]]",
+        username=user,
+        password_encoded=pw,
+        password_raw=pw,
+    )
+    assert rendered2 == "login&user=u%261&pw=p%26w%3D1"

@@ -20,6 +20,8 @@ detection:
     Image|endswith:
     - \python.exe
     - \pythonw.exe
+    - \campusnet.exe
+    - \campusnet-*.exe
     QueryName|contains:
     - www.msftconnecttest.com
     - connectivitycheck.gstatic.com

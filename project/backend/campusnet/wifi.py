@@ -383,7 +383,7 @@ def saved_profiles() -> list[str]:
 
 
 def connect_campus_wifi(
-    ssid_patterns: list[str], connect_wait: float = CONNECT_WAIT
+    ssid_patterns: list[str], connect_wait: float = CONNECT_WAIT, stop: Any = None
 ) -> WifiCheck:
     """当前不在校园网 SSID 上时，从已保存的 WLAN 配置里挑匹配的连过去。
 
@@ -396,6 +396,8 @@ def connect_campus_wifi(
     wanted = [p.strip() for p in ssid_patterns if p and p.strip()]
     if not wanted:
         return WifiCheck(True, "未配置 SSID 规则，跳过无线连接")
+    if stop is not None and stop.is_set():
+        return WifiCheck(False, "收到停止指令，放弃等待无线连回")
 
     current = current_ssid()
     if current and any(p.lower() in current.lower() for p in wanted):
@@ -419,12 +421,19 @@ def connect_campus_wifi(
     deadline = time.monotonic() + max(0.0, connect_wait)
     ssid = current
     while True:
+        if stop is not None and stop.is_set():
+            # 审查 monitor-concurrency-1：停止指令置位后不再等满 connect_wait。
+            return WifiCheck(False, "收到停止指令，放弃等待无线连回", ssid)
         ssid = current_ssid()
         if ssid and any(p.lower() in ssid.lower() for p in wanted):
             return WifiCheck(True, f"已连接校园网（{ssid}）", ssid)
         if time.monotonic() >= deadline:
             break
-        time.sleep(1.0)
+        if stop is not None:
+            if stop.wait(1.0):
+                return WifiCheck(False, "收到停止指令，放弃等待无线连回", ssid)
+        else:
+            time.sleep(1.0)
     return WifiCheck(False, f"已发起连接「{target}」，{connect_wait:.0f} 秒内未连上", ssid)
 
 

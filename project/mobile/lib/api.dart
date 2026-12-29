@@ -305,6 +305,8 @@ Future<({int status, Object? json})?> _call(
     return null; // SocketException / HttpException / TLS 握手失败
   } on TimeoutException {
     return null;
+  } on ArgumentError {
+    return null; // 审查 extension-mobile-3：端口越界（如 :99999）时 openUrl 同步抛 ArgumentError，按发不出去处理
   } on FormatException {
     return null; // 地址本身不合法
   }

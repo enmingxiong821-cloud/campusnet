@@ -26,8 +26,9 @@ node --check project/frontend/extension/background.js
 node project/frontend/extension/test-background.js
 ```
 
-> 别用裸 `python -m pytest -q`：本机 `_tmp/` 下放有参考项目源码，裸命令会把它们的
-> 测试也收集进来直接报错。CI 与上面的命令都用 `project/backend/tests detection audit` 显式限定范围。
+> 别用裸 `python -m pytest -q`：请显式列出测试目录，避免把临时目录/子模块里的测试
+> 也收集进来。`detection` 与 `audit` 是仓库里的另外两个测试目录，漏掉它们会少跑
+> 工装用例；CI 与上面的命令都用 `project/backend/tests detection audit` 显式限定范围。
 
 ## 提交前检查
 
@@ -49,7 +50,7 @@ cp utils/pre-commit .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit
 
 - `config.json`、`*.api-token`、`*.key`、`.campusnet_obf.key`
 - `database/*.db`、`database/backup/`
-- `_tmp/`、`交付文件/`
+- `_tmp/`、`交付文件/`、`协作记忆/`
 - `.coverage`、`*.log`、`nul`
 
 本地私有的内网地址 / SSID 这类标识放进 `utils/local_sensitive.txt`（不入库），

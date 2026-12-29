@@ -68,6 +68,11 @@ def cmd_add(args: argparse.Namespace) -> int:
     if not username:
         print("campusnet add: error: 认证账号不能为空", file=sys.stderr)
         return 2
+    # 审查 cli-api-2：纯空白 --portal 在 strip 后要按空值拒绝（API 同值 400），
+    # 不能因为上面 required 判的是非空原文就跳过整段格式校验、静默入库。
+    if not link_mode and not portal:
+        print("campusnet add: error: 门户地址不能为空", file=sys.stderr)
+        return 2
     if portal:
         try:
             portal_parts = safe_urlsplit(portal)
@@ -146,7 +151,6 @@ def cmd_add(args: argparse.Namespace) -> int:
         extra.setdefault("dot1x_ssid", args.dot1x_ssid)
 
     # Store() 放在所有参数校验之后：--extra 写错不该先在磁盘上落一个空库。
-    store = Store()
     account = Account(
         name=name,
         portal_url=portal,
@@ -163,6 +167,15 @@ def cmd_add(args: argparse.Namespace) -> int:
         max_retries=args.max_retries,
         enabled=not args.disabled,
     )
+    # 审查 cli-api-2：入库前走与 API / 凭据导入共用的 validate_account，
+    # CLI 不能再静默写入 API 明确 400 拒绝的坏账号。
+    from ..credentials import validate_account
+
+    account_error = validate_account(account)
+    if account_error:
+        print(f"campusnet add: error: {account_error}", file=sys.stderr)
+        return 2
+    store = Store()
     new_id = store.add_account(account)
     store.add_event(f"命令行新增账号 {account.name}", level="info", stage="cli", account_id=new_id)
     print(f"已添加账号 #{new_id} {account.name}")

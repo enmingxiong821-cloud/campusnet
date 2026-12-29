@@ -65,3 +65,21 @@ def test_import_does_not_crash_on_bad_api_port_env(raw: str) -> None:
     )
     assert proc.returncode == 0, proc.stderr
     assert proc.stdout.splitlines() == ["2268", "127.0.0.1"]
+
+
+def test_campusnet_home_only_applies_to_frozen_and_is_documented(monkeypatch, tmp_path) -> None:  # noqa: ANN001
+    """storage-config-4：CAMPUSNET_HOME 只改冻结版的数据根目录，README 要如实说明。"""
+    target = tmp_path / "custom-home"
+    monkeypatch.setenv("CAMPUSNET_HOME", str(target))
+    assert paths.data_home(tmp_path) == target
+    resource, data = paths.resolve_roots(
+        frozen=False, bundle=Path("/bundle"), source=Path("/repo")
+    )
+    assert (resource, data) == (Path("/repo"), Path("/repo")), "源码运行方式下 CAMPUSNET_HOME 不改变数据根"
+
+    readme = (Path(__file__).resolve().parents[3] / "README.md").read_text(encoding="utf-8")
+    home_rows = [line for line in readme.splitlines() if "`CAMPUSNET_HOME`" in line]
+    assert home_rows, "README 环境变量表缺 CAMPUSNET_HOME 说明"
+    assert any("仅冻结版" in row and "CAMPUSNET_DB" in row for row in home_rows), (
+        "README 应说明 CAMPUSNET_HOME 仅冻结版生效、源码运行请用 CAMPUSNET_DB"
+    )

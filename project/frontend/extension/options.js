@@ -44,6 +44,11 @@ async function loadSettings() {
     $('intervalMinutes').value = s.intervalMinutes || 1;
     $('probeUrls').value = (s.probeUrls || []).join('\n');
     $('apiToken').value = s.apiToken || '';
+    // 审查 extension-mobile-1：只按用户真正保存过的地址核对主机权限（新装/重置不打扰）
+    await refreshPermissionNotice({
+      portalUrl: stored.portalUrl || '',
+      probeUrls: Array.isArray(stored.probeUrls) ? stored.probeUrls : [],
+    });
   } catch (e) {
     toast('读取设置失败: ' + ((e && e.message) || e), 'err');
   }
@@ -74,6 +79,56 @@ function isHttpUrl(raw) {
     return false;
   }
 }
+
+/**
+ * 审查 extension-mobile-1：v2.15.0 起门户/探活地址走 optional_host_permissions。
+ * 从旧版本（必需 http/https）升级时 Chrome 会收回旧授权、可选权限不会自动授予，
+ * 已存地址仍在但后台跨源 fetch 全被拦成 Failed to fetch。这里核对授权，缺了就在
+ * 设置页顶部常驻提示并给「重新授权」按钮（request 必须在用户手势内发起）。
+ */
+async function refreshPermissionNotice(s) {
+  const box = $('permNotice');
+  if (!box || !chrome.permissions || !chrome.permissions.contains) return;
+  const origins = originPatterns([s.portalUrl || '', ...(s.probeUrls || [])]);
+  if (!origins.length) {
+    box.hidden = true;
+    return;
+  }
+  let granted = true;
+  try {
+    granted = await chrome.permissions.contains({ origins });
+  } catch {
+    granted = true; // 查不了就别打扰用户，保存时的 request 仍会弹框
+  }
+  box.hidden = granted;
+  if (!granted) {
+    $('permNoticeText').textContent =
+      `缺少访问 ${origins.join('、')} 的主机权限（升级后需点「重新授权」恢复），探活与登录会被浏览器拦截。`;
+  }
+}
+
+$('btnRegrant').onclick = async () => {
+  const stored = await chrome.storage.local.get(['portalUrl', 'probeUrls']);
+  const origins = originPatterns([
+    stored.portalUrl || '',
+    ...(Array.isArray(stored.probeUrls) ? stored.probeUrls : []),
+  ]);
+  if (!origins.length) {
+    $('permNotice').hidden = true;
+    return;
+  }
+  try {
+    const granted = await chrome.permissions.request({ origins });
+    if (granted === false) {
+      toast('未授予访问门户/探活地址的权限，探活与登录仍会被拦截', 'err');
+      return;
+    }
+    $('permNotice').hidden = true;
+    toast('已重新授权');
+  } catch (e) {
+    toast('无法请求权限: ' + ((e && e.message) || e), 'err');
+  }
+};
 
 async function saveSettings() {
   const extra = parseExtra();
@@ -135,6 +190,7 @@ async function saveSettings() {
     probeUrls,
     apiToken: $('apiToken').value.trim(),
   });
+  await refreshPermissionNotice({ portalUrl, probeUrls });
   toast('设置已保存');
   await applyScheduleRefresh();
 }

@@ -18,6 +18,8 @@ detection:
     - \python.exe
     - \pythonw.exe
     - \reg.exe
+    - \campusnet.exe
+    - \campusnet-*.exe
     TargetObject|contains:
     - \Control\Session Manager\Power
     - \Control\Terminal Server

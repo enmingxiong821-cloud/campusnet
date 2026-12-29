@@ -187,6 +187,11 @@ String normalizeBaseUrl(String input, {int defaultPort = 2268}) {
     throw FormatException('只支持 http/https，收到的是 ${uri.scheme}');
   }
   final port = uri.hasPort ? uri.port : defaultPort;
+  // 审查 extension-mobile-3：Uri.tryParse('http://127.0.0.1:99999') 合法且 port=99999，
+  // 放行到 HttpClient.openUrl 才抛 ArgumentError；保存时就拦下（1..65535）。
+  if (port < 1 || port > 65535) {
+    throw FormatException('端口超出范围：$port（应在 1–65535 之间）');
+  }
   // Uri.host 会把 IPv6 字面量的方括号去掉（`[::1]` → `::1`），直接拼回去
   // 得到的是 `http://::1:2268`，既不是合法 URL，也连不上。
   final host = uri.host;

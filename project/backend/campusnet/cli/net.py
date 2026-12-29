@@ -335,17 +335,10 @@ def cmd_wifi(args: argparse.Namespace) -> int:
         return 0 if check.ok else 1
 
     ssid = wifi_mod.current_ssid()
-    print(f"当前 Wi-Fi: {ssid or '(未连接无线网 / 有线连接)'}")
     adapters = access_mod.physical_ipv4_addresses()
-    if adapters:
-        print("物理网卡（有线 + 无线）:")
-        for name, ip in adapters:
-            gws = discovery_mod.gateway_candidates(ip)
-            print(f"  - {name}: {ip}  网关候选: {', '.join(gws)}")
-    else:
-        print("物理网卡: 未枚举到（枚举命令不可用，或全部是虚拟网卡）")
     profiles = wifi_mod.saved_profiles()
     if getattr(args, "json", False):
+        # 审查 cli-api-3：默认分支也要先判 --json，stdout 只留合法 JSON。
         print(json.dumps(
             {
                 "current_ssid": ssid,
@@ -355,6 +348,14 @@ def cmd_wifi(args: argparse.Namespace) -> int:
             ensure_ascii=False, indent=2,
         ))
         return 0
+    print(f"当前 Wi-Fi: {ssid or '(未连接无线网 / 有线连接)'}")
+    if adapters:
+        print("物理网卡（有线 + 无线）:")
+        for name, ip in adapters:
+            gws = discovery_mod.gateway_candidates(ip)
+            print(f"  - {name}: {ip}  网关候选: {', '.join(gws)}")
+    else:
+        print("物理网卡: 未枚举到（枚举命令不可用，或全部是虚拟网卡）")
     print("已保存的无线配置: " + (", ".join(profiles) if profiles else "（无 / 读取失败）"))
     return 0
 
@@ -1098,16 +1099,16 @@ def _relaunch_elevated(log_name: str, label: str, as_json: bool = False) -> int:
     提权后的窗口是独立控制台，输出不回到这里；所以让它把 stdout/stderr 写进
     临时日志，跑完把日志读回来打印——用户在自己终端里照常看到 19/19 的结果。
     """
-    import shutil
     import subprocess
     import tempfile
     from pathlib import Path
 
-    from ..bootstart import launch_command_line
+    # 审查 ops-platform-8：PowerShell 探测与 PSModulePath 统一走 bootstart。
+    from ..bootstart import launch_command_line, powershell_env, powershell_exe
     from ..shortcuts import elevate_command_line
     from . import active_argv
 
-    exe = shutil.which("powershell") or shutil.which("pwsh")
+    exe = powershell_exe()
     if not exe:
         print("找不到 powershell，无法自动提权；请用管理员身份重跑本条命令。", file=sys.stderr)
         return 1
@@ -1131,6 +1132,7 @@ def _relaunch_elevated(log_name: str, label: str, as_json: bool = False) -> int:
         proc = subprocess.run(
             [exe, "-NoProfile", "-Command", script],
             timeout=600,
+            env=powershell_env(),
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except (OSError, subprocess.SubprocessError) as exc:
@@ -1259,7 +1261,11 @@ def cmd_failover(args: argparse.Namespace) -> int:
     """双网卡主备：查看出口、探测、按度量切换 / 恢复。"""
     stdout_ready()
     if _failover_needs_elevation(args):
-        return _relaunch_elevated("campusnet_failover_elevated.log", "failover")
+        return _relaunch_elevated(
+            "campusnet_failover_elevated.log",
+            "failover",
+            as_json=bool(getattr(args, "json", False)),
+        )
     from .. import failover as failover_mod
 
     store = Store()
@@ -1565,8 +1571,8 @@ def cmd_curl(args: argparse.Namespace) -> int:
         print(f"解析失败：{exc}", file=sys.stderr)
         return 2
 
+    changed: list[str] = []
     if args.apply and account is not None:
-        changed: list[str] = []
         if args.username and account.username != args.username:
             account.username = args.username
             changed.append("username")
@@ -1594,7 +1600,11 @@ def cmd_curl(args: argparse.Namespace) -> int:
             account_id=account.id,
         )
         changed.append("capture")
-        print(f"已写入账号 #{account.id} {account.name}：{', '.join(changed)}")
+        # 审查 cli-api-4：--json 时 stdout 只留 JSON，写入提示改走 stderr。
+        print(
+            f"已写入账号 #{account.id} {account.name}：{', '.join(changed)}",
+            file=sys.stderr if args.json else sys.stdout,
+        )
 
     if args.json:
         info = draft.as_dict()
@@ -1608,6 +1618,7 @@ def cmd_curl(args: argparse.Namespace) -> int:
             "notes": info.get("notes", []),
             "capture": info.get("capture", {}),
             "applied": bool(args.apply),
+            "applied_fields": changed,
         }
         print(json.dumps(payload, ensure_ascii=False))
     elif not args.apply:

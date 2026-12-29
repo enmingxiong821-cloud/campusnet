@@ -900,3 +900,24 @@ def test_analyze_portal_srun_adds_ac_id_from_url() -> None:
 
     plain = discovery.analyze_portal("http://10.0.0.1/srun_portal_pc", html)
     assert "ac_id" not in plain.extra_fields
+
+
+def test_analyze_deep_first_level_302_hops_share_budget(portal_server, monkeypatch) -> None:  # noqa: ANN001
+    """security-surface-6：首层 302 跟随跳也扣 NESTED_PAGE_LIMIT 预算。"""
+    from campusnet import portal
+
+    base, handler = portal_server
+    handler.redirects["/r1"] = "/r2"
+    handler.redirects["/r2"] = "/r3"
+    handler.pages["/r3"] = '<html><body><iframe src="/n1"></iframe></body></html>'
+    for i in range(1, 12):
+        handler.pages[f"/n{i}"] = f'<html><body><iframe src="/n{i + 1}"></iframe></body></html>'
+    calls = _counting_fetch(monkeypatch)
+
+    candidate = discovery._analyze_deep(
+        f"{base}/r0", REDIRECT_SHELL_HTML, timeout=3.0, depth=12,
+        status=302, headers={"location": "/r1"},
+    )
+
+    assert candidate.username_field == ""
+    assert len(calls) == portal.NESTED_PAGE_LIMIT

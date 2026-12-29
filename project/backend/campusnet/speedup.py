@@ -593,28 +593,44 @@ def _qos_app_names() -> list[str]:
 
 
 def _qos_policy_command(remove: bool) -> list[str]:
-    """给本机 python / 服务进程流量打 DSCP 46（EF）；路由器/交换机支持 WMM/QoS 时会优先转发。"""
+    """给本机 python / 服务进程流量打 DSCP 46（EF）；路由器/交换机支持 WMM/QoS 时会优先转发。
+
+    审查 ops-platform-2：New-NetQosPolicy 的 -AppPathNameMatchCondition 是 String
+    单值参数，传数组会参数绑定失败（旧实现先删旧策略再建新策略，一失败连原有 QoS
+    都没了）。改为按可执行文件名逐个建策略 CampusNet-Priority-1..N，每个只传一个
+    字符串；旧策略（含旧版单个 CampusNet-Priority）按前缀枚举清理。
+    """
+    prefix = "CampusNet-Priority"
     if remove:
         script = (
-            "Remove-NetQosPolicy -Name 'CampusNet-Priority' -Confirm:$false "
-            "-ErrorAction SilentlyContinue"
+            f"$prefix = '{prefix}';"
+            "Get-NetQosPolicy -ErrorAction SilentlyContinue | "
+            "Where-Object { $_.Name -like ($prefix + '*') } | "
+            "ForEach-Object { Remove-NetQosPolicy -Name $_.Name -Confirm:$false "
+            "-ErrorAction SilentlyContinue }"
         )
     else:
         names = _qos_app_names()
         quoted = ",".join("'" + name.replace("'", "''") + "'" for name in names)
-        # 已存在的旧策略可能只匹配 python.exe（旧版本建的）：条件不含这次要覆盖的
-        # 进程名时删掉重建，否则升级后重跑 --fix --max 还是匹配不到服务进程。
+        # 已存在的策略若正好按序号逐个匹配这些进程名就什么都不做；否则先清掉前缀下的
+        # 旧策略（含旧版只匹配 python.exe 的 CampusNet-Priority），再逐个重建。
         script = (
-            "$n = 'CampusNet-Priority';"
+            f"$prefix = '{prefix}';"
             f"$want = @({quoted});"
-            "$p = Get-NetQosPolicy -Name $n -ErrorAction SilentlyContinue;"
-            "if ($p) {"
-            "$have = @($p.AppPathNameMatchCondition) | ForEach-Object { [string]$_ };"
-            "$miss = @($want | Where-Object { $have -notcontains $_ });"
-            "if ($miss.Count -eq 0) { exit 0 };"
-            "Remove-NetQosPolicy -Name $n -Confirm:$false -ErrorAction SilentlyContinue };"
-            "New-NetQosPolicy -Name $n -AppPathNameMatchCondition $want "
-            "-DSCPAction 46 -NetworkProfile All -ErrorAction Stop | Out-Null"
+            "$have = @(Get-NetQosPolicy -ErrorAction SilentlyContinue | "
+            "Where-Object { $_.Name -like ($prefix + '*') });"
+            "$ok = ($have.Count -eq $want.Count);"
+            "if ($ok) { for ($i = 0; $i -lt $want.Count; $i++) {"
+            "$p = @($have | Where-Object { $_.Name -eq ($prefix + '-' + ($i + 1)) });"
+            "if ($p.Count -ne 1 -or ([string]$p[0].AppPathNameMatchCondition) -ne $want[$i]) {"
+            "$ok = $false; break } } };"
+            "if ($ok) { exit 0 };"
+            "$have | ForEach-Object { Remove-NetQosPolicy -Name $_.Name -Confirm:$false "
+            "-ErrorAction SilentlyContinue };"
+            "for ($i = 0; $i -lt $want.Count; $i++) {"
+            "New-NetQosPolicy -Name ($prefix + '-' + ($i + 1)) "
+            "-AppPathNameMatchCondition $want[$i] -DSCPAction 46 -NetworkProfile All "
+            "-ErrorAction Stop | Out-Null }"
         )
     return [_powershell_exe(), "-NoProfile", "-NonInteractive", "-Command", script]
 

@@ -21,6 +21,8 @@ detection:
     ParentImage|endswith:
     - \python.exe
     - \pythonw.exe
+    - \campusnet.exe
+    - \campusnet-*.exe
   condition: selection
 falsepositives:
 - 运维脚本用 python 批量查询计划任务

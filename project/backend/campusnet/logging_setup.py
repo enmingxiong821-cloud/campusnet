@@ -159,9 +159,15 @@ class _TeeStream:
         self._sink = sink
 
     def write(self, text: str) -> int:
-        for target in (self._stream, self._sink):
+        # security-surface-2：终端照原样显示，落盘那份与 logging 通道同口径脱敏，
+        # 否则 print 出来的门户 URL 查询串/令牌/口令会原样进日志再被 bundle 收走。
+        try:
+            logged = stealth.scrub(text)
+        except Exception:  # noqa: BLE001 - 脱敏失败退回原样，不能中断 print
+            logged = text
+        for target, payload in ((self._stream, text), (self._sink, logged)):
             try:
-                target.write(text)
+                target.write(payload)
             except Exception:  # noqa: BLE001 - 终端写失败不该中断程序
                 pass
         return len(text)

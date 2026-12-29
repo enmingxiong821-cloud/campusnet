@@ -129,12 +129,19 @@ class _WakeViewState extends State<WakeView> {
     // 它照样「成功」，只是广播出了网卡就没了。那种场合唯一有用的是中转，
     // 若因为它「重复」而跳过，用户就只会看着两分钟空等。
     RelayOutcome? relay;
+    String relayError = '';
     if (widget.store.relayReady) {
-      relay = await relayWake(
-        widget.store.relayUrl,
-        widget.store.relayToken,
-        target.mac,
-      );
+      try {
+        relay = await relayWake(
+          widget.store.relayUrl,
+          widget.store.relayToken,
+          target.mac,
+        );
+      } catch (error) {
+        // 审查 extension-mobile-3：中转地址异常（如端口越界）等意外异常不能穿出 _wake
+        // （_waiting 已置 true，Future 失败会让等待/轮询循环永远不启动），翻译成提示。
+        relayError = '中转设备请求失败：$error';
+      }
     }
     // 中转那一步是个 await，回来之后这个组件可能已经被换掉了（用户退出了离线页、
     // 或点了「停止等待」），所以在这儿重新认一次。
@@ -144,11 +151,13 @@ class _WakeViewState extends State<WakeView> {
     if (!localOk && !relayOk) {
       setState(() {
         _waiting = false;
-        _error = relay == null
-            // 连中转都没配，那「发不出去」的原因基本只有一个，直接点破。
-            ? '$localNote\n\n魔术包没能发出去。手机不在电脑所在的那个 Wi-Fi 时，'
-                '广播出不了你的网络——到「设置」里配一台中转设备，请它代发。'
-            : '$localNote\n${_relayNote(relay)}\n\n两条路都没走通，魔术包根本没发出去。';
+        _error = relayError.isNotEmpty
+            ? '$localNote\n$relayError\n\n两条路都没走通，魔术包根本没发出去。'
+            : relay == null
+                // 连中转都没配，那「发不出去」的原因基本只有一个，直接点破。
+                ? '$localNote\n\n魔术包没能发出去。手机不在电脑所在的那个 Wi-Fi 时，'
+                    '广播出不了你的网络——到「设置」里配一台中转设备，请它代发。'
+                : '$localNote\n${_relayNote(relay)}\n\n两条路都没走通，魔术包根本没发出去。';
       });
       return;
     }
@@ -173,9 +182,11 @@ class _WakeViewState extends State<WakeView> {
     if (!mounted || generation != _generation) return;
     // 中转没成功也不拦住等待（本地发成功了就还有戏），但超时时必须说出来——
     // 用户人可能就在校外，那条路才是他的救命稻草，不说等于让他白等。
-    final relayTrouble = (relay != null && relay != RelayOutcome.ok)
-        ? '\n另外，${_relayNote(relay)}。'
-        : '';
+    final relayTrouble = relayError.isNotEmpty
+        ? '\n另外，$relayError。'
+        : (relay != null && relay != RelayOutcome.ok)
+            ? '\n另外，${_relayNote(relay)}。'
+            : '';
     setState(() {
       _waiting = false;
       _error = '唤醒包已经发出去了（$routes），但等了 '

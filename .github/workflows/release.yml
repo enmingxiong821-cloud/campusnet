@@ -38,7 +38,11 @@ jobs:
         os: [ubuntu-latest, windows-latest]
         python-version: ["3.10", "3.12", "3.13"]
     steps:
+      # dev-process-2：ubuntu 3.12 那一格要跑与 ci.yml secrets 作业相同的全历史扫描
+      # （git log --all / git grep），必须拿完整历史；浅克隆只有 1 个提交，扫描等于空转。
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          fetch-depth: 0
 
       - name: 安装 Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
@@ -59,10 +63,139 @@ jobs:
           python -m pip install --upgrade pip -r utils/requirements-dev.txt
           python -m pytest project/backend/tests detection audit -q --cov=campusnet --cov-report=term-missing --cov-fail-under=90
 
+      # dev-process-2：verify 原来只复制了 ci.yml 的 python 六格矩阵，lint 与控制台
+      # 浏览器交互两个门禁没跟过来——tag 打在 ruff 有错或真浏览器交互回归的提交上时
+      # 六格全绿照样发 Release。与 ci.yml 同款命令，只在 ubuntu 3.12 单格跑一遍。
+      - name: 静态检查（与 ci.yml 的 lint 作业同款）
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
+        run: |
+          set -e
+          python -m compileall -q project/backend/campusnet utils
+          python -m ruff check project/backend/campusnet utils detection audit
+          python utils/run.py profiles --validate
+
+      - name: 控制台浏览器交互（与 ci.yml 的 console-browser 作业同款）
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
+        env:
+          CAMPUSNET_BROWSER_CHANNEL: chromium
+          PYTHONIOENCODING: utf-8
+        run: |
+          set -e
+          # 不设 CAMPUSNET_BROWSER_CHANNEL 时 test_console_browser.py 的 4 个用例会
+          # pytest.skip，所以这里必须装 Chromium 并显式指定 chromium 通道。
+          python -m playwright install --with-deps chromium
+          python -m pytest project/backend/tests/test_console_browser.py -q
+
       - name: 扩展测试
         run: |
           node --check project/frontend/extension/background.js
+          node -e "JSON.parse(require('fs').readFileSync('project/frontend/extension/manifest.json','utf8'))"
           node project/frontend/extension/test-background.js
+
+      # dev-process-2：ci.yml 的 secrets 作业只在 push main 时跑，推 tag 不触发——
+      # 发布前把同一组凭据/审计产物/主机标识/分发包扫描补在 ubuntu 3.12 单格上。
+      - name: 检查敏感文件是否被提交
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
+        run: |
+          set -e
+          fail=0
+          # dev-process-3：审计运行产物（evidence.json/workpaper.md）含主机路径/输出尾部，
+          # 与凭据同级：当前树与历史里都不许出现。
+          for pattern in '*.db' '*.db-wal' '*.db-shm' '.env' '*.key' 'config.json' 'audit/evidence.json' 'audit/workpaper.md'; do
+            if git ls-files --error-unmatch "$pattern" >/dev/null 2>&1; then
+              echo "::error::敏感文件被提交: $pattern"
+              fail=1
+            fi
+          done
+          if git ls-files | grep -qiE 'password|secret|token' ; then
+            echo "::warning::文件名含敏感关键词，请人工确认"
+          fi
+          exit $fail
+
+      - name: 检查数据库与密钥是否可恢复
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
+        run: |
+          set -e
+          # 数据库、备份、密钥、令牌、本地配置都不能出现在 git 历史里。
+          # 用正则而不是精确路径：早先只写了 database/campusnet.db，
+          # 结果 database/backup/*.db 被提交进历史却一路放行（已用 filter-branch 清除）。
+          # 审查 P3-61：模式与上面「检查敏感文件是否被提交」那组对齐（.env、*.key、
+          # *.db-shm、任意路径下的 *.db、config.json、database/backup/），只认路径分量，
+          # 不再只匹配 database/ 目录下的 .db。
+          # dev-process-3：audit/evidence.json、audit/workpaper.md 早先被 git rm 移出
+          # 版本库，但 71da205/2cdd0f5/40721ce 旧提交里仍有原样 blob（存量泄漏）。
+          # 彻底清要 git filter-repo 重写公开历史并强推，待操作者决定；在那之前
+          # 这两条只查「基线之后的新提交」——老提交不追溯，新提交再出现就失败。
+          # 基线 fe67d9b 是 P1 收尾提交；历史重写后它不存在，退回 --all（届时已清）。
+          legacy_base='fe67d9b'
+          if git rev-parse -q --verify "${legacy_base}^{commit}" >/dev/null 2>&1; then
+            recent_names=$(git log --name-only --pretty=format: "${legacy_base}..HEAD")
+          else
+            recent_names=$(git log --all --name-only --pretty=format:)
+          fi
+          history=$(git log --all --name-only --pretty=format:)
+          leaked=""
+          for pattern in '(^|/)\.env$' '(^|/)config\.json$' '\.key$' '\.api-token$' '\.db$' '\.db-wal$' '\.db-shm$' '(^|/)database/backup/'; do
+            if printf '%s\n' "$history" | grep -Eq "$pattern"; then
+              echo "::error::历史中存在匹配 $pattern 的敏感文件"
+              leaked="$leaked $pattern"
+            fi
+          done
+          for pattern in '(^|/)audit/evidence\.json$' '(^|/)audit/workpaper\.md$'; do
+            if printf '%s\n' "$recent_names" | grep -Eq "$pattern"; then
+              echo "::error::基线之后的提交里出现敏感文件 $pattern"
+              leaked="$leaked $pattern"
+            fi
+          done
+          if [ -n "$leaked" ]; then
+            exit 1
+          fi
+          echo "历史中未发现敏感文件"
+
+      - name: 扫描当前树与历史中的主机标识
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
+        run: |
+          set -e
+          # dev-process-3 / dev-process-4：审计产物曾把宿主机标识带进公开历史，审查报告
+          # 明细也原样引用过。这里只写通用形态正则，不嵌入任何真实主机名/SID 字面量：
+          #   S-1-5-21-<rid>-...          Windows 本机账号 SID
+          #   <UserId> 标签里的 主机名\user 域账号形态（门户回传 XML 带闭合标签）
+          # audit/test_audit_verify.py 是脱敏器单测的合成夹具（构造值、非真实标识），
+          # 与 utils/mock_portal.py 同属夹具豁免，扫描时排除该路径，其余路径一律照扫。
+          # 只报文件名/命中数，不把命中的原文打进公开的 CI 日志。
+          pattern='S-1-5-21-[0-9-]{6,}|<UserId>[^<]*\\user</UserId>'
+          fail=0
+          # 当前 tracked 文件（git grep 只看已入库文件，防止已登记形态重新入库）。
+          if git grep -lE -e "$pattern" -- . ':!audit/test_audit_verify.py' > /tmp/host_hits.txt; then
+            echo "::error::当前仓库文件中存在疑似本机 SID/主机名标识："
+            cat /tmp/host_hits.txt
+            fail=1
+          fi
+          # dev-process-1：不能只比基线..HEAD 的净 diff（git diff 只比两端）——某条
+          # 提交先把主机标识加进去、后续提交再删掉，净 diff 的 + 行是 0、门禁保持绿，
+          # 但含泄漏的 blob 已永久留在公开历史里。改为逐提交扫 `git log -p` 的全部
+          # `^+` 行（含后来被删掉的行）。基线从 fe67d9b 推到 9e00518：32259e8 的存档
+          # 文字曾描述过这个正则自身（整条历史里唯一一处已知假阳性），9e00518 已改写；
+          # 基线在历史重写后不存在时退回全历史新增行。
+          legacy_base='9e00518'
+          if git rev-parse -q --verify "${legacy_base}^{commit}" >/dev/null 2>&1; then
+            patch_cmd=(git log -p --format= "${legacy_base}..HEAD" -- . ':!audit/test_audit_verify.py')
+          else
+            patch_cmd=(git log -p --format= --all -- . ':!audit/test_audit_verify.py')
+          fi
+          hits="$("${patch_cmd[@]}" | grep -E '^\+' | grep -cE -e "$pattern" || true)"
+          if [ "$hits" -gt 0 ]; then
+            echo "::error::基线以来的历史新增内容含 ${hits} 处疑似本机 SID/主机名标识（含已被后续提交删除的行；内容不打印）"
+            fail=1
+          fi
+          if [ "$fail" -ne 0 ]; then
+            exit 1
+          fi
+          echo "当前树与基线之后的历史未发现疑似本机 SID/主机名标识"
+
+      - name: 扫描拟分发源码中的敏感内容
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
+        run: python utils/check_distribution.py --repo .
 
       # 收集/校验/打包/上传只跑一格：矩阵其余格子只做测试门禁，
       # 六格一起上传会互相覆盖同名 artifact，也白跑发布目录整理。

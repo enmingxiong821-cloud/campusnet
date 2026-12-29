@@ -71,6 +71,16 @@ def looks_already_authenticated(url: str) -> bool:
     return any(marker in low for marker in ALREADY_AUTH_URL_MARKERS)
 
 
+def _stop_requested(stop: Any) -> bool:
+    """stop（threading.Event 或 None）是否已请求停止（审查 monitor-concurrency-1）。"""
+    return stop is not None and bool(stop.is_set())
+
+
+def _interrupted_login() -> LoginResult:
+    """收到停止指令时的登录提前返回：不再发起后续请求。"""
+    return LoginResult("error", "登录已中断：收到停止指令", "")
+
+
 # ---------------------------------------------------------------- 表单解析
 
 
@@ -626,6 +636,32 @@ def _fetch_follow(
     return status, body, final_url, hdrs
 
 
+def _detail_url(url: str) -> str:
+    """detail 里回显的 URL 去掉查询串与片段（审查 login-protocols-5）。
+
+    GET 登录表单会把账号密码拼在 query 里，提交后的 final_url 带着密码（或编码值），
+    而 detail 会回给 API 调用方并写进检测结果——只保留 scheme://host/path。
+    """
+    raw = str(url or "")
+    try:
+        parts = safe_urlsplit(raw)
+        return urllib.parse.urlunsplit(parts._replace(query="", fragment=""))
+    except ValueError:
+        return raw.split("?", 1)[0].split("#", 1)[0]
+
+
+def _probe_login(
+    account: Account, timeout: float, insecure: bool | None = None, stop: Any = None
+) -> Any:
+    """调用 probe_configured；仅在有值时传可选参数，兼容旧打桩签名。"""
+    kwargs: dict[str, Any] = {"timeout": timeout}
+    if insecure is not None:
+        kwargs["insecure"] = insecure
+    if stop is not None:
+        kwargs["stop"] = stop
+    return probe_mod.probe_configured(account.probe_url, **kwargs)
+
+
 def classify_response(body: str, status: int, final_url: str) -> LoginResult:
     """判断门户返回的是成功、已在线还是失败。"""
     text = html.unescape(body or "")
@@ -701,17 +737,21 @@ def classify_response(body: str, status: int, final_url: str) -> LoginResult:
     # portal_success 都含 portal 或 login），probe.is_portal_url 会判真；必须先认
     # 「跳到了成功页」再判「仍停留在登录页」，否则正确登录会被判失败（P1-5）。
     if looks_already_authenticated(final_url):
-        return LoginResult("success", "门户跳转到登录成功页", final_url)
+        return LoginResult("success", "门户跳转到登录成功页", _detail_url(final_url))
 
     # 审查 P3-14：_fetch 对 301/302/303/307/308 都会解析 Location 作为 final_url，
     # 判定表也要认这几个跳转码，否则 301/307/308 的成功跳转会被判成 error。
     if probe_mod.is_portal_url(final_url) and status in (200, 301, 302, 303, 307, 308, 401, 403):
-        return LoginResult("failed", "提交后仍停留在登录页", f"status={status} url={final_url}")
+        return LoginResult(
+            "failed", "提交后仍停留在登录页", f"status={status} url={_detail_url(final_url)}"
+        )
 
     if status in (200, 301, 302, 303, 307, 308):
         return LoginResult("success", "未匹配到明确失败标记，按成功处理", f"status={status}")
 
-    return LoginResult("error", f"门户返回异常状态 {status}", f"status={status} url={final_url}")
+    return LoginResult(
+        "error", f"门户返回异常状态 {status}", f"status={status} url={_detail_url(final_url)}"
+    )
 
 
 def _field_from_profile(
@@ -760,12 +800,32 @@ def url_host(url: str) -> str:
         return ""
 
 
+def _endpoint_of(url: str) -> str:
+    """URL 的比较键：host:port（默认端口按 scheme 补齐）；解析失败返回空串。
+
+    与 server._endpoint_of / monitor._endpoint_key 同一口径（审查 security-surface-3）：
+    抓到模板的提交地址与账号门户必须同 host:port，同主机换端口也算另一端点。
+    """
+    try:
+        parts = safe_urlsplit(str(url or "").strip())
+        host = (parts.hostname or "").lower()
+        if not host:
+            return ""
+        port = parts.port
+    except ValueError:
+        return ""
+    if port is None:
+        port = 443 if parts.scheme.lower() == "https" else 80
+    return f"{host}:{port}"
+
+
 def capture_login(
     account: Account,
     capture: dict[str, Any],
     timeout: float = 10.0,
     on_progress: ProgressCallback | None = None,
     store: Any = None,
+    stop: Any = None,
 ) -> LoginResult:
     """按抓包模板（cURL 导入）回放登录，不依赖页面表单。
 
@@ -773,6 +833,8 @@ def capture_login(
     URL / 方法 / 头 / 字段提交；[[USER]]、[[PW]] 等占位符换成当前账号的值。
     """
     emit = on_progress or _noop
+    if _stop_requested(stop):
+        return _interrupted_login()
 
     def render(value: Any) -> str:
         return capture_mod.render_value(
@@ -790,13 +852,14 @@ def capture_login(
         # ValueError；这里先按「缺少有效地址」拒绝，3.10 也不再进到下游崩掉。
         return LoginResult("error", "抓包模板缺少有效的提交地址", "")
     landing = (account.portal_url or "").strip()
-    if landing and url_host(url) != url_host(landing):
+    if landing and _endpoint_of(url) != _endpoint_of(landing):
         # 账号写权限不该等于能把已存密码提交到任意主机（P1-2）：抓包模板的
-        # 提交地址必须与账号门户地址同一主机，否则拒绝回放。
+        # 提交地址必须与账号门户地址同一主机和端口（审查 security-surface-3），
+        # 同主机换端口也不行，否则拒绝回放。
         return LoginResult(
             "error",
             "抓包模板的提交地址与账号门户地址不在同一主机，已拒绝回放",
-            f"template={url_host(url)} portal={url_host(landing)}",
+            f"template={_endpoint_of(url)} portal={_endpoint_of(landing)}",
         )
     method = str(capture.get("method") or "POST").strip().upper()
     if method not in _CAPTURE_METHODS:
@@ -804,6 +867,8 @@ def capture_login(
     insecure_scheme = url.lower().startswith("https")
     cookies = session_mod.load(store, landing or url, account.username)
     opener = _opener(cookies, insecure=insecure_scheme)
+    if _stop_requested(stop):
+        return _interrupted_login()
     emit("parse", "使用抓包回放模板登录")
     if landing:
         st0, _page, _final, hdrs0 = _fetch_follow(opener, landing, timeout=timeout)
@@ -846,6 +911,8 @@ def capture_login(
         submit_data = None
     elif submit_data is None:
         submit_data = b""
+    if _stop_requested(stop):
+        return _interrupted_login()
     emit("submit", f"回放抓包请求 {method} {request_url.split('?')[0]}")
     st, body, res_url, _hdrs = _fetch(
         opener,
@@ -857,7 +924,7 @@ def capture_login(
         method=method,
     )
     if st == 0:
-        return LoginResult("error", "抓包回放请求没发出去", res_url)
+        return LoginResult("error", "抓包回放请求没发出去", _detail_url(res_url))
     result = classify_response(body, st, res_url)
     credential_rejected = (
         result.terminal
@@ -871,9 +938,11 @@ def capture_login(
         # 审查 P1（login-protocols-1）：与 browser_login / http_login 同口径——门户页面
         # 判 failed 时先探活确认；网络放行即成功。
         emit("verify", "门户判定未成功，正在探活确认是否已放行")
-        check = probe_mod.probe_configured(
-            account.probe_url, timeout=timeout, insecure=insecure_scheme
-        )
+        if _stop_requested(stop):
+            return _interrupted_login()
+        check = _probe_login(account, timeout, insecure_scheme, stop=stop)
+        if _stop_requested(stop):
+            return _interrupted_login()
         if check.online:
             emit("done", "探活通过，登录成功")
             session_mod.save(store, landing or url, account.username, cookies)
@@ -882,7 +951,11 @@ def capture_login(
         return result
     emit("verify", "门户已受理，正在复检网络是否放行")
     # 与 monitor 保持同一判定函数：支持多地址 probe_url 与 probe 插件（审查 P2-22）
-    check = probe_mod.probe_configured(account.probe_url, timeout=timeout, insecure=insecure_scheme)
+    if _stop_requested(stop):
+        return _interrupted_login()
+    check = _probe_login(account, timeout, insecure_scheme, stop=stop)
+    if _stop_requested(stop):
+        return _interrupted_login()
     if check.online:
         emit("done", "登录成功，网络已放行")
         session_mod.save(store, landing or url, account.username, cookies)
@@ -897,15 +970,23 @@ def http_login(
     insecure: bool = False,
     on_progress: ProgressCallback | None = None,
     store: Any = None,
+    stop: Any = None,
 ) -> LoginResult:
     """按账号配置执行一次 HTTP 门户登录。
 
     on_progress(stage, message) 会在每个关键阶段回调一次，
     让调用方能实时把进度吐给界面，而不是干等十几秒。
+    stop（threading.Event 或 None）置位后不再发起新的请求（审查 monitor-concurrency-1）。
     """
     emit = on_progress or _noop
+    if _stop_requested(stop):
+        return _interrupted_login()
     capture = capture_mod.load(account.extra_fields)
     if capture is not None:
+        if stop is not None:
+            return capture_login(
+                account, capture, timeout=timeout, on_progress=emit, store=store, stop=stop
+            )
         return capture_login(account, capture, timeout=timeout, on_progress=emit, store=store)
     portal = account.portal_url.strip()
     if not portal:
@@ -915,6 +996,8 @@ def http_login(
     # 显式传 insecure=True 或门户本身是 https（多为自签证书）都跳过证书校验
     insecure_scheme = insecure or portal.lower().startswith("https")
 
+    if _stop_requested(stop):
+        return _interrupted_login()
     emit("connect", f"正在连接认证门户 {portal}")
     opener = _opener(cookies, insecure=insecure_scheme)
     status, page, final_url, hdrs = _fetch_follow(
@@ -926,6 +1009,10 @@ def http_login(
         return LoginResult("error", f"连不上门户（{reason}）", f"url={final_url}")
     if status >= 400:
         return LoginResult("error", f"打开门户失败 HTTP {status}", f"url={final_url}")
+    # 审查 login-protocols-2：按 IP 判定会话的门户已在线时会直接 302 到成功页，
+    # 和 browser_login / auto_login 同口径先认「已认证」，不报没找到登录表单。
+    if looks_already_authenticated(final_url):
+        return LoginResult("already_online", "门户显示已认证，无需登录", _detail_url(final_url))
 
     emit("parse", f"门户已响应（HTTP {status}），正在识别登录表单")
     from . import profiles as profiles_mod
@@ -936,11 +1023,17 @@ def http_login(
     if form is None:
         # 首页可能只是壳页（iframe / frame / meta refresh / JS 跳转）：带同一
         # CookieJar 顺着嵌套页找一次登录表单；全部找不到才按失败报。
+        if _stop_requested(stop):
+            return _interrupted_login()
         nested = _nested_login_page(opener, page, final_url or portal, timeout=timeout)
         if nested is not None:
             final_url, page, forms, form, profile = nested
             emit("parse", f"在嵌套页里找到登录表单（{final_url}）")
     if form is None:
+        if looks_already_authenticated(final_url):
+            return LoginResult(
+                "already_online", "门户显示已认证，无需登录", _detail_url(final_url)
+            )
         return LoginResult(
             "error",
             "门户页面里没找到登录表单，可能需要浏览器模式或人工验证码",
@@ -1003,6 +1096,8 @@ def http_login(
         url = urllib.parse.urlunsplit(parts._replace(query=urllib.parse.urlencode(query)))
         method = "GET"
 
+    if _stop_requested(stop):
+        return _interrupted_login()
     hidden = [k for k in payload if k not in (user_field, pass_field)]
     emit(
         "submit",
@@ -1010,6 +1105,8 @@ def http_login(
         f"账号框={user_field} 密码框={pass_field}"
         + (f"，附加字段 {','.join(hidden)}" if hidden else ""),
     )
+    if _stop_requested(stop):
+        return _interrupted_login()
     st, body, res_url, _ = _fetch(
         _opener(cookies, insecure=insecure_scheme), url, data=data, referer=final_url, timeout=timeout
     )
@@ -1027,9 +1124,11 @@ def http_login(
         # 成功标记 / 仍停在登录页）不等于没登上——通用「登录成功」200 页会落到这里。
         # 先探活，网络确实放行就算成功；明确的凭据错误仍以门户答复为准（上面已返回）。
         emit("verify", "门户判定未成功，正在探活确认是否已放行")
-        check = probe_mod.probe_configured(
-            account.probe_url, timeout=timeout, insecure=insecure_scheme
-        )
+        if _stop_requested(stop):
+            return _interrupted_login()
+        check = _probe_login(account, timeout, insecure_scheme, stop=stop)
+        if _stop_requested(stop):
+            return _interrupted_login()
         if check.online:
             emit("done", "探活通过，登录成功")
             session_mod.save(store, portal, account.username, cookies)
@@ -1038,9 +1137,13 @@ def http_login(
         return result
 
     emit("verify", "门户已受理，正在复检网络是否放行")
+    if _stop_requested(stop):
+        return _interrupted_login()
     # 用 probe_configured 与 monitor 同一判定（多地址 probe_url / probe 插件）；
     # insecure 要传算好的 insecure_scheme（https 门户自签探针也要跳过校验，审查 P2-22）。
-    check = probe_mod.probe_configured(account.probe_url, timeout=timeout, insecure=insecure_scheme)
+    check = _probe_login(account, timeout, insecure_scheme, stop=stop)
+    if _stop_requested(stop):
+        return _interrupted_login()
     if check.online:
         emit("done", "登录成功，网络已放行")
         session_mod.save(store, portal, account.username, cookies)
@@ -1075,9 +1178,12 @@ def browser_login(
     headless: bool = True,
     timeout: float = 30.0,
     on_progress: ProgressCallback | None = None,
+    stop: Any = None,
 ) -> LoginResult:
     """用 Playwright 驱动真实浏览器完成登录，覆盖 JS / 验证码场景。"""
     emit = on_progress or _noop
+    if _stop_requested(stop):
+        return _interrupted_login()
 
     # 先校验自己的配置，再查依赖：没配门户地址时让用户去装 playwright
     # 是白折腾，改配置比重装依赖常见得多。
@@ -1127,6 +1233,8 @@ def browser_login(
                 except Exception:  # noqa: BLE001 - 旧版 Playwright 或测试替身没有该方法
                     pass
                 page = ctx.new_page()
+                if _stop_requested(stop):
+                    return _interrupted_login()
                 emit("connect", f"正在打开门户 {portal}")
                 page.goto(
                     portal,
@@ -1136,7 +1244,10 @@ def browser_login(
 
                 # 登录区由 JS 渲染，domcontentloaded 时还没出现。
                 # 先确认是不是已经认证过了——按 IP 判定的门户会直接跳成功页。
-                if not _wait_for_login_form(page, timeout=timeout):
+                form_ready = _wait_for_login_form(page, timeout=timeout, stop=stop)
+                if _stop_requested(stop):
+                    return _interrupted_login()
+                if not form_ready:
                     if looks_already_authenticated(page.url):
                         final_url = page.url
                         ctx.close()
@@ -1197,6 +1308,8 @@ def browser_login(
                         except Exception:  # noqa: BLE001
                             continue
 
+                if _stop_requested(stop):
+                    return _interrupted_login()
                 click_target = selectors.get("submit") or (
                     'input[type="submit"], button[type="submit"], button'
                 )
@@ -1210,6 +1323,8 @@ def browser_login(
                         click_target + (f" screenshot={shot}" if shot else ""),
                     )
 
+                if _stop_requested(stop):
+                    return _interrupted_login()
                 try:
                     page.wait_for_timeout(3000)
                 except Exception:  # noqa: BLE001
@@ -1227,9 +1342,11 @@ def browser_login(
         emit("fail", f"启动浏览器失败：{exc}")
         return LoginResult("error", f"启动浏览器失败: {exc}", f"url={portal}")
 
+    if _stop_requested(stop):
+        return _interrupted_login()
     result = classify_response(content, 200, final_url)
     # 与 monitor 同用 probe_configured：多地址 probe_url 不再被当成单条 URL 判 offline（审查 P2-22）
-    check = probe_mod.probe_configured(account.probe_url, timeout=timeout / 6 or 5.0)
+    check = _probe_login(account, timeout / 6 or 5.0, stop=stop)
     credential_rejected = (
         result.terminal
         or _is_credential_failure(result.message)
@@ -1277,7 +1394,7 @@ def _browser_selectors(page, user_field: str, pass_field: str) -> dict[str, str]
     return out
 
 
-def _wait_for_login_form(page, timeout: float = 30.0) -> bool:  # noqa: ANN001
+def _wait_for_login_form(page, timeout: float = 30.0, stop: Any = None) -> bool:  # noqa: ANN001
     """等登录表单渲染出来。
 
     门户登录区由 JS 动态插入，domcontentloaded 时 DOM 里一个 input 都没有
@@ -1290,6 +1407,8 @@ def _wait_for_login_form(page, timeout: float = 30.0) -> bool:  # noqa: ANN001
     deadline = time.monotonic() + min(timeout, 20.0)
     interval = 0.4
     while time.monotonic() < deadline:
+        if _stop_requested(stop):
+            return False
         try:
             if page.locator(LOGIN_FORM_READY_SELECTOR).count() > 0:
                 return True
@@ -1486,10 +1605,17 @@ def _login_by_mode(
     headless: bool = True,
     on_progress: ProgressCallback | None = None,
     store: Any = None,
+    stop: Any = None,
 ) -> LoginResult:
     """按显式模式分发登录；auto 的候选执行也走这里（不会递归回 auto）。"""
     mode = (mode or "http").lower()
+    if _stop_requested(stop):
+        return _interrupted_login()
     if mode == "browser":
+        if stop is not None:
+            return browser_login(
+                account, headless=headless, on_progress=on_progress, stop=stop
+            )
         return browser_login(account, headless=headless, on_progress=on_progress)
     if mode == "srun":
         return srun_login(account, on_progress=on_progress)
@@ -1509,6 +1635,8 @@ def _login_by_mode(
         if check.online:
             return LoginResult("already_online", "网络已放行，无需登录", check.detail)
         return LoginResult("error", "当前为人工模式：请在浏览器里手动完成认证", check.detail)
+    if stop is not None:
+        return http_login(account, on_progress=on_progress, store=store, stop=stop)
     return http_login(account, on_progress=on_progress, store=store)
 
 
@@ -1517,6 +1645,7 @@ def auto_login(
     headless: bool = True,
     on_progress: ProgressCallback | None = None,
     store: Any = None,
+    stop: Any = None,
 ) -> LoginResult:
     """自动模式：打开门户识别厂商，再按候选顺序逐个尝试，命中即停。
 
@@ -1525,6 +1654,8 @@ def auto_login(
     才继续下一个候选，最多 3 个。识别不出厂商时退回通用表单登录。
     """
     emit = on_progress or _noop
+    if _stop_requested(stop):
+        return _interrupted_login()
     portal = account.portal_url.strip()
     if not portal:
         return LoginResult("error", "未配置门户地址", "")
@@ -1534,6 +1665,8 @@ def auto_login(
     status, page, final_url, hdrs = _fetch_follow(
         _opener(cookies, insecure=insecure), portal, referer="", timeout=10.0
     )
+    if _stop_requested(stop):
+        return _interrupted_login()
     if status == 0:
         return LoginResult(
             "error", f"连不上门户（{hdrs.get('error', '未知原因')}）", f"url={final_url}"
@@ -1564,10 +1697,17 @@ def auto_login(
     emit("parse", f"候选登录方式：{' → '.join(candidates)}")
     attempts: list[tuple[str, LoginResult]] = []
     for mode in candidates:
+        if _stop_requested(stop):
+            return _interrupted_login()
         emit("retry", f"自动模式尝试 {mode}")
-        result = _login_by_mode(
-            mode, account, headless=headless, on_progress=emit, store=store
-        )
+        if stop is not None:
+            result = _login_by_mode(
+                mode, account, headless=headless, on_progress=emit, store=store, stop=stop
+            )
+        else:
+            result = _login_by_mode(
+                mode, account, headless=headless, on_progress=emit, store=store
+            )
         if result.ok:
             message = result.message if mode == "http" else f"{mode}：{result.message}"
             emit("done", f"自动识别为 {mode}，登录成功")
@@ -1608,20 +1748,27 @@ def login(
     headless: bool = True,
     on_progress: ProgressCallback | None = None,
     store: Any = None,
+    stop: Any = None,
 ) -> LoginResult:
     """按账号配置选择登录路径，并全程回调进度。
 
     store 可选：传了就把门户 Cookie 加密存起来，下次登录先装回 CookieJar，
     门户会话还在时可直接走成功页，少一次重复认证。
+    stop 可选（threading.Event）：后台监控停止事件，置位后不再发起新请求
+    （审查 monitor-concurrency-1）。
     """
     plugin_result = _plugin_login(account, on_progress)
     if plugin_result is not None:
         return plugin_result
     mode = (account.login_mode or "http").lower()
     if mode == "auto":
+        if stop is not None:
+            return auto_login(
+                account, headless=headless, on_progress=on_progress, store=store, stop=stop
+            )
         return auto_login(account, headless=headless, on_progress=on_progress, store=store)
     return _login_by_mode(
-        mode, account, headless=headless, on_progress=on_progress, store=store
+        mode, account, headless=headless, on_progress=on_progress, store=store, stop=stop
     )
 
 

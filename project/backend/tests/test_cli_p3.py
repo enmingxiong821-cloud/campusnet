@@ -342,6 +342,139 @@ def test_add_rejects_whitespace_only_name_and_strips_valid_fields(
     assert account.username == "u123"
 
 
+def test_add_rejects_whitespace_only_portal_and_validates_like_api(
+    tmp_path: Path, monkeypatch, capsys: pytest.CaptureFixture
+) -> None:
+    """审查 cli-api-2：纯空白 --portal 不能混过必填（API 同值 400），CLI 退 2 且不落库。"""
+    _isolated(tmp_path, monkeypatch)
+    rc = cli.main(
+        [
+            "add", "--name", "t1", "--portal", "   ",
+            "--username", "u1", "--password", "p1",
+        ]
+    )
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert "门户地址不能为空" in captured.err
+    assert Store().list_accounts() == []
+
+
+def test_wifi_default_json_stdout_is_pure_json(
+    tmp_path: Path, monkeypatch, capsys: pytest.CaptureFixture
+) -> None:
+    """审查 cli-api-3：wifi --json（不带 --scan/--connect/--best）stdout 只能是 JSON。"""
+    _isolated(tmp_path, monkeypatch)
+    from campusnet import access as access_mod
+    from campusnet import discovery as discovery_mod
+    from campusnet import wifi as wifi_mod
+
+    monkeypatch.setattr(wifi_mod, "current_ssid", lambda: "CAMPUS")
+    monkeypatch.setattr(
+        access_mod, "physical_ipv4_addresses", lambda: [("WLAN", "10.0.0.9")]
+    )
+    monkeypatch.setattr(discovery_mod, "gateway_candidates", lambda ip: ["10.0.0.1"])
+    monkeypatch.setattr(wifi_mod, "saved_profiles", lambda: ["CAMPUS"])
+
+    rc = cli.main(["wifi", "--json"])
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
+    assert rc == 0
+    assert payload == {
+        "current_ssid": "CAMPUS",
+        "adapters": [{"name": "WLAN", "ip": "10.0.0.9"}],
+        "saved_profiles": ["CAMPUS"],
+    }
+    assert "当前 Wi-Fi" not in captured.out
+
+
+def test_curl_apply_json_keeps_stdout_pure_json(
+    tmp_path: Path, monkeypatch, capsys: pytest.CaptureFixture
+) -> None:
+    """审查 cli-api-4：curl --apply --json 时「已写入账号」提示走 stderr，stdout 是 JSON。"""
+    _isolated(tmp_path, monkeypatch)
+    assert cli.main(
+        [
+            "add", "--name", "c1", "--portal", "http://10.0.0.1/login",
+            "--username", "u1", "--password", "p1",
+        ]
+    ) == 0
+    capsys.readouterr()
+    curl_text = (
+        "curl 'http://10.0.0.1/eportal/InterFace.do?method=login' -X POST "
+        "--data 'userId=u1&upass=p1'"
+    )
+
+    rc = cli.main(["curl", "--text", curl_text, "--account", "1", "--apply", "--json"])
+    captured = capsys.readouterr()
+
+    assert rc == 0
+    payload = json.loads(captured.out)
+    assert payload["applied"] is True and "capture" in payload["applied_fields"]
+    assert "已写入账号" in captured.err
+    assert "已写入账号" not in captured.out
+
+
+def test_failover_elevation_propagates_json_to_relaunch(
+    monkeypatch, capsys: pytest.CaptureFixture
+) -> None:
+    """审查 cli-api-6：failover --switch/--auto/--restore --json 提权重放要传 as_json。"""
+    from campusnet.cli import net as net_mod
+
+    seen: dict = {}
+    monkeypatch.setattr(net_mod, "_failover_needs_elevation", lambda args: True)
+
+    def fake_relaunch(log_name, label, as_json=False):  # noqa: ANN001, ANN202
+        seen.update(log_name=log_name, label=label, as_json=as_json)
+        return 0
+
+    monkeypatch.setattr(net_mod, "_relaunch_elevated", fake_relaunch)
+
+    assert cli.main(["failover", "--switch", "WLAN", "--json"]) == 0
+    assert seen == {
+        "log_name": "campusnet_failover_elevated.log",
+        "label": "failover",
+        "as_json": True,
+    }
+
+    assert cli.main(["failover", "--switch", "WLAN"]) == 0
+    assert seen["as_json"] is False
+
+
+def test_relaunch_elevated_uses_bootstart_powershell_env(
+    monkeypatch, tmp_path: Path, capsys: pytest.CaptureFixture
+) -> None:
+    """审查 ops-platform-8：cli/net 提权重放走 bootstart 的 powershell → pwsh 回退，
+    并给 PowerShell 子进程补回 PSModulePath。"""
+    import subprocess as subprocess_mod
+    import sys
+
+    from campusnet.cli import net as net_mod
+
+    monkeypatch.setattr("tempfile.gettempdir", lambda: str(tmp_path))
+    monkeypatch.setattr(sys, "argv", ["run.py", "tune", "--fix"])
+    monkeypatch.setattr(
+        "shutil.which", lambda name: "/usr/bin/pwsh" if name == "pwsh" else None
+    )
+    seen: dict = {}
+
+    class _Proc:
+        returncode = 0
+
+    def fake_run(cmd, timeout=None, **kwargs):  # noqa: ANN001, ANN003, ANN202
+        seen["cmd"] = cmd
+        seen["kwargs"] = kwargs
+        return _Proc()
+
+    monkeypatch.setattr(subprocess_mod, "run", fake_run)
+
+    rc = net_mod._relaunch_elevated("campusnet_tune_elevated.log", "tune")
+    capsys.readouterr()
+
+    assert rc == 0
+    assert seen["cmd"][0] == "/usr/bin/pwsh"
+    assert "PowerShell\\v1.0\\Modules" in seen["kwargs"]["env"]["PSModulePath"]
+
+
 # ---------- P3-58 / P3-59 install.sh ----------
 
 
@@ -381,3 +514,53 @@ def test_install_sh_python_candidates_and_arg_passthrough() -> None:
     assert proc.returncode == 0, proc.stderr
     preview = proc.stdout.split("setup", 1)[-1]
     assert "--with-browser" in preview and "--dry-run" not in preview
+
+
+def test_install_ps1_iterates_python_candidates(tmp_path: Path) -> None:
+    """审查 ops-platform-7：install.ps1 像 install.sh 一样逐个候选验版本，第一个候选
+    是旧版 / Store 占位时继续找后面的可用解释器，全部不行才 Die。"""
+    import os
+    import shutil
+    import subprocess
+
+    exe = shutil.which("powershell") or shutil.which("pwsh")
+    if not exe or os.name != "nt":
+        pytest.skip("需要 Windows PowerShell 才能执行 install.ps1 预演")
+    root = Path(__file__).resolve().parents[3]
+    script = root / "install.ps1"
+    text = script.read_text(encoding="utf-8-sig")
+    loop = text.split('foreach ($candidate in @("py", "python", "python3")) {', 1)[1].split(
+        "\n}", 1
+    )[0]
+    assert "& $candidate --version" in loop
+    assert "-ge 10" in loop
+
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    (bindir / "py.cmd").write_text("@echo off\r\necho Python 3.9.7\r\nexit /b 0\r\n", encoding="ascii")
+    (bindir / "python.cmd").write_text("@echo off\r\necho Python was not found\r\nexit /b 9009\r\n", encoding="ascii")
+    (bindir / "python3.cmd").write_text("@echo off\r\necho Python 3.12.4\r\nexit /b 0\r\n", encoding="ascii")
+    from campusnet.charset import decode_bytes
+
+    def probe(path_dir: Path) -> tuple[int, str]:
+        proc = subprocess.run(
+            [
+                exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script),
+                "-DryRun", "-InstallDir", str(tmp_path / "inst"),
+            ],
+            capture_output=True,
+            timeout=60,
+            env=dict(os.environ, PATH=str(path_dir)),
+        )
+        return proc.returncode, decode_bytes((proc.stdout or b"") + (proc.stderr or b""))
+
+    rc, out = probe(bindir)
+    assert rc == 0, out
+    assert "[OK]  Python：Python 3.12.4" in out
+
+    bad = tmp_path / "bad"
+    bad.mkdir()
+    (bad / "py.cmd").write_text("@echo off\r\necho Python 3.8.1\r\nexit /b 0\r\n", encoding="ascii")
+    rc, out = probe(bad)
+    assert rc == 1, out
+    assert "没找到 Python 3.10+" in out

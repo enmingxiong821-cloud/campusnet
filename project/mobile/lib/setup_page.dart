@@ -55,6 +55,9 @@ class _SetupPageState extends State<SetupPage> {
   }
 
   Future<void> _connect() async {
+    // 审查 extension-mobile-5：两个输入框的 onSubmitted 与按钮共用 _connect；并发进入
+    // 会各自探测、叠两个确认框、_save 两次（重复写存储/重复 onDone）。同步拦下重入。
+    if (_checking) return;
     final String baseUrl;
     final ({String url, String token}) relay;
     try {
@@ -68,15 +71,25 @@ class _SetupPageState extends State<SetupPage> {
       _checking = true;
       _error = '';
     });
+    try {
+      await _connectAfterValidate(baseUrl, relay);
+    } finally {
+      // _checking 覆盖整个流程（含确认对话框），结束/离开页面后才复位
+      if (mounted) setState(() => _checking = false);
+    }
+  }
+
+  Future<void> _connectAfterValidate(
+    String baseUrl,
+    ({String url, String token}) relay,
+  ) async {
     final probe = await pingDetailed(baseUrl);
     if (!mounted) return;
-    setState(() => _checking = false);
 
     if (probe.ok) {
       await _save(baseUrl, relay);
       return;
     }
-    if (!mounted) return;
     if (probe.tlsFailure) {
       // 审查 extension-mobile-12：https + 自签证书时不能只说「连不上」——
       // README 建议的 `serve --host 0.0.0.0 --tls` 默认就是自签证书，APP
@@ -145,6 +158,8 @@ class _SetupPageState extends State<SetupPage> {
   }
 
   Future<void> _save(String baseUrl, ({String url, String token}) relay) async {
+    // 审查 extension-mobile-5：保存前再确认一次页面仍在树上，避免关闭页面后写存储/调 onDone
+    if (!mounted) return;
     await widget.store.saveBaseUrl(baseUrl);
     await widget.store.saveRelay(url: relay.url, token: relay.token);
     if (!mounted) return;

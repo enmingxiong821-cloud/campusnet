@@ -337,7 +337,12 @@ def _find_logout_targets(
             continue
         if not _LOGOUT_WORD_RE.search(f"{text} {href}"):
             continue
-        url = urllib.parse.urljoin(base_url, href)
+        try:
+            url = urllib.parse.urljoin(base_url, href)
+        except ValueError:
+            # 门户页里的 href 是不可信输入：畸形 URL（如非法 IPv6 方括号）
+            # 只跳过这一条候选，不能终止整个通用注销（审查 login-protocols-3）。
+            continue
         if url.lower().startswith(("http://", "https://")) and _same_host(url, base_url):
             add(url, "GET", None, text or href)
 
@@ -346,7 +351,11 @@ def _find_logout_targets(
         hay = " ".join([action, *[str(v) for v in form.fields.values()]])
         if not _LOGOUT_WORD_RE.search(hay):
             continue
-        url = urllib.parse.urljoin(base_url, action or base_url)
+        try:
+            url = urllib.parse.urljoin(base_url, action or base_url)
+        except ValueError:
+            # 同 href：单个畸形表单 action 只跳过该候选（审查 login-protocols-3）。
+            continue
         if not url.lower().startswith(("http://", "https://")):
             continue
         if not _same_host(url, base_url):

@@ -835,8 +835,10 @@ def test_aggressive_restore_dry_run_lists_registry_deletes(monkeypatch: pytest.M
 def test_qos_policy_matches_pythonw_and_service_exe(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """审查 ops-platform-11：只写 python.exe 匹配不到 pythonw.exe（自启）与
-    campusnet.exe（冻结版）；策略条件要覆盖这些进程名，旧条件不全时删掉重建。"""
+    """审查 ops-platform-11 / ops-platform-2：只写 python.exe 匹配不到 pythonw.exe
+    （自启）与 campusnet.exe（冻结版）；且 New-NetQosPolicy 的
+    -AppPathNameMatchCondition 是 String 单值参数，必须按进程名逐个建策略
+    （CampusNet-Priority-1..N），不能把 $want 数组传进去。"""
     monkeypatch.setattr(
         sp, "_qos_app_names", lambda: ["python.exe", "pythonw.exe", "campusnet.exe"]
     )
@@ -845,12 +847,126 @@ def test_qos_policy_matches_pythonw_and_service_exe(
 
     for name in ("python.exe", "pythonw.exe", "campusnet.exe"):
         assert "'" + name + "'" in script
-    assert "AppPathNameMatchCondition $want" in script
+    # 单值传参：每个策略只收 $want[$i]，绝不把整个数组塞给 -AppPathNameMatchCondition
+    assert "-AppPathNameMatchCondition $want[$i]" in script
+    assert "AppPathNameMatchCondition $want " not in script
+    assert "-Name ($prefix + '-' + ($i + 1))" in script
     assert "Remove-NetQosPolicy" in script
     assert "DSCPAction 46" in script
+    # 旧策略（含旧版单个 CampusNet-Priority）按前缀清理
+    assert "like ($prefix + '*')" in script
 
     remove_script = sp._qos_policy_command(True)[-1]
-    assert "Remove-NetQosPolicy -Name 'CampusNet-Priority'" in remove_script
+    assert "like ($prefix + '*')" in remove_script
+    assert "Remove-NetQosPolicy -Name" in remove_script
+
+
+def _real_powershell() -> str:
+    import shutil
+
+    exe = shutil.which("powershell") or shutil.which("pwsh")
+    if not exe:
+        pytest.skip("没有 PowerShell，跳过真机脚本验证")
+    return exe
+
+
+def test_new_netqospolicy_apppath_param_is_single_string() -> None:
+    """审查 ops-platform-2：在真实 PowerShell 上确认 -AppPathNameMatchCondition
+    是 System.String 单值参数（传数组会参数绑定失败）。"""
+    import subprocess
+
+    exe = _real_powershell()
+    probe = (
+        "$c = Get-Command New-NetQosPolicy -ErrorAction SilentlyContinue;"
+        "if (-not $c) { 'MISSING' } else { "
+        "$c.Parameters['AppPathNameMatchCondition'].ParameterType.FullName }"
+    )
+    proc = subprocess.run(
+        [exe, "-NoProfile", "-NonInteractive", "-Command", probe],
+        capture_output=True,
+        timeout=60,
+    )
+    out = proc.stdout.decode("utf-8", errors="replace").strip()
+    if out == "MISSING":
+        pytest.skip("本机 PowerShell 没有 NetQos 模块")
+    assert out == "System.String"
+
+
+_QOS_STUB = """
+$ErrorActionPreference = 'Stop'
+$log = '__LOG__'
+__SEED__
+function Get-NetQosPolicy { [CmdletBinding()] param([string]$Name) return $global:pol }
+function Remove-NetQosPolicy { [CmdletBinding()] param([Parameter(Mandatory=$true)][string]$Name, [switch]$Confirm) Add-Content -Path $log -Value ("REMOVE|" + $Name); $global:pol = @($global:pol | Where-Object { $_.Name -ne $Name }) }
+function New-NetQosPolicy { [CmdletBinding()] param([Parameter(Mandatory=$true)][string]$Name, [Parameter(Mandatory=$true)][string]$AppPathNameMatchCondition, [int]$DSCPAction, [string]$NetworkProfile) Add-Content -Path $log -Value ("NEW|" + $Name + "|" + $AppPathNameMatchCondition + "|" + $DSCPAction); $global:pol += [pscustomobject]@{ Name = $Name; AppPathNameMatchCondition = $AppPathNameMatchCondition } }
+"""
+
+
+def test_qos_script_runs_against_real_powershell_with_single_string_params(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """审查 ops-platform-2：把生成的脚本放进真实 PowerShell 跑，桩函数用 [string]
+    重现 CDXML cmdlet 的参数绑定——旧脚本把 $want 数组传进去会立刻转换失败；
+    新脚本应删掉旧版单个 CampusNet-Priority，再逐个建 CampusNet-Priority-1..3。"""
+    import subprocess
+
+    exe = _real_powershell()
+    monkeypatch.setattr(
+        sp, "_qos_app_names", lambda: ["python.exe", "pythonw.exe", "campusnet.exe"]
+    )
+    script = sp._qos_policy_command(False)[-1]
+    log = tmp_path / "qos.log"
+    harness = _QOS_STUB.replace("__LOG__", str(log).replace("'", "''")).replace(
+        "__SEED__",
+        "$global:pol = @([pscustomobject]@{ Name = 'CampusNet-Priority'; "
+        "AppPathNameMatchCondition = 'python.exe' })",
+    ) + script
+    proc = subprocess.run(
+        [exe, "-NoProfile", "-NonInteractive", "-Command", harness],
+        capture_output=True,
+        timeout=60,
+    )
+
+    assert proc.returncode == 0, proc.stderr.decode("utf-8", errors="replace")
+    assert log.read_text(encoding="utf-8").splitlines() == [
+        "REMOVE|CampusNet-Priority",
+        "NEW|CampusNet-Priority-1|python.exe|46",
+        "NEW|CampusNet-Priority-2|pythonw.exe|46",
+        "NEW|CampusNet-Priority-3|campusnet.exe|46",
+    ]
+
+
+def test_qos_script_idempotent_when_policies_match(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """已有逐进程匹配的 CampusNet-Priority-1..3 时脚本直接 exit 0，不删不建。"""
+    import subprocess
+
+    exe = _real_powershell()
+    monkeypatch.setattr(
+        sp, "_qos_app_names", lambda: ["python.exe", "pythonw.exe", "campusnet.exe"]
+    )
+    script = sp._qos_policy_command(False)[-1]
+    log = tmp_path / "qos.log"
+    seed = (
+        "$global:pol = @("
+        "[pscustomobject]@{ Name = 'CampusNet-Priority-1'; AppPathNameMatchCondition = 'python.exe' },"
+        "[pscustomobject]@{ Name = 'CampusNet-Priority-2'; AppPathNameMatchCondition = 'pythonw.exe' },"
+        "[pscustomobject]@{ Name = 'CampusNet-Priority-3'; AppPathNameMatchCondition = 'campusnet.exe' })"
+    )
+    harness = (
+        _QOS_STUB.replace("__LOG__", str(log).replace("'", "''")).replace("__SEED__", seed)
+        + "Add-Content -Path $log -Value 'START';"
+        + script
+    )
+    proc = subprocess.run(
+        [exe, "-NoProfile", "-NonInteractive", "-Command", harness],
+        capture_output=True,
+        timeout=60,
+    )
+
+    assert proc.returncode == 0, proc.stderr.decode("utf-8", errors="replace")
+    assert log.read_text(encoding="utf-8").splitlines() == ["START"]
 
 
 def test_qos_app_names_cover_pythonw_and_frozen_exe(

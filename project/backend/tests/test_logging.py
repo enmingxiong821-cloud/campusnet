@@ -283,3 +283,46 @@ def test_setup_reinstalls_when_path_changes(tmp_path, monkeypatch) -> None:  # n
         if isinstance(item, logging_setup._SinkHandler)
     ]
     assert len(handlers) == 1
+
+
+def test_print_output_scrubbed_before_landing_in_log_file(tmp_path, monkeypatch) -> None:  # noqa: ANN001
+    """security-surface-2：print 落盘前同样脱敏，令牌/口令不原样进日志文件。"""
+    monkeypatch.setenv("CAMPUSNET_LOG_DIR", str(tmp_path))
+    target = logging_setup.setup_logging()
+
+    assert target is not None
+    print(
+        "portal http://1.2.3.4/eportal/index.jsp?wlanuserip=1&token=tok-123 "
+        "passwd=hunter2"
+    )
+    text = target.read_text(encoding="utf-8")
+    assert "hunter2" not in text
+    assert "tok-123" not in text
+    assert "passwd=[REDACTED]" in text
+
+
+def test_tee_stream_scrubs_only_sink(tmp_path) -> None:  # noqa: ANN001
+    """security-surface-2：终端照原样显示，落盘那份过脱敏。"""
+
+    class Inner:
+        encoding = "utf-8"
+
+        def __init__(self) -> None:
+            self.chunks: list[str] = []
+
+        def write(self, text: str) -> int:
+            self.chunks.append(text)
+            return len(text)
+
+        def flush(self) -> None:
+            return None
+
+    sink = logging_setup._DailySink(tmp_path, 7)
+    inner = Inner()
+    tee = logging_setup._TeeStream(inner, sink)
+
+    assert tee.write("token=abc123\n") == len("token=abc123\n")
+    assert inner.chunks == ["token=abc123\n"]
+    logged = sink.current_path().read_text(encoding="utf-8")
+    assert "abc123" not in logged
+    assert "token=[REDACTED]" in logged

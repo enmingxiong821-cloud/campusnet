@@ -370,7 +370,9 @@ def test_wake_armed_fix_runs_even_when_hid_devices_listed(
 
     assert item.status == powerprep.FIXED
     assert ["powercfg", "/deviceenablewake", nic] in calls
-    assert ["powercfg", "/deviceenablewake", "以太网"] in calls
+    # 审查 ops-platform-4：适配器别名（「以太网」）不在 wake_programmable 里，
+    # /deviceenablewake 不认它，传进去只会误报修改失败。
+    assert ["powercfg", "/deviceenablewake", "以太网"] not in calls
 
 
 def test_sleep_timeout_variants(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -680,6 +682,8 @@ def test_wake_armed_fix_enables_adapter(monkeypatch: pytest.MonkeyPatch) -> None
 
     def fake_run(args, timeout=20):  # noqa: ANN001, ANN202
         calls.append(list(args))
+        if args[:2] == ["powercfg", "/devicequery"] and args[-1] == "wake_programmable":
+            return True, "eth0"
         if args[:2] == ["powercfg", "/devicequery"]:
             return True, ""
         return True, ""
@@ -693,9 +697,65 @@ def test_wake_armed_fix_enables_adapter(monkeypatch: pytest.MonkeyPatch) -> None
 def test_wake_armed_fix_requires_admin(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(powerprep, "_wake_magic_adapters", lambda: (["eth0"], []))
     monkeypatch.setattr(powerprep, "_is_admin", lambda: False)
-    monkeypatch.setattr(powerprep, "_run", lambda args, timeout=20: (True, ""))
+
+    def fake_run(args, timeout=20):  # noqa: ANN001, ANN202
+        if args[:2] == ["powercfg", "/devicequery"] and args[-1] == "wake_programmable":
+            return True, "eth0"
+        return True, ""
+
+    monkeypatch.setattr(powerprep, "_run", fake_run)
     item = powerprep._check_wake_armed(fix=True)
     assert item.status == powerprep.MANUAL and "管理员" in item.detail
+
+
+def test_wake_armed_fix_does_not_pass_alias_to_deviceenablewake(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """审查 ops-platform-4：只允许 wake_programmable 里的设备描述；适配器别名
+    即使来自 _wake_magic_adapters 也绝不传给 powercfg /deviceenablewake。"""
+    monkeypatch.setattr(powerprep, "_physical_adapter_identifiers", lambda: ["以太网", "Realtek NIC"])
+    monkeypatch.setattr(powerprep, "_wake_magic_adapters", lambda: ([], ["以太网"]))
+    monkeypatch.setattr(powerprep, "_is_admin", lambda: True)
+    calls: list[list[str]] = []
+
+    def fake_run(args, timeout=20):  # noqa: ANN001, ANN202
+        calls.append(list(args))
+        if args[:2] == ["powercfg", "/devicequery"] and args[-1] == "wake_armed":
+            return True, "HID Keyboard Device (002)"
+        return True, ""
+
+    monkeypatch.setattr(powerprep, "_run", fake_run)
+
+    item = powerprep._check_wake_armed(fix=True)
+
+    assert item.status == powerprep.MANUAL
+    assert not any(c[:2] == ["powercfg", "/deviceenablewake"] for c in calls)
+
+
+def test_wake_armed_fix_skips_devices_already_armed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """审查 ops-platform-4：已出现在 wake_armed 里的设备不再重复 enablewake。"""
+    monkeypatch.setattr(powerprep, "_wake_magic_adapters", lambda: (["eth0"], []))
+    monkeypatch.setattr(powerprep, "_is_admin", lambda: True)
+    calls: list[list[str]] = []
+    matched = iter([[], ["eth0"]])  # wake_armed 比对无命中；programmable 命中但已在名单里
+
+    def fake_run(args, timeout=20):  # noqa: ANN001, ANN202
+        calls.append(list(args))
+        if args[:2] == ["powercfg", "/devicequery"] and args[-1] == "wake_armed":
+            return True, "eth0"
+        if args[:2] == ["powercfg", "/devicequery"] and args[-1] == "wake_programmable":
+            return True, "eth0"
+        return True, ""
+
+    monkeypatch.setattr(powerprep, "_run", fake_run)
+    monkeypatch.setattr(powerprep, "_match_wake_devices", lambda devices, ids: next(matched))
+
+    item = powerprep._check_wake_armed(fix=True)
+
+    assert item.status == powerprep.MANUAL
+    assert not any(c[:2] == ["powercfg", "/deviceenablewake"] for c in calls)
 
 
 # ------------------------------------------- 审查 P3-92：PowerShell 回退与 PSModulePath

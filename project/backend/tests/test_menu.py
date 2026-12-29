@@ -367,14 +367,14 @@ def test_guided_add_without_candidates(monkeypatch) -> None:  # noqa: ANN001
 
 def test_relaunch_elevated_without_powershell(monkeypatch) -> None:  # noqa: ANN001
     """没有 PowerShell 时返回失败码，不能让用户看到 traceback。"""
-    monkeypatch.setattr(menu_mod.shutil, "which", lambda _name: None)
+    monkeypatch.setattr("shutil.which", lambda _name: None)
 
     assert menu_mod._relaunch_elevated(["bootstart", "install"]) == 1
 
 
 def test_relaunch_elevated_runs_and_reports(monkeypatch) -> None:  # noqa: ANN001
     calls: list[list[str]] = []
-    monkeypatch.setattr(menu_mod.shutil, "which", lambda _name: "powershell")
+    monkeypatch.setattr("shutil.which", lambda _name: "powershell")
     monkeypatch.setattr(
         menu_mod.subprocess,
         "run",
@@ -389,7 +389,7 @@ def test_relaunch_elevated_runs_and_reports(monkeypatch) -> None:  # noqa: ANN00
 
 def test_relaunch_elevated_reports_child_failure(monkeypatch) -> None:  # noqa: ANN001
     """提权成功但子命令失败时不能再报成功。"""
-    monkeypatch.setattr(menu_mod.shutil, "which", lambda _name: "powershell")
+    monkeypatch.setattr("shutil.which", lambda _name: "powershell")
     monkeypatch.setattr(
         menu_mod.subprocess,
         "run",
@@ -400,7 +400,7 @@ def test_relaunch_elevated_reports_child_failure(monkeypatch) -> None:  # noqa: 
 
 
 def test_relaunch_elevated_swallows_oserror(monkeypatch) -> None:  # noqa: ANN001
-    monkeypatch.setattr(menu_mod.shutil, "which", lambda _name: "powershell")
+    monkeypatch.setattr("shutil.which", lambda _name: "powershell")
 
     def boom(*args, **kwargs):
         raise OSError("spawn failed")
@@ -408,6 +408,26 @@ def test_relaunch_elevated_swallows_oserror(monkeypatch) -> None:  # noqa: ANN00
     monkeypatch.setattr(menu_mod.subprocess, "run", boom)
 
     assert menu_mod._relaunch_elevated(["power", "off"]) == 1
+
+
+def test_relaunch_elevated_injects_psmodulepath_and_pwsh_fallback(monkeypatch) -> None:  # noqa: ANN001
+    """审查 ops-platform-8：提权重跑走 bootstart 的 powershell → pwsh 回退，
+    并给子进程补回 PowerShell 自带模块目录（PSModulePath）。"""
+    seen: dict = {}
+    monkeypatch.setattr(
+        "shutil.which", lambda name: "/usr/bin/pwsh" if name == "pwsh" else None
+    )
+
+    def fake_run(args, **kwargs):  # noqa: ANN001, ANN003, ANN202
+        seen["args"] = args
+        seen["kwargs"] = kwargs
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(menu_mod.subprocess, "run", fake_run)
+
+    assert menu_mod._relaunch_elevated(["power", "off"]) == 0
+    assert seen["args"][0] == "/usr/bin/pwsh"
+    assert "PowerShell\\v1.0\\Modules" in seen["kwargs"]["env"]["PSModulePath"]
 
 
 def test_register_bootstart_aborts_on_interrupt(monkeypatch) -> None:  # noqa: ANN001

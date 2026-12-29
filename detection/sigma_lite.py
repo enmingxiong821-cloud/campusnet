@@ -3,7 +3,7 @@
 支持的范围刻意很小，够覆盖 `detection/rules/*.yml` 里的规则即可：
 
 - logsource：`product` / `service` / `category` 全等匹配；
-- 字段条件：等值、`|contains`、`|startswith`、`|endswith`、`|re`、`|all`、
+- 字段条件：等值、`|contains`、`|startswith`、`|endswith`（支持 `*` / `?` 通配）、`|re`、`|all`、
   以及未加修饰符时的 `*` / `?` 通配；
 - 条件表达式：`and` / `or` / `not` / 括号、`1 of x*`、`all of them`；
 - 聚合：`selection | count() by Field > N`（时间窗由回放输入保证，规则里的
@@ -33,6 +33,7 @@ AGG_RE = re.compile(
 )
 QUANTIFIER_RE = re.compile(r"\b(1|all)\s+of\s+([A-Za-z_][A-Za-z0-9_*]*)", re.I)
 ALLOWED_MODIFIERS = frozenset({"all", "contains", "startswith", "endswith", "re"})
+CONDITION_KEYWORDS = frozenset({"and", "or", "not", "of", "all", "them", "count", "by"})
 
 
 class RuleError(ValueError):
@@ -87,14 +88,33 @@ def validate_rule(rule: dict[str, Any]) -> list[str]:
         # 不能等到求值（甚至日志里没有同 logsource 事件时静默跳过）才炸。
         _validate_selection(name, body, issues)
     condition_text = str(detection["condition"])
-    base_condition, _, agg_clause = condition_text.partition("|")
-    if agg_clause and not AGG_RE.match(agg_clause):
-        issues.append(f"不支持的聚合条件：{agg_clause.strip() or '(空)'}")
+    base_condition, has_agg, agg_clause = condition_text.partition("|")
+    # 审查 detection-audit-3：只要含 "|" 就必须有合法聚合子句，悬空竖线不能过校验
+    if has_agg:
+        if not agg_clause.strip():
+            issues.append("不支持的聚合条件：(空)")
+        elif not AGG_RE.match(agg_clause):
+            issues.append(f"不支持的聚合条件：{agg_clause.strip()}")
+    # 审查 detection-audit-3：空 condition 求值时静默不命中，校验阶段必须拦下
+    base_text = base_condition.strip()
+    if not base_text:
+        issues.append("condition 条件不能为空")
+    else:
+        try:
+            tokens = _tokenize(base_text)
+        except RuleError as exc:
+            issues.append(str(exc))
+        else:
+            if not tokens:
+                issues.append("condition 条件不能为空")
     # 审查 P2-68：token 正则必须含 `*`，否则 `1 of selection_*` 会被截成
     # `selection_` 而误报不存在；量词模式本身也要能匹配到至少一个 selection。
-    referenced = set(
-        re.findall(r"[A-Za-z_][A-Za-z0-9_*]*", base_condition)
-    ) - {"and", "or", "not", "of", "all", "them", "count", "by"}
+    # 审查 detection-audit-3：关键字按大小写不敏感剔除，与求值器 .lower() 一致。
+    referenced = {
+        token
+        for token in re.findall(r"[A-Za-z_][A-Za-z0-9_*]*", base_condition)
+        if token.casefold() not in CONDITION_KEYWORDS
+    }
     for token in referenced:
         if token in names:
             continue
@@ -183,6 +203,10 @@ def _match_one(actual: Any, expected: Any, modifier: str) -> bool:
     if modifier == "startswith":
         return a.startswith(e)
     if modifier == "endswith":
+        # 审查 detection-audit-1：|endswith 支持 * / ? 通配（如 \campusnet-*.exe
+        # 匹配冻结单文件 exe 的带版本号文件名），与 Sigma 语义一致。
+        if "*" in e or "?" in e:
+            return _wildcard_regex("*" + e).match(a) is not None
         return a.endswith(e)
     if modifier == "":
         if "*" in e or "?" in e:

@@ -14,7 +14,6 @@ from __future__ import annotations
 import ipaddress
 import os
 import re
-import shutil
 import socket
 import subprocess
 import time
@@ -44,13 +43,23 @@ _POSIX_IFCONFIG_INET6_RE = re.compile(r"^\s+inet6\s+([0-9a-fA-F:]+)")
 
 
 def _powershell_exe() -> str:
-    return shutil.which("powershell") or shutil.which("pwsh") or "powershell"
+    """审查 ops-platform-8：统一走 bootstart 的 powershell → pwsh 回退探测。"""
+    from .bootstart import powershell_exe
+
+    return powershell_exe() or "powershell"
 
 
 def _run(args: list[str], timeout: float = PS_TIMEOUT) -> tuple[bool, str]:
     kwargs: dict[str, Any] = {}
     if os.name == "nt":
         kwargs["creationflags"] = CREATE_NO_WINDOW
+    if args:
+        from .bootstart import is_powershell_command, powershell_env
+
+        if is_powershell_command(args[0]):
+            # 审查 ops-platform-8：补回 PowerShell 自带模块目录，避免 PSModulePath
+            # 被改坏时 Get-NetIPAddress 加载失败、体检误报没有 IPv6 地址。
+            kwargs["env"] = powershell_env()
     try:
         proc = subprocess.run(args, capture_output=True, timeout=timeout, **kwargs)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:

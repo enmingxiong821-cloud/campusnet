@@ -42,6 +42,35 @@ def test_versioned_keeps_non_api_paths() -> None:
     assert openapi.versioned("/api/accounts/{id}/login") == "/api/v1/accounts/{id}/login"
 
 
+def test_operation_tags_use_resource_segment() -> None:
+    """审查 cli-api-1：tags 取 /api/<资源> 段，不再取到 {id} / 动作名 / 回落 system。"""
+    assert openapi._tag("/api/accounts/{id}/login") == "accounts"
+    assert openapi._tag("/api/accounts") == "accounts"
+    assert openapi._tag("/api/ddns/update") == "ddns"
+    assert openapi._tag("/api/speed/history/clear") == "speed"
+    assert openapi._tag("/api/health") == "health"
+    assert openapi._tag("/api") == "system"
+    assert openapi._tag("/healthz") == "system"
+
+
+def test_spec_tags_never_holder_or_action_names(store) -> None:  # noqa: ANN001
+    routes = _routes(store)
+    spec = openapi.build(routes)
+
+    tags = {
+        tag
+        for methods in spec["paths"].values()
+        for operation in methods.values()
+        for tag in operation["tags"]
+    }
+    assert not (tags & {"{id}", "{action}", "update", "history", "clear"})
+    for method, path in routes:
+        entry = spec["paths"][openapi.versioned(path)][method.lower()]
+        assert entry["tags"] == [openapi._tag(path)]
+    assert spec["paths"][openapi.versioned("/api/accounts/{id}/login")]["post"]["tags"] == ["accounts"]
+    assert spec["paths"][openapi.versioned("/api/accounts")]["get"]["tags"] == ["accounts"]
+
+
 def test_every_operation_has_a_summary(store) -> None:  # noqa: ANN001
     spec = openapi.build(_routes(store))
 

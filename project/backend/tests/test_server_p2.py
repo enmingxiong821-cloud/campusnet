@@ -310,16 +310,24 @@ def test_confirm_string_is_not_accepted(api: _Api, monkeypatch: pytest.MonkeyPat
     assert calls == []
 
 
-def test_speed_fix_string_booleans_rejected(api: _Api, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_speed_fix_string_booleans_rejected(
+    api: _Api, store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """{"restore": "false"} 不能再被当成真去恢复默认（审查 P2-32）。"""
     from campusnet import speedup as speedup_mod
 
     calls: list[str] = []
+    dns_calls: list[int] = []
     monkeypatch.setattr(
         speedup_mod, "restore_defaults", lambda **k: calls.append("restore") or []
     )
     monkeypatch.setattr(
         speedup_mod, "apply_fixes", lambda **k: calls.append("apply") or []
+    )
+    monkeypatch.setattr(
+        speedup_mod,
+        "dns_target_interface",
+        lambda: dns_calls.append(1) or "Eth0",
     )
 
     for body in (
@@ -330,9 +338,12 @@ def test_speed_fix_string_booleans_rejected(api: _Api, monkeypatch: pytest.Monke
         status, data = call(f"{api}/api/speed/fix", "POST", body)
         assert status == 400 and data["ok"] is False, body
     assert calls == []
+    assert dns_calls == []
 
     status, _ = call(f"{api}/api/speed/fix", "POST", {"confirm": True, "dns": True})
     assert status == 200 and calls == ["apply"]
+    assert dns_calls == [1], "include_dns 时应解析目标网卡"
+    assert store.get_setting("tune_dns_interface") == "Eth0"
 
 
 def test_ddns_and_failover_boolean_fields_strict(

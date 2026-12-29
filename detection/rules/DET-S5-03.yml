@@ -19,6 +19,8 @@ detection:
     Image|endswith:
     - \python.exe
     - \pythonw.exe
+    - \campusnet.exe
+    - \campusnet-*.exe
     TargetFilename|endswith: campusnet-credentials.json
   condition: selection
 falsepositives:

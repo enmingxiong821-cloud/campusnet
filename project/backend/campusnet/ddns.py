@@ -906,16 +906,33 @@ def update(
     dry_run: bool = False,
     force: bool = False,
     timeout: float = 10.0,
+    stop: Any = None,
 ) -> dict[str, Any]:
-    """取值 → 逐域名比对上次 → 调服务商；未变且未 force 的域名跳过。"""
+    """取值 → 逐域名比对上次 → 调服务商；未变且未 force 的域名跳过。
+
+    stop（threading.Event 或 None）置位后不再发起后续域名请求、不写库
+    （审查 monitor-concurrency-3）。
+    """
     config = load_config(store)
     if not configured(config):
         raise DdnsError("DDNS 未配置：先跑 `campusnet ddns --configure ...`")
     domains = list(config.get("domains") or [config["domain"]])
     provider = str(config.get("provider") or "cloudflare")
     record_type = str(config.get("record_type") or "A").upper()
-    current = _current_for_config(config, timeout=min(timeout, 5.0))
     ttl = int(config.get("ttl") or DEFAULT_TTL)
+    if stop is not None and stop.is_set():
+        return {
+            "ok": False,
+            "stopped": True,
+            "provider": provider,
+            "domain": domains[0],
+            "domains": domains,
+            "ip": "",
+            "type": record_type,
+            "ttl": ttl,
+            "results": [],
+        }
+    current = _current_for_config(config, timeout=min(timeout, 5.0))
     last = _last_ip(store)
     record_map = _record_map(last)
     if dry_run:
@@ -960,6 +977,21 @@ def update(
     results = []
     errors: list[dict[str, str]] = []
     for domain in domains:
+        if stop is not None and stop.is_set():
+            # 审查 monitor-concurrency-3：停止指令置位后不再发后续域名请求，
+            # 也不写库/事件/通知。
+            return {
+                "ok": False,
+                "stopped": True,
+                "provider": provider,
+                "domain": domains[0],
+                "domains": domains,
+                "ip": current["ip"],
+                "type": record_type,
+                "source": current["source"],
+                "ttl": ttl,
+                "results": results,
+            }
         old = _last_for(last, record_map, domain)
         if _same_record(old, current["ip"], provider, record_type) and not force:
             results.append(
@@ -1044,25 +1076,40 @@ def update(
     return out
 
 
-def maybe_update(store: Store, timeout: float = 6.0) -> dict[str, Any] | None:
-    """监控调用入口：未启用/未配置返回 None；按 interval 节流。"""
+def maybe_update(
+    store: Store, timeout: float = 6.0, stop: Any = None
+) -> dict[str, Any] | None:
+    """监控调用入口：未启用/未配置返回 None；按 interval 节流。
+
+    stop（threading.Event 或 None）置位时不写节流键、不再发起更新请求
+    （审查 monitor-concurrency-3）。
+    """
     config = load_config(store)
     if not config.get("enabled") or not configured(config):
+        return None
+    if stop is not None and stop.is_set():
         return None
     try:
         last_attempt = float(store.get_setting(ATTEMPT_KEY, 0) or 0)
     except (TypeError, ValueError):
         last_attempt = 0.0
     interval = max(MIN_INTERVAL, int(config.get("interval") or DEFAULT_INTERVAL))
-    if time.time() - last_attempt < interval:
+    # 审查 monitor-concurrency-5：墙钟回拨后 now - last 为负，旧写法 `< interval`
+    # 恒成立，DDNS 自动更新会静默停摆到时钟追上；负差值立即放行
+    # （与 usage.maybe_sample 同口径）。
+    if last_attempt and 0 <= time.time() - last_attempt < interval:
         return None
     try:
         store.set_setting(ATTEMPT_KEY, time.time())
     except Exception:  # noqa: BLE001
         pass
     try:
+        if stop is not None:
+            return update(store, timeout=timeout, stop=stop)
         return update(store, timeout=timeout)
     except DdnsError as exc:
+        if stop is not None and stop.is_set():
+            return {"ok": False, "stopped": True, "error": str(exc)}
         try:
             store.add_event(f"DDNS 更新失败：{exc}", level="warning", stage="ddns")
         except Exception:  # noqa: BLE001

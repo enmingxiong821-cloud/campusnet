@@ -543,6 +543,8 @@
           <button class="ghost" id="btnDetectPortal">检测门户地址</button>
           <span class="hint" id="detectResult"></span>
         </div>
+        <!-- 审查 frontend-web-5：/api/settings 首次加载失败后常驻显示原因，轮询会自动补读 -->
+        <div class="hint" id="settingsLoadHint" style="color:var(--err);margin-top:8px"></div>
         <label style="margin-top:18px"><span class="lbl">用于检测门户地址的探测网址</span>
           <input id="setDetectUrl" value="http://www.msftconnecttest.com/connecttest.txt">
         </label>
@@ -829,8 +831,12 @@ async function api(path, opts = {}) {
         throw te;
       }
       const ct = (res.headers.get('content-type') || '').toLowerCase();
+      // 审查 frontend-web-1：给合成错误对象打标记。allowNotOk 调用点（DDNS/测速/无线/用量）
+      // 只该在「服务真的回了业务失败」时按分项结果继续走；响应根本不是 JSON 时这是
+      // api() 自己合成的错误，必须照常抛错，否则会拿 undefined 当业务结果继续算成功。
       return {
         ok: false,
+        synth: true,
         error: ct.includes('json')
           ? `响应不是 JSON（HTTP ${res.status}）`
           : `响应不是 JSON（HTTP ${res.status}）：当前页面不是控制台服务页面，请改用 campusnet console 打开的地址`,
@@ -858,7 +864,7 @@ async function api(path, opts = {}) {
     showAuth('会话已失效，请重新输入控制台令牌');
   }
   const notOk = !!(data && data.ok === false);
-  if (!res.ok || (notOk && !allowNotOk)) {
+  if (!res.ok || (notOk && (!allowNotOk || data.synth))) {
     // 测速接口失败时给的是 errors 数组（每条流的异常）而不是 error 字符串；
     // 部分接口（wifi/connect）给的是 detail / message；不带出来就会退化成
     // 「HTTP 200」，用户看不懂。完整响应体挂到 err.data 上供调用方按需读取。
@@ -1182,7 +1188,11 @@ function lastResultMap() {
 function accountSkipText(a, map) {
   const r = (map || lastResultMap())[a.id];
   if (!r || !r.skipped) return '';
-  return r.reason === 'match_skip' ? '按规则跳过' : '已跳过';
+  // 审查 frontend-web-2：只有「按规则跳过」且账号本身还没有结论（last_state=unknown）
+  // 才显示跳过徽标。interrupted（停止监控打断本轮）只是没检测，账号保留上一轮真实状态；
+  // 手动登录成功后 last_state 已是 logged_in，也不能再被旧的 match_skip 结果盖住。
+  if (r.reason === 'match_skip' && a.last_state === 'unknown') return '按规则跳过';
+  return '';
 }
 
 /**
@@ -1709,14 +1719,18 @@ async function probeNow() {
     const bad = results.filter(x => ['offline', 'failed'].includes(x.state));
     // 审查 frontend-web-11：按网络规则跳过（skipped）的账号不是「在线未确认」，
     // 不能算进异常汇总。
-    const unconfirmed = results.filter(x => !x.online && !x.skipped && !['offline', 'failed'].includes(x.state));
+    // 审查 frontend-web-3：手动下线暂停（state=paused）是用户主动选的，不是「在线未确认」；
+    // 单独计数，且不参与告警色判定。
+    const unconfirmed = results.filter(x => !x.online && !x.skipped && !['offline', 'failed'].includes(x.state) && x.state !== 'paused');
     const skipped = results.filter(x => x.skipped);
+    const paused = results.filter(x => x.state === 'paused');
     const summary = [`${results.length} 个账号`];
     if (bad.length) summary.push(`${bad.length} 个掉线`);
     if (unconfirmed.length) summary.push(`${unconfirmed.length} 个在线未确认`);
     if (skipped.length) summary.push(`${skipped.length} 个按规则跳过`);
+    if (paused.length) summary.push(`${paused.length} 个已下线暂停`);
     const allClear = !results.length ? '没有可检测账号'
-      : !bad.length && !unconfirmed.length && !skipped.length ? '全部在线'
+      : !bad.length && !unconfirmed.length && !skipped.length && !paused.length ? '全部在线'
       : summary.join('，');
     toast(allClear, bad.length ? 'err' : unconfirmed.length ? '' : 'ok');
     await pollProgress();        // 收尾再拉一次，拿到最后几条
@@ -1759,7 +1773,10 @@ for (const id of SETTINGS_FIELDS) {
   el.addEventListener('change', () => { settingsDirty = true; });
 }
 
-async function loadSettings() {
+// 审查 frontend-web-5：设置页首次加载失败后，轮询按此计数节流补读（每 3 轮一次）。
+let _settingsRetryTick = 0;
+
+async function loadSettings(opts = {}) {
   // 已成功加载后仍有未保存修改时不自动回填（原语义）；从未加载成功时不受脏标记
   // 阻塞，否则默认值上误输入一次就再也读不回服务端设置。
   if (settingsLoaded && settingsDirty) {
@@ -1797,10 +1814,15 @@ async function loadSettings() {
     settingsLoaded = true;
     settingsDirty = false;
     $('btnSaveSettings').disabled = false;
+    if ($('settingsLoadHint')) $('settingsLoadHint').textContent = '';
   } catch (e) {
     // 没成功读回过就不要放行保存（成功读过时表单里仍是上次的服务端值，可以保留）。
     if (!settingsLoaded) $('btnSaveSettings').disabled = true;
-    toast('加载设置失败: ' + e.message, 'err');
+    // 审查 frontend-web-5：失败原因常驻显示在页内（toast 几秒就消失），轮询会自动补读。
+    if (!settingsLoaded && $('settingsLoadHint')) {
+      $('settingsLoadHint').textContent = `加载设置失败：${e.message}。正在自动重试；恢复前无法保存，以免用默认值覆盖服务端配置。`;
+    }
+    if (!opts.silent) toast('加载设置失败: ' + e.message, 'err');
   }
 }
 
@@ -2583,7 +2605,7 @@ function selectTab(t) {
     $('tab-' + k).hidden = k !== t.dataset.tab;
   });
   if (t.dataset.tab === 'events') loadEvents();
-  if (t.dataset.tab === 'net') { loadQuality(); loadSpeed(); loadSpeedHistory(); loadPlugins(); }
+  if (t.dataset.tab === 'net') { loadQuality(); loadSpeed(); loadSpeedHistory(); loadPlugins(); loadUsageHistory(); }
   if (t.dataset.tab === 'power') loadPower();
   if (t.dataset.tab === 'settings') { loadSettings(); loadBootstart(); }
 }
@@ -2901,6 +2923,8 @@ $('authForm').onsubmit = async e => {
     authAuthenticated = true;
     hideAuth();
     await refresh();
+    // 审查 frontend-web-4：令牌模式下启动时没调过 loadUsageHistory，登录成功补一次。
+    loadUsageHistory();
   } catch (err) {
     $('authHint').textContent = err.message || '令牌不正确';
   }
@@ -2952,6 +2976,8 @@ async function claimPairFromHash() {
     authAuthenticated = true;
     hideAuth();
     await refresh();
+    // 审查 frontend-web-4：配对成功同样要加载会话用量（启动路径命中配对时直接 return）。
+    loadUsageHistory();
     toast('配对成功', 'ok');
     return true;
   } catch (e) {
@@ -3003,16 +3029,25 @@ state.timer = setInterval(async () => {
   try {
     // initAuth 只在启动时跑一次。启动那一刻服务可能还没就绪（刚开机、程序在初始化），
     // 不在这里重试的话页面会永远停在「连不上服务」，哪怕服务几秒后就起来了。
+    let authJustReady = false;
     if (!authReady) {
-      try { await initAuth(); } catch { return; /* 还没起来，下一轮再说 */ }
+      try { await initAuth(); authJustReady = authReady; } catch { return; /* 还没起来，下一轮再说 */ }
     }
     // 审查 frontend-web-7：启动瞬间服务未就绪时 initAuth 失败，启动路径不会走到
     // #pair= 配对；服务恢复后在这里补试（失效码已清 hash，可重试失败保留 hash）。
     if (location.hash.includes('pair=') && await claimPairFromHash()) return;
     if (authPending || (authRequired && !authAuthenticated)) return;
     const jobs = [refresh(), pollProgress()];
+    // 审查 frontend-web-4：启动时服务未就绪、靠轮询补 initAuth 恢复的场景也要加载会话用量。
+    if (authJustReady) jobs.push(loadUsageHistory());
     if (!$('tab-events').hidden) jobs.push(loadEvents());
     if (!$('tab-net').hidden) { jobs.push(loadQuality()); jobs.push(loadPlugins()); }
+    // 审查 frontend-web-5：设置页首次加载失败后停在设置页时每 3 轮补读一次（静默，
+    // 失败原因由页内 hint 常驻显示），服务恢复后保存按钮自动解锁。
+    if (!$('tab-settings').hidden && !settingsLoaded) {
+      _settingsRetryTick += 1;
+      if (_settingsRetryTick % 3 === 1) jobs.push(loadSettings({ silent: true }));
+    }
     await Promise.all(jobs);
   } finally {
     _pollBusy = false;

@@ -487,7 +487,10 @@ def test_web11_skipped_accounts_not_reported_as_unconfirmed() -> None:
     src = _read(INDEX)
     helpers = _slice_between(src, "function lastResultMap()", "function netState()")
     assert "state.monitor.last_results" in helpers
-    assert "r.reason === 'match_skip' ? '按规则跳过'" in helpers
+    # 审查 frontend-web-2：只有 match_skip 且账号还没有结论（last_state=unknown）时才显示
+    # 「按规则跳过」；interrupted 等其它 skipped 与已登录后的旧结果都不能盖掉真实状态徽标。
+    assert "if (r.reason === 'match_skip' && a.last_state === 'unknown') return '按规则跳过';" in helpers
+    assert "'已跳过'" not in helpers
     probe_body = _slice_between(src, "async function probeNow()", "let settingsDirty = false;")
     assert "!x.online && !x.skipped && !['offline', 'failed'].includes(x.state)" in probe_body
     assert "const skipped = results.filter(x => x.skipped);" in probe_body

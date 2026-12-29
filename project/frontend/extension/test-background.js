@@ -71,6 +71,32 @@ function makeChrome(storage) {
   const alarms = [];
   const notifications = [];
   const tabs = [];
+  const permissionCalls = [];
+  const sendCalls = [];
+  const permissions = {
+    // null = 默认全部已授权（已有后台用例依赖跨源 fetch 正常）；用例可改成 new Set([...])
+    __granted: null,
+    __requestResult: true,
+    async request(opts) {
+      permissionCalls.push({ type: 'request', origins: (opts && opts.origins) || [] });
+      if (permissions.__requestResult === false) return false;
+      permissions.__granted = new Set((opts && opts.origins) || []);
+      return true;
+    },
+    async contains(opts) {
+      permissionCalls.push({ type: 'contains', origins: (opts && opts.origins) || [] });
+      const list = (opts && opts.origins) || [];
+      if (permissions.__granted === null) return true;
+      return list.every(o => permissions.__granted.has(o));
+    },
+    async remove(opts) {
+      permissionCalls.push({ type: 'remove', origins: (opts && opts.origins) || [] });
+      if (permissions.__granted) {
+        for (const o of (opts && opts.origins) || []) permissions.__granted.delete(o);
+      }
+      return true;
+    },
+  };
 
   const local = {
     async get(keys) {
@@ -97,11 +123,32 @@ function makeChrome(storage) {
 
   const chrome = {
     storage: { local },
+    permissions,
     runtime: {
       getURL: p => `chrome-extension://test/${p}`,
       onMessage: { addListener: fn => { listeners.message = fn; } },
       onInstalled: { addListener: fn => { listeners.installed = fn; } },
       onStartup: { addListener: fn => { listeners.startup = fn; } },
+      lastError: undefined,
+      // 扩展 UI 脚本（options.js / popup.js）用：__sendHandler 可在用例里替换；
+      // __sendThrows 模拟扩展上下文失效时的同步抛错（popup 的 send() 兜底）。
+      sendMessage(msg, cb) {
+        sendCalls.push(msg);
+        let out;
+        try {
+          out = chrome.__sendHandler ? chrome.__sendHandler(msg) : {
+            ok: true,
+            state: { checking: false, online: null, lastCheckedAt: 0, lastMessage: '' },
+            settings: { enabled: false, portalUrl: '' },
+          };
+        } catch (e) {
+          if (chrome.__sendThrows) throw e;
+          out = { ok: false, error: String((e && e.message) || e) };
+        }
+        if (typeof cb === 'function') { cb(out); return undefined; }
+        return Promise.resolve(out);
+      },
+      openOptionsPage: () => { chrome.__openedOptions += 1; },
     },
     alarms: {
       create: (name, info) => alarms.push({ name, ...info }),
@@ -128,6 +175,11 @@ function makeChrome(storage) {
     __alarms: alarms,
     __notifications: notifications,
     __tabs: tabs,
+    __permissions: permissionCalls,
+    __sendCalls: sendCalls,
+    __openedOptions: 0,
+    __sendHandler: null,
+    __sendThrows: false,
   };
   return chrome;
 }
@@ -160,6 +212,78 @@ function loadBackground(storage, fetchImpl) {
   vm.runInContext(SRC, sandbox, { filename: 'background.js' });
   return { chrome, api: sandbox, sandbox };
 }
+
+/* ---------------- options.js / popup.js 行为测试辅助 ---------------- */
+
+function makeDom() {
+  const els = new Map();
+  const makeEl = id => ({
+    id,
+    value: '',
+    textContent: '',
+    innerHTML: '',
+    className: '',
+    hidden: false,
+    disabled: false,
+    checked: false,
+    dataset: {},
+    onclick: null,
+    focus() {},
+    addEventListener() {},
+  });
+  const doc = {
+    getElementById(id) {
+      if (!els.has(id)) els.set(id, makeEl(id));
+      return els.get(id);
+    },
+    createElement(tag) {
+      const el = makeEl(tag);
+      el.click = () => {};
+      return el;
+    },
+    querySelectorAll() { return []; },
+  };
+  return { doc, $: id => doc.getElementById(id) };
+}
+
+function loadUiScript(file, storage, opts = {}) {
+  const chrome = makeChrome(storage);
+  if (opts.permissions) Object.assign(chrome.permissions, opts.permissions);
+  const dom = makeDom();
+  const sandbox = {
+    chrome,
+    document: dom.doc,
+    console,
+    URL,
+    URLSearchParams,
+    JSON,
+    Object,
+    Array,
+    Promise,
+    Error,
+    String,
+    Number,
+    Boolean,
+    Math,
+    Date,
+    structuredClone,
+    setTimeout: () => 0,
+    clearTimeout: () => {},
+    setInterval: () => 0,
+    clearInterval: () => {},
+    confirm: opts.confirm || (() => true),
+    fetch: opts.fetch || (async () => { throw new Error('unexpected fetch'); }),
+    AbortController,
+    Blob: class Blob { constructor(parts, o) { this.parts = parts; this.type = o && o.type; } },
+  };
+  sandbox.globalThis = sandbox;
+  vm.createContext(sandbox);
+  const src = fs.readFileSync(path.join(__dirname, file), 'utf8');
+  vm.runInContext(src, sandbox, { filename: file });
+  return { chrome, dom, storage, api: sandbox };
+}
+
+const flushUi = () => new Promise(resolve => setImmediate(resolve));
 
 /* ---------------- 纯逻辑测试（不依赖 chrome 调用） ---------------- */
 
@@ -1363,6 +1487,420 @@ function probeWith(fetchImpl) {
 
       const noRedirect = await loginWith('http://portal.test/login', {});
       check('无 url / redirected 字段时照常 classify', () => eq(noRedirect.state, 'success', 'state'));
+    }
+
+    /* ==================================================================
+       G3_web_mobile 回归用例（审查 v2.16.0）
+       ================================================================== */
+
+    describe('⑩ 审查 extension-mobile-6：options.js / popup.js 行为回归');
+
+    console.log('\n[options.js：saveSettings 校验与权限申请]');
+    {
+      const storage = { data: {} };
+      const ui = loadUiScript('options.js', storage);
+      await flushUi();
+      ui.dom.$('portalUrl').value = 'http://portal.example/login';
+      ui.dom.$('probeUrls').value = 'http://probe.test/x\nhttps://probe2.test/y';
+      ui.dom.$('username').value = 'u';
+      ui.dom.$('password').value = 'p';
+      ui.dom.$('intervalMinutes').value = '1';
+      await ui.dom.$('btnSave').onclick();
+      await flushUi();
+      check('saveSettings 合法配置写入 storage 并申请对应源权限', () => {
+        eq(storage.data.portalUrl, 'http://portal.example/login', 'portalUrl');
+        eq(storage.data.probeUrls, ['http://probe.test/x', 'https://probe2.test/y'], 'probeUrls');
+        const req = ui.chrome.__permissions.find(c => c.type === 'request');
+        truthy(req, '调用了 permissions.request');
+        eq(req.origins, ['http://portal.example/*', 'http://probe.test/*', 'https://probe2.test/*'], '申请源');
+        eq(ui.dom.$('toast').textContent, '设置已保存', 'toast');
+      });
+    }
+    {
+      const storage = { data: {} };
+      const ui = loadUiScript('options.js', storage);
+      await flushUi();
+      ui.dom.$('portalUrl').value = 'http://portal.example/login';
+      ui.dom.$('probeUrls').value = 'www.msftconnecttest.com/connecttest.txt';
+      await ui.dom.$('btnSave').onclick();
+      check('saveSettings 拒绝无 scheme 的探测地址且不保存', () => {
+        truthy(ui.dom.$('toast').textContent.includes('探测地址要以 http://'), ui.dom.$('toast').textContent);
+        eq(storage.data.portalUrl, undefined, '没有写入 portalUrl');
+        eq(ui.chrome.__permissions.length, 0, '没申请权限');
+      });
+    }
+    {
+      const storage = { data: {} };
+      const ui = loadUiScript('options.js', storage);
+      await flushUi();
+      ui.dom.$('portalUrl').value = '10.0.0.1/login';
+      ui.dom.$('probeUrls').value = 'http://probe.test/x';
+      await ui.dom.$('btnSave').onclick();
+      check('saveSettings 拒绝非 http/https 门户地址', () => {
+        truthy(ui.dom.$('toast').textContent.includes('门户地址要以 http:// 或 https:// 开头'), ui.dom.$('toast').textContent);
+        eq(storage.data.portalUrl, undefined, '没有写入 portalUrl');
+      });
+    }
+    {
+      const storage = { data: {} };
+      const ui = loadUiScript('options.js', storage);
+      await flushUi();
+      ui.chrome.permissions.__requestResult = false;
+      ui.dom.$('portalUrl').value = 'http://portal.example/login';
+      ui.dom.$('probeUrls').value = 'http://probe.test/x';
+      await ui.dom.$('btnSave').onclick();
+      check('saveSettings 权限被拒时不保存并提示', () => {
+        truthy(ui.dom.$('toast').textContent.includes('设置未保存'), ui.dom.$('toast').textContent);
+        eq(storage.data.portalUrl, undefined, '没有写入 portalUrl');
+        eq(ui.chrome.__sendCalls.some(m => m && m.type === 'applySchedule'), false, '不该重建闹钟');
+      });
+    }
+    {
+      const storage = { data: {} };
+      const ui = loadUiScript('options.js', storage);
+      await flushUi();
+      ui.dom.$('portalUrl').value = 'http://portal.example/login';
+      ui.dom.$('probeUrls').value = 'http://probe.test/x';
+      ui.dom.$('intervalMinutes').value = '0.2';
+      await ui.dom.$('btnSave').onclick();
+      check('saveSettings 把过小间隔夹到 0.5 分钟并写回输入框', () => {
+        eq(storage.data.intervalMinutes, 0.5, 'intervalMinutes');
+        eq(ui.dom.$('intervalMinutes').value, 0.5, '写回输入框');
+      });
+    }
+
+    console.log('\n[options.js：升级后缺少主机权限提示与重新授权]');
+    {
+      const storage = {
+        data: {
+          portalUrl: 'http://portal.example/login',
+          probeUrls: ['http://probe.test/x'],
+        },
+      };
+      const ui = loadUiScript('options.js', storage, {
+        permissions: { __granted: new Set() },
+      });
+      await flushUi();
+      check('loadSettings 检测到已存配置缺权限时显示常驻提示', () => {
+        eq(ui.dom.$('permNotice').hidden, false, '提示可见');
+        truthy(ui.dom.$('permNoticeText').textContent.includes('http://portal.example/*'),
+          ui.dom.$('permNoticeText').textContent);
+        truthy(ui.dom.$('permNoticeText').textContent.includes('重新授权'),
+          ui.dom.$('permNoticeText').textContent);
+      });
+      await ui.dom.$('btnRegrant').onclick();
+      await flushUi();
+      check('点「重新授权」按已存地址申请权限，成功后隐藏提示', () => {
+        const req = ui.chrome.__permissions.find(c => c.type === 'request');
+        truthy(req, '调用了 permissions.request');
+        eq(req.origins, ['http://portal.example/*', 'http://probe.test/*'], '申请源');
+        eq(ui.dom.$('permNotice').hidden, true, '提示已隐藏');
+      });
+    }
+    {
+      const storage = {
+        data: {
+          portalUrl: 'http://portal.example/login',
+          probeUrls: ['http://probe.test/x'],
+        },
+      };
+      const ui = loadUiScript('options.js', storage);
+      await flushUi();
+      check('已授权时不显示权限提示', () => eq(ui.dom.$('permNotice').hidden, true, '提示隐藏'));
+    }
+
+    console.log('\n[options.js：btnProbe 权限与探测结果]');
+    {
+      const storage = { data: {} };
+      let fetches = 0;
+      const ui = loadUiScript('options.js', storage, {
+        fetch: async () => { fetches += 1; return { ok: true, status: 200 }; },
+      });
+      await flushUi();
+      ui.chrome.permissions.__requestResult = false;
+      ui.dom.$('probeUrls').value = 'http://probe.test/x';
+      await ui.dom.$('btnProbe').onclick();
+      check('btnProbe 未授权时提示先保存授权且不发 fetch', () => {
+        truthy(ui.dom.$('probeResult').textContent.includes('未授权访问这些地址'),
+          ui.dom.$('probeResult').textContent);
+        eq(fetches, 0, '没有发出 fetch');
+      });
+    }
+    {
+      const storage = { data: {} };
+      let fetches = 0;
+      const ui = loadUiScript('options.js', storage, {
+        fetch: async () => {
+          fetches += 1;
+          return { type: 'basic', status: 200, ok: true, headers: { get: () => null } };
+        },
+      });
+      await flushUi();
+      ui.dom.$('probeUrls').value = 'http://probe.test/x';
+      await ui.dom.$('btnProbe').onclick();
+      check('btnProbe 放行时显示 HTTP 200', () => {
+        eq(fetches, 1, 'fetch 次数');
+        truthy(ui.dom.$('probeResult').textContent.includes('已放行（HTTP 200）'),
+          ui.dom.$('probeResult').textContent);
+      });
+    }
+
+    console.log('\n[options.js：btnReset]');
+    {
+      const storage = {
+        data: {
+          portalUrl: 'http://portal.example/login',
+          probeUrls: ['http://probe.test/x'],
+          enabled: true,
+          __state: { online: true },
+        },
+      };
+      const ui = loadUiScript('options.js', storage, { confirm: () => true });
+      await flushUi();
+      await ui.dom.$('btnReset').onclick();
+      await flushUi();
+      check('btnReset 清空 DEFAULTS 配置并回填默认值', () => {
+        eq(storage.data.portalUrl, undefined, 'portalUrl 已清');
+        eq(storage.data.enabled, undefined, 'enabled 已清');
+        eq(ui.dom.$('portalUrl').value, '', '表单回填为空');
+        eq(ui.dom.$('toast').textContent, '已恢复默认', 'toast');
+        eq(ui.dom.$('permNotice').hidden, true, '重置后不显示权限提示');
+      });
+    }
+
+    console.log('\n[popup.js：refresh 与按钮兜底]');
+    {
+      const storage = {
+        data: { events: [{ ts: '2026-01-01T00:00:00Z', level: 'info', message: '网络已放行' }] },
+      };
+      const ui = loadUiScript('popup.js', storage);
+      await flushUi();
+      ui.chrome.__sendHandler = () => ({
+        ok: true,
+        state: { checking: false, online: true, lastMessage: '网络已放行' },
+        settings: { enabled: true, portalUrl: 'http://portal.example/login' },
+      });
+      await ui.api.refresh();
+      check('refresh 正常渲染在线状态与事件列表', () => {
+        eq(ui.dom.$('dot').className, 'dot on', 'dot');
+        eq(ui.dom.$('msg').textContent, '网络已放行', 'msg');
+        eq(ui.dom.$('btnToggle').textContent, '停止监控', '按钮文案');
+        eq(ui.dom.$('btnPortal').disabled, false, '门户按钮可用');
+        truthy(ui.dom.$('events').innerHTML.includes('网络已放行'), '事件已渲染');
+      });
+    }
+    {
+      const storage = { data: {} };
+      const ui = loadUiScript('popup.js', storage);
+      await flushUi();
+      ui.chrome.__sendHandler = () => undefined;
+      await ui.api.refresh();
+      check('refresh 后台无响应时提示「后台未响应」', () => {
+        eq(ui.dom.$('msg').textContent, '后台未响应', 'msg');
+        eq(ui.dom.$('msg').className, 'err', 'cls');
+      });
+    }
+    {
+      const storage = { data: {} };
+      const ui = loadUiScript('popup.js', storage);
+      await flushUi();
+      ui.chrome.__sendThrows = true;
+      ui.chrome.__sendHandler = () => { throw new Error('Extension context invalidated.'); };
+      await ui.dom.$('btnCheck').onclick();
+      check('btnCheck 在 sendMessage 同步抛错时不产生未捕获拒绝并提示失败', () => {
+        truthy(ui.dom.$('msg').textContent.includes('Extension context invalidated'),
+          ui.dom.$('msg').textContent);
+        eq(ui.dom.$('msg').className, 'err', 'cls');
+        eq(ui.dom.$('btnCheck').disabled, false, '按钮解锁');
+      });
+    }
+    {
+      const storage = { data: {} };
+      const ui = loadUiScript('popup.js', storage);
+      await flushUi();
+      ui.chrome.__sendHandler = (msg) => {
+        if (msg.type === 'checkNow') return { ok: true, result: { skipped: true } };
+        return {
+          ok: true,
+          state: { checking: false, online: true, lastMessage: '网络已放行' },
+          settings: { enabled: true, portalUrl: 'http://p' },
+        };
+      };
+      await ui.dom.$('btnCheck').onclick();
+      check('btnCheck 被 skipped 时提示「已有检测正在进行」', () => {
+        eq(ui.dom.$('msg').textContent, '已有检测正在进行，请稍候', 'msg');
+        eq(ui.dom.$('btnCheck').disabled, false, '按钮解锁');
+      });
+    }
+    {
+      const storage = { data: {} };
+      const ui = loadUiScript('popup.js', storage);
+      await flushUi();
+      let enabled = false;
+      ui.chrome.__sendHandler = (msg) => {
+        if (msg.type === 'getState') {
+          return { ok: true, state: { checking: false, online: null }, settings: { enabled, portalUrl: 'http://p' } };
+        }
+        if (msg.type === 'setEnabled') { enabled = !!msg.enabled; return { ok: true, enabled }; }
+        return { ok: true };
+      };
+      await ui.dom.$('btnToggle').onclick();
+      check('btnToggle 以后台状态为准切换并提示', () => {
+        eq(enabled, true, '后台 enabled');
+        eq(ui.dom.$('msg').textContent, '监控已开启', 'msg');
+        eq(ui.dom.$('btnToggle').disabled, false, '按钮解锁');
+      });
+    }
+    {
+      const storage = { data: {} };
+      const ui = loadUiScript('popup.js', storage);
+      await flushUi();
+      ui.chrome.__sendHandler = (msg) => {
+        if (msg.type === 'getState') {
+          return { ok: true, state: { checking: false, online: null }, settings: { enabled: false, portalUrl: 'http://p' } };
+        }
+        if (msg.type === 'setEnabled') return { ok: false, error: '后台忙' };
+        return { ok: true };
+      };
+      await ui.dom.$('btnToggle').onclick();
+      check('btnToggle 切换失败时显示原因并解锁', () => {
+        truthy(ui.dom.$('msg').textContent.includes('后台忙'), ui.dom.$('msg').textContent);
+        eq(ui.dom.$('btnToggle').disabled, false, '按钮解锁');
+      });
+    }
+    {
+      const storage = { data: {} };
+      const ui = loadUiScript('popup.js', storage);
+      await flushUi();
+      ui.dom.$('linkOptions').onclick({ preventDefault() {} });
+      check('设置链接调用 openOptionsPage', () => eq(ui.chrome.__openedOptions, 1, 'openOptionsPage 次数'));
+    }
+
+    describe('⑪ 审查 extension-mobile-1：升级后可选主机权限被收回的提示');
+    {
+      // 模拟 2.14 → 2.16 升级：已存门户/探活地址，但旧的必需权限被 Chrome 收回
+      const storage = {
+        data: {
+          events: [{ id: 'keep', ts: '2026-01-01T00:00:00Z', level: 'info', stage: 'x', message: '旧事件' }],
+          enabled: false,
+          portalUrl: 'http://portal.example/login',
+          probeUrls: ['http://probe.test/x'],
+        },
+      };
+      const { chrome } = loadBackground(storage, async () => ({ status: 302, headers: { get: () => 'http://portal/login' } }));
+      chrome.permissions.__granted = new Set();
+      await chrome.__listeners.installed({ reason: 'update' });
+      check('onInstalled(update) 保留旧日志并写入缺主机权限提示', () => {
+        eq((storage.data.events || []).some(e => e.id === 'keep'), true, '旧事件保留');
+        const messages = (storage.data.events || []).map(e => e.message).join('\n');
+        truthy(messages.includes('缺少访问'), messages);
+        truthy(messages.includes('请到设置页重新保存'), messages);
+      });
+    }
+    {
+      // 缺权限时探活失败：事件日志与 lastMessage 都要点出缺少主机权限
+      const storage = {
+        data: {
+          enabled: true,
+          portalUrl: '',
+          probeUrls: ['http://probe.test/x'],
+          useLocalService: false,
+        },
+      };
+      const { api, chrome } = loadBackground(storage, async () => ({
+        status: 302, headers: { get: () => 'http://portal/login' },
+      }));
+      chrome.permissions.__granted = new Set();
+      const r = await api.checkOnce();
+      check('checkOnce 缺主机权限时在日志与 lastMessage 提示重新保存授权', () => {
+        const messages = (storage.data.events || []).map(e => e.message).join('\n');
+        truthy(messages.includes('缺少主机权限'), messages);
+        truthy(String(storage.data.__state.lastMessage).includes('缺少主机权限'),
+          storage.data.__state.lastMessage);
+        eq(r.online, false, 'online');
+      });
+    }
+    {
+      // 对照：权限已授予时不出现缺权限提示
+      const storage = {
+        data: {
+          enabled: true,
+          portalUrl: '',
+          probeUrls: ['http://probe.test/x'],
+          useLocalService: false,
+        },
+      };
+      const { api } = loadBackground(storage, async () => ({
+        status: 302, headers: { get: () => 'http://portal/login' },
+      }));
+      await api.checkOnce();
+      check('权限已授予时不写缺权限提示', () => {
+        const messages = (storage.data.events || []).map(e => e.message).join('\n');
+        eq(messages.includes('缺少主机权限'), false, messages);
+      });
+    }
+
+    describe('⑫ 审查 extension-mobile-2：alarm 并发被 skipped 时不误报掉线');
+    {
+      // 手工 checkOnce({force:true}) 探活挂起时触发 alarm：alarm 里 checkOnce 因互斥
+      // 返回 skipped，不能拿进行中那轮的中间态去弹「校园网已掉线」。同时进行中那轮
+      // 在交给本地服务前不得把 state.online 提前写成 false 并落盘。
+      const storage = {
+        data: {
+          enabled: true,
+          portalUrl: 'http://portal/login',
+          probeUrls: ['http://probe.test/x'],
+          __state: { online: true, lastCheckedAt: 1, lastMessage: '网络已放行' },
+        },
+      };
+      let releaseProbe;
+      let probeStarted;
+      const probeGate = new Promise(r => { releaseProbe = r; });
+      const probeStart = new Promise(r => { probeStarted = r; });
+      let releaseCheck;
+      let checkStarted;
+      const checkGate = new Promise(r => { releaseCheck = r; });
+      const checkStart = new Promise(r => { checkStarted = r; });
+      const { api, chrome } = loadBackground(storage, async (url) => {
+        if (url === 'http://probe.test/x') {
+          probeStarted();
+          await probeGate;
+          return { status: 302, headers: { get: () => 'http://portal/login' } };
+        }
+        if (url.endsWith('/api/health')) {
+          return { ok: true, status: 200, json: async () => ({ ok: true }) };
+        }
+        if (url.endsWith('/api/check')) {
+          checkStarted();
+          await checkGate;
+          return {
+            ok: false,
+            status: 409,
+            json: async () => ({ ok: false, error: '监控正在检测中', checking: true }),
+          };
+        }
+        return { status: 302, headers: { get: () => 'http://portal/login' } };
+      });
+      const running = api.checkOnce({ force: true });
+      await probeStart;
+      // 探活还没回来时 alarm 触发：checkOnce 被互斥跳过，不得发通知
+      await chrome.__listeners.alarm({ name: 'campusnet-check' });
+      check('alarm 并发命中 skipped 时不会弹掉线通知', () => {
+        eq(chrome.__notifications.length, 0, '通知条数');
+      });
+      releaseProbe();
+      await checkStart;
+      check('交给本地服务前不把 state.online 提前写 false（无中间态落盘）', () => {
+        eq(storage.data.__state.online, true, '持久化状态仍是上一轮在线');
+      });
+      releaseCheck();
+      const result = await running;
+      check('本地服务 busy 时最终沿用 prevOnline 且全程无掉线通知', () => {
+        eq(result.reason, 'busy', 'reason');
+        eq(result.online, true, 'online');
+        eq(storage.data.__state.online, true, '最终持久化 online');
+        eq(chrome.__notifications.length, 0, '通知条数');
+      });
     }
 
     console.log(`\n=== 结果：${passed} 通过，${failures.length} 失败 ===\n`);

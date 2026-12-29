@@ -2,14 +2,11 @@
 
 from __future__ import annotations
 
-import gzip
-import io
 import socket
 import ssl
 import threading
 import urllib.error
 import urllib.request
-import zlib
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urljoin
@@ -117,17 +114,9 @@ def _decode_body(raw: bytes, headers: Any = None) -> str:
     if headers is not None:
         encoding = (headers.get("Content-Encoding") or headers.get("content-encoding") or "").lower()
         content_type = headers.get("Content-Type") or headers.get("content-type") or ""
-    try:
-        if "gzip" in encoding:
-            raw = gzip.GzipFile(fileobj=io.BytesIO(raw)).read()
-        elif "deflate" in encoding:
-            raw = zlib.decompress(raw, -zlib.MAX_WBITS)
-    except (OSError, EOFError, zlib.error):
-        # 三种异常都要收：头部坏掉是 gzip.BadGzipFile（OSError 子类），
-        # 流被截断是 EOFError，deflate 数据坏掉是 zlib.error——后两个都不是
-        # OSError 子类，只写 except OSError 会漏出去，把一次「解压失败就按原文
-        # 解码」的小状况升级成整个探活判成异常。
-        pass
+    # security-surface-5：统一走 charset.decompress——gzip/deflate 解压有上限，
+    # 坏流（BadGzipFile/EOFError/zlib.error）由它兜住原样返回，不会漏出异常。
+    raw = charset_mod.decompress(raw, encoding)
     return charset_mod.decode(raw, content_type=content_type)
 
 

@@ -229,3 +229,55 @@ def test_build_bundle_redacts_events_account_name_and_url_secrets(store, tmp_pat
     assert "tok-abc" not in blob and "frag" not in blob
     assert "probe-secret" not in blob and "raw-tok-2" not in blob and "CIPHER-9" not in blob
     assert "eportal/login" in blob and "probe" in blob
+
+
+def test_redact_event_text_masks_quoted_json_keys() -> None:
+    """security-surface-1：事件正文里 JSON 片段的引号键同样打码。"""
+    out = bundle._redact_event_text(
+        'got {"passwd":"hunter2","access_token":"TK99"}', {}
+    )
+    assert "hunter2" not in out and "TK99" not in out
+    assert '"passwd":"***"' in out and '"access_token":"***"' in out
+
+
+def test_redact_account_scrubs_extra_fields_urls_and_query_tokens() -> None:
+    """security-surface-7：extra_fields 里 URL/查询串值去查询串并打码敏感参数。"""
+    account = bundle._redact_account(
+        {
+            "username": "u1",
+            "extra_fields": {
+                "captive_api": "https://cap.example/api?token=XXX",
+                "landing_url": "http://p/?secret=1",
+                "queryString": "wlanuserip=1&token=YYY",
+                "nested": {"probe_url": "http://p/c?key=K"},
+                "match_ssid": "CAMPUS",
+                "retries": 3,
+            },
+        }
+    )
+    extra = account["extra_fields"]
+    assert extra["captive_api"] == "https://cap.example/api"
+    assert extra["landing_url"] == "http://p/"
+    assert "YYY" not in extra["queryString"] and "token=***" in extra["queryString"]
+    assert extra["nested"]["probe_url"] == "http://p/c"
+    assert extra["match_ssid"] == "CAMPUS" and extra["retries"] == 3
+    blob = json.dumps(account)
+    assert "XXX" not in blob and "YYY" not in blob and "secret" not in blob
+
+
+def test_build_bundle_scrubs_log_tail_secrets(store, tmp_path, monkeypatch) -> None:  # noqa: ANN001
+    """security-surface-2：bundle 收录日志尾部前再脱敏，打印出来的令牌/口令不进包。"""
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    monkeypatch.setenv("CAMPUSNET_LOG_DIR", str(logs))
+    (logs / "campusnet-2026-12-27.log").write_text(
+        "portal http://1.2.3.4/eportal/index.jsp?token=tok-login-9\n"
+        "print passwd=hunter2 ok=1\n",
+        encoding="utf-8",
+    )
+    result = bundle.build_bundle(tmp_path / "logs.zip", store=store, lines=10)
+    files = _read_zip(result["path"])
+    tail = files["logs/campusnet-2026-12-27.log"]
+    assert "tok-login-9" not in tail and "hunter2" not in tail
+    assert "passwd=***" in tail
+    assert "ok=1" in tail

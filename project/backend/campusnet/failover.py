@@ -111,6 +111,13 @@ def _run(args: list[str], timeout: float = 15.0) -> tuple[bool, str]:
     kwargs: dict[str, Any] = {}
     if _is_windows():
         kwargs["creationflags"] = CREATE_NO_WINDOW
+    if args:
+        from .bootstart import is_powershell_command, powershell_env
+
+        if is_powershell_command(args[0]):
+            # 审查 ops-platform-8：补回 PowerShell 自带模块目录，避免 PSModulePath
+            # 被改坏时 Get-NetIPConfiguration / Get-NetIPInterface 加载失败。
+            kwargs["env"] = powershell_env()
     try:
         proc = subprocess.run(args, capture_output=True, timeout=timeout, **kwargs)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
@@ -120,7 +127,14 @@ def _run(args: list[str], timeout: float = 15.0) -> tuple[bool, str]:
 
 
 def _powershell_json(script: str, timeout: float = 15.0) -> Any:
-    ok, text = _run(["powershell", "-NoProfile", "-Command", script], timeout=timeout)
+    # 审查 ops-platform-8：不再写死 "powershell"，统一走 bootstart 的
+    # powershell → pwsh 回退探测；只有 pwsh 的机器上也能检测网卡。
+    from .bootstart import powershell_exe
+
+    exe = powershell_exe()
+    if not exe:
+        return None
+    ok, text = _run([exe, "-NoProfile", "-Command", script], timeout=timeout)
     if not ok or not text.strip():
         return None
     try:
