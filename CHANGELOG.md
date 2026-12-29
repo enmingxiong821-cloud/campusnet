@@ -10,6 +10,44 @@
 
 <!-- 发版前的改动先记在这里；打 tag 时改成对应版本的 `## [x.y.z] - YYYY-MM-DD` 段。 -->
 
+## [2.17.0] - 2026-12-29
+
+### 安全与修复（v2.16.0 全量审查：P1 1 条 + P2 14 条 + P3 53 条）
+- **计划任务（P1）**：`bootstart.register_task` 的「给了账户密码」分支原来把 SecureString 传给
+  `Register-ScheduledTask -Password`（该参数是 [string]，实际存下的是字面量 SecureString，开机
+  登录必失败）；改为直接把子进程环境变量里的明文交给 `-Password`。
+- **服务端 / 中继**：`_read_body` 与 JSON 脱敏捕 RecursionError 按 400（深层嵌套 JSON 不再 500
+  并刷 events）；WOL 中继请求体读取加总截止时间（drain 2s）与并发连接上限；`/api/wake-plans` 与
+  `/api/devices` 的显式 JSON null 不再变成 'None'；绑定 `do_HEAD`（HEAD 请求不再 501）；SECURITY.md
+  跨站边界描述与实现对齐。
+- **脱敏 / 采集 / 探测**：capture `_scrub_kv` 认引号包住的 JSON 键；`_TeeStream` 落盘前过
+  stealth.scrub，bundle 日志尾部再过 scrub；`_needs_url_encoding` 按 `&` 切段；charset 解压加
+  4MB 上限；discovery 首层 302 跳转计入 NESTED_PAGE_LIMIT；bundle extra_fields 的 URL 去查询串。
+- **登录协议**：`http_login` 落在「已认证」成功页 → already_online；`capture_login` 门禁改
+  host:port；logout urljoin 捕 ValueError；srun E0000 大小写；GET 登录 detail 去查询串（不再
+  回显含密码的 final_url）。
+- **监控 / 存储**：`portal.login` 各路径与 `wifi.connect_campus_wifi` 接入 stop（stop 超时后
+  start 不再静默失效）；决定结果路径的 add_event 全走 `_safe_add_event`；ddns / usage 接 stop；
+  中断时返回 skipped/interrupted；ddns 节流负差值；只读（0444）库不再被 chmod 0600 补写位；
+  usage 采样只统计 supported 项；int 设置捕 OverflowError（存量 Infinity）；README 补
+  `CAMPUSNET_HOME` 行。
+- **CLI / OpenAPI**：openapi tag 取 `/api/<资源>` 段；CLI add `--portal` strip 后校验并调用
+  validate_account；wifi --json stdout 纯 JSON；curl --apply --json 提示改 stderr；failover
+  提权传 as_json。
+- **前端 / 扩展 / 移动端**：api() 合成错误对象不再当业务结果（synth）；accountSkipText /
+  probeNow paused / loadUsageHistory / settings 加载失败重试 hint；扩展升级后检测 host 权限
+  缺失并提示重新授权、alarm skipped 不误报掉线；移动端端口越界校验、`_connect` 防重入；
+  options / popup 行为测试。
+- **运维 / 检测 / 文档**：QoS 按每个 exe 建策略（String 单值）；shortcuts 用
+  `-EncodedCommand`；powerprep deviceenablewake 只给设备描述；setup_flow 冻结版解释器与
+  stderr 解码；install.ps1 逐候选校验 Python；PowerShell 探测统一；7 条 Sigma 规则补单文件
+  exe（`campusnet.exe` / `campusnet-*.exe`），DET-S6-02 补 msedge / headless_shell；sigma_lite /
+  verify_network / audit_verify 校验补强；威胁情报底稿计数更新；CI 主机标识扫描改逐提交、
+  release verify 补 ruff 与浏览器交互；README / CONTRIBUTING 命令与红线对齐；6 条慢测 / 假阳性
+  测试修正（15s → 1s 级）。
+- **流程**：v2.15 明细 JSON 逐条补 status / commit；新增 test_review_artifacts；`.gitattributes`
+  增 `*.md text eol=lf`。
+
 ## [2.16.0] - 2026-12-28
 
 ### 安全（v2.15.0 全量审查：P1 4 条 + P2 40 条 + P3 108 条）
