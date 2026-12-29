@@ -10,6 +10,8 @@
 
 <!-- 发版前的改动先记在这里；打 tag 时改成对应版本的 `## [x.y.z] - YYYY-MM-DD` 段。 -->
 
+## [2.18.0] - 2026-12-29
+
 ### 修复（v2.17.0 全量审查 review4：P1 1 条 + P2 17 条 + P3 112 条）
 - **发布源码包（P1）**：zip 恢复 `database/` 目录层级，解压后首次运行 `doctor` / `serve` 不再报
   `database/schema.sql` FileNotFoundError。
