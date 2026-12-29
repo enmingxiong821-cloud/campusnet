@@ -144,7 +144,9 @@
    "severity": "P2",
    "verdict": "confirmed",
    "verify_reason": "源码复核: server.py:509-517 的 _read_body 只 except ValueError，而 json.loads 对超深嵌套抛 RecursionError（RuntimeError 子类，不是 ValueError）；浅一层能通过 loads 的输入（如 1000 层 dict）会落进 server.py:384-395 的递归 _sanitize_json_value 再抛 RecursionError。异常从路由处理器（login server.py:1809 / claim server.py:1715 调用 h._read_body()）逃出，被 _install_dispatch 的 except Exception（server.py:2643-2654）接住 -> store.add_event(...stage='api') + 500。两条路径均在 public_api（server.py:2539-2546），鉴权门禁跳过；require_same_origin 对无 Origin/Sec-Fetch-Site 的非浏览器客户端放行（server.py:2478-2497），require_loopback_host 只在 auth is None 时触发（server.py:2613-2618），0.0.0.0 带认证部署下不拦。实测（_tmp/review3/tmp/verifier_security_core.py）：auth_required=True 下 POST /api/auth/login 与 /api/pair/claim 发 6001 字节 1000 层 dict 均返回 500「RecursionError」且 events 从 0 增到 5（2000 层及 60000 层 list 同样）；无认证回环模式下 login 短路返回 200（server.py:1804-1808），但 /api/pair/claim 仍 500 且 events +1。add_event 无任何去重/限速（storage.py:481-499），裁剪只在 monitor._prune_events 每轮执行（monitor.py:1844-1858），未开监控时不裁剪可无限灌库。严重度维持 P2：未认证可刷 500+事件，但仅限 LAN 部署形态、不跨权限边界、不直接损数据（监控开启时裁剪到 max_events 只淹没审计事件）。与其它维度发现无同根重复。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "fixed",
+   "commit": "f2040a4"
   },
   {
    "id": "security-core-2",
@@ -159,7 +161,9 @@
    "severity": "P2",
    "verdict": "confirmed",
    "verify_reason": "源码复核: relay.py:163 Handler(BaseHTTPRequestHandler) 未设 timeout（StreamRequestHandler.timeout 默认 None，setup 不会 settimeout）；relay.py:303-305 make_server 直接返回 stdlib ThreadingHTTPServer(daemon_threads=True)，没有 server.py 的 _QuietServer 那样的 BoundedSemaphore 连接上限（对照 server.py:154-186）。do_POST 三条拒绝路径都在鉴权前调用 _reject：路径非 /wake（relay.py:245-247，404，且不走限速）、限速命中（relay.py:250-252，429）、令牌错误（relay.py:253-255，401），_reject -> _send 后 _drain_body（relay.py:179-204）对 0 < Content-Length <= DRAIN_LIMIT(64 KiB) 做阻塞式 self.rfile.read(length)，socket 无超时。实测（_tmp/review3/tmp/verifier_security_core.py）：make_server('127.0.0.1',0,...)，handler.timeout 为 None，server class 为 ThreadingHTTPServer；对 /wake 错误令牌与 /nope(404) 各发 Content-Length: 50 但只发 10 字节体，客户端先收到 401，0.8s 与 3.3s 后 4 个 worker 线程全部仍存活，只有关闭客户端 socket 后才释放（剩 1）。中继默认 0.0.0.0:8787（relay.py:35-36），未认证同网段主机可不断新开连接累积阻塞线程（429 限速后每条新连接仍会新建线程并卡在 drain），导致线程/内存耗尽、中继不可用。严重度维持 P2（需显式启用 power relay，属 LAN 未认证 DoS，与上轮已修的 server.py security-core-5 同类但当时未覆盖 relay 侧）。无同根重复。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "fixed",
+   "commit": "f2040a4"
   },
   {
    "id": "security-core-3",
@@ -174,7 +178,9 @@
    "severity": "P3",
    "verdict": "confirmed",
    "verify_reason": "对照 SECURITY.md:22-26 与 server.py:2595-2634：public_api（server.py:2539-2546）只豁免 2596-2600 行的令牌鉴权门禁；而 server.py:2626-2634 的同源校验条件是 `if method in ('POST','PUT','DELETE','PATCH') or (path.startswith('/api/') and (method,path) not in public_api)`，三条 POST 入口（auth/login、auth/logout、pair/claim）虽然 (method,path) 在 public_api，但 method 是 POST，仍无条件进入 require_same_origin（server.py:2456-2499）。因此带跨站 Origin 或 Sec-Fetch-Site: cross-site 的浏览器请求会得到 403（仅 token_ok=显式令牌有效、或回环 Host 的 chrome-extension Origin 豁免），真正跳过同源校验的只有 3 条 GET（/healthz、/api/health、/api/auth/status）。SECURITY.md 把「免令牌」写成「跨站放行 6 条」与代码不符；免令牌模式下还有 require_loopback_host（server.py:2613-2618）进一步拦截非回环 Host。属文档与安全边界描述不一致，维持 P3；与 docs-consistency 维度各条不是同一文件/同一问题，无重复。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "fixed",
+   "commit": "f2040a4"
   },
   {
    "id": "security-surface-1",
@@ -189,7 +195,9 @@
    "severity": "P2",
    "verdict": "confirmed",
    "verify_reason": "复核 capture.py:84-91：_SENSITIVE_KV_RE 的 prefix 只允许 ^|[?&\\s;]，key 只允许 [A-Za-z0-9_.-]*，val 明确排除引号，JSON 文本里 '\"passwd\":\"S3cret\"' 的引号键永远匹配不到。parse_curl capture.py:376-388 只在 json.loads 结果为 dict 时设 json_body 并提前返回；顶层数组/非法 JSON 落回 build_capture capture.py:704-716 的原始正文分支，该分支仅做 _scrub_text（依赖 secret_forms 已经知道当前密码）和 _scrub_kv。而 cmd_curl cli/net.py:1554-1563 在未传 --account/--password 时 pw 为空串，secret_forms 为空，_scrub_kv 又匹配不上引号键。实测（_tmp/review3/tmp/t1.py，本次复核重跑）：顶层数组正文原样保留 '\"passwd\":\"S3cret\",\"upwd\":\"Other\"'，畸形 JSON 与单引号 JSON 同样保留；对照顶层 dict 则正确变成 json={'username':'[[USER]]','passwd':'[[PW]]','upwd':'***'}。同一正则也被 bundle.py:134-137 _redact_event_text 复用，t3.py 实测 message 里的 '\"passwd\":\"hunter2\",\"access_token\":\"TK99\"' 原样输出。属上轮 P2-8/security-surface-3 修复（扩大敏感词表）未覆盖的引号键形态，维持 P2（与上轮同类发现 P2 口径一致；数据库导出/复制账号会带出明文密码）。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "fixed",
+   "commit": "f2040a4"
   },
   {
    "id": "security-surface-2",
@@ -204,7 +212,9 @@
    "severity": "P2",
    "verdict": "confirmed",
    "verify_reason": "复核 logging_setup.py:127-136 只有 _SinkHandler.emit 走 stealth.scrub；_TeeStream.write 161-167 对原始终端与 _DailySink 各 write(text) 原样落盘。bundle.py:249-250 对日志只做 _tail(path, lines) 原样写进 zip。t2.py 实测复现：setup_logging 后 print 含 token 与 passwd 的文本，日志文件 CONTENT_HAS_SECRET True True。需要对证据做一点修正：setup_logging 只在 cli/net.py:753-755（doctor）与 cli/service.py:13-16（serve）被调用，发现里列举的 curl --json/diagnose --json/capport/check.detail 打印路径并不安装 Tee，不会落盘；但 doctor 这条真实路径已足够成立：doctor.py:220-222 把 probe 结果 detail（probe.py:232 的 'HTTP 302 -> {location}'，带完整重定向查询串，截断 80 字符）和 account.name（学号/姓名）直接打印，doctor.py:377-379 还打印数据库/令牌/密钥/日志等含用户主目录路径的检查项；这些 print 在 cmd_doctor 里发生在 setup_logging 之后，经 _TeeStream 原样进日志，再被 bundle 原样收进 logs/*.log，与 bundle 对 accounts.json/events.json 的脱敏口径（bundle.py:5-7、122-137）不一致。机制成立、影响现实（离线时跑 doctor 再把 bundle 发给外部帮排查），维持 P2。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "fixed",
+   "commit": "f2040a4"
   },
   {
    "id": "security-surface-3",
@@ -219,7 +229,9 @@
    "severity": "P3",
    "verdict": "confirmed",
    "verify_reason": "复核 portal.py:755-760 url_host 只返回 hostname；portal.py:792-800 capture_login 的落地页门禁只比较 url_host(url) != url_host(landing)，不含端口。对照 server.py:206-223 _endpoint_of 按 host:port 比较并在 server.py:243-260 用于写入门禁，monitor.py:42 注释也写明同口径。实测（_tmp/review3/tmp/vfs_s3_test.py）：账号 portal_url=http://127.0.0.1:<A>/，抓包模板 url=http://127.0.0.1:<B>/login（同主机不同端口），capture_login 返回 success，SinkHandler 在 B 端口收到 '/login' 正文 u=u1&p=p1，已存密码被提交到同主机另一端口。API 写入门禁（server.py:243-260）在已存密码存在时会拒绝这种模板，且密码为空时按设计跳过门禁（server.py:360-365），CLI curl --apply（cli/net.py:1586）直接写库；因此这是第二道/回放层防线的口径不一致，维持 P3。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "fixed",
+   "commit": "f2040a4"
   },
   {
    "id": "security-surface-4",
@@ -234,7 +246,9 @@
    "severity": "P3",
    "verdict": "confirmed",
    "verify_reason": "复核 capture.py:835-845：_FORM_BODY_RE 要求每个 & 段都有 name=value，_needs_url_encoding 对结尾 & 与无等号参数项返回 False；render_value capture.py:868-872 据此跳过 quote_plus。t1.py 实测：_needs_url_encoding('user=[[USER]]&pw=[[PW]]&') 与 ('login&user=[[USER]]&pw=[[PW]]') 均为 False，render_value 输出 'user=u&x&pw=p&w=1&' 与 'go&user=u&x&pw=p&w=1'，密码中的 & 确实拆出额外参数。可达性需要收窄：常规 urlencoded 正文在 parse_curl capture.py:389-393 已被 parse_qsl 拆成 fields（parse_qsl 保留无等号项为 ('login','')，结尾 & 不影响 pairs 非空），回放走 portal.py:825-835 的 urlencode，不会经过本正则；真正命中本分支的是 capture['body'] 为原始表单正文的模板（parse_curl 在 Content-Type 含 json 或正文以 {/[ 开头时提前返回，见 test_capture.py:915-932 的既有用例；以及旧版/手写/导入的模板），经 portal.py:838-839 render_value 回放。行为缺陷成立、触发面窄，维持 P3。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "fixed",
+   "commit": "f2040a4"
   },
   {
    "id": "security-surface-5",
@@ -249,7 +263,9 @@
    "severity": "P3",
    "verdict": "confirmed",
    "verify_reason": "复核 charset.py:98-122 decompress 直接 gzip.decompress(raw)/zlib.decompress(raw)，无 max_length 或流式上限；调用点 discovery.py:137 先 read(200_000) 再 decompress，discovery.py:147 对 HTTPError 的 read(50_000) 同样无上限；还发现同样问题在 portal.py:560-568（同口径 read(200_000)+decompress），probe.py:122-124 用 gzip.GzipFile(...).read()/zlib.decompress 对 read(4096) 的正文无上限解压。实测压缩比：50MB 全 0 的 gzip(level 9) 仅 48,623 字节（约 1028 倍），故 200KB 压缩体确实可膨胀到约 200MB、4KB 可到约 4MB。discovery.discover（discovery.py:643-701）接受 /api/discover 的 seed URL 并会走 _fetch，周期性探活（serve 进程）也走 probe._decode_body，攻击面成立；单次峰值内存可逼出 MemoryError，probe._decode_body 只捕获 (OSError, EOFError, zlib.error) 不兜 MemoryError。属资源耗尽面，维持 P3。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "fixed",
+   "commit": "f2040a4"
   },
   {
    "id": "security-surface-6",
@@ -264,7 +280,9 @@
    "severity": "P3",
    "verdict": "confirmed",
    "verify_reason": "复核 discovery.py:471-486：首层 302 跟随 while 循环（最多 3 次 _fetch）位于 494 行 budget=[portal_mod.NESTED_PAGE_LIMIT] 初始化之前，循环内没有扣预算，与 docstring 456 行『整次嵌套抓取（含 302 跟随跳）不超过 NESTED_PAGE_LIMIT 次』不符；内层子页 302 跟随（522-534）是扣预算的。数字小修正：PORTAL_PATHS 实为 26 条（discovery.py:26-56）而非 24，scan_gateway（594-604）每条路径最坏 1（自身 _fetch）+3（首层 302 跳）+6（BFS 预算）=10 次请求，双 scheme 26×2×10=520，对比承诺口径 26×2×(1+6)=364，放大约 43%。有界但超出修复承诺，维持 P3。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "fixed",
+   "commit": "f2040a4"
   },
   {
    "id": "security-surface-7",
@@ -279,7 +297,9 @@
    "severity": "P3",
    "verdict": "confirmed",
    "verify_reason": "复核 bundle.py:157-168：只对 portal_url/probe_url 调 _strip_url_secrets；extra_fields 只在键名含 _EXTRA_SECRET_HINTS（bundle.py:26-36：token/key/secret/capture/cookie/header/pass/upass/pwd）时整项置 '***'，否则原样输出。t3.py 实测：extra_fields 的 captive_api（带 ?token=）、landing_url（?secret=1）、queryString（wlanuserip=1&token=...）全部原样进 accounts.json。这些键是真实业务字段：capport.py:128-134 读取 captive_api 作为 Captive Portal API 地址（server.py:226-229 明确把 captive_api 列为能改变登录目标的附加字段），portal.py:1973 把 queryString 传给锐捷登录，值都可能带查询串令牌。脱敏口径与 portal_url/probe_url 不一致，维持 P3（confidence 中；是否含令牌取决于用户配置）。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "fixed",
+   "commit": "f2040a4"
   },
   {
    "id": "login-protocols-1",
@@ -294,7 +314,9 @@
    "severity": "P3",
    "verdict": "refuted",
    "verify_reason": "假 opener 实测确实在 portal.py:576 抛 ValueError: Invalid IPv6 URL（_tmp/review3/tmp/verify_login_protocols.py 段 1），但生产路径不可达：所有 _fetch 调用方的 opener 都来自 portal._opener()（portal.py:501-512，含 _NoRedirect），3xx 响应在 urllib.request.HTTPRedirectHandler.http_error_302 里先做 urlparse(newurl) 与 urljoin(req.full_url, newurl)（Python 3.13 源码实测；3.10+ 同形），畸形方括号 Location 会在 opener.open 的 try 体内就抛 ValueError，被 portal.py:584 的 except (http.client.HTTPException, ValueError) 接住返回 status=0。用真实本地 HTTP 服务回 302 + Location: http://[bad 实测：_fetch 返回 (0, '', url, {'error':'ValueError: Invalid IPv6 URL'})，http_login 返回 error 连不上门户，不抛异常。json 提及的 615/393 也只消费 _fetch 返回的 Location，而能被返回的 Location 已通过 urlparse+urljoin（urlparse 与 urljoin 的抛错集合在本机对比一致），同样不可达。仅防御式不一致，撤销 P2，降为 P3 级残余风险。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "refuted",
+   "commit": ""
   },
   {
    "id": "login-protocols-2",
@@ -309,7 +331,9 @@
    "severity": "P2",
    "verdict": "confirmed",
    "verify_reason": "portal.py:920-948 确认：http_login 在 _fetch_follow 后只查 status==0/status>=400，随后 identify→parse_forms→pick_login_form→_nested_login_page，仍无表单直接返回 error「门户页面里没找到登录表单」（943-948），没有 looks_already_authenticated 判断。实测 monkeypatch _fetch_follow 返回 200 + 「您已成功登录」+ final_url=http://10.0.0.1/srun_portal_success?ac_id=8 → error | 门户页面里没找到登录表单... | forms=0，而 looks_already_authenticated(final_url)==True。对照 browser_login:1139-1148、auto_login:1545-1546、session_state:1672 均先判该 URL 标记。现实路径：login_mode http 是默认（storage.py:58），server.py:914 手动登录直接调 portal.login，monitor.py:1427-1437/1633 的 --force-login 分支绕过门户复核后也直接走 portal.login；对按 IP 判会话、已在线即 302 到成功页的门户会误报 error/登录未成功（--force-login 时状态还会被写成 offline），与 auto/browser 矛盾。P2 维持。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "fixed",
+   "commit": "f2040a4"
   },
   {
    "id": "login-protocols-3",
@@ -324,7 +348,9 @@
    "severity": "P3",
    "verdict": "confirmed",
    "verify_reason": "logout.py:340 与 349 两处 urljoin 直接吃门户 HTML 的 href/action，无 try。实测 _find_logout_targets('<a href=\"http://[bad\">注销</a>', 'http://10.0.0.1/login') 与 <form action=\"http://[bad\" ... logout> 均抛 ValueError: Invalid IPv6 URL。_logout_generic:390 调它无局部保护，异常到 logout_account:500 变成 STATE_ERROR「ValueError: Invalid IPv6 URL」，整个通用注销不再尝试其它正常候选（_logout_auto:440 也只会把 generic 记成 error）。修法明确（两处 urljoin 包 try 跳过该候选）。P3 合适。与 login-protocols-1 同类但不同文件不同修法，不算重复。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "fixed",
+   "commit": "f2040a4"
   },
   {
    "id": "login-protocols-4",
@@ -339,7 +365,9 @@
    "severity": "P3",
    "verdict": "confirmed",
    "verify_reason": "srun.py:77 SUCCESS_MARKERS 是小写 ('login_ok','e0000')，:471 用 `marker in text` 大小写敏感；:81 FAILURE_MARKERS 收了 'E0000'，:482 用 code.lower() in text.lower() 大小写不敏感。实测 interpret({'error':'ok','ecode':'E0000'}) → (False,'门户返回成功但同时报错')，{'error':'ok','ecode':'e0000'} → (True,'登录成功')；带 res=ok 或 suc_msg=login_ok 的常见应答（tests/test_srun.py:336 固件形状）仍判成功，所以只有「error=ok + ecode=E0000 且无 res=ok/login_ok」这一形状受影响。doc/工作状态存档.md:515-519 记录过此矛盾并因真实门户应答语义待确认而暂缓处理，属已知未修项。代码自相矛盾成立，P3 维持（confidence 仍偏 medium，现实触发取决于具体门户应答）。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "fixed",
+   "commit": "f2040a4"
   },
   {
    "id": "login-protocols-5",
@@ -354,7 +382,9 @@
    "severity": "P3",
    "verdict": "confirmed",
    "verify_reason": "portal.py:1001-1003 GET 提交把 payload（含 <pw>_field 的 encoded 值）拼进 url；_fetch:561 用 resp.geturl() 作 final_url（HTTPError 分支 :573-576 也基于含查询串的提交 url）；classify_response:708-709 把 final_url 原样拼进 detail，:714 error 分支同形。实测完整 http_login GET 路径：提交 url=http://10.0.0.1/login?user=u1&upass=pw，返回 failed | 提交后仍停留在登录页 | status=200 url=http://10.0.0.1/login?user=u1&upass=pw（明文时即明文密码）。该 detail 经 server.py:930-937 原样回 API 调用方，并经 monitor.py:1633/1703/1735 写入 CheckOutcome.probe_detail（monitor.py:148/163），再随 /api/check（server.py:1050-1056）与 last_results（monitor.py:1948）暴露；portal.py/server.py 均未调用 stealth.redact。GET 登录表单属项目支持形态（tests/test_portal.py CAS_PAGE 即 method=GET）。真实影响局限在已用 GET 发密码的账号的结果对象/接口回显，P3 合适；与 security-surface-2（日志 print 旁路）根因不同，不算重复。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "fixed",
+   "commit": "f2040a4"
   },
   {
    "id": "monitor-concurrency-1",
@@ -369,7 +399,9 @@
    "severity": "P2",
    "verdict": "confirmed",
    "verify_reason": "复核确认。monitor.py:107 DEFAULT_STOP_TIMEOUT=15.0；stop() 389-405 `self._thread.join(timeout=timeout)` 超时仍活则返回 False 且不清 _thread；start() 377-380 因 `self._thread.is_alive()` 直接返回 False，server.py:1099-1103 随即写事件「监控已在运行中」并回 started:false——旧线程随后因 _stop 已置位退出，监控实际停了，界面/事件口径与事实相反（「静默不生效」成立）。在途不可打断：monitor.py:1585 只在每次尝试顶部查 stop，1633 `portal.login(...)` 无 stop 参数（portal.py:1606-1632 login 签名无 stop；grep 确认 portal.py 无 stop 概念），http_login 单次可叠加多次 timeout=10s 的 _fetch_follow（921/939）、提交 _fetch（1014）与 probe_configured(timeout=10)（1031/1043），browser_login goto 30s（1134）+ _wait_for_login_form 上限 20s（1139、1280-1282），auto_login 首段 10s + 最多 3 候选（1535-1580），均能超过 15s。wifi 侧 monitor.py:784 调 connect_campus_wifi，wifi.py:30 CONNECT_WAIT=30.0、419-431 的 1s 轮询只看 monotonic deadline 不察 stop；_check_account 1072（auto_connect 分支）在 1294 的 stop 检查之前调用，1304 在 1294 之后但 connect 期间同样无再检查。实测 _tmp/review3/tmp/repro_mc2.py：stop(timeout=0.5) 等待 0.50s 返回 False、thread_alive=True，紧接 start() 返回 False，login 结束后线程自行退出。场景现实（慢门户/浏览器模式/开启 wifi_auto_connect），属边界一致性，维持 P2。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "fixed",
+   "commit": "f2040a4"
   },
   {
    "id": "monitor-concurrency-2",
@@ -384,7 +416,9 @@
    "severity": "P3",
    "verdict": "confirmed",
    "verify_reason": "复核确认。grep monitor.py 可见 1325（Captive Portal captive=false 放行）、1418（探活放行）仍为裸 `self.store.add_event`，且 1086、1129、1448、1483、1533、1560、1616、1634、1681、1722 等处也未走 _safe_add_event（416-426 的兜底）；check_account 955-962 中 _check_account_serialized 抛错会穿出到 try_check_all 1781-1804 的 except，被改判成 STATE_UNKNOWN/check_error。实测 _tmp/review3/tmp/repro_mc.py：让 add_event 对「网络已放行」抛 RuntimeError，_check_account 直接抛到调用方，try_check_all 结果 `[('unknown', False, '检测异常：RuntimeError...', 'check_error')]`，而 DB last_state 已是 online，状态与结果不一致、_notify 也被跳过。需一次瞬时写库失败（磁盘满/SQLite locked）才触发，维持 P3。与其它维度发现无同根因。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "fixed",
+   "commit": "f2040a4"
   },
   {
    "id": "monitor-concurrency-3",
@@ -399,7 +433,9 @@
    "severity": "P3",
    "verdict": "confirmed",
    "verify_reason": "复核确认。monitor.py:1246-1278 _run_stoppable 在 1272-1275 等 worker 期间只要 stop 置位就 `return None`，既不join也不给 worker 取消通道；worker 为 daemon 线程（1268-1270）。try_check_all 1823 与 1836 分别把 ddns.maybe_update / usage.maybe_sample 交给它，二者均不感知 stop（ddns.py:1047-1072 先写 ATTEMPT_KEY 再 update；usage.py:275-307 先写 SAMPLE_LAST_KEY 再 sample_enabled），会继续发请求并写 settings/事件/样本。实测 repro_mc.py：_stop.set() 后 _run_stoppable 立刻返回 None、调用线程结束，但名为 campusnet-bg-task 的线程仍 alive=1，直到任务自行结束才消失；在真实 _loop 中此刻 stop() 的 join 会成功返回 True 并写「监控已停止」，后台仍在写库。语义性遗留，维持 P3；与 monitor-concurrency-1 的代码位置与修法不同（非同一处）。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "fixed",
+   "commit": "f2040a4"
   },
   {
    "id": "monitor-concurrency-4",
@@ -414,7 +450,9 @@
    "severity": "P3",
    "verdict": "confirmed",
    "verify_reason": "复核确认。monitor.py:1641-1648 login.ok 后立即 `confirm = self._probe_account(account.probe_url)`；stop 置位时 probe_configured(..., stop=self._stop) 经 probe.py:286-287 返回 ProbeResult(False,'stopped',...)，network_confirmed 保持 False；若 attempt<max_retries，1668 `self._stop.wait(wait)` 立即返回 True → continue → 1585 置 aborted=True 并 break；但循环后 1691 `if last.ok:` 在 1708 `if aborted:` 之前，直接 set_state(STATE_OFFLINE) 并返回 CheckOutcome(online=False, state=OFFLINE, skipped=False, message='门户已受理，但网络复检仍未放行')。实测 repro_mc3.py：outcome=offline online=False skipped=False msg=门户已受理，但网络复检仍未放行，DB last_state=offline（且日志里只有 login 成功 + 探活失败两条）。仅因 _notify 1012 `_loop_stop_requested()` 早退才未计失败，但 last_results/DB 被写成假掉线，属停止瞬间的边界不一致，维持 P3。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "fixed",
+   "commit": "f2040a4"
   },
   {
    "id": "monitor-concurrency-5",
@@ -429,7 +467,9 @@
    "severity": "P3",
    "verdict": "confirmed",
    "verify_reason": "复核确认。ddns.py:1047 maybe_update，1052-1057 读 ATTEMPT_KEY 存的是墙钟 time.time()，节流条件 `if time.time() - last_attempt < interval: return None` 不判负差；NTP/手动回拨后 now-last 为负仍小于 interval，返回 None 不更新。对照 usage.py:288-292 已用 `if last and 0 <= now - last < interval` 修复，ddns 遗漏。实测 repro_mc2.py：ATTEMPT_KEY=now+3600 调 maybe_update 返回 None、update 调用次数 0。只在时钟回拨超过 interval 后触发，维持 P3。与其它维度发现无同根因（storage-config 系列不涉及 ddns 节流）。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "fixed",
+   "commit": "f2040a4"
   },
   {
    "id": "storage-config-1",
@@ -444,7 +484,9 @@
    "severity": "P2",
    "verdict": "confirmed",
    "verify_reason": "源码核对成立：storage.py:207-224 _restrict_permissions 只判 os.name=='posix' 后对库文件及 -wal/-shm/-journal 无条件 os.chmod(target, 0o600)，不 stat 原 mode，0600 会给属主补回写位；storage.py:241 connect() 每次建连接都在 SELECT sqlite_master 之后调它。可达路径：Store.__init__→init_db(storage.py:262 _connection→connect) 里首个连接在 chmod 前已按只读打开（sqlite3.connect 对 0444 文件回退只读），该连接只做 user_version/journal_mode 查询；随后 storage.py:272-274 mode!=wal 时调 _switch_to_wal(storage.py:319-322) 新开连接，此时文件已是 0600（属主可写）而变为可写连接，PRAGMA journal_mode=WAL 成功并改写库头，紧接着 storage.py:325 又 chmod 一次。POSIX 属主对自己的 0444/0400 文件 chmod 必然成功（只有只读挂载才 EROFS 被 223-224 吞掉），因此『只读库静默保持原模式』在 chmod 444 的 POSIX 库上失效，文件权限被改成 0600。Windows 不走该分支（216-217）故 finder 的 Windows 探针无法覆盖，但代码逻辑确定。test_storage.py:678-695 用 _JournalModeConn 假连接模拟只读，确实没覆盖真实权限位。严重度维持 P2：属于平台差异/一致性，且需要用户手工把库设为只读，不是默认路径，但会造成只读副本被改权限并可能被改写为 WAL。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "fixed",
+   "commit": "f2040a4"
   },
   {
    "id": "storage-config-2",
@@ -459,7 +501,9 @@
    "severity": "P2",
    "verdict": "confirmed",
    "verify_reason": "实测复现（_tmp/review3/tmp/verify_sc/verify_storage_config.py，仅写 verify_sc 目录）：新建 Store + 默认 Account(login_mode 默认 'http'，storage.py:58) + 不设 usage_sample_interval（默认 usage.py:22 DEFAULT_SAMPLE_INTERVAL=1800）调用 usage.maybe_sample(store)，立即返回 ok=False error='登录方式 http 没有通用用量接口（目前支持 SRUN）'，events 表写入一条 ('warning','usage','定时用量采样失败：登录方式 http 没有通用用量接口（目前支持 SRUN）')；节流期内第二次调用 skipped=throttled 不再写，把 SAMPLE_LAST_KEY 清零（等价 30 分钟到期）后再调事件数变 2。代码依据：usage.py:72-79 collect 对不支持账号返回 ok=False/supported=False/message；usage.py:236-246 _finish_sample 只按 not item.get('ok') 汇总 error，未排除 supported=False；usage.py:298-304 maybe_sample 见 error 即 add_event。混合场景实测：items 顺序为 http(unsupported) 在前时 result['error'] 取到的是『没有通用用量接口』而非真实失败的『门户超时』（顺序交换则相反）。monitor.py:1832 只在任一账号 online 时调 maybe_sample，http 账号在线即触发。test_usage.py:295-318 只测 supported=True 的失败和空账号，确实无 supported=False 用例。严重度维持 P2：默认 login_mode=http 的现实配置下每 30 分钟写一条误报 warning，刷屏并误导排障；非数据损坏。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "fixed",
+   "commit": "f2040a4"
   },
   {
    "id": "storage-config-3",
@@ -474,7 +518,9 @@
    "severity": "P2",
    "verdict": "confirmed",
    "verify_reason": "实测复现（verify_storage_config.py）：向 settings 直接写入文本 'Infinity' 后，storage.py:656-659 get_setting 用 json.loads 读成 float('inf')；实测 usage.thresholds → OverflowError('cannot convert float infinity to integer')、usage.sample_interval → OverflowError、usage.maybe_sample → OverflowError、monitor._int_setting(store,'interval',15) → OverflowError、monitor.MonitorManager().ensure(store) → OverflowError、单独 notify_after_failures='Infinity' 时 notify.Notifier.from_store → OverflowError。代码：monitor.py:203-209 int(raw) 只 except (TypeError, ValueError)；usage.py:112-115 int(float(raw)) 同样只 except (TypeError, ValueError)（相邻 usage.py:124 的 _float_setting 已接 OverflowError，说明漏补）；notify.py:271-274 int(raw) 只 except (TypeError, ValueError)。可达性：server.py:2795-2798 serve() autostart 默认 True（get_setting('autostart', True)）直接 manager.start(store)→ensure→monitor.py:1968 _int_setting→OverflowError，serve() 只在 server.py:2861-2863 except BaseException 释放锁后重抛，服务启动崩溃；monitor 循环里 usage_mod.maybe_sample 在 monitor.py:1833-1838 被 except Exception 吞掉，阈值/采样永久停摆；POST /api/usage/sample（server.py:2180-2184）走 usage.sample→_finish_sample→evaluate_alerts→thresholds 也会抛。前提是旧版无白名单 API（server.py:1159-1161 注释自述）能落库 Infinity（Python json.loads 接受 Infinity/NaN），当前 API 边界（server.py:1235-1255）已挡，故为存量数据遗留，概率有限；但代码自述目标是兜存量脏值且同类 float 路径已修，属明确不完整修复。严重度维持 P2（边界条件/健壮性，存在即启动失败或功能永久停摆）。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "fixed",
+   "commit": "f2040a4"
   },
   {
    "id": "storage-config-4",
@@ -489,7 +535,9 @@
    "severity": "P3",
    "verdict": "confirmed",
    "verify_reason": "源码核对：paths.py:23-25 data_home() 读取 CAMPUSNET_HOME，但唯一调用点是 paths.py:40 的 resolve_roots frozen 分支；paths.py:38-39 frozen=False 直接返回 (source, source)，故源码运行方式下 CAMPUSNET_HOME 无效（全仓 grep 仅 paths.py、tests/test_frozen.py、packaging/campusnet.spec 提及）。README.md 环境变量表（993-1003 行）只列 CAMPUSNET_API_PORT/CAMPUSNET_DB/CAMPUSNET_OBF_KEY/CAMPUSNET_TRUST_PROXY/STEALTH 系列/PYTHONIOENCODING，无 CAMPUSNET_HOME 行；doc 目录仅旧审查报告提到。上一轮 storage-config-6 的 fix 文本（doc/审查报告-2026-12-28-v2.15.0发现明细.json:818）写明要求『在 README 如实说明 CAMPUSNET_HOME』，当前 README 未落实，属修复遗留。严重度维持 P3：纯文档/行为一致性，源码模式下变量无效会让按文档映射操作的用户困惑，但无功能损坏。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "fixed",
+   "commit": "f2040a4"
   },
   {
    "id": "cli-api-1",
@@ -504,7 +552,9 @@
    "severity": "P3",
    "verdict": "confirmed",
    "verify_reason": "openapi.py:157-161 确认：_tag 在 len(parts)>2 时取 parts[2]，否则回落 system。实测 build_handler 66 条路由，tag 统计 system 28 / {id} 8 / {action} 1 / history 3 / sample 2 / power 2 / 其余为动作名（update/connect/test/run 等）；_tag('/api/accounts/{id}/login')=='{id}'，_tag('/api/accounts')=='system'。tests/test_openapi.py 只断言 summary/responses，没有任何 tags 断言。契约文档质量缺陷、无运行时影响，P3 合适。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "fixed",
+   "commit": "f2040a4"
   },
   {
    "id": "cli-api-2",
@@ -519,7 +569,9 @@
    "severity": "P3",
    "verdict": "confirmed",
    "verify_reason": "cli/account.py:40-47 用未 strip 的 args.portal 判必填，'   ' 通过；:59 strip 后 :71 `if portal:` 为假跳过 scheme/netloc 校验；:150-166 直接构造 Account 并 store.add_account，全程未调用 credentials.validate_account。实测隔离库运行 add --portal \"   \"：rc=0、stdout「已添加账号 #1 vadd」、库中 portal_url='' login_mode='http'；而 credentials.py:51-52 对非 link 模式空门户返回「门户地址不能为空」，API 会 400。边界输入、静默坏数据，P3 合适。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "fixed",
+   "commit": "f2040a4"
   },
   {
    "id": "cli-api-3",
@@ -534,7 +586,9 @@
    "severity": "P3",
    "verdict": "confirmed",
    "verify_reason": "cli/net.py:337-347 在 `if getattr(args,'json',False)`（:348）之前无条件 print 当前 Wi-Fi 与网卡列表。实测 `python utils/run.py wifi --json`：rc=0，stdout 共 16 行、json.loads 失败、首行以「当前 Wi-」开头（非 '{'）。cli/__init__.py:166 确认 wifi 子命令有 --json。脚本解析失败，P3 合适。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "fixed",
+   "commit": "f2040a4"
   },
   {
    "id": "cli-api-4",
@@ -549,7 +603,9 @@
    "severity": "P3",
    "verdict": "confirmed",
    "verify_reason": "cli/net.py:1597 无条件 print「已写入账号 #...#...」位于 :1599 `if args.json:` 之前。实测隔离库先 add 账号，再 curl --text '...' --account 1 --apply --json：rc=0，stdout 无法 json.loads，首行以「已写入账号 #1」开头。--json 与 --apply 组合输出非合法 JSON，P3 合适。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "fixed",
+   "commit": "f2040a4"
   },
   {
    "id": "cli-api-5",
@@ -564,7 +620,9 @@
    "severity": "P3",
    "verdict": "confirmed",
    "verify_reason": "server.py:1530-1532,1544（_plan_from_payload）与 :1594,1600（_device_from_payload）对 JSON null 调 str(None) 得 'None' 且为真值。实测临时实例：POST /api/wake-plans {\"name\":null,...,\"broadcast\":null} → 201，响应 name='None'、broadcast='None'；POST /api/devices {\"name\":null,...,\"note\":null} → 201，name='None'、note='None'；正常缺省字段则回落到 255.255.255.255。wakeplan.py:121-125 send_wol 原样把 broadcast 传给 power.wake，power.py:417 sendto(packet,(broadcast,port)) 对主机名 'None' 解析失败会抛 PowerError。仅显式 null 触发，P3 合适。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "fixed",
+   "commit": "f2040a4"
   },
   {
    "id": "cli-api-6",
@@ -579,7 +637,9 @@
    "severity": "P3",
    "verdict": "confirmed",
    "verify_reason": "cli/net.py:1261-1262 `_relaunch_elevated(\"campusnet_failover_elevated.log\", \"failover\")` 未传 as_json（函数默认 False，:1095）；对照 tune（:1154）与 repair（:1223-1226）都已传。_relaunch_elevated :1126-1129 在 as_json 为假时把提权提示 print 到 sys.stdout，:1143-1144 再把子进程日志（带 --json 的 JSON）print 到 stdout，故 Windows 非管理员 + --switch/--auto/--restore --json 时 stdout 混入中文行。代码路径静态确证（未实测 UAC 提权），P3 合适。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "fixed",
+   "commit": "f2040a4"
   },
   {
    "id": "cli-api-7",
@@ -594,7 +654,9 @@
    "severity": "P3",
    "verdict": "confirmed",
    "verify_reason": "server.py:2656-2659 只绑定 do_GET/do_POST/do_PUT/do_DELETE，:2691 绑定 do_OPTIONS，全仓库 grep 无 do_HEAD 定义；BaseHTTPRequestHandler 无 do_HEAD 时对 HEAD 直接 501。实测临时实例：HEAD /api/health → 501 Unsupported method ('HEAD') 空体，HEAD / 同 501；GET /api/health → 200（48 字节体）；OPTIONS → 204。server.py:584 `if self.command != \"HEAD\"` 确实永远走不到。探活/反代兼容性问题，P3 合适。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "fixed",
+   "commit": "f2040a4"
   },
   {
    "id": "frontend-web-1",
@@ -609,7 +671,9 @@
    "severity": "P3",
    "verdict": "confirmed",
    "verify_reason": "复核 index.html:821-838 与 860-872：res.json() 失败时返回合成对象 {ok:false,error:'响应不是 JSON…'}，861 行 `if (!res.ok || (notOk && !allowNotOk))` 对 allowNotOk:true 的 7 个调用点（2096 speedFix、2166 runSpeedTest、2349 connectWifi、2443 runUsageSample、2500 ddnsUpdate、2546 runUsageCheck、2562 ipv6 测速）不抛错，合成对象被当业务响应继续走。实测运行 _tmp/review3/tmp/fw_api_sim.mjs（node）：allowNotOk=true 返回 {\"ok\":false,\"error\":\"响应不是 JSON（HTTP 200）…\"}，allowNotOk=false 才 THROW；按调用点原样计算得到 ddnsUpdate message=\"已更新 undefined → undefined（updated）\" 且 toast ok=true（2502-2531）、speedFix \"一键提速：0/0 项成功\" kind=ok（2097-2099）、connectWifi \"无线：undefined\"（2350，红色 err）、runUsageSample \"已保存 0 条采样\"（2447）。仅当控制台被非控制台服务/代理/认证网关回 HTTP 200 非 JSON 时触发，无数据损坏，维持 P3。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "fixed",
+   "commit": "f2040a4"
   },
   {
    "id": "frontend-web-2",
@@ -624,7 +688,9 @@
    "severity": "P3",
    "verdict": "confirmed",
    "verify_reason": "复核 index.html:1182-1186 accountSkipText 对任意 r.skipped 都返回文字（仅 match_skip 区分），不看 reason 也不看 a.last_state；renderAccounts 1350-1353 badgeText 顺序为 已停用 > 已下线(paused) > skipText > STATE_TEXT，skipText 会盖掉在线/掉线徽标。后端 monitor.py:1187-1207 _skip_interrupted 返回 STATE_UNKNOWN/skipped=True/reason='interrupted' 且不改账号状态；1209-1237 _abort_interrupted 先 set_state(OFFLINE) 再返回 skipped=True；1770-1808 try_check_all 在循环线程里遇 _loop_stop_requested（920-921，仅循环线程为真）把剩余账号以 skipped 结果追加并写入 self.last_results，status()（1942-1950）原样下发；前端 refresh（1495-1509）把 last_results 用于 lastResultMap，故停止监控落在轮次中间时未检测的在线账号与已判 offline 的账号都显示灰色「已跳过」。第二部分：server.py:882-929 login_now 成功只 store.set_state('logged_in')，不更新 monitor.last_results；上一轮 match_skip 的账号手动登录成功后 skipText 仍压过 STATE_TEXT['logged_in'] 显示「按规则跳过」。属实，属状态展示不一致，P3 合适。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "fixed",
+   "commit": "f2040a4"
   },
   {
    "id": "frontend-web-3",
@@ -639,7 +705,9 @@
    "severity": "P3",
    "verdict": "confirmed",
    "verify_reason": "复核 index.html:1712 `const unconfirmed = results.filter(x => !x.online && !x.skipped && !['offline', 'failed'].includes(x.state))`，1714-1721 用它拼「N 个在线未确认」并决定 toast 颜色（bad?err : unconfirmed?'':ok）。后端 monitor.py:993-1003 手动下线暂停期直接返回 CheckOutcome(..., STATE_PAUSED, ...)，skipped 默认 False（142-154 字段定义）；1596-1618 检测途中被暂停同样返回 STATE_PAUSED 且 skipped=False。server.py:1035-1057 /api/check 原样回传 try_check_all 结果，前端 probeNow 1707 就吃这份 results。因此 paused 账号被计成「在线未确认」且 toast 变告警色；另外 quiet_hours（monitor.py:1156-1170，state=unknown、reason=quiet_hours、skipped=False）也会被计入。用户主动下线的账号被报成异常，P3 合适。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "fixed",
+   "commit": "f2040a4"
   },
   {
    "id": "frontend-web-4",
@@ -654,7 +722,9 @@
    "severity": "P3",
    "verdict": "confirmed",
    "verify_reason": "grep 全文件 loadUsageHistory 定义在 index.html:2428，调用点仅 2979（初始 initAuth().then 且 !authRequired||data.authenticated）、2445（runUsageSample）、2548（runUsageCheck）。selectTab('net') 2586 只调 loadQuality/loadSpeed/loadSpeedHistory/loadPlugins；authForm.onsubmit 2894-2907 成功只 hideAuth+refresh()；claimPairFromHash 2945-2956 只 refresh()+toast 且 2978 命中配对后直接 return；轮询 3000-3016 对 !authReady 仅 await initAuth() 后继续 jobs（net 页只加 loadQuality/loadPlugins），不补 loadUsageHistory。server.py:2731-2733 默认非回环 host 需要令牌（局域网/手机访问即令牌模式），所以 data.authenticated 首次为 false，2979 不触发；#usageToday/#usageHistory 初始占位在 index.html:435/437，位于 tab-net（341）。属实，P3。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "fixed",
+   "commit": "f2040a4"
   },
   {
    "id": "frontend-web-5",
@@ -669,7 +739,9 @@
    "severity": "P3",
    "verdict": "confirmed",
    "verify_reason": "复核 index.html：loadSettings 定义 1762，唯一调用点 selectTab 2588（仅切换页签时触发）；1799 只有成功分支解除 btnSaveSettings.disabled，1800-1804 失败时若 !settingsLoaded 保持 disabled（HTML 541 初始 disabled）只弹一次 toast；saveSettings 1818-1821 在 !settingsLoaded 时直接 return 提示「请稍后重试」。refresh() 1495-1541 与 10 秒轮询 jobs 3000-3016 均不调 loadSettings。失败后停在设置页确实无自动重试、无页内常驻提示；小修正：再点一次当前「设置」页签也会走 selectTab 重新触发（不必然要切走再切回），但用户无显式入口，仍属体验缺陷。维持 P3。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "fixed",
+   "commit": "f2040a4"
   },
   {
    "id": "extension-mobile-1",
@@ -684,7 +756,9 @@
    "severity": "P2",
    "verdict": "confirmed",
    "verify_reason": "manifest.json:11-17 现在的 host_permissions 只有 http://127.0.0.1:2268/*，http/https 移入 optional_host_permissions；grep 全扩展只有 options.js:111-117（saveSettings）与 245-255（btnProbe）调用 chrome.permissions.request，无任何 chrome.permissions.contains；options.js:32-50 loadSettings 只回填表单，background.js:691-703 onInstalled 只清事件+applySchedule。历史对照：doc/审查报告-2026-12-27-v2.13.0发现明细.json 的 P3-49 记录旧 manifest 为 host_permissions: [http://*/*, https://*/*]，而 doc/审查报告-2026-12-28-v2.15.0发现明细.json 的 extension-mobile-6 证据已写明 2.15.0 起固定 host_permissions 只有 127.0.0.1:2268，可确认变更随 v2.15.0 发布。旧必需主机权限在更新时不会自动变成可选授权，后台 service worker 对 portalUrl/probeUrls 的跨源 fetch 会被 CORS 拦成 TypeError('Failed to fetch')（background.js:130-136 记 error，199-215 抛错后在 568-570 记 error），直到用户进设置页重新点一次保存并授权。走本地服务（默认 useLocalService=true 且服务可用）的用户最终结论仍由 /api/check 决定、受影响较小，且重新保存一次即可恢复，P2 合适（未升级到 P1）。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "fixed",
+   "commit": "f2040a4"
   },
   {
    "id": "extension-mobile-2",
@@ -699,7 +773,9 @@
    "severity": "P3",
    "verdict": "confirmed",
    "verify_reason": "background.js:735-748 onAlarm 不检查 checkOnce 返回值；checkOnce:450-452 在 state.checking 为真时直接 return {skipped:true}，而正在跑的那轮在 background.js:476-480 已把 state.online=false 并落盘，直到 499-508/529-537 才按 prevOnline 恢复。实跑 _tmp/review3/tmp/race_alarm2.js（node，vm 加载 background.js）：输出 mid notifications=1 [\"校园网已掉线:未放行：302 -> \"]，随后 final check1 online=true reason=busy、最终持久化 online=true，误报通知确实发出。触发需要 alarm 读到 before=true 之后、被跳过的 checkOnce 返回前，进行中那轮的探活恰好失败并写入 online=false，时间窗较窄（毫秒级加上和 storage 读取的竞争），属低概率体验问题，P3 合适。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "fixed",
+   "commit": "f2040a4"
   },
   {
    "id": "extension-mobile-3",
@@ -714,7 +790,9 @@
    "severity": "P3",
    "verdict": "confirmed",
    "verify_reason": "store.dart:189 只取 uri.port 不校验 1..65535；Dart 实测 Uri.tryParse('http://127.0.0.1:99999') 成功且 port=99999，normalizeBaseUrl 原样输出，setup_page.dart:47-54 _readRelay 走同一函数不拦，保存显示成功。实测（_tmp/review3/tmp/relay_check.dart 与 verify_port_uri.dart）：Uri(scheme/host/port:99999) 构造不抛，api.dart:277 client.openUrl 同步抛 ArgumentError: Invalid argument(s): Invalid port 99999；_call 的 catch（api.dart:304-310）只接 IOException/TimeoutException/FormatException，ArgumentError 穿出 relayWake（api.dart:200-205 的 try 只接 FormatException）。wake_view.dart:132-138 对 relayWake 无 try/catch，_wake 里 _waiting 已在 108-113 置 true，异常让 Future 失败后 163-172 的等待/轮询循环不执行，界面停在「已等待 0 秒」且无错误提示。需用户手误填出 >65535 的端口（如 99999/0）才触发，P3 合适。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "fixed",
+   "commit": "f2040a4"
   },
   {
    "id": "extension-mobile-4",
@@ -729,7 +807,9 @@
    "severity": "P3",
    "verdict": "refuted",
    "verify_reason": "代码事实本身成立：console_page.dart:116 注入脚本用根相对 fetch('/api/power/info')，不拼 baseUrl 前缀。但所描述的「反代前缀部署下 WebView 正常打开后 MAC 永远不保存」这一独立故障场景不成立：控制台页面自身所有接口同样是根相对路径——index.html:811 api() 里 fetch(path)，调用点为 '/api/...'（如 :913 fetch('/api/auth/status')、:2676 api('/api/power/info')），index.html 中无 <base>、location.pathname 或前缀拼接（grep 无命中）。因此若反代只映射 /campusnet/ 前缀，控制台整页 API（包括页面自己的 /api/power/info）都会 404，不存在「控制台可用而注入脚本单独 404」的部署；反之凡是让控制台能正常工作的反代（根 /api 也转发到后端）下，注入脚本的根相对 fetch 走的是同一条可用路径。注入脚本与页面自身路径约定一致，最多是风格一致性瑕疵而非可复现缺陷（上一轮 extension-mobile-8 的 verifier 也已标注反代前缀那半略夸张）。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "refuted",
+   "commit": ""
   },
   {
    "id": "extension-mobile-5",
@@ -744,7 +824,9 @@
    "severity": "P3",
    "verdict": "confirmed",
    "verify_reason": "setup_page.dart:177 与 :189 两个 TextField 的 onSubmitted 直接调 _connect()，未判 _checking；唯一防重入是 :236 按钮 onPressed: _checking ? null : _connect。_connect（57-145）在 await pingDetailed（api.dart:50-109，单次最长约 4 秒超时）期间无守卫，二次进入会并发发起探测，各自 setState(_checking=false)（:73）并各自 showDialog（:84-108 / :117-141），若两框都点「仍然保存」会两次 _save（:147-152）→ saveBaseUrl/saveRelay 各写两次、onDone 触发两次（main.dart:36-42 再次 setState/consoleGeneration+1）。Flutter 默认 done 提交后会失焦，需用户在第一次探测进行中重新聚焦输入框再回车，概率低但代码路径可达，P3 合适。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "fixed",
+   "commit": "f2040a4"
   },
   {
    "id": "extension-mobile-6",
@@ -759,7 +841,9 @@
    "severity": "P3",
    "verdict": "confirmed",
    "verify_reason": "test-background.js:68-133 makeChrome 无 permissions stub；该文件对 options.js/popup.js 仅有 :840-853 的 DEFAULTS 键集合文本对照与 :860-876 的 vm.Script 语法解析。补充核对：project/backend/tests/test_frontend_p3.py:286-305（test_p3_49 静态断言 saveSettings 含 originPatterns/permissions.request）、:345-355（test_p3_53 静态断言轮询 try/catch）和 test_frontend_p2.py:115-126（test_p2_40 静态断言 popup 含 checkNow force）只是源码字符串检查，确实没有行为级用例：saveSettings 的地址校验/权限拒绝不保存分支、btnProbe 权限申请、btnReset（只 remove Object.keys(DEFAULTS)，不清 __state 与权限）、popup 的 send/refresh 兜底各分支都没被执行。测试盲区属实，P3 合适。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "fixed",
+   "commit": "f2040a4"
   },
   {
    "id": "ops-platform-1",
@@ -774,7 +858,9 @@
    "severity": "P1",
    "verdict": "confirmed",
    "verify_reason": "参数绑定实测复核：本机 (Get-Command Register-ScheduledTask).Parameters['Password'].ParameterType.FullName = System.String，Get-Command -Syntax 为 [[-Password] <string>]；Windows PowerShell 5.1 与 pwsh 7.6.9 下 function f([string]$s){$s}; f $sec、[string]$sec、LanguagePrimitives::ConvertTo 均返回字面量 'System.Security.SecureString'；CDXML 绑定也直接转成该字符串——Get-ScheduledTaskInfo -TaskName $sec 实测报「系统找不到指定的文件」（把 'System.Security.SecureString' 当任务名去查），不是类型转换错误。可达性：bootstart.py:314-327 在 passwords 非空时构造 SecureString 并 -Password $sec；调用方 menu.py:82-95（Windows 下 mode 固定 task，getpass 非空即传）、cli/system.py:47-61、server.py:1394，全都不改值。即用户按提示输入 Windows 账户密码（文档与菜单文案声称的主路径）时，存进任务的密码是字面量 'System.Security.SecureString'。补充实测情况：本机非管理员，直接调 Register-ScheduledTask 先报「拒绝访问」，无法验证服务端在校验阶段的行为；但 schtasks /Create /RU <当前用户> /RP <错误密码> 实测先报「用户名或密码不正确」，说明任务计划程序链路可能在注册时就以 0x8007052E 拒绝（而非静默成功）。两种结果都令非空密码分支 100% 不可用、且只对 S4U（空密码）分支无影响，P1（现实场景主路径必然故障）成立；原 finding 的 impact 里「会成功返回」这一细节可能不成立，但缺陷本体、根因与修法不变。test_bootstart.py:638-659 只做脚本文本断言，未真实跑 PowerShell。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "fixed",
+   "commit": "f2040a4"
   },
   {
    "id": "ops-platform-2",
@@ -789,7 +875,9 @@
    "severity": "P2",
    "verdict": "confirmed",
    "verify_reason": "实测复核：speedup.py:603-617 把 $want 数组（至少含 python.exe、pythonw.exe，见 :573）传给 New-NetQosPolicy -AppPathNameMatchCondition；本机 (Get-Command New-NetQosPolicy).Parameters['AppPathNameMatchCondition'].ParameterType.FullName = System.String，-Syntax 为 '-AppPathNameMatchCondition <string>'；实跑 New-NetQosPolicy -Name ... -AppPathNameMatchCondition @('a.exe','b.exe') -DSCPAction 46 -NetworkProfile All -WhatIf 直接报「无法处理对参数“AppPathNameMatchCondition”的参数转换。无法将值转换为类型 System.String。」（-WhatIf 未创建任何策略）。Get-NetQosPolicy 的 AppPathNameMatchCondition getter 声明为 [System.String]（本机非管理员可读，返回单值），所以 :612-614 的 $have 恒为单个字符串、$miss 恒非空，:615 先 Remove-NetQosPolicy 删旧策略，:616 新建必失败。调用点在 speedup.py:934-937（aggressive=True，即 tune --fix --max）。test_speedup.py:835-854 仅断言字符串包含。作为 ops-platform-11 修复的回归，P2（可选激进路径必失败且会先删掉原本生效的旧策略）定级合适，维持 P2。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "fixed",
+   "commit": "f2040a4"
   },
   {
    "id": "ops-platform-3",
@@ -804,7 +892,9 @@
    "severity": "P3",
    "verdict": "confirmed",
    "verify_reason": "实测复核（_tmp/review3/tmp/probe_quote.py）：把同一段脚本分别以『原始命令行字符串』（等同 .lnk 的 Arguments 追加到 powershell.exe 后由系统解析）和『argv 列表』（list2cmdline 转义）交给 powershell.exe，原始命令行输出 CMD=/k C:\\Program Files\\python.exe C:\\repo path\\run.py menu（内嵌双引号被剥掉、路径被打散），argv 方式输出完整保留 /k \"\"C:\\Program Files\\python.exe\" \"C:\\repo path\\run.py\" menu\"。匹配 shortcuts.py:254-269：inner = elevate_command_line('/k ' + command) 含 _cmd_command（:156）包的双引号，再原样写入 $s.Arguments = '-NoProfile -Command ' + inner。生产可达性：grep 全仓仅 project/backend/campusnet/shortcuts.py:244 定义与 test_shortcuts.py:245/339/358 测试调用，doc/工作状态存档.md:1504-1505 也记明生产代码零调用；测试只断言子串。故为潜在 API 缺陷，P3 定级合适。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "fixed",
+   "commit": "f2040a4"
   },
   {
    "id": "ops-platform-4",
@@ -819,7 +909,9 @@
    "severity": "P3",
    "verdict": "confirmed",
    "verify_reason": "代码与系统语义复核：powerprep.py:371-372 把 _wake_magic_adapters() 的 allowed/denied（Get-NetAdapterPowerManagement 的 Name，即适配器别名）并入 names，:375-380 再从 powercfg /devicequery wake_programmable 匹配追加设备描述，:396-400 对全部 names 逐个跑 powercfg /deviceenablewake。本机实测 Get-NetAdapter -Physical 的 Name=WLAN、以太网、Npcap Loopback Adapter，InterfaceDescription=Intel(R) Wi-Fi 6 AX101、Realtek Gaming 2.5GbE Family Controller；powercfg /devicequery wake_programmable 输出的是描述型设备名（Intel(R) Wi-Fi 6 AX101、Realtek Gaming 2.5GbE Family Controller），别名不在 devicequery 名单中，而 powercfg /deviceenablewake 只接受 devicequery 列出的设备名，别名项失败 → :403-407 返回 MANUAL（failed 非空），powerprep.exit_code（:721-728）与 cli/power.py:30/48 使退出码为 1。注意本机是 VM：Get-NetAdapterPowerManagement 仅有 Unsupported 的 vEthernet，且 wake_armed 已含 Realtek 描述，:349-352 会提前返回 OK，所以未能在本机触发该分支；真机（物理网卡有 Enabled/Disabled 魔术包状态且未在 wake_armed）会命中。定级 P3 合适。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "fixed",
+   "commit": "f2040a4"
   },
   {
    "id": "ops-platform-5",
@@ -834,7 +926,9 @@
    "severity": "P3",
    "verdict": "confirmed",
    "verify_reason": "复核：setup_flow.py:63-68 与 :72-77 用 [sys.executable, '-m', 'pip', ...] / [sys.executable, '-m', 'playwright', ...]，全文件无 frozen 判断；paths.py:43/121-123 表明冻结时 sys.executable 就是打包的 exe，plugins.py:153-163 也明确写「单文件冻结版里 sys.executable 是 exe 不是解释器」并给了 CAMPUSNET_PYTHON 覆盖。可达路径：cli/__init__.py:475-484 暴露 setup --with-browser（cmd_setup 在 cli/account.py:357-366 调 run_setup → :116-117 install_browser_deps），menu.py:172-185 install_browser 也调它，打包入口 packaging/entry.py 走同一 campusnet.cli.main。实测源码运行 `python utils/run.py -m pip install playwright` 退出码 2，argparse 报 \"argument command: invalid choice: 'pip'\"（冻结版同样进入该 parser），所以 pip/playwright 两步必失败；且 frozen 进程 find_spec('playwright') 看不到外部解释器里装的包。属可选功能且报错可见，P3 合适。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "fixed",
+   "commit": "f2040a4"
   },
   {
    "id": "ops-platform-6",
@@ -849,7 +943,9 @@
    "severity": "P3",
    "verdict": "confirmed",
    "verify_reason": "复核：setup_flow.py:70 与 :79 先按字节取 (stderr or b'')[-200:]，再 .decode('utf-8','replace')，并按字节截断可能切断多字节字符；子进程未设 env（不传 PYTHONUTF8/PYTHONIOENCODING）。本机实测 locale.getpreferredencoding(False)=cp936 且环境中 PYTHONUTF8/PYTHONIOENCODING 均为空，utils/run.py 与 cli 也不设置它们（只有自启动载体 bootstart.py:511-512/535-536/625-628 设置），所以中文 Windows 上 pip/playwright 写进管道的 stderr 是 cp936 字节，按 UTF-8 硬解成乱码/替换符。项目其他系统命令统一走 charset.decode_bytes（charset.py:141-150，UTF-8 严格→GB18030→latin-1；bootstart.py:667-668、powerprep.py:76 等），口径不一致属实。P3 合适。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "fixed",
+   "commit": "f2040a4"
   },
   {
    "id": "ops-platform-7",
@@ -864,7 +960,9 @@
    "severity": "P3",
    "verdict": "confirmed",
    "verify_reason": "复核：install.ps1:38-53 的 foreach 只在第一个 Get-Command 命中的候选就 break 定死（:39-42），随后只对这一个候选跑 --version（:46-47）并做版本判断（:48-52），低于 3.10 或 --version 非 0 直接 Die，不再尝试后面的候选；(WindowsApps 的 python 占位或 py 指向 3.9 而 python/python3 是 3.12 的场景会直接失败)。对比 install.sh:56-82 已逐候选实际执行 --version 并校验 3.10+ 后才选中，且 install.sh:57-59 的注释写「Windows（install.ps1 会遍历候选）同场景却能过」与实际逻辑不符。属脚本一致性/文档问题，P3 合适。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "fixed",
+   "commit": "f2040a4"
   },
   {
    "id": "ops-platform-8",
@@ -879,7 +977,9 @@
    "severity": "P3",
    "verdict": "confirmed",
    "verify_reason": "复核：menu.py:31 自找 exe，:47-51 subprocess.run([exe,'-NoProfile','-Command',script], timeout=600, creationflags=...) 未传 env；cli/net.py:1110 同样 which，:1131-1135 未传 env；failover.py:122-123 硬编码 'powershell' 经 _run（:110-119 无 env、无 pwsh 回退）；ipv6.py:46-47 有 pwsh 回退但 :122 经 _run（:50-60 无 env）。另一方面 bootstart.py:199-201 提供 powershell_env()（补 $PSHOME\\Modules），powerprep.py:66-71、shortcuts.py:193-200 与 speedup._powershell_exe 已接入。另核 notify.py:86-115 的 WinRT toast 故意用 powershell.exe -EncodedCommand 且不补 env（只用 CLR/WinRT 类型，不依赖 PS 模块），不算遗漏。在 PSModulePath 被改坏或只有 PowerShell 7 的机器上，这些裸调点会失败，属上轮 P3-92 修复的覆盖缺口，P3 合适。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "fixed",
+   "commit": "f2040a4"
   },
   {
    "id": "dev-process-1",
@@ -894,7 +994,9 @@
    "severity": "P2",
    "verdict": "confirmed",
    "verify_reason": "复核确认是回归。git show 9e00518 显示 ci.yml:267 由 git log -p 改成 git diff \"${legacy_base}..HEAD\"（legacy_base=fe67d9b，ci.yml:265-270）。净 diff 只比两端，中间提交先加后删的内容不可见。仓库内实测：逐提交扫 git show <c> 的 ^+ 行只有 32259e8 命中 1 次（存档里描述正则自身的文字，9e00518 已改写）；同范围 fe67d9b..HEAD 的净 diff 经 grep -E '^\\+' | grep -cE 得 0，而 git log -p 得 1——加后删/改的内容已完全从门禁消失。当前树 git grep（ci.yml:255）也只在文件仍存在时命中，覆盖不了被删 blob。修复建议（legacy_base 推到 9e00518 后回到 git log -p 扫全部 ^+ 行）与实测一致：9e00518 之后无已知误报。严重度维持 P2：上一轮 dev-process-3/4（P2）补的历史主机标识门禁被削弱了「新增后又删掉」这一类。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "fixed",
+   "commit": "f2040a4"
   },
   {
    "id": "dev-process-2",
@@ -909,7 +1011,9 @@
    "severity": "P3",
    "verdict": "confirmed",
    "verify_reason": "逐行核对 release.yml：verify 作业（:24-65）只有 checkout/setup-python/setup-node、pytest（:60，project/backend/tests detection audit，未设 CAMPUSNET_BROWSER_CHANNEL）、node --check 与 test-background.js；全文 grep ruff/playwright/chromium/CAMPUSNET_BROWSER_CHANNEL 除 build-binary/build-image 的 profiles --validate 外零命中。ci.yml:23-45 有 ruff lint 作业（python -m ruff check …，tests 里除 test_workflows.py:86 的包名断言外无任何 ruff 执行），ci.yml:130-151 有 console-browser 作业；test_console_browser.py 在 :19-21/:115-117/:181-183/:255-257 无环境变量即 pytest.skip，故 verify 的 pytest 永远跳过这 4 条。ci.yml 只监听 push branches:[main]（:3-7），推 tag 不触发 lint/console-browser/secrets 作业。test_workflows.py:175-211 只断言 verify matrix == ci matrix、setup-python 版本与 needs，不比对作业/步骤集合。旧轮 dev-process-1 的修复只同步矩阵，残留属实；发布门禁覆盖缺口属 P3。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "fixed",
+   "commit": "f2040a4"
   },
   {
    "id": "dev-process-3",
@@ -924,7 +1028,9 @@
    "severity": "P3",
    "verdict": "confirmed",
    "verify_reason": "实测核对：README.md:946 确为 `python -m pytest project/backend/tests -q`（:944 是「# 全部测试」），与 ci.yml:86 / CONTRIBUTING.md:18 / PR 模板的全量命令不一致；release.yml:94 把 README.md 拷进分发包，误导向用户可见。CONTRIBUTING.md:29-30 仍写「本机 `_tmp/` 下放有参考项目源码，裸命令会把它们的测试也收集进来直接报错」，而 AGENTS.md:29-31 已改通用措辞；test_workflows.py:262 的文档列表只有 AGENTS.md / pull_request_template.md / CONTRIBUTING.md（无 README），:266-269 只断言 AGENTS.md 不含「参考项目源码」，故两处漏改绿灯。README.md:952 写「补进 CHANGELOG.md 的 `## 未发布` 一节」，但 grep -n ^## CHANGELOG.md 第一条是 :9 `## [2.16.0] - 2026-12-28`，全文无「未发布」段头，只有 CHANGELOG.md:6 散文里写 `**未发布**`，写法也不一致。严重度 P3 恰当。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "fixed",
+   "commit": "f2040a4"
   },
   {
    "id": "dev-process-4",
@@ -939,7 +1045,9 @@
    "severity": "P3",
    "verdict": "confirmed",
    "verify_reason": "python 读取两份 JSON：doc/审查报告-2026-12-27-v2.13.0发现明细.json 为 dict、178 条 items，keys 含 status/commit 且 178/178 都有；doc/审查报告-2026-12-28-v2.15.0发现明细.json 为 dict、158 条 items，keys 为 confidence/dim/duplicate_of/evidence/file/fix/id/impact/severity/severity_original/title/verdict/verify_reason，status 与 commit 计数均为 0。处置口径只在 doc/审查报告-2026-12-28-v2.15.0全量深度.md:8 的「> 处置状态」段以散文列出 36 全修 4 部分，逐条状态无法机读。与上一轮 dev-process-5 修复确立的约定不一致，属流程/文档一致性 P3。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "fixed",
+   "commit": "f2040a4"
   },
   {
    "id": "dev-process-5",
@@ -954,7 +1062,9 @@
    "severity": "P3",
    "verdict": "confirmed",
    "verify_reason": "doc/工作状态存档.md:2876 标题确为「## 五十、2026-12-28 发布 v2.16.0（v2.15.0 全量审查 152 条全部交付）」，而同文件 :2811-2814 明列「部分（4）」：monitor-concurrency-2、monitor-concurrency-3、dev-process-2（tag ruleset/immutable releases 属 GitHub 仓库设置）、dev-process-3（filter-repo 重写公开历史未做）；doc/审查报告-2026-12-28-v2.15.0全量深度.md:8 同样写「4 条部分」。残留佐证也在：release.yml:495-496 注释仍说 tag ruleset / immutable releases 需操作者在 GitHub 设置开启，ci.yml:260-264 注释仍写存量泄漏待决定。口径不一致属实，P3 恰当；与 dev-process-4 不是同一处（一个在存档标题，一个在明细 JSON 字段），不标重复。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "fixed",
+   "commit": "f2040a4"
   },
   {
    "id": "dev-process-6",
@@ -969,7 +1079,9 @@
    "severity": "P3",
    "verdict": "confirmed",
    "verify_reason": "实测：git show --numstat 538f30e → doc/工作状态存档.md 2750/2731；9a22b7b → 2731/2731；git diff -w --stat 538f30e 9a22b7b 输出为空（内容一致，纯换行差）；git show 538f30e:… | file - 为 CRLF，9a22b7b 与 4fafc20 为 LF；两条 commit message 相同、时间 22:12:21 与 22:13:21；存档 :2894-2897 自述直连不通改用 Contents API 提交（CRLF 正文与 LF 重提交）且 main 保护不允许 force。.gitattributes 只对 packaging/*.service、*.plist、*.sh、utils/pre-commit、Dockerfile、*.bat、*.cmd 设 eol，无 *.md/text=auto 规则。diff -w 空说明第二次提交确实把整份文件 CRLF→LF 翻回，历史留有两条同消息整文件噪声。属仓库卫生 P3。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "fixed",
+   "commit": "f2040a4"
   },
   {
    "id": "tests-quality-1",
@@ -984,7 +1096,9 @@
    "severity": "P2",
    "verdict": "confirmed",
    "verify_reason": "复核 project/backend/tests/test_failover.py:209-217 与 project/backend/campusnet/failover.py:407-449：restore() 在 418 行无条件调用 adapters(include_virtual=True)，428 行对找到的网卡调 _apply_metric(item, metric, dry_run=True)，而 _apply_metric 在 321-322 行对 dry_run 直接返回 netsh 命令字符串、不检查平台。实测本机单用例 7.66s call（单独测 adapters(include_virtual=True) 为 7.12s PowerShell），本机 4 个网卡 index 为 [10,14,15,31] 无 2，断言只是侥幸过；用临时脚本 _tmp/review3/tmp/sim_failover.py 将 adapters 替换为含 index=2 的网卡后，restore(Store(), dry_run=True)['restored'] == ['netsh interface ipv4 set interface 2 metric=50']，断言必红。Store() 走 storage.py:201-202 的 db_path_default() 读取 CAMPUSNET_DB，确实依赖 conftest.py:19-28 的 tmp_db 环境变量与 store 同库。严重度维持 P2：跨机/平台差异会让测试假红，且每次真跑一次 PowerShell。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "fixed",
+   "commit": "f2040a4"
   },
   {
    "id": "tests-quality-2",
@@ -999,7 +1113,9 @@
    "severity": "P3",
    "verdict": "confirmed",
    "verify_reason": "复核 project/backend/tests/test_monitor.py:410-429：只 monkeypatch 了 check_all，未替换 _maybe_sample_quality/_dispatch_wake_plans。_loop 在 monitor.py:513-525 的 fresh 轮调用 _maybe_sample_quality()，monitor.py:558-573 在 quality_enabled 默认 True、有启用账号、_quality_last_at=0 时调用 sample_quality → quality.sample(portal_url='http://10.0.0.1/eportal/portal/login', canary_url=quality.DEFAULT_CANARY=probe_mod.DEFAULT_PROBES[0])（quality.py:35,309-371），真实发 ping/TCP/HTTP，超时 2s。实测 python -m pytest project/backend/tests/test_monitor.py::test_loop_catches_exception_from_iteration -q --durations=3 为 14.26s call。相邻用例 test_monitor.py:439-440 已 monkeypatch 这两个方法，本用例漏掉。断言只查次数与事件，与网络结果无关，属慢测试/环境依赖，P3 维持。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "fixed",
+   "commit": "f2040a4"
   },
   {
    "id": "tests-quality-3",
@@ -1014,7 +1130,9 @@
    "severity": "P3",
    "verdict": "confirmed",
    "verify_reason": "复核 project/backend/tests/test_monitor.py:250-279：offline_probe(44-53 行) 仅替换 probe_mod.probe，用例只打桩 portal.login 与 time.sleep，未碰 portal.session_state。check_account 探活失败后 monitor.py:1468 调 _portal_recheck，monitor.py:842-847 对非 srun 门户（account fixture 的 http://10.0.0.1/eportal/portal/login 不含 srun_portal/get_challenge，srun.py:816-819 判 False）执行 portal.session_state(account, store, timeout=1.5) 真实 HTTP；269/270/274 三次 check_account 各发一次，实测 5.14s call（≈3×1.5s+开销）。若 10.0.0.1 有可达且像已认证的门户，会走 monitor.py:1469-1490 STATE_UNKNOWN 早退导致 login 不被调用、271/275 行断言失败。P3 维持。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "fixed",
+   "commit": "f2040a4"
   },
   {
    "id": "tests-quality-4",
@@ -1029,7 +1147,9 @@
    "severity": "P3",
    "verdict": "confirmed",
    "verify_reason": "复核 project/backend/tests/test_capport.py:307-322：318-320 行 login 桩返回 LoginResult('failed','密码错误','')，portal.py:427-433 中 terminal 默认 False。check_account 非终态失败进入 monitor.py:1584 重试循环，account.max_retries 默认 3（storage.py:64、monitor.py:1577），直接调用 check_account 不在循环线程（monitor.py:1667-1674 走 else time.sleep(min(3*attempt,8))）→ 白睡 3s+6s；实测该用例 9.26s call，正好吻合。用例只断言 outcome.online is False（322 行），无重试次数断言。P3 维持。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "fixed",
+   "commit": "f2040a4"
   },
   {
    "id": "tests-quality-5",
@@ -1044,7 +1164,9 @@
    "severity": "P3",
    "verdict": "confirmed",
    "verify_reason": "复核 project/backend/tests/test_server_p2.py:313-335：只 monkeypatch 了 speedup.restore_defaults 与 apply_fixes，未打桩 dns_target_interface。server.py:2229-2236 在 include_dns=True 时调用 speedup.dns_target_interface()，本机走 is_windows 分支（speedup.py:361-366）执行 PowerShell Get-NetIPConfiguration；实测 python -m pytest project/backend/tests/test_server_p2.py::test_speed_fix_string_booleans_rejected 为 6.23s call（teardown 0.35s）。成功时还会 store.set_setting('tune_dns_interface', alias)（写隔离临时库，非仓库），耗时与结果随本机网卡/平台变化。P3 维持。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "fixed",
+   "commit": "f2040a4"
   },
   {
    "id": "tests-quality-6",
@@ -1059,7 +1181,9 @@
    "severity": "P3",
    "verdict": "confirmed",
    "verify_reason": "复核 project/backend/tests/test_bootstart.py:114-117 与 bootstart.py:588-616：macos_plist_text 只对 launch_command(host,port) 与 str(ROOT) 做 saxutils.escape。临时脚本 _tmp/review3/tmp/check_plist.py 实测 CAMPUSNET_FORCE_PLATFORM=darwin 时 launch_command('127.0.0.1',2268) 的 7 个参数与 ROOT 均不含 & < >，输出无任何 &amp;/&lt;/&gt; 实体；将 boot_mod.saxutils.escape 替换为恒等函数后输出与原来逐字节相同（unescaped_same_as_escaped=True），117 行断言仍成立。即转义被删也测不出，覆盖为零。P3 维持（测试盲区）。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "fixed",
+   "commit": "f2040a4"
   },
   {
    "id": "docs-consistency-1",
@@ -1074,7 +1198,9 @@
    "severity": "P3",
    "verdict": "confirmed",
    "verify_reason": "逐行核对 doc/威胁情报-隐身层技术拆解与检测特征.md：:8/:11/:14 仍写 v2.15.0；:12 写「17 条 Sigma + 8 条 HTTP 签名」；:54「events.jsonl（93 条）」；:156、:451、:471「HTTP 40 条」；:447/:449/:470「17 条规则 / 93 条夹具」；:457「预期：25 passed」。实测 HEAD：ls detection/rules/*.yml 为 18 个；wc -l 得 events.jsonl 97、http_fixtures.jsonl 41；python detection/verify_signatures.py 打印 18 条规则全 OK 且「夹具比对：全部匹配」；python detection/network/verify_network.py 打印「HTTP 签名 9 条 / 夹具 41 条」「beacon 6 条」「TLS 9 条」全部通过；python -m pytest detection -q = 34 passed。detection/README.md:10-12、26-31 已是 18/9/97/41/34。计数与版本陈述全部过时属实，P3（文档/自测一致性）合适。与 detection-audit-7 同指本文件同一批计数行（12/54/447-470），同根因，标记 duplicate_of。",
-   "duplicate_of": "detection-audit-7"
+   "duplicate_of": "detection-audit-7",
+   "status": "duplicate",
+   "commit": "f2040a4"
   },
   {
    "id": "docs-consistency-2",
@@ -1089,7 +1215,9 @@
    "severity": "P3",
    "verdict": "confirmed",
    "verify_reason": "CONTRIBUTING.md:29-30 原文确为「别用裸 python -m pytest -q：本机 _tmp/ 下放有参考项目源码，裸命令会把它们的测试也收集进来直接报错」。pyproject.toml:14-16 已设 testpaths = [\"project/backend/tests\", \"detection\", \"audit\"]，在仓库根实跑 python -m pytest --collect-only -q 得到「2852 tests collected in 5.02s」，只收集三个目录且无报错，过期警告属实。同一文件 CONTRIBUTING.md:18 自己给的就是显式三目录命令，AGENTS.md:24-29 已改为通用措辞（不再提 _tmp 理由），口径仍不一致。P3 合适。与 dev-process-3 同指 CONTRIBUTING.md:29-30 这处过期警告，同根因，标记 duplicate_of。",
-   "duplicate_of": "dev-process-3"
+   "duplicate_of": "dev-process-3",
+   "status": "duplicate",
+   "commit": "f2040a4"
   },
   {
    "id": "docs-consistency-3",
@@ -1104,7 +1232,9 @@
    "severity": "P3",
    "verdict": "confirmed",
    "verify_reason": "README.md:944「# 全部测试」下 :946 确为 python -m pytest project/backend/tests -q；doc/自测指南.md:198 同为 python -m pytest project\\backend\\tests -q（该节也未列 detection/audit）。对照 AGENTS.md:24「python -m pytest project/backend/tests detection audit -q」、AGENTS.md:27-29 明言漏掉 detection/audit 会少跑工装用例、CONTRIBUTING.md:18、.github/pull_request_template.md:9、.github/workflows/ci.yml:86 都是三目录命令，pyproject.toml:16 testpaths 也是三目录（裸 pytest 会收集 2852 项，含 detection 34 与 audit 用例）。按 README/自测指南命令执行确会漏跑 detection 与 audit，属实且严重度 P3 合适。README.md:946 与 dev-process-3 同点同根因，标记 duplicate_of（doc/自测指南.md:198 为该条额外补充点）。",
-   "duplicate_of": "dev-process-3"
+   "duplicate_of": "dev-process-3",
+   "status": "duplicate",
+   "commit": "f2040a4"
   },
   {
    "id": "docs-consistency-4",
@@ -1119,7 +1249,9 @@
    "severity": "P3",
    "verdict": "confirmed",
    "verify_reason": "CONTRIBUTING.md:46-53「入库红线」列表第 52 行只有 `_tmp/`、`交付文件/`，无 `协作记忆/`；而 AGENTS.md:18 为「`_tmp/`、`交付文件/`、`协作记忆/`」，.gitignore:81-84 有专门段落注释并忽略 协作记忆/（「同属内部信息，一样只留本地」），仓库根确实存在 协作记忆/ 目录。.github/pull_request_template.md:14-15 的自查项同样只列 `_tmp/`、`交付文件/`，漏 `协作记忆/`。三处口径不一致属实，P3 合适。未在其它维度发现同点同根因条目，duplicate_of 留空。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "fixed",
+   "commit": "f2040a4"
   },
   {
    "id": "detection-audit-1",
@@ -1134,7 +1266,9 @@
    "severity": "P2",
    "verdict": "confirmed",
    "verify_reason": "逐条打开 7 个规则确认：DET-S5-03.yml:19-21、DET-S1-03.yml:24-30、DET-S1-04.yml:21-23、DET-S2-01.yml:20-22、DET-S4-01.yml:16-19、DET-S5-01.yml:21-23、DET-S5-02.yml:18-22 的 Image/ParentImage 只列 \\python.exe/\\pythonw.exe（S5-02 另含 \\reg.exe，S1-03 另含 powershell/pwsh），无任何 campusnet exe 形态。README.md 方式三（单文件免装 Python）把 Windows 发行物定为 campusnet-<版本>-windows-x64.exe；.github/workflows/release.yml 的 build-binary 矩阵 binary=dist/campusnet.exe 并 cp 为 out/campusnet-${VERSION}-${{ matrix.target }}.exe，而 packaging/campusnet.spec 产出 PyInstaller 单文件，冻结后 paths.py:43/121-123 的 IS_FROZEN/frozen_prefix() 返回 [sys.executable]，bootstart.py:159-162/412-414 计划任务与启动命令也改用该 exe；sigma_lite.py:185-186 的 |endswith 是纯 str.endswith，不支持 * 通配。冻结进程树里不存在 python.exe，故这 7 条规则的 Image/ParentImage 过滤全部落空（S5-02 仅 reg.exe 分支可命中）。fixtures/events.jsonl 的 Image 均为 C:\\Python313\\python.exe，无冻结夹具。严重度 P2 恰当（官方发行方式下主机检测面整体失效，但只影响检测工装、不影响产品功能）。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "fixed",
+   "commit": "f2040a4"
   },
   {
    "id": "detection-audit-2",
@@ -1149,7 +1283,9 @@
    "severity": "P3",
    "verdict": "confirmed",
    "verify_reason": "DET-S6-02.yml:20 仍只写 Image|endswith: \\chrome.exe（ParentImage 列表含 python/pythonw/node），而 portal.py:1074 browser_login 默认 headless=True，portal.py:1107-1112 依次尝试 channel='chrome'、'msedge'、''；utils/requirements.txt:3 为 playwright>=1.66.1。channel='msedge' 时 Image 为 \\msedge.exe，channel='' 的默认无头模式在 Playwright>=1.49 启动自带 chromium_headless_shell 的 headless_shell.exe，两者都不以 \\chrome.exe 结尾，规则 Image 过滤先排除，与后面 CommandLine/ParentImage 是否匹配无关。Windows 默认只有 Edge 的机器（或未下载 Chromium 时）真实路径漏报，上次修复只补了 node.exe 父进程一档。P3 恰当（单条规则覆盖缺口）。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "fixed",
+   "commit": "f2040a4"
   },
   {
    "id": "detection-audit-3",
@@ -1164,7 +1300,9 @@
    "severity": "P3",
    "verdict": "confirmed",
    "verify_reason": "实测（_tmp/review3/tmp/verify_detection_audit.py）sigma_lite.validate_rule：condition='selection |'、'| count() by host > 2'、''、'   ' 均返回 []（sigma_lite.py:90-92 的 if agg_clause 仅在非空时校验，且不检查 base_condition 是否为空）；求值时 evaluate_rule:360-363 对 'selection |' 走 AGG_RE.match('') 失败抛 RuleError「不支持的聚合条件：」，_eval_condition:336-338 对空 condition tokens 为空返回 False 使规则静默永不命中（实测 evaluate_rule 返回 set()）。condition='selection AND NOT selection2' 被 validate 报「不存在的 selection：AND / NOT」（95-97 行集合只含小写关键字），而 _ConditionParser:273/281/289 用 .lower() 比较、求值器实际接受大写。三处校验/求值语义不一致均复现。P3 恰当（只影响规则作者写坏条件的校验体验与 verify_signatures 退出码）。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "fixed",
+   "commit": "f2040a4"
   },
   {
    "id": "detection-audit-4",
@@ -1179,7 +1317,9 @@
    "severity": "P3",
    "verdict": "confirmed",
    "verify_reason": "实测 verify_network.main 在把 SIGNATURES/HTTP_FIXTURES/BEACON_FIXTURES 指向 _tmp 下坏样本时全部未捕获 traceback：{\"signatures\":[{\"title\":\"x\",\"match\":{}}]} → KeyError 'id'（verify_network.py:270 sig[\"id\"]）；{\"signatures\":[\"oops\"]} → AttributeError（266 行 sig.get）；{\"signatures\":5} → TypeError（264 行 for sig in 5）；http 夹具 request=[1,2] → AttributeError（140 行 row.get→match_request:87 request.get）；beacon timestamps=['a','b'] → ValueError（184 行 调用 beacon_analysis:162 float(t)，且调用在 main 的 try 之外）。main 的 try 只在 258-263 与 280-288 覆盖 JSON/IO 错误，违背第 9 行 docstring 的「退出码 2 = 输入有问题」。P3 恰当（仅输入校验健壮性/退出码语义）。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "fixed",
+   "commit": "f2040a4"
   },
   {
    "id": "detection-audit-5",
@@ -1194,7 +1334,9 @@
    "severity": "P3",
    "verdict": "confirmed",
    "verify_reason": "实测 audit_verify.main(['--out-dir', tmp, '--dry-run', '--only', 'Z-99']) 返回 0、无任何报错输出；而同样参数 --run 触发 SystemExit 2「配置错误: --only 前缀未匹配任何检查项: Z-99」。源码 audit_verify.py:598-609 的 unmatched 校验整体位于 if args.run: 块内，dry-run 不进入；而 audit/README.md:33-34 写「任一前缀匹配不到任何检查项时按配置错误退出 2」未限定 --run，文件头 docstring 退出码说明（audit_verify.py:41-44）也把该条列为 2。P3 恰当。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "fixed",
+   "commit": "f2040a4"
   },
   {
    "id": "detection-audit-6",
@@ -1209,7 +1351,9 @@
    "severity": "P3",
    "verdict": "confirmed",
    "verify_reason": "实测 load_spec：{\"categories\":5} → TypeError 'int' object is not iterable（audit_verify.py:241 未校验类型，traceback 非退出 2）；{\"categories\":[{\"id\":\"C\",\"name\":\"n\"}]}（无 checks）被 load_spec 接受（241-292 只 get('checks',[]) 与 291 只检查 categories 非空）。随后 main 行为与 finder 描述略有差异：缺 checks 键时在 audit_verify.py:560 `for ck in cat[\"checks\"]` 直接 KeyError 'checks' traceback（同样是未捕获非配置错误 2）；而 checks:[] 时 main --run 返回 0 且无报错（checks=[]，PASS 0/0）。checks 为整型同样 TypeError。核心结论「load_spec 校验不完整、坏模板 traceback 或静默 0 检查项通过」成立。P3 恰当。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "fixed",
+   "commit": "f2040a4"
   },
   {
    "id": "detection-audit-7",
@@ -1224,7 +1368,9 @@
    "severity": "P3",
    "verdict": "confirmed",
    "verify_reason": "实测仓库现状：detection/rules/*.yml 共 18 条（含 DET-S3-05.yml），detection/network/signatures.json 9 条（含 NET-S3-05），detection/fixtures/events.jsonl 97 行，portal.rules 含 sid 9003008（最多到 9003008），DET-S5-02.yml:20 含 \\reg.exe，DET-S1-02/03 含 \\pwsh.exe，DET-S6-02.yml:24 含 \\node.exe；detection/README.md:5 明确「报告正文见 doc/威胁情报-隐身层技术拆解与检测特征.md」，该文档第 12/54/195/292/336/345/396/447/449/470 行仍写 17 条 Sigma、8 条 HTTP 签名、93 条夹具、sid 9003001–9003007、S5-02 仅 python、S6-02 chrome.exe 父进程 python。P3 恰当（文档口径漂移）。",
-   "duplicate_of": ""
+   "duplicate_of": "",
+   "status": "fixed",
+   "commit": "f2040a4"
   }
  ],
  "duplicates": [
@@ -1243,5 +1389,16 @@
    "duplicate_of": "dev-process-3",
    "severity": "P3"
   }
- ]
+ ],
+ "disposition": {
+  "updated": "2026-12-29",
+  "by": "v2.16.0 全量审查修复轮",
+  "commit": "f2040a4",
+  "note": "68 条独立确认（P1 1 / P2 14 / P3 53）已在 f2040a4 全部修复；2 条复核驳回（status=refuted）不改代码；3 条同根因重复（status=duplicate）随根条目一并修复。逐条 status/commit 由 review3 修复轮补齐。",
+  "counts": {
+   "fixed": 68,
+   "refuted": 2,
+   "duplicate": 3
+  }
+ }
 }
