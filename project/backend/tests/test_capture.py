@@ -486,12 +486,19 @@ def test_capture_login_failure_and_unreachable(replay_server, monkeypatch) -> No
     assert result.state == "failed"
     bad = portal.capture_login(account, {"url": "ftp://x", "method": "POST"}, timeout=1)
     assert bad.state == "error"
+
+    # tests-quality-6：不真连 127.0.0.1 的死端口（Windows 连接被拒要 ~1s），
+    # 直接让落地页抓取返回连接失败，覆盖同一 error 分支。
+    def _refused_fetch(opener, url, **kw):  # noqa: ANN001, ANN202
+        return 0, "", url, {"error": "URLError: Connection refused"}
+
+    monkeypatch.setattr(portal, "_fetch_follow", _refused_fetch)
     down = portal.capture_login(
         Account(name="x", portal_url="http://127.0.0.1:1/", username="u", password="p"),
         {"url": "http://127.0.0.1:1/login", "method": "POST", "fields": {"u": capture.PH_USER}},
         timeout=1,
     )
-    assert down.state == "error"
+    assert down.state == "error" and "连不上门户" in down.message
 
 
 def test_capture_login_rejects_foreign_host(replay_server, monkeypatch) -> None:  # noqa: ANN001

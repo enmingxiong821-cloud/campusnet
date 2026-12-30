@@ -159,13 +159,22 @@ jobs:
         run: |
           set -e
           fail=0
+          # 路径按仓库根输出且不做八进制转义：中文目录（交付文件/协作记忆）不被转成
+          # \344\272\244 形式，下面的正则才匹配得到。
+          git config core.quotepath false
           # dev-process-3：审计运行产物（evidence.json/workpaper.md）含主机路径/输出尾部，
           # 与凭据同级：当前树与历史里都不许出现。
           # dev-process-6：模式与「校验包内无凭据」及 CONTRIBUTING 入库红线对齐——
           # 签名材料（*.jks / *.keystore / key.properties）、移动端构建产物
           # （*.apk / *.aab）与本地运行产物（*.log / .coverage）同样不许入库。
-          for pattern in '*.db' '*.db-wal' '*.db-shm' '.env' '*.key' 'config.json' 'audit/evidence.json' 'audit/workpaper.md' '*.log' '.coverage' 'key.properties' '*.jks' '*.keystore' '*.apk' '*.aab'; do
-            if git ls-files --error-unmatch "$pattern" >/dev/null 2>&1; then
+          # dev-process-2：原来针对 pathspec 用 --error-unmatch 逐个查——无通配
+          # 且无斜杠的 pathspec 只按仓库根匹配，a/b/.env、project/mobile/android/
+          # key.properties 这类嵌套路径永远漏判。改为对 git ls-files 的全量路径做与
+          # 历史扫描同口径的正则（(^|/) 锚定任意深度），当前树与历史不再两套口径。
+          # dev-process-3：_tmp/、交付文件/、协作记忆/ 是入库红线目录，.gitignore 只能
+          # 挡普通 git add（git add -f 即绕过），当前树与历史里都不许出现。
+          for pattern in '\.db$' '\.db-wal$' '\.db-shm$' '(^|/)\.env$' '\.key$' '\.api-token$' '(^|/)config\.json$' '(^|/)audit/evidence\.json$' '(^|/)audit/workpaper\.md$' '(^|/)database/backup/' '\.log$' '(^|/)\.coverage$' '(^|/)key\.properties$' '\.jks$' '\.keystore$' '\.apk$' '\.aab$' '(^|/)(_tmp|交付文件|协作记忆)/'; do
+            if git ls-files | grep -Eq "$pattern"; then
               echo "::error::敏感文件被提交: $pattern"
               fail=1
             fi
@@ -179,6 +188,8 @@ jobs:
         if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
         run: |
           set -e
+          # 中文目录名不被转义（core.quotepath=false），红线目录正则才匹配得到。
+          git config core.quotepath false
           # 数据库、备份、密钥、令牌、本地配置都不能出现在 git 历史里。
           # 用正则而不是精确路径：早先只写了 database/campusnet.db，
           # 结果 database/backup/*.db 被提交进历史却一路放行（已用 filter-branch 清除）。
@@ -199,7 +210,8 @@ jobs:
           history=$(git log --all --name-only --pretty=format:)
           leaked=""
           # dev-process-6：与当前树检查同一组口径，补上日志/覆盖率/签名材料/移动端产物。
-          for pattern in '(^|/)\.env$' '(^|/)config\.json$' '\.key$' '\.api-token$' '\.db$' '\.db-wal$' '\.db-shm$' '(^|/)database/backup/' '\.log$' '(^|/)\.coverage$' '(^|/)key\.properties$' '\.jks$' '\.keystore$' '\.apk$' '\.aab$'; do
+          # dev-process-3：红线目录 _tmp/、交付文件/、协作记忆/ 同样不许进入历史。
+          for pattern in '(^|/)\.env$' '(^|/)config\.json$' '\.key$' '\.api-token$' '\.db$' '\.db-wal$' '\.db-shm$' '(^|/)database/backup/' '\.log$' '(^|/)\.coverage$' '(^|/)key\.properties$' '\.jks$' '\.keystore$' '\.apk$' '\.aab$' '(^|/)(_tmp|交付文件|协作记忆)/'; do
             if printf '%s\n' "$history" | grep -Eq "$pattern"; then
               echo "::error::历史中存在匹配 $pattern 的敏感文件"
               leaked="$leaked $pattern"
@@ -268,6 +280,11 @@ jobs:
         run: |
           set -e
           VERSION="${GITHUB_REF_NAME#v}"
+          # dev-process-7：workflow_dispatch 的 GITHUB_REF_NAME 是分支全名，可含 '/'
+          # （如 feature/x）。tag 名不含 '/'，这里只把斜杠换成 '-'：不换的话
+          # dist/campusnet-feature/x 会建出嵌套目录，zip 落成嵌套路径、upload-artifact
+          # 的 dist/*.zip 匹配不到；build-binary 的 out/campusnet-feature/x-... 同理。
+          VERSION="${VERSION//\//-}"
           # tag 与代码里的版本号必须一致。发版流程是先改 __version__、再推同名
           # tag，两处手工同步，漏改哪一处都不会有任何报错：包名、二进制名、Release
           # 标题全跟着 tag 走，而 `--version` 打出的是代码里那个——用户装完发现
@@ -325,14 +342,25 @@ jobs:
           done
           # 反向：内部文档绝不能进包（含本机绝对路径与开发记录）。
           # 有人图省事写成 `cp -r doc` 时，这里当场拦下。
-          for internal in 工作状态存档 实施方案 后续步骤 参考项目与资料整理 深度优化方案 资料汇编; do
-            if find "dist/${NAME}/doc" -name "*${internal}*" | grep -q .; then
-              echo "::error::内部文档被打进分发包: ${internal}"
-              exit 1
-            fi
-          done
+          # dev-process-6：黑名单只列了 6 个关键词，doc/ 下 17 份内部审查报告/情报/
+          # 会话笔记不含这些词，cp -r doc 时既不被名单拦、--root 扫描也多数不命中。
+          # 改成白名单：doc/ 下只允许截图目录、自测指南与公开来源研究底稿三项，
+          # find 出的任何其它文件都当场报错并列出文件名。
+          test -d "dist/${NAME}/doc"
+          allowed_doc='^doc/(images/.*|自测指南\.md|深度研究-隐身反检测与门户协议\.md)$'
+          extra_doc="$(cd "dist/${NAME}" && find doc -type f | grep -Ev "$allowed_doc" || true)"
+          if [ -n "$extra_doc" ]; then
+            echo "::error::内部文档被打进分发包（doc/ 白名单之外）："
+            printf '%s\n' "$extra_doc"
+            exit 1
+          fi
           # 测试与可选依赖不进包
           rm -rf "dist/${NAME}/project/backend/tests"
+          # dev-process-5：包内不带测试目录与 pyproject.toml，README 的开发段必须写明
+          # 这一点（否则解压后照抄 pytest 命令必报 file or directory not found）。
+          test ! -d "dist/${NAME}/project/backend/tests"
+          test ! -e "dist/${NAME}/pyproject.toml"
+          grep -q 'Release 页的源码 zip 不含' "dist/${NAME}/README.md"
           # 抓包/验证工作区必须排除：cp -r 不受 .gitignore 约束，
           # 里面的明文账号口令与从门户抓下来的第三方 JS 会一起进包
           rm -rf "dist/${NAME}/utils/_tmp"
@@ -462,6 +490,9 @@ jobs:
         run: |
           set -e
           VERSION="${GITHUB_REF_NAME#v}"
+          # dev-process-7：分支名里的 '/' 会把 DEST 变成不存在的嵌套目录（cp 必失败），
+          # 与 verify 的收集步骤同一口径换成 '-'。
+          VERSION="${VERSION//\//-}"
           mkdir -p out
           DEST="out/campusnet-${VERSION}-${{ matrix.target }}"
           cp "${{ matrix.binary }}" "$DEST"

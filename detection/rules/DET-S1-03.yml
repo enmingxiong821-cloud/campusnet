@@ -4,7 +4,8 @@ status: experimental
 author: campusnet detection engineering
 date: 2026/12/22
 description: 非管理员路径下 install(mode='auto') 把 campusnet-autostart.cmd 写入当前用户 Start Menu\Programs\Startup，内容为 start
-  拉起 python utils/run.py serve。
+  拉起 python utils/run.py serve。审查 detection-audit-1：bootstart._write_entry 先写同目录原子临时文件
+  .<name>.tmp（.campusnet-autostart.cmd.tmp 等）再 replace 到最终名，Sysmon 11 只记录临时名创建事件，endswith 列表必须同时覆盖临时后缀。
 references:
 - https://attack.mitre.org/techniques/T1547/001/
 tags:
@@ -21,6 +22,11 @@ detection:
     - .bat
     - .lnk
     - .vbs
+    # 原子写临时名（bootstart._write_entry: .<name>.tmp），Sysmon 11 只记临时文件创建
+    - .cmd.tmp
+    - .bat.tmp
+    - .lnk.tmp
+    - .vbs.tmp
     Image|endswith:
     - \python.exe
     - \pythonw.exe

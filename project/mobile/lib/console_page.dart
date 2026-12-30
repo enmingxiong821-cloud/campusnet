@@ -90,6 +90,8 @@ class ConsolePage extends StatefulWidget {
     required this.store,
     this.pairCode = '',
     required this.onEditSettings,
+    this.pingDetailedFn,
+    this.wakeSender,
   });
 
   final String baseUrl;
@@ -101,6 +103,12 @@ class ConsolePage extends StatefulWidget {
 
   final VoidCallback onEditSettings;
 
+  /// 测试注入：探活实现，省略时用顶层 [pingDetailed]。
+  final Future<PingResult> Function(String baseUrl)? pingDetailedFn;
+
+  /// 测试注入：唤醒包发送实现，透传给 WakeView。
+  final WolPacketSender? wakeSender;
+
   @override
   State<ConsolePage> createState() => _ConsolePageState();
 }
@@ -110,6 +118,16 @@ class _ConsolePageState extends State<ConsolePage> {
   bool _probing = true;
   bool _reachable = false;
   bool _tlsFailure = false;
+
+  /// 首次探活是否已经跑完：首轮加载仍显示 spinner，之后离线态刷新不再用
+  /// spinner 顶掉 WakeView（审查 extension-mobile-9）。
+  bool _probedOnce = false;
+
+  /// WakeView 是否正处于「等待开机」轮询：等待期间禁用 AppBar 刷新。
+  bool _waking = false;
+
+  Future<PingResult> _pingDetailed(String url) =>
+      widget.pingDetailedFn != null ? widget.pingDetailedFn!(url) : pingDetailed(url);
 
   /// 审查 extension-mobile-9：注入脚本随消息带上的一次性随机 token，Dart 侧校验
   /// 后才接受唤醒信息——WebView 里其它页面/帧的 postMessage 没有这个 token。
@@ -138,11 +156,12 @@ class _ConsolePageState extends State<ConsolePage> {
 
   Future<void> _probe() async {
     setState(() => _probing = true);
-    final result = await pingDetailed(widget.baseUrl);
+    final result = await _pingDetailed(widget.baseUrl);
     final reachable = result.ok;
     if (!mounted) return;
     setState(() {
       _probing = false;
+      _probedOnce = true;
       _reachable = reachable;
       _tlsFailure = !reachable && result.tlsFailure;
     });
@@ -260,12 +279,13 @@ class _ConsolePageState extends State<ConsolePage> {
     // 用户看到的是控制台自己的「会话已失效」，而不是「电脑关着」。
     // 探一次才作数，代价是一个免鉴权的 /api/health。
     setState(() => _probing = true);
-    final result = await pingDetailed(widget.baseUrl);
+    final result = await _pingDetailed(widget.baseUrl);
     final reachable = result.ok;
     if (!mounted) return;
     if (!reachable) {
       setState(() {
         _probing = false;
+        _probedOnce = true;
         _reachable = false;
         _tlsFailure = result.tlsFailure;
       });
@@ -313,7 +333,10 @@ class _ConsolePageState extends State<ConsolePage> {
           title: const Text('校园网自连'),
           actions: [
             IconButton(
-              onPressed: _probing ? null : _reload,
+              // 审查 extension-mobile-9：等待开机轮询期间禁用刷新，避免 _reload 置
+              // _probing=true 把 WakeView 换下树、等待循环被 dispose 取消；
+              // 首次/刷新探活进行中也保持禁用。
+              onPressed: (_probing || _waking) ? null : _reload,
               icon: const Icon(Icons.refresh),
               tooltip: '刷新',
             ),
@@ -330,7 +353,12 @@ class _ConsolePageState extends State<ConsolePage> {
   }
 
   Widget _buildBody() {
-    if (_probing) {
+    // 审查 extension-mobile-9：等待开机轮询期间点 AppBar 刷新会走 _reload，它把
+    // _probing 置 true；旧代码据此整屏换成 spinner，把正在等开机的 WakeView 移出树，
+    // dispose 里 _generation++ 让等待循环静默退出——电脑稍后真起来 APP 也不再自动
+    // 切回控制台。首轮加载仍显示 spinner；之后离线态的刷新保留 WakeView 挂载
+    // （循环照常跑，刷新自己的探活有结论时同样能切到控制台）。
+    if (_probing && (!_probedOnce || _reachable || _controller != null)) {
       return const Center(child: CircularProgressIndicator());
     }
     if (_reachable && _controller != null) {
@@ -345,6 +373,14 @@ class _ConsolePageState extends State<ConsolePage> {
       // 离线态下 WebView 本来就没在用，绕回配置页不损失什么，还省掉第二套校验。
       onEditRelay: widget.onEditSettings,
       tlsFailure: _tlsFailure,
+      pingFn: widget.pingDetailedFn == null
+          ? null
+          : (url) async => (await widget.pingDetailedFn!(url)).ok,
+      wakeSender: widget.wakeSender,
+      onWaitingChanged: (waiting) {
+        if (!mounted || _waking == waiting) return;
+        setState(() => _waking = waiting);
+      },
     );
   }
 }

@@ -165,8 +165,14 @@ async function saveSettings() {
   // 留空是合法状态（只探活、登录交给本地服务），但填了就必须是 http/https：
   // 后端只接受这两种 scheme，存一个用不了的地址，监控会一直安静地跳过登录，
   // 而用户以为已经配好了。
-  if (portalUrl && !/^https?:\/\//i.test(portalUrl)) {
-    toast('门户地址要以 http:// 或 https:// 开头', 'err');
+  //
+  // 审查 extension-mobile-7：原先只做 /^https?:\/\// 正则，`http://`、含空格的
+  // `http://a b`、非数字端口 `http://h:abc` 都能过正则并保存成功——可 new URL 解析
+  // 抛错，originPatterns 静默跳过它，主机权限从未申请、设置页也不提示，后台每轮
+  // 只记一条 Failed to parse URL / Failed to fetch。这里改用与探测地址相同的
+  // isHttpUrl()（new URL + protocol 检查，坏端口同样会抛错被拦下）。
+  if (portalUrl && !isHttpUrl(portalUrl)) {
+    toast('门户地址要以 http:// 或 https:// 开头且格式合法', 'err');
     return;
   }
   // 下限必须与 background 的 ALARM_MIN_MINUTES 一致：chrome.alarms 不接受
@@ -322,13 +328,21 @@ $('btnReset').onclick = async () => {
     } catch {
       oldOrigins = [];
     }
-    await chrome.storage.local.remove(Object.keys(DEFAULTS));
+    // 审查 extension-mobile-8：恢复默认还要清掉上一轮检测状态 __state，并通知后台
+    // 把内存里的 state 也清空——只 remove DEFAULTS 键的话，活着的 service worker
+    // 仍保留 online=true/lastMessage，弹窗继续显示绿点与「网络已放行」。
+    await chrome.storage.local.remove([...Object.keys(DEFAULTS), '__state']);
     if (oldOrigins.length && chrome.permissions && chrome.permissions.remove) {
       try {
         await chrome.permissions.remove({ origins: oldOrigins });
       } catch {
         /* 回收失败不阻断重置 */
       }
+    }
+    try {
+      await chrome.runtime.sendMessage({ type: 'resetState' });
+    } catch {
+      // 后台没醒时不阻断重置：__state 已从存储删除，下次启动即初值。
     }
     await loadSettings();
     toast('已恢复默认');

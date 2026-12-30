@@ -695,7 +695,17 @@ def cmd_usage(args: argparse.Namespace) -> int:
             )
         return 0
 
-    timeout = float(getattr(args, "timeout", 6.0) or 6.0)
+    # 审查 cli-api-10：与 cmd_discover / cmd_egress 同口径校验超时值——
+    # nan/inf/负数以前被报成「门户连不上（ValueError/OverflowError）」，
+    # `--timeout 0` 又被 `or 6.0` 静默改成 6 秒。非法值在这里按参数错误退 2。
+    raw_timeout = getattr(args, "timeout", 6.0)
+    try:
+        timeout = float(raw_timeout)
+    except (TypeError, ValueError):
+        timeout = float("nan")
+    if not math.isfinite(timeout) or not 0 < timeout <= 600:
+        print(f"--timeout 必须是 0–600 秒之间的正数：{raw_timeout}", file=sys.stderr)
+        return 2
     if getattr(args, "save", False):
         result = usage_mod.sample(store, account_id=account_id, timeout=timeout)
     else:
@@ -952,6 +962,11 @@ def cmd_profiles(args: argparse.Namespace) -> int:
     from .. import profiles as profiles_mod
 
     directory = Path(args.dir).expanduser() if args.dir else None
+    # 审查 cli-api-12：--dir 指向不存在的目录或普通文件时 validate_all 只返回空
+    # 列表，CLI 以前静默退 0（--validate 也报全部通过）。入口先确认是目录。
+    if directory is not None and not directory.is_dir():
+        print(f"--dir 不是目录：{directory}", file=sys.stderr)
+        return 2
     items, errors = profiles_mod.validate_all(directory)
     if args.validate:
         for item in items:
@@ -1486,16 +1501,27 @@ def cmd_failover(args: argparse.Namespace) -> int:
     ):
         print("--auto 至少需要 --primary 或 --backup 之一", file=sys.stderr)
         return 2
+    from .. import failover as failover_mod
+
+    target_spec = getattr(args, "target", "1.1.1.1:443") or "1.1.1.1:443"
+    # 审查 cli-api-5：--target 的端口必须在 1–65535 之间（越界会被 getaddrinfo
+    # 回绕到别的端口），参数错误在提权 / 建库之前按退出码 2 拦下。
+    try:
+        failover_mod.parse_target(target_spec)
+    except failover_mod.FailoverError as exc:
+        message = f"--target 参数无效：{exc}"
+        print(message, file=sys.stderr)
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "error": message}, ensure_ascii=False))
+        return 2
     if _failover_needs_elevation(args):
         return _relaunch_elevated(
             "campusnet_failover_elevated.log",
             "failover",
             as_json=bool(getattr(args, "json", False)),
         )
-    from .. import failover as failover_mod
 
     store = Store()
-    target_spec = getattr(args, "target", "1.1.1.1:443") or "1.1.1.1:443"
     include_virtual = bool(getattr(args, "all", False))
     try:
         if getattr(args, "restore", False):
@@ -2031,13 +2057,23 @@ def cmd_bundle(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         store = None
+    # 审查 cli-api-2：--out '.' / '' / 已有目录时 build_bundle 的 with_name 会抛
+    # ValueError（空 name）直出 traceback；这里先规范化为目录下的默认文件名。
+    from pathlib import Path
+
+    target = Path(str(args.out)).expanduser()
+    if not target.name or target.name in (".", "..") or target.is_dir():
+        target = target / "campusnet-bundle.zip"
     try:
         result = bundle_mod.build_bundle(
-            args.out,
+            target,
             store=store,
             events_limit=args.events,
             lines=args.lines,
         )
+    except ValueError as exc:
+        print(f"排查包输出路径不合法：{exc}", file=sys.stderr)
+        return 2
     except OSError as exc:
         print(f"写不了排查包：{exc}", file=sys.stderr)
         return 1

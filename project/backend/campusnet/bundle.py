@@ -11,7 +11,9 @@ auth/session/credential 等）或带 capture/header 的整项打码。
 from __future__ import annotations
 
 import json
+import os
 import re
+import stat
 import sys
 import zipfile
 from datetime import datetime
@@ -107,6 +109,24 @@ def _account_mask_map(accounts: Any) -> dict[str, str]:
             text = str(raw or "")
             if len(text) >= 2:
                 mapping.setdefault(text, _mask_username(text))
+    return mapping
+
+
+def _deleted_account_mask_map(store: Any) -> dict[str, str]:
+    """已删账号的 name/username → 打码形态（审查 security-surface-9）。
+
+    账号删掉后 _account_mask_map 不再含旧姓名/学号，历史日志尾部会原样带出；
+    从 storage 的 tombstone 读回来并进日志/事件的全局 name_map。
+    """
+    try:
+        aliases = store.deleted_account_aliases()
+    except Exception:  # noqa: BLE001 - 旧 store / 打桩没有该方法时按空表
+        return {}
+    mapping: dict[str, str] = {}
+    for raw in aliases or []:
+        text = str(raw or "")
+        if len(text) >= 2:
+            mapping.setdefault(text, _mask_username(text))
     return mapping
 
 
@@ -330,6 +350,9 @@ def build_bundle(
         try:
             events = list(store.list_events(limit=max(1, int(events_limit))))
             name_map = _account_mask_map(accounts)
+            # 审查 security-surface-9：删号后历史日志仍可能带旧姓名/学号，tombstone
+            # 并进全局映射表（事件与日志都遮）；events 读取失败时也照样生效。
+            name_map.update(_deleted_account_mask_map(store))
             # security-surface-4 / fix-regressions-3：已删除账号的孤儿事件按正文前缀
             # 补打码，但每张表只作用于该 account_id 自己的事件（不再并进全局 name_map）。
             orphan_maps = _orphan_event_mask_map(events, accounts)
@@ -353,6 +376,14 @@ def build_bundle(
     with zipfile.ZipFile(target, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         for name, text in entries.items():
             archive.writestr(name, text.encode("utf-8"))
+    if os.name == "posix":
+        # 审查 security-surface-10：排查包里有日志尾部/事件/settings/doctor 路径，
+        # 与日志、凭据导出、截图同一口径收紧到 0600（只摘组/其他位，不放大）。
+        try:
+            mode = stat.S_IMODE(target.stat().st_mode)
+            os.chmod(target, mode & ~0o077)
+        except OSError:
+            pass
     return {
         "path": str(target),
         "size": target.stat().st_size,

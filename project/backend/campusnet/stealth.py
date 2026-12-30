@@ -327,8 +327,8 @@ _SENSITIVE_KEY_PATTERN = (
 # 所以最多遮到行尾，不会把后面的正常日志一起吃掉。
 _SENSITIVE_VALUE_PATTERN = (
     r"\[\[[A-Za-z0-9_]+\]\]"
-    r"|(?P<vq>(?:\\?[\"']))(?:(?!(?P=vq))(?:\\\\.|.))*(?P=vq)"
-    r"|(?P<vq_open>(?:\\?[\"']))(?:(?!(?P=vq_open))(?:\\\\.|.))*"
+    r"|(?P<vq>(?:\\?[\"']))(?:(?!(?P=vq))(?:\\.|.))*(?P=vq)"
+    r"|(?P<vq_open>(?:\\?[\"']))(?:(?!(?P=vq_open))(?:\\.|.))*"
     r"|[^\s&;,#\"')]+"
 )
 SENSITIVE_KV_RE = re.compile(
@@ -408,7 +408,12 @@ _SENSITIVE_QUERY_RE = re.compile(
     r"user_account|user_pass|userId|user_name|"
     # 审查 security-surface-10：门户回跳票据/签名/会话与内网地址参数同样按敏感处理，
     # 否则日志尾部与普通 URL 里的这些查询串会原样落进排查包。
-    r"ticket|sign|signature|code|sid|wlanuserip|wlanacip|wlanusermac)=)[^&#\s]+"
+    r"ticket|sign|signature|code|sid|sessid|phpsessid|jsessionid|sessionid|"
+    # 审查 security-surface-3：与 portal._REDIRECT_HINT_KEYS 认的 wlanuserip/userip/
+    # user_ip/ip/wlanacip/wlanacname/mac（及深澜的 wlan_user_ip/wlan_user_mac）对齐，
+    # 非 /eportal/ 路径的 302 门跳地址与普通 /login 查询串也不能把内网 IP/MAC 落盘。
+    r"wlanuserip|wlanacip|wlanacname|wlanusermac|wlan_user_ip|wlan_user_mac|"
+    r"userip|user_ip|ip|mac)=)[^&#\s]+"
 )
 _PORTAL_QUERY_RE = re.compile(
     r"(?i)(https?://[^\s?]+(?:/eportal/[^\s?]*|/cgi-bin/[a-z_]+))\?[^\s)]+"
@@ -416,6 +421,10 @@ _PORTAL_QUERY_RE = re.compile(
 _HEADER_SECRET_RE = re.compile(r"(?i)\b((?:proxy-)?authorization|cookie|set-cookie)\s*:\s*[^\r\n]+")
 _IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
 _MAC_RE = re.compile(r"\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b")
+# 审查 security-surface-2：URL userinfo（http://user:pass@host/）里的密码同样要打码，
+# 否则抓包模板/重定向地址里的 HTTP Basic 凭据会原样进事件、日志与外发通知。
+# 只认带 @ 的 user:pass@ 形态，host:port（没有 @）不受影响。
+_URL_USERINFO_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.\-]*://)([^\s/?#@:,;]+):([^\s/?#,;]+)@")
 
 
 def redact(
@@ -436,6 +445,10 @@ def redact(
     # security-surface-2：JSON 引号键与 pass/pw/upwd/0mkkey/secretKey/session/auth/
     # credential/key 等短键名同样按公共词表打码（与 capture/storage/logging 同口径）。
     out, _hit = scrub_kv(out, mask=mask)
+    # security-surface-2：userinfo 里的密码换成 mask，保留 user@host 结构便于排障。
+    out = _URL_USERINFO_RE.sub(
+        lambda m: m.group(1) + m.group(2) + ":" + mask + "@", out
+    )
     out = _PORTAL_QUERY_RE.sub(lambda m: m.group(1) + "?" + mask, out)
     out = _SENSITIVE_QUERY_RE.sub(lambda m: m.group(1) + mask, out)
     out = _HEADER_SECRET_RE.sub(lambda m: m.group(1) + ": " + mask, out)

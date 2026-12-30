@@ -67,6 +67,16 @@ def cmd_power(args: argparse.Namespace) -> int:
 
     from .. import power as power_mod
 
+    # 审查 cli-api-6：--delay 以前负值被 max(0,..) 静默变成 0（立即关机/重启），
+    # 超上限值原样进 shutdown /t；破坏性命令在入口按 0–315360000 秒校验并退 2。
+    if args.power_action in ("off", "reboot"):
+        delay = int(args.delay)
+        if not 0 <= delay <= power_mod.MAX_SHUTDOWN_DELAY:
+            print(
+                f"--delay 必须在 0–{power_mod.MAX_SHUTDOWN_DELAY} 秒之间：{args.delay}",
+                file=sys.stderr,
+            )
+            return 2
     try:
         if args.power_action == "wake":
             if not args.mac:

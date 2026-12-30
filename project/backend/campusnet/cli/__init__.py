@@ -723,9 +723,11 @@ def main(argv: list[str] | None = None) -> int:
         try:
             args = parser.parse_args(raw)
             return int(args.func(args))
-        except sqlite3.DatabaseError as exc:
+        except (sqlite3.DatabaseError, RuntimeError, OSError) as exc:
             # 审查 storage-config-11：库文件损坏时 Store() 抛裸的 DatabaseError，
             # 以前 CLI 直接甩 traceback。给一句话结论 + 恢复入口，退出码 1。
+            # 审查 review6 storage-config-7：库版本过高时 init_db 抛 RuntimeError、
+            # CAMPUSNET_DB 指向不可建路径时 mkdir 抛 OSError，同样按一行提示退 1。
             print(
                 f"数据库文件损坏或无法打开：{exc}\n"
                 "        若同目录下有 -wal / -shm 文件请一并保留（可能还能恢复）；"

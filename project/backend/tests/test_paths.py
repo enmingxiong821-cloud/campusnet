@@ -59,6 +59,11 @@ def test_import_does_not_crash_on_bad_api_port_env(raw: str) -> None:
         ],
         capture_output=True,
         text=True,
+        # 子进程会往 stderr 打中文 RuntimeWarning；CI 设了 PYTHONIOENCODING=utf-8，
+        # 父进程不指定 encoding 时 Windows 默认按 GBK 解码 → _readerthread 抛
+        # UnicodeDecodeError（tests-quality-4）。显式 UTF-8 + replace 与平台无关。
+        encoding="utf-8",
+        errors="replace",
         env=env,
         cwd=str(BACKEND),
         timeout=60,

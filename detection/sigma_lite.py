@@ -283,12 +283,34 @@ def _validate_selection(name: str, body: Any, issues: list[str]) -> None:
             )
         if len([m for m in modifiers if m != "all"]) > 1:
             issues.append(f"selection {name} 字段 {spec_str} 修饰符过多")
+        # 审查 detection-audit-9：空字符串 / 空列表值会让条件恒真（`contains: ""` 的
+        # `"" in a`、`endswith: ""` 的 `a.endswith("")`、`|all: []` 的 `all([])`），
+        # 写坏一条规则就会命中该 logsource 的全部事件，必须在结构校验阶段拦下。
+        expected = body[spec]
+        if isinstance(expected, (list, tuple)):
+            if not expected:
+                issues.append(f"selection {name} 字段 {spec_str} 的值为空列表（会恒真/无效）")
+                continue
+            values = list(expected)
+        else:
+            values = [expected]
+        bad_empty = [
+            value for value in values
+            if isinstance(value, str) and value.strip() == ""
+        ]
+        if bad_empty:
+            issues.append(f"selection {name} 字段 {spec_str} 的值不能为空字符串")
+        bad_type = [
+            value for value in values if isinstance(value, (list, dict))
+        ]
+        if bad_type:
+            issues.append(f"selection {name} 字段 {spec_str} 的值不能是嵌套列表/对象")
         if "re" in modifiers:
             # 审查 detection-audit-1：|re 求值走 re.search，坏正则必须在结构校验
             # 阶段就编译拦下，不能等回放时抛 re.PatternError traceback
-            expected = body[spec]
-            values = expected if isinstance(expected, (list, tuple)) else [expected]
             for value in values:
+                if isinstance(value, (list, dict)):
+                    continue
                 try:
                     re.compile(str(value))
                 except re.error as exc:
@@ -337,6 +359,10 @@ def _match_one(actual: Any, expected: Any, modifier: str) -> bool:
         return actual is None
     if isinstance(actual, bool) or isinstance(expected, bool):
         return str(actual).casefold() == str(expected).casefold()
+    # 审查 detection-audit-9：空字符串 needle 会让 contains/endswith/re 恒真，
+    # 校验阶段已拦下；这里再兜底，绕过 validate_rule 的规则也不能静默变成 catch-all。
+    if isinstance(expected, str) and expected == "":
+        raise RuleError(f"字段值的字符串 needle 不能为空（修饰符：{modifier or '等值'}）")
     if modifier == "re":
         # 审查 P3-98：|re 与其余字符串修饰符一致，大小写不敏感（Sigma 默认语义）
         return re.search(str(expected), str(actual), re.I) is not None
@@ -366,10 +392,14 @@ def _match_field(fields: dict[str, Any], spec: str, expected: Any) -> bool:
     modifier = modifiers[0] if modifiers else ""
     if len(modifiers) > 1:
         raise RuleError(f"字段 {spec} 修饰符过多")
+    expectations = list(expected) if isinstance(expected, (list, tuple)) else [expected]
+    # 审查 detection-audit-9：`|all: []` 的 expectations 为空时 all([]) 恒为 True，
+    # 空列表的字段条件必须视为坏规则（RuleError），不能静默命中全部事件。
+    if not expectations:
+        raise RuleError(f"字段 {spec} 的期望值为空列表")
     actuals = _field_values(fields, field)
     if not actuals:
         return False
-    expectations = list(expected) if isinstance(expected, (list, tuple)) else [expected]
     results = [
         any(_match_one(actual, exp, modifier) for actual in actuals)
         for exp in expectations

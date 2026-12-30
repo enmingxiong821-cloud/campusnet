@@ -1945,7 +1945,8 @@ def test_run_injects_psmodulepath_for_powershell(
     monkeypatch.setattr(sp.subprocess, "run", fake_run)
 
     sp._run(["C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", "-Command", "x"])
-    assert boot_mod.WINDOWS_PS_MODULES in seen["env"]["PSModulePath"]
+    # 环境变量值里的路径大小写随宿主（Git Bash 是 C:\\WINDOWS\\system32）；按小写比较
+    assert boot_mod.WINDOWS_PS_MODULES.lower() in seen["env"]["PSModulePath"].lower()
 
     sp._run(["netsh", "int", "tcp", "show", "global"])
     assert seen["env"] is None

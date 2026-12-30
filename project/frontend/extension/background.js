@@ -53,6 +53,74 @@ const LOCAL_CHECK_TIMEOUT_MS = 60000;
  */
 const ALARM_MIN_MINUTES = 0.5;
 
+/**
+ * 审查 extension-mobile-1：默认探测地址（与后端 probe.DEFAULT_PROBES 同口径）。
+ * 只有这些地址做 canary 正文校验；用户自定义的探测地址只判门户页特征。
+ */
+const DEFAULT_PROBE_URLS = new Set([
+  'http://www.msftconnecttest.com/connecttest.txt',
+  'http://connectivitycheck.gstatic.com/generate_204',
+]);
+
+/** 默认探针放行时应命中的正文（与后端 probe.ONLINE_MARKERS 对齐）。 */
+const PROBE_ONLINE_MARKERS = ['microsoft connect test', 'microsoft ncsi'];
+
+/** 门户页常见特征（与后端 probe.PORTAL_BODY_MARKERS 对齐，命中即判未放行）。 */
+const PROBE_PORTAL_BODY_MARKERS = [
+  'eportal',
+  'srun_portal',
+  'drcom',
+  'captive',
+  'portal/login',
+  '请登录',
+  '上网登录',
+  '用户认证',
+  '网络认证',
+];
+
+/** 门户地址特征 token（与后端 probe.is_portal_url 对齐）。 */
+const PROBE_PORTAL_URL_TOKENS = ['login', 'eportal', 'portal', 'auth', 'logon', 'drcom'];
+
+/** 跟随跳转的最大层数（与后端 probe.MAX_REDIRECTS 对齐）。 */
+const PROBE_MAX_REDIRECTS = 5;
+
+/**
+ * 审查 extension-mobile-3：凭据被门户拒绝后的冷却时长，与后端
+ * monitor.CREDENTIAL_BACKOFF_SECONDS（600 秒）对齐。默认 1 分钟间隔下，
+ * 不冷却就会拿同一份错密码反复提交——有些学校 5 次就锁号。
+ */
+const CREDENTIAL_BACKOFF_MS = 600 * 1000;
+
+/**
+ * 「凭据被拒」的判定词（与后端 portal._CREDENTIAL_FAILURE_HINTS 对齐）。
+ * 末尾几条覆盖 classify 把 userdeny 翻成的人话文案（门户拒绝/账号被禁用/凭据无效）。
+ */
+const CREDENTIAL_FAILURE_HINTS = [
+  '密码错误',
+  '密码不正确',
+  'passworderror',
+  'wrongpassword',
+  'invalidpassword',
+  'userdeny',
+  '用户名不存在',
+  '账号不存在',
+  '账号或密码错误',
+  'ac认证失败',
+  '门户拒绝',
+  '账号被禁用',
+  '凭据无效',
+];
+
+/** 改这些设置项后要清掉凭据冷却：用户改对密码后应立刻可以重试。 */
+const CREDENTIAL_SETTING_KEYS = [
+  'portalUrl',
+  'username',
+  'password',
+  'fields',
+  'passwordMode',
+  'extraFieldsRaw',
+];
+
 /** fields 里这两个键是「字段名说明」，不是要提交给门户的表单参数 */
 const META_FIELD_KEYS = new Set(['usernameField', 'passwordField']);
 
@@ -69,6 +137,12 @@ let state = {
   checking: false,
   lastCheckedAt: 0,
   lastMessage: '',
+  // 审查 extension-mobile-3：凭据失败冷却的截止时刻（毫秒时间戳，0 = 未冷却）。
+  credentialBackoffUntil: 0,
+  // 审查 extension-mobile-6：上一轮探活失败的签名与本地服务日志键，用于事件去重。
+  // 都随 saveState 持久化，service worker 被回收后重建也不会重复刷同一条。
+  lastProbeFailure: '',
+  lastServiceLog: '',
 };
 let stateLoaded = false;
 
@@ -97,20 +171,57 @@ function setBadge(kind) {
 
 /* ------------------------------------------------------------------ 探活 */
 
-async function probeOnce(url, timeoutMs = 5000) {
+/** 审查 extension-mobile-1：与后端 probe.is_portal_url 同口径判断跳转目标是否门户。 */
+function probeIsPortalUrl(url) {
+  const lowered = String(url || '').toLowerCase();
+  return PROBE_PORTAL_URL_TOKENS.some((token) => lowered.includes(token));
+}
+
+/** 与后端 probe.looks_like_portal_body 同口径：正文是否是门户/认证页。 */
+function probeLooksLikePortalBody(text) {
+  if (!text) return false;
+  const low = String(text).toLowerCase();
+  return PROBE_PORTAL_BODY_MARKERS.some((marker) => low.includes(marker));
+}
+
+/** 与后端 probe._canary_matches 同口径：默认探针的正文是不是预期内容。 */
+function probeCanaryMatches(body, url, status) {
+  const lowered = String(body || '').trim().toLowerCase();
+  if (lowered) return PROBE_ONLINE_MARKERS.some((marker) => lowered.includes(marker));
+  return status === 204 || String(url || '').toLowerCase().includes('generate_204');
+}
+
+/**
+ * 审查 extension-mobile-1：探活判定与后端 probe.probe 对齐。
+ *
+ * 只看 resp.ok/status 会出两类错：
+ *   - 门户/透明代理回 200 登录页或 200 空页：旧代码照样判在线（掉线报在线，
+ *     badge 变绿永不触发登录，还跳过本地服务兜底）；
+ *   - 正常 http→https 302：旧代码 redirect:'manual' 下跨域拿到读不到 Location 的
+ *     opaqueredirect，一律判 redirected（掉线）——后端明确视其为放行。
+ *
+ * 现在：允许跟跳，只有跳到门户目标才算未放行；200 读正文，命中门户特征判
+ * portal_page，默认探针再核对 canary 正文（空正文只对 204/generate_204 放行）；
+ * 自定义探针只做门户页特征判定（与后端一致，不卡正文）。
+ *
+ * @param {string} url 探测地址
+ * @param {number} timeoutMs 单次请求超时
+ * @param {number} depth 已跟随的跳转层数
+ * @param {boolean|undefined} canary 是否默认探针（顶层判一次并随跳转带下去）
+ */
+async function probeOnce(url, timeoutMs = 5000, depth = 0, canary = undefined) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const canaryProbe = canary === undefined ? DEFAULT_PROBE_URLS.has(url) : canary;
   try {
     const resp = await fetch(url, {
       method: 'GET',
-      redirect: 'manual',
+      // 与后端 probe 对齐：默认跟跳，只有跳到门户才判未放行。
+      redirect: 'follow',
       cache: 'no-store',
       signal: controller.signal,
     });
-    // redirect: 'manual' 下，**跨域**重定向拿到的是 opaqueredirect：status 恒为 0、
-    // headers 全空，既读不到 302 也读不到 Location。扩展发起的探测一律跨域
-    // （页面来源是 chrome-extension://），所以判定只能认 resp.type，认 status
-    // 的话这条分支永远不成立，落进末尾的 http_error，detail 只剩一句 "HTTP 0"。
+    // 兜底：mock/旧环境给出 opaqueredirect 时读不到跳转目标，只能判未放行。
     if (resp.type === 'opaqueredirect') {
       return {
         online: false,
@@ -118,12 +229,59 @@ async function probeOnce(url, timeoutMs = 5000) {
         detail: `${url} 被重定向（未放行）`,
       };
     }
-    // 同源探测（理论上存在）才看得到真实状态码，这时保留 Location 便于排查。
+    // 302 不等于掉线（后端 probe.py 的注释）：跳到门户才是未放行，
+    // 跳到非门户目标（如 http→https）继续跟，最多 PROBE_MAX_REDIRECTS 层。
     if ([301, 302, 303, 307, 308].includes(resp.status)) {
-      const loc = resp.headers.get('location') || '';
-      return { online: false, status: 'redirected', detail: `${resp.status} -> ${loc}` };
+      const rawLoc = resp.headers && resp.headers.get ? (resp.headers.get('location') || '') : '';
+      if (!rawLoc) {
+        return { online: false, status: 'http_error', detail: `HTTP ${resp.status}` };
+      }
+      let absLoc = rawLoc;
+      try {
+        absLoc = new URL(rawLoc, url).toString();
+      } catch {
+        /* 相对地址解析失败时按原值判断 */
+      }
+      if (probeIsPortalUrl(absLoc)) {
+        return { online: false, status: 'redirected', detail: `HTTP ${resp.status} -> ${absLoc}` };
+      }
+      if (depth >= PROBE_MAX_REDIRECTS) {
+        return {
+          online: false,
+          status: 'redirect_loop',
+          detail: `跳转超过 ${PROBE_MAX_REDIRECTS} 层，判定为跳转环`,
+        };
+      }
+      const followed = await probeOnce(absLoc, timeoutMs, depth + 1, canaryProbe);
+      if (followed.online) {
+        return { online: true, status: 'redirected_ok', detail: `HTTP ${resp.status} -> ${absLoc}` };
+      }
+      return followed;
     }
-    if (resp.ok || resp.status === 204) {
+    if (resp.ok || resp.status === 200 || resp.status === 204) {
+      let body = '';
+      if (typeof resp.text === 'function') {
+        try {
+          body = await resp.text();
+        } catch {
+          body = '';
+        }
+      }
+      const finalUrl = resp.url || url;
+      // 跟到门户页、或 200 直接吐登录页：都判未放行（后端 portal_page）。
+      if (probeIsPortalUrl(finalUrl) || probeLooksLikePortalBody(body)) {
+        return { online: false, status: 'portal_page', detail: `HTTP ${resp.status} 但返回了门户页` };
+      }
+      // 默认探针核对正文（RFC 8952 canary）：200 空页/劫持页不判在线（后端 captive_unknown）。
+      // 自定义探针只做门户页特征判定，不卡正文（用户自定义地址的期望正文我们不知道）。
+      if ((canaryProbe || DEFAULT_PROBE_URLS.has(finalUrl))
+        && !probeCanaryMatches(body, finalUrl, resp.status)) {
+        return {
+          online: false,
+          status: 'captive_unknown',
+          detail: `HTTP ${resp.status} 但正文不是探针预期内容`,
+        };
+      }
       return { online: true, status: 'online', detail: `HTTP ${resp.status}` };
     }
     return { online: false, status: 'http_error', detail: `HTTP ${resp.status}` };
@@ -266,17 +424,32 @@ function encodePassword(password, mode) {
 }
 
 /**
+ * 审查 extension-mobile-3：登录结果消息是否属于「凭据被门户拒绝」。
+ * 这类失败重试不会改结果，应进入冷却而不是每分钟重登（与后端 terminal 标记同义）。
+ */
+function isCredentialFailure(message) {
+  const low = String(message || '').toLowerCase();
+  return CREDENTIAL_FAILURE_HINTS.some((hint) => low.includes(hint.toLowerCase()));
+}
+
+/**
  * 从门户响应体里判成败——只能靠文本匹配，没有别的办法。
  *
  * 校园网门户五花八门：有的返回 JSON（`{"result":1}`），有的返回一句中文，
  * 有的干脆 200 + 空 body。判断顺序与后端 `portal.classify_response` 对齐，
  * 顺序本身是有讲究的：
  *
- * - 成功标记放最前：某些门户成功页里也夹着「登录失败」的脚本模板或提示文案，
- *   先匹配失败标记会把成功判成失败；
+ * - **凭据失败（密码错误/userdeny）排在最前（审查 extension-mobile-2，对齐后端
+ *   P2-19）**：门户常把上一次的 SPA 模板（含 `"success":true` / `result=1`）
+ *   连同「密码错误」一起回显；先看成功标记会把明确的错密码判成 success，
+ *   日志记「登录成功」并走「登录成功但探活仍失败」，真实原因被掩盖。
+ *   后端 profile 层的 failure_markers 属规则数据，扩展没有规则库，这里只对齐
+ *   通用凭据失败 + 通用失败标记。
+ * - 成功标记紧随其后：某些门户成功页里也夹着「登录失败」的脚本模板或提示文案，
+ *   先匹配通用失败标记会把成功判成失败（后端同样把通用失败标记放在成功之后）；
  * - **凭据被拒排在「已在线」之前**：反过来的话，一次明确的密码错误会被「已在线」
  *   盖住，落到用户手里就成了「账号已在线」；后端为了这一点把「已在线」挪到了
- *   两条凭据失败之后（Dr.COM 的已在线应答长成 `{"result":0,"msg":"您已在线"}`，
+ *   凭据失败之后（Dr.COM 的已在线应答长成 `{"result":0,"msg":"您已在线"}`，
  *   又必须排在通用失败标记之前）；
  * - **「已在线」只认完整措辞**：裸的「在线」子串会把「在线客服」「当前在线人数」
  *   「在线时长」这类页面判成已在线；
@@ -306,18 +479,19 @@ function classify(text, status, url) {
   // 失败标记，把一次成功登录判成失败。
   const eqResult = /(?:^|[?&{])result\s*=\s*(-?\d+)/.exec(tight);
 
-  if (/"result":\s*1(?![\d])/.test(low)
-      || (eqResult && eqResult[1] === '1')
-      || tight.includes('"success":true')) {
-    return { state: 'success', message: '门户返回成功' };
-  }
-
+  // 凭据失败必须排在成功标记之前（审查 extension-mobile-2，对齐 portal.py 的 P2-19）。
   if (['密码错误', '密码不正确', 'passworderror', 'wrongpassword', 'invalidpassword']
     .some((token) => low.includes(token))) {
     return { state: 'failed', message: '密码错误或认证失败' };
   }
   if (low.includes('userdeny')) {
     return { state: 'failed', message: '门户拒绝（账号被禁用或凭据无效）' };
+  }
+
+  if (/"result":\s*1(?![\d])/.test(low)
+      || (eqResult && eqResult[1] === '1')
+      || tight.includes('success":true')) {
+    return { state: 'success', message: '门户返回成功' };
   }
 
   if (['already online', 'already_online', '已在线', '已经在线', '重复登录']
@@ -529,6 +703,9 @@ async function checkOnce(opts) {
       state.online = true;
       state.lastMessage = '网络已放行';
       setBadge('online');
+      // 审查 extension-mobile-6：探活恢复后把失败/服务日志的去重键清掉，下一次掉线还能再记。
+      state.lastProbeFailure = '';
+      state.lastServiceLog = '';
       // 审查 extension-mobile-7：每轮探活成功都写一条「网络已放行」info，默认 1 分钟
       // 间隔约 1440 条/天，maxEvents=200 的环形缓冲几小时就被刷空，掉线前的现场被挤出。
       // 只在状态从非在线转为在线时记一条（prevOnline !== true），持续在线时段只更新 state。
@@ -542,7 +719,16 @@ async function checkOnce(opts) {
     // 审查 extension-mobile-2：探活失败的结论先不写进 state.online——本轮可能交给
     // 本地服务、最终结论由它给出（busy/undecided 沿用 prevOnline）。提前置 false 并
     // 落盘会让并发轮询/通知读到「掉线」中间态；这里只记探测日志，最终结论出来再写。
-    await logEvent('warning', 'probe', `探活失败 ${probe.status} - ${probe.detail}${permHint}${invalidHint}`);
+    //
+    // 审查 extension-mobile-6：探活失败 warning 只在失败签名变化时写一次。稳态下
+    // （本地服务每轮判在线、探针缺权限每轮抛同一条 TypeError）原来每轮刷一条，
+    // 1 分钟间隔约 100 分钟就把 maxEvents=200 的缓冲刷空。探活恢复时签名清空，
+    // 下次掉线会重新记（见上方 probe.online 分支）。
+    const probeFailKey = `${probe.status}|${probe.detail}|${permHint}|${invalidHint}`;
+    if (state.lastProbeFailure !== probeFailKey) {
+      await logEvent('warning', 'probe', `探活失败 ${probe.status} - ${probe.detail}${permHint}${invalidHint}`);
+      state.lastProbeFailure = probeFailKey;
+    }
 
     // 跑着 Python 版就优先交给它：认证逻辑与这些年踩过的坑都在那边。
     // 审查 extension-mobile-2：这一段必须在 !portalUrl 判断之前——设置页明示
@@ -554,12 +740,17 @@ async function checkOnce(opts) {
       if (served && served.timedOut) {
         // 审查 extension-mobile-3：POST 已送达、服务端还在跑这一轮，不能回落
         // 扩展自己的 loginByFetch，否则同一门户会同时收到两份登录。
-        state.online = false;
+        // 审查 extension-mobile-4：超时只说明「服务端还在跑这一轮」，不是掉线结论；
+        // 与 busy/undecided 同口径沿用 prevOnline（含 null）并按它设徽标，不弹掉线通知。
+        state.online = prevOnline;
         state.lastMessage = `本地服务检测超时（可能仍在后台执行）：${probe.detail}`;
-        setBadge('offline');
-        await logEvent('warning', 'service', '本地服务检测超时，本轮不再由扩展重复登录');
+        setBadge(prevOnline === true ? 'online' : prevOnline === false ? 'offline' : 'idle');
+        if (state.lastServiceLog !== 'timeout') {
+          await logEvent('warning', 'service', '本地服务检测超时，本轮不再由扩展重复登录');
+          state.lastServiceLog = 'timeout';
+        }
         await saveState();
-        return { online: false, probe, via: 'local-service', reason: 'timeout' };
+        return { online: prevOnline, probe, via: 'local-service', reason: 'timeout' };
       }
       if (served && served.busy) {
         // 审查 extension-mobile-4：本地服务正检测中，本轮由它负责、没有新结论。
@@ -567,13 +758,40 @@ async function checkOnce(opts) {
         state.online = prevOnline;
         state.lastMessage = `本地服务正在检测中，本轮暂无新结论：${probe.detail}`;
         setBadge(prevOnline === true ? 'online' : prevOnline === false ? 'offline' : 'idle');
-        await logEvent('info', 'service', '本地服务正在检测中，本轮不回落扩展登录');
+        const busyKey = `busy|${probe.detail}`;
+        if (state.lastServiceLog !== busyKey) {
+          await logEvent('info', 'service', '本地服务正在检测中，本轮不回落扩展登录');
+          state.lastServiceLog = busyKey;
+        }
         await saveState();
         return { online: prevOnline, via: 'local-service', reason: 'busy' };
       }
       if (served) {
         const results = served.results;
         if (results.length === 0) {
+          // 审查 extension-mobile-5：缺主机权限/探测地址非法时，探活失败不是掉线结论。
+          // 本地服务可达但零启用账号时它这一轮什么也没说——旧代码在这里直接落
+          // 掉线并弹「校园网已掉线」，绕过了后面的 missing_permission 守卫。
+          // 这里沿用 prevOnline，并返回 missing_permission 让 alarm 跳过通知。
+          if (missingOrigins.length || invalidProbes.length) {
+            state.online = prevOnline;
+            state.lastMessage = `探活失败，但本轮不判掉线：${probe.detail}${permHint}${invalidHint}；本地服务里没有启用的账号`;
+            setBadge(prevOnline === true ? 'online' : prevOnline === false ? 'offline' : 'error');
+            const noAccountsPermKey = `no_accounts_perm|${probeFailKey}`;
+            if (state.lastServiceLog !== noAccountsPermKey) {
+              await logEvent('warning', 'permission',
+                `缺少主机权限或探测地址无效，本轮不判掉线${permHint}${invalidHint}`);
+              state.lastServiceLog = noAccountsPermKey;
+            }
+            await saveState();
+            return {
+              online: prevOnline,
+              probe,
+              via: 'local-service',
+              results,
+              reason: 'missing_permission',
+            };
+          }
           // 本地服务里一个启用的账号都没有，它这一轮其实什么都没说。
           // 原来这里 `results.length > 0 && …` 恒为 false，于是「还没添加账号」
           // 被显示成「掉线」，日志还写着「本地服务已处理这一轮检测」。
@@ -582,7 +800,10 @@ async function checkOnce(opts) {
           state.online = false;
           state.lastMessage = `探活未放行：${probe.detail}${permHint}；本地服务里没有启用的账号`;
           setBadge('offline');
-          await logEvent('warning', 'service', '本地服务没有启用的账号，本轮未做认证');
+          if (state.lastServiceLog !== 'no_accounts') {
+            await logEvent('warning', 'service', '本地服务没有启用的账号，本轮未做认证');
+            state.lastServiceLog = 'no_accounts';
+          }
           await saveState();
           return { online: false, via: 'local-service', results, reason: 'no_accounts' };
         }
@@ -599,7 +820,11 @@ async function checkOnce(opts) {
           state.online = prevOnline;
           state.lastMessage = `本地服务本轮无明确结论：${summary}`;
           setBadge(prevOnline === true ? 'online' : prevOnline === false ? 'offline' : 'idle');
-          await logEvent('info', 'service', `交给本地服务（无明确结论）：${summary}`);
+          const undecidedKey = `undecided|${summary}`;
+          if (state.lastServiceLog !== undecidedKey) {
+            await logEvent('info', 'service', `交给本地服务（无明确结论）：${summary}`);
+            state.lastServiceLog = undecidedKey;
+          }
           await saveState();
           return { online: prevOnline, via: 'local-service', results, reason: 'undecided' };
         }
@@ -607,11 +832,19 @@ async function checkOnce(opts) {
         state.online = allOnline;
         state.lastMessage = summary;
         setBadge(allOnline ? 'online' : 'offline');
-        await logEvent(
-          allOnline ? 'info' : 'warning',
-          'service',
-          `交给本地服务：${summary}`,
-        );
+        // 审查 extension-mobile-6：本地服务结果按状态变化写事件——持续 allOnline 只在
+        // 从非在线转为在线时记一条；持续 allOnline=false 时同一原因连续相同只记首条。
+        const serviceKey = `${allOnline ? 'online' : 'offline'}|${summary}`;
+        const serviceChanged = state.lastServiceLog !== serviceKey;
+        const transitioned = allOnline ? prevOnline !== true : prevOnline !== false;
+        if (serviceChanged || transitioned) {
+          await logEvent(
+            allOnline ? 'info' : 'warning',
+            'service',
+            `交给本地服务：${summary}`,
+          );
+        }
+        state.lastServiceLog = serviceKey;
         await saveState();
         return { online: allOnline, via: 'local-service', results };
       }
@@ -625,8 +858,12 @@ async function checkOnce(opts) {
       state.online = prevOnline;
       state.lastMessage = `探活失败，但本轮不判掉线：${probe.detail}${permHint}${invalidHint}`;
       setBadge(prevOnline === true ? 'online' : prevOnline === false ? 'offline' : 'error');
-      await logEvent('warning', 'permission',
-        `缺少主机权限或探测地址无效，本轮不判掉线${permHint}${invalidHint}`);
+      const permKey = `perm|${probeFailKey}`;
+      if (state.lastServiceLog !== permKey) {
+        await logEvent('warning', 'permission',
+          `缺少主机权限或探测地址无效，本轮不判掉线${permHint}${invalidHint}`);
+        state.lastServiceLog = permKey;
+      }
       await saveState();
       return { online: prevOnline, probe, reason: 'missing_permission' };
     }
@@ -642,6 +879,23 @@ async function checkOnce(opts) {
     if (!settings.portalUrl) {
       await logEvent('warning', 'login', '未配置门户地址，跳过自动登录');
       return { online: false, probe, reason: 'no_portal' };
+    }
+
+    // 审查 extension-mobile-3：凭据被门户拒绝后进入冷却（600 秒，与后端
+    // CREDENTIAL_BACKOFF_SECONDS 对齐）。冷却期内跳过 loginByFetch，不再拿同一份
+    // 错密码每分钟重登一次；改对设置（storage.onChanged）或重置时清掉冷却。
+    const nowMs = Date.now();
+    if (state.credentialBackoffUntil && nowMs < state.credentialBackoffUntil) {
+      const remaining = Math.max(1, Math.round((state.credentialBackoffUntil - nowMs) / 1000));
+      state.online = false;
+      state.lastMessage = `认证被门户拒绝，冷却中（${remaining} 秒后自动重试；改对密码请更新设置）`;
+      setBadge('offline');
+      if (state.lastServiceLog !== 'credential_cooldown') {
+        await logEvent('warning', 'login', `凭据失败冷却中，跳过登录（${remaining} 秒后重试）`);
+        state.lastServiceLog = 'credential_cooldown';
+      }
+      await saveState();
+      return { online: false, probe, reason: 'credential_cooldown' };
     }
 
     let result;
@@ -664,6 +918,9 @@ async function checkOnce(opts) {
     );
 
     if (result.state === 'success' || result.state === 'already_online') {
+      // 登录成功即清掉冷却：可能是用户改了密码，也可能是上次的拒绝已过期。
+      state.credentialBackoffUntil = 0;
+      state.lastServiceLog = '';
       const confirm = await probeAll(settings.probeUrls);
       state.online = confirm.online;
       state.lastMessage = confirm.online ? '重连成功' : `登录成功但探活仍失败：${confirm.detail}`;
@@ -673,6 +930,14 @@ async function checkOnce(opts) {
       // 审查 extension-mobile-1：失败文案保留权限/地址提示，别把它覆盖成裸
       // Failed to fetch（缺权限时 loginByFetch 抛 TypeError 就是这个字符串）。
       state.lastMessage = `${result.message}${permHint}${invalidHint}`;
+      // 审查 extension-mobile-3：只有凭据类失败（密码错误/userdeny 等）才进冷却；
+      // 超时、HTTP 5xx 这类瞬时失败仍按原节奏重试。
+      if (result.state === 'failed' && isCredentialFailure(result.message)) {
+        state.credentialBackoffUntil = Date.now() + CREDENTIAL_BACKOFF_MS;
+        state.lastServiceLog = '';
+        await logEvent('warning', 'login',
+          `凭据被门户拒绝（${result.message}），进入 ${CREDENTIAL_BACKOFF_MS / 1000} 秒冷却，不再反复提交登录`);
+      }
     }
     await saveState();
     return { online: state.online, result };
@@ -779,6 +1044,25 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           reply({ ok: true });
           return;
         }
+        case 'resetState': {
+          // 审查 extension-mobile-8：设置页「恢复默认」后清空内存状态与持久化 __state。
+          // 仅从 storage 删 __state 不够：活着的 service worker 里 state 还是旧值
+          // （load() 在 stateLoaded 后不再重读 __state），弹窗会继续显示上一轮绿点。
+          state.online = null;
+          state.lastCheckedAt = 0;
+          state.lastMessage = '';
+          state.credentialBackoffUntil = 0;
+          state.lastProbeFailure = '';
+          state.lastServiceLog = '';
+          setBadge('idle');
+          try {
+            await chrome.storage.local.remove('__state');
+          } catch {
+            await saveState();
+          }
+          reply({ ok: true, state });
+          return;
+        }
         default:
           reply({ ok: false, error: `未知消息 ${msg && msg.type}` });
       }
@@ -866,6 +1150,9 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
   // 审查 extension-mobile-1：缺主机权限/探测地址非法导致的探活失败不是掉线结论，
   // 不能拿它弹「校园网已掉线」（state.online 已沿用上一轮，这里再兜一层）。
   if (r && r.reason === 'missing_permission') return;
+  // 审查 extension-mobile-4：本地服务检测超时同理——只说明服务端还在跑这一轮，
+  // 沿用上一轮状态，不拿它弹掉线通知。
+  if (r && r.reason === 'timeout') return;
   await notifyOnTransition(before, state.online, state.lastMessage);
   await saveState();
 });
@@ -876,3 +1163,28 @@ chrome.notifications.onClicked.addListener(async () => {
     await openPortalForManual(settings.portalUrl);
   }
 });
+
+// 审查 extension-mobile-3：用户改了门户/账号/密码等设置后清掉凭据冷却，
+// 改对密码应立刻重试。storage.onChanged 在 service worker 里也能唤醒监听——
+// 此时 worker 可能刚被唤醒，内存 state 还没 load 过，所以内存与持久化 __state
+// 两处都要清（只清内存会放过上一次运行留下的冷却）。
+if (chrome.storage && chrome.storage.onChanged && chrome.storage.onChanged.addListener) {
+  chrome.storage.onChanged.addListener(async (changes, area) => {
+    if (area && area !== 'local') return;
+    const touched = Object.keys(changes || {})
+      .some((key) => CREDENTIAL_SETTING_KEYS.includes(key));
+    if (!touched) return;
+    state.credentialBackoffUntil = 0;
+    state.lastServiceLog = '';
+    try {
+      const persisted = (await chrome.storage.local.get(['__state']))['__state'];
+      if (persisted && typeof persisted === 'object' && persisted.credentialBackoffUntil) {
+        persisted.credentialBackoffUntil = 0;
+        persisted.lastServiceLog = '';
+        await chrome.storage.local.set({ __state: persisted });
+      }
+    } catch {
+      /* 存储读失败时内存已清，下一次 saveState 会覆盖持久化值 */
+    }
+  });
+}

@@ -5,8 +5,6 @@
 
 from __future__ import annotations
 
-import gzip
-import io
 import re
 import zlib
 
@@ -119,10 +117,12 @@ def decompress(
         return raw
     limit = max(0, int(max_size))
     if "gzip" in encoding:
+        # 审查 login-protocols-5：截断的 gzip 流（调用方只读了前 N 字节）用
+        # GzipFile 会抛 EOFError 被吞掉并原样返回压缩字节；改用 decompressobj
+        # 能把已读部分解压出前缀，调用方仍能识别登录页文案。
         try:
-            with gzip.GzipFile(fileobj=io.BytesIO(raw)) as handle:
-                return handle.read(limit)
-        except (OSError, EOFError, zlib.error):
+            return zlib.decompressobj(16 + zlib.MAX_WBITS).decompress(raw, limit)
+        except zlib.error:
             return raw
     if "deflate" in encoding:
         try:

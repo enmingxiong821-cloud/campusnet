@@ -213,16 +213,17 @@ def test_create_windows_escapes_percent_in_lnk_arguments(
     assert arguments == shortcuts_mod._cmd_command("/k", command)
 
 
-def test_cmd_escaped_command_line_reaches_child_literally() -> None:
+def test_cmd_escaped_command_line_reaches_child_literally(tmp_path: Path) -> None:
     """审查 ops-platform-3 的实测回归：把 _cmd_command 的输出原样交给真实 cmd.exe，
     含单个 % 与 %TEMP% 形态的路径必须原样（逐字符）到达子进程，不能被展开或改写。"""
     if os.name != "nt":
         pytest.skip("需要 cmd.exe 才能验证命令行转义")
     import json
     import sys
-    import tempfile
 
-    work = Path(tempfile.mkdtemp())
+    # tests-quality-10：用 pytest 的 tmp_path（自动回收），别用 mkdtemp 在 %TEMP% 留垃圾。
+    work = tmp_path / "work"
+    work.mkdir()
     helper = work / "argv.py"
     out = work / "out.json"
     helper.write_text(
@@ -895,4 +896,4 @@ def test_run_powershell_success_and_pwsh_fallback(
 
     assert ok is True and message == ""
     assert seen["args"][0] == "/usr/bin/pwsh"
-    assert boot_mod.WINDOWS_PS_MODULES in seen["env"]["PSModulePath"]
+    assert boot_mod.WINDOWS_PS_MODULES.lower() in seen["env"]["PSModulePath"].lower()

@@ -412,7 +412,9 @@ def test_side_effect_checks_skipped_by_default(tmp_path):
     spec_path = _write(tmp_path, "s.json", _spec(ck))
     base = ["--spec", str(spec_path), "--target", str(tmp_path / "none.json"),
             "--out-dir", str(tmp_path)]
-    assert av.main(base + ["--run"]) == 0
+    # review6 detection-audit-5：全部检查项被 side_effects 默认跳过 = 零执行，不再报
+    # PASS 0/1 退出 0；evidence 仍写入 SKIPPED 记录，结论按无执行返回 2。
+    assert av.main(base + ["--run"]) == 2
     ev = json.loads((tmp_path / "evidence.json").read_text(encoding="utf-8"))
     assert ev["A-01"]["status"] == "SKIPPED"
     assert "side_effects=network" in ev["A-01"]["note"]
@@ -520,7 +522,8 @@ def test_cli_run_skips_other_platform(tmp_path):
     ])
     ev = json.loads((tmp_path / "evidence.json").read_text(encoding="utf-8"))
     assert ev["A-01"]["status"] == "SKIPPED"
-    assert rc == 0
+    # review6 detection-audit-5：唯一检查项平台不适用 = 零执行，返回 2 而非 PASS 0/1
+    assert rc == 2
 
 
 def test_cli_run_returns_1_on_failure(tmp_path):

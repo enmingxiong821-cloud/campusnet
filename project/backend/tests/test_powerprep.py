@@ -902,7 +902,7 @@ def test_run_injects_psmodulepath_only_for_powershell(
     monkeypatch.setattr(powerprep.subprocess, "run", fake_run)
 
     powerprep._run(["C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", "-Command", "echo 1"])
-    assert boot_mod.WINDOWS_PS_MODULES in seen["env"]["PSModulePath"]
+    assert boot_mod.WINDOWS_PS_MODULES.lower() in seen["env"]["PSModulePath"].lower()
 
     powerprep._run(["reg", "query", "HKLM\\SYSTEM"])
     assert seen["args"] == ["reg", "query", "HKLM\\SYSTEM"]

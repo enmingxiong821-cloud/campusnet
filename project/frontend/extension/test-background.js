@@ -115,14 +115,27 @@ function makeChrome(storage) {
     },
     async set(obj) {
       Object.assign(storage.data, structuredClone(obj));
+      if (listeners.storageChanged) {
+        const changes = {};
+        for (const k of Object.keys(obj)) changes[k] = { newValue: structuredClone(obj[k]) };
+        listeners.storageChanged(changes, 'local');
+      }
     },
     async remove(keys) {
-      for (const k of Array.isArray(keys) ? keys : [keys]) delete storage.data[k];
+      const changes = {};
+      for (const k of Array.isArray(keys) ? keys : [keys]) {
+        delete storage.data[k];
+        changes[k] = {};
+      }
+      if (listeners.storageChanged) listeners.storageChanged(changes, 'local');
     },
   };
 
   const chrome = {
-    storage: { local },
+    storage: {
+      local,
+      onChanged: { addListener: fn => { listeners.storageChanged = fn; } },
+    },
     permissions,
     runtime: {
       getURL: p => `chrome-extension://test/${p}`,
@@ -442,7 +455,9 @@ function probeWith(fetchImpl) {
       let fetchCount = 0;
       const { api, chrome } = loadBackground(storage, async () => {
         fetchCount += 1;
-        return { ok: true, status: 200 };
+        // 审查 extension-mobile-1：默认探针（msftconnecttest）现在核对 canary 正文，
+        // 200 空正文会被判 captive_unknown；这里给真实放行正文。
+        return { ok: true, status: 200, text: async () => 'Microsoft Connect Test' };
       });
       const result = await api.checkOnce();
       check('在线时只探活一次、不登录', () => {
@@ -864,7 +879,8 @@ function probeWith(fetchImpl) {
       let calls = 0;
       const fetchImpl = async () => {
         calls += 1;
-        return { ok: true, status: 200 };
+        // 审查 extension-mobile-1：默认探针需命中 canary 正文才判放行。
+        return { ok: true, status: 200, text: async () => 'Microsoft Connect Test' };
       };
       const first = loadBackground(storage, fetchImpl);
       const a = await first.api.checkOnce();
@@ -1330,7 +1346,8 @@ function probeWith(fetchImpl) {
         eq(posted, 0, '扩展不该再向门户 POST 登录');
         eq(result.via, 'local-service', 'via');
         eq(result.reason, 'timeout', 'reason');
-        eq(result.online, false, '探活未放行，保持离线');
+        // 审查 extension-mobile-4：超时不是掉线结论，沿用上一轮状态（此处无历史状态 → null）。
+        eq(result.online, null, '沿用上一轮状态 prevOnline（初值 null）');
       });
       check('超时日志说明本轮不再由扩展重复登录', () => {
         const messages = (storage.data.events || []).map(e => e.message).join('\n');
@@ -2337,6 +2354,371 @@ function probeWith(fetchImpl) {
       check('从非在线转为在线时仍记一条「网络已放行」', () => {
         const msgs = (storage.data.events || []).map(e => e.message);
         eq(msgs.filter(m => m.includes('网络已放行（')).length, 1, '记一条放行事件');
+      });
+    }
+
+    /* ==================================================================
+       review6 G9_ext_mobile 回归用例（extension-mobile-1..8）
+       ================================================================== */
+
+    describe('⑮ review6 G9_ext_mobile：探活/canary、classify 顺序、凭据冷却、超时/缺权限、事件去重、设置校验与重置');
+
+    console.log('\n[extension-mobile-1：探活与后端 probe 对齐（canary/门户页/302 放行）]');
+    {
+      const probeWith = (fetchImpl, url = 'http://probe.test/x') => {
+        const { api } = loadBackground({ data: {} }, fetchImpl);
+        return api.probeOnce(url);
+      };
+      const defaultUrl = 'http://www.msftconnecttest.com/connecttest.txt';
+      const portalBody = '<html><body>请登录校园网</body></html>';
+      const portalResp = await probeWith(async () => ({
+        ok: true, status: 200, url: 'http://portal.example/login', text: async () => portalBody,
+      }), defaultUrl);
+      check('200 门户页判 portal_page 未放行（不再掉线报在线）', () => {
+        eq(portalResp.online, false, 'online');
+        eq(portalResp.status, 'portal_page', 'status');
+      });
+      const emptyDefault = await probeWith(async () => ({
+        ok: true, status: 200, text: async () => '',
+      }), defaultUrl);
+      check('默认探针 200 空正文判 captive_unknown（不被透明代理空页骗成在线）', () => {
+        eq(emptyDefault.online, false, 'online');
+        eq(emptyDefault.status, 'captive_unknown', 'status');
+      });
+      const g204 = await probeWith(async () => ({
+        ok: true, status: 204, text: async () => '',
+      }), 'http://connectivitycheck.gstatic.com/generate_204');
+      check('generate_204 空正文 / 204 判在线', () => {
+        eq(g204.online, true, 'online');
+        eq(g204.status, 'online', 'status');
+      });
+      const canaryOk = await probeWith(async () => ({
+        ok: true, status: 200, text: async () => 'Microsoft Connect Test',
+      }), defaultUrl);
+      check('默认探针命中 canary 正文判在线', () => eq(canaryOk.online, true, 'online'));
+
+      let hop = 0; // 302 http→https 正常跳转 + 第二跳 canary 正文
+      const redirectedOk = await probeWith(async () => {
+        hop += 1;
+        if (hop === 1) {
+          return {
+            status: 302,
+            headers: { get: () => 'https://www.msftconnecttest.com/connecttest.txt' },
+          };
+        }
+        return { ok: true, status: 200, text: async () => 'Microsoft Connect Test' };
+      }, defaultUrl);
+      check('302 跳到非门户目标继续跟，命中 canary 判 redirected_ok 在线', () => {
+        eq(redirectedOk.online, true, 'online');
+        eq(redirectedOk.status, 'redirected_ok', 'status');
+        eq(hop, 2, '跟了 1 次跳转');
+      });
+      const customRedirect = await probeWith(async (url) => {
+        if (url === 'http://probe.test/x') {
+          return { status: 302, headers: { get: () => 'https://probe.test/ok' } };
+        }
+        return { ok: true, status: 200, text: async () => '<html>OK</html>' };
+      });
+      check('自定义探针 302 到非门户页继续跟并放行', () => {
+        eq(customRedirect.online, true, 'online');
+        eq(customRedirect.status, 'redirected_ok', 'status');
+      });
+      const portalBodyCustom = await probeWith(async () => ({
+        ok: true, status: 200, url: 'http://probe.test/x', text: async () => portalBody,
+      }));
+      check('自定义探针命中门户正文也判 portal_page', () => {
+        eq(portalBodyCustom.online, false, 'online');
+        eq(portalBodyCustom.status, 'portal_page', 'status');
+      });
+      let loops = 0;
+      const looped = await probeWith(async () => {
+        loops += 1;
+        return { status: 302, headers: { get: () => 'http://probe.test/next' } };
+      });
+      check('非门户 302 环最多跟 5 层后判 redirect_loop', () => {
+        eq(looped.online, false, 'online');
+        eq(looped.status, 'redirect_loop', 'status');
+        eq(loops, 6, '首跳 + 5 层后收口');
+      });
+    }
+    {
+      // 200 门户页不再在探活成功分支直接 return：应继续走本地服务兜底
+      const storage = { data: { enabled: true, portalUrl: '' } };
+      const { api } = loadBackground(storage, async (url) => {
+        if (url.endsWith('/api/health')) {
+          return { ok: true, status: 200, json: async () => ({ ok: true }) };
+        }
+        if (url.endsWith('/api/check')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true,
+              results: [{ online: true, state: 'online', message: '网络已放行' }],
+            }),
+          };
+        }
+        return {
+          ok: true, status: 200, url: 'http://portal.example/login',
+          text: async () => '<html>请登录</html>',
+        };
+      });
+      const r = await api.checkOnce();
+      check('200 门户页判未放行后继续交给本地服务，不再直接判在线绕过它', () => {
+        eq(r.via, 'local-service', 'via');
+        eq(r.online, true, 'online');
+        truthy((storage.data.events || []).some(e => e.message.includes('portal_page')),
+          '探活日志标明 portal_page');
+      });
+    }
+
+    console.log('\n[extension-mobile-2：classify 凭据失败排在成功标记之前]');
+    const mixedCases = [
+      ['SPA 模板含 success:true 的错密码响应判 failed',
+        '<script>var i18n={"success":true,"msg":"密码错误"}</script><p>登录失败</p>', 'failed'],
+      ['result:1 模板 + 密码错误 判 failed', '{"result":1,"msg":"密码错误"}', 'failed'],
+      ['result:1 模板 + userdeny 判 failed', '{"result":1,"msg":"userdeny"}', 'failed'],
+      ['success:true（冒号后带空格）无失败仍判 success', '{"success": true}', 'success'],
+    ];
+    for (const [name, text, expected] of mixedCases) {
+      check(name, () => eq(probeApi.classify(text, 200, '/').state, expected, 'state'));
+    }
+
+    console.log('\n[extension-mobile-3：凭据失败冷却（连续两轮错密码只 POST 一次）]');
+    {
+      const storage = {
+        data: {
+          enabled: true,
+          portalUrl: 'http://portal.test/login',
+          username: 'u',
+          password: 'wrong',
+          fields: {},
+          probeUrls: ['http://probe.test/x'],
+          useLocalService: false,
+        },
+      };
+      let posted = 0;
+      let passwordOk = false;
+      const { api, chrome } = loadBackground(storage, async (url) => {
+        if (url === 'http://portal.test/login') {
+          posted += 1;
+          return {
+            ok: true, status: 200,
+            text: async () => (passwordOk ? '{"result":1}' : '{"result":0,"msg":"密码错误"}'),
+          };
+        }
+        return { status: 302, headers: { get: () => 'http://portal.test/login' } };
+      });
+      const r1 = await api.checkOnce();
+      const r2 = await api.checkOnce();
+      const r3 = await api.checkOnce();
+      check('错密码第一轮 POST 一次并进入冷却', () => {
+        eq(r1.result.state, 'failed', '第一轮 state');
+        eq(posted, 1, 'POST 次数');
+        truthy(storage.data.__state.credentialBackoffUntil > Date.now(), '冷却截止时刻已落盘');
+      });
+      check('冷却期内连续两轮不再 POST，返回 credential_cooldown', () => {
+        eq(posted, 1, '三轮合计只 POST 一次');
+        eq(r2.reason, 'credential_cooldown', '第二轮 reason');
+        eq(r3.reason, 'credential_cooldown', '第三轮 reason');
+        truthy(String(storage.data.__state.lastMessage).includes('冷却中'),
+          storage.data.__state.lastMessage);
+      });
+      check('事件里说明冷却且不刷屏', () => {
+        const msgs = (storage.data.events || []).map(e => e.message);
+        eq(msgs.filter(m => m.includes('进入 600 秒冷却')).length, 1, '进入冷却只记一条');
+        eq(msgs.filter(m => m.includes('凭据失败冷却中')).length, 1, '冷却跳过只记一条');
+      });
+      // 改设置（密码/账号）应清掉冷却，改对后立刻重试
+      await chrome.storage.local.set({ password: 'right' });
+      await flushUi();
+      check('改设置（storage.onChanged）清除凭据冷却', () => {
+        eq(storage.data.__state.credentialBackoffUntil, 0, '冷却已清');
+      });
+      passwordOk = true;
+      const r4 = await api.checkOnce();
+      check('清冷却后重新尝试登录，登录成功即清除冷却', () => {
+        eq(posted, 2, '重新提交一次登录');
+        eq(r4.result && r4.result.state, 'success', '第四轮 state');
+        eq(storage.data.__state.credentialBackoffUntil, 0, '成功后冷却为 0');
+      });
+    }
+    {
+      // service worker 在两次 alarm 之间被回收：设置页改密码触发 onChanged 时内存
+      // state 还是初值，也必须把持久化 __state 里的冷却清掉，否则下一轮 load() 又把冷却读回来。
+      const storage = {
+        data: {
+          __state: {
+            online: false,
+            credentialBackoffUntil: Date.now() + 600000,
+            lastServiceLog: 'credential_cooldown',
+          },
+        },
+      };
+      const { chrome } = loadBackground(storage, async () => ({ ok: true, status: 200 }));
+      await chrome.storage.local.set({ password: 'fixed' });
+      await flushUi();
+      await flushUi();
+      check('SW 刚被唤醒时改设置也会清掉持久化 __state 里的冷却', () => {
+        eq(storage.data.__state.credentialBackoffUntil, 0, '持久化冷却已清');
+      });
+    }
+
+    console.log('\n[extension-mobile-4：本地服务超时沿用上一轮且不弹掉线通知]');
+    {
+      const storage = {
+        data: {
+          enabled: true,
+          portalUrl: 'http://portal.test/login',
+          username: 'u',
+          password: 'p',
+          probeUrls: ['http://probe.test/x'],
+          __state: { online: true, lastCheckedAt: 1, lastMessage: '网络已放行' },
+        },
+      };
+      const { api, chrome } = loadBackground(storage, async (url) => {
+        if (url.endsWith('/api/health')) {
+          return { ok: true, status: 200, json: async () => ({ ok: true }) };
+        }
+        if (url.endsWith('/api/check')) {
+          const e = new Error('aborted');
+          e.name = 'AbortError';
+          throw e;
+        }
+        return { status: 302, headers: { get: () => 'http://portal.test/login' } };
+      });
+      const r = await api.checkOnce();
+      check('超时分支沿用 prevOnline 且返回 online:true', () => {
+        eq(r.reason, 'timeout', 'reason');
+        eq(r.online, true, 'online 沿用 prevOnline');
+        eq(storage.data.__state.online, true, '持久化状态不变');
+        truthy(String(storage.data.__state.lastMessage).includes('本地服务检测超时'),
+          storage.data.__state.lastMessage);
+      });
+      await chrome.__listeners.alarm({ name: 'campusnet-check' });
+      check('超时轮次不弹「校园网已掉线」通知', () => eq(chrome.__notifications.length, 0, '通知条数'));
+    }
+
+    console.log('\n[extension-mobile-5：缺主机权限 + 本地服务零账号不判掉线不通知]');
+    {
+      const storage = {
+        data: {
+          enabled: true,
+          portalUrl: '',
+          probeUrls: ['http://probe.test/x'],
+          __state: { online: true, lastCheckedAt: 1, lastMessage: '网络已放行' },
+        },
+      };
+      const { api, chrome } = loadBackground(storage, async (url) => {
+        if (url.endsWith('/api/health')) {
+          return { ok: true, status: 200, json: async () => ({ ok: true }) };
+        }
+        if (url.endsWith('/api/check')) {
+          return { ok: true, status: 200, json: async () => ({ ok: true, results: [] }) };
+        }
+        throw new TypeError('Failed to fetch');
+      });
+      chrome.permissions.__granted = new Set();
+      const r = await api.checkOnce();
+      check('缺权限 + 零账号：沿用 prevOnline 并返回 missing_permission', () => {
+        eq(r.reason, 'missing_permission', 'reason');
+        eq(r.online, true, 'online 沿用 prevOnline');
+        eq(r.via, 'local-service', 'via');
+        eq(storage.data.__state.online, true, '持久化状态保持在线');
+        truthy(String(storage.data.__state.lastMessage).includes('缺少主机权限'),
+          storage.data.__state.lastMessage);
+      });
+      await chrome.__listeners.alarm({ name: 'campusnet-check' });
+      check('缺权限零账号轮次不弹掉线通知', () => eq(chrome.__notifications.length, 0, '通知条数'));
+    }
+
+    console.log('\n[extension-mobile-6：本地服务持续在线 / 探活持续失败不刷事件]');
+    {
+      const storage = {
+        data: { enabled: true, portalUrl: '', probeUrls: ['http://probe.test/x'] },
+      };
+      const { api, chrome } = loadBackground(storage, async (url) => {
+        if (url.endsWith('/api/health')) {
+          return { ok: true, status: 200, json: async () => ({ ok: true }) };
+        }
+        if (url.endsWith('/api/check')) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true,
+              results: [{ online: true, state: 'online', message: '网络已放行' }],
+            }),
+          };
+        }
+        throw new TypeError('Failed to fetch');
+      });
+      chrome.permissions.__granted = new Set();
+      await api.checkOnce();
+      await api.checkOnce();
+      await api.checkOnce();
+      check('缺权限探针失败 + 本地服务连续 online 3 轮：探活 warning 与 service info 各只 1 条', () => {
+        const msgs = (storage.data.events || []).map(e => e.message);
+        eq(msgs.filter(m => m.includes('探活失败')).length, 1, '探活失败 warning');
+        eq(msgs.filter(m => m.includes('交给本地服务：网络已放行')).length, 1, '本地服务在线 info');
+        eq(msgs.length, 2, '总共 2 条');
+      });
+    }
+
+    console.log('\n[extension-mobile-7：options 门户地址校验拒绝不可解析地址]');
+    for (const bad of ['http://', 'http://a b', 'http://h:abc']) {
+      const storage = { data: {} };
+      const ui = loadUiScript('options.js', storage);
+      await flushUi();
+      ui.dom.$('portalUrl').value = bad;
+      ui.dom.$('probeUrls').value = 'http://probe.test/x';
+      await ui.dom.$('btnSave').onclick();
+      check(`非法门户地址 ${JSON.stringify(bad)} 被拒绝保存且不申请权限`, () => {
+        truthy(ui.dom.$('toast').textContent.includes('门户地址要以 http:// 或 https:// 开头'),
+          ui.dom.$('toast').textContent);
+        eq(storage.data.portalUrl, undefined, '没有写入 portalUrl');
+        eq(ui.chrome.__permissions.filter(c => c.type === 'request').length, 0, '没有申请权限');
+      });
+    }
+
+    console.log('\n[extension-mobile-8：恢复默认清 __state 并通知后台 resetState]');
+    {
+      const storage = {
+        data: {
+          portalUrl: 'http://portal.example/login',
+          probeUrls: ['http://probe.test/x'],
+          enabled: true,
+          __state: { online: true, lastMessage: '网络已放行' },
+          events: [{ id: 'keep', message: '旧事件' }],
+        },
+      };
+      const ui = loadUiScript('options.js', storage, { confirm: () => true });
+      await flushUi();
+      await ui.dom.$('btnReset').onclick();
+      await flushUi();
+      check('btnReset 同时清除 __state 并通知后台 resetState', () => {
+        eq(Object.hasOwn(storage.data, '__state'), false, '__state 已清');
+        eq(storage.data.portalUrl, undefined, 'portalUrl 已清');
+        eq((storage.data.events || []).length, 1, '事件日志保留');
+        truthy(ui.chrome.__sendCalls.some(m => m && m.type === 'resetState'), '发送 resetState');
+      });
+    }
+    {
+      const storage = {
+        data: {
+          enabled: true,
+          __state: { online: true, lastCheckedAt: 1, lastMessage: '网络已放行' },
+        },
+      };
+      const { chrome } = loadBackground(storage, async () => ({ ok: true, status: 200 }));
+      const call = msg => new Promise(resolve => chrome.__listeners.message(msg, {}, resolve));
+      const resp = await call({ type: 'resetState' });
+      const st = await call({ type: 'getState' });
+      check('后台 resetState 清空内存状态与持久化 __state', () => {
+        eq(resp.ok, true, 'ok');
+        eq(st.state.online, null, 'state.online 归 null');
+        eq(st.state.lastMessage, '', 'state.lastMessage 清空');
+        eq(Object.hasOwn(storage.data, '__state'), false, '__state 已从存储删除');
       });
     }
 

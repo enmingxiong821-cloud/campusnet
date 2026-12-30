@@ -12,7 +12,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 
 import pytest
-
 from campusnet import relay
 
 TOKEN = "t" * 32
@@ -356,15 +355,20 @@ def test_client_error_mappings(stub_server) -> None:  # noqa: ANN001
         relay.wake_via_relay(url, MAC, "")
 
 
-def test_client_connection_failure() -> None:
-    import socket
+def test_client_connection_failure(monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: ANN001
+    """连不上中继 → RelayError。
 
-    sock = socket.socket()
-    sock.bind(("127.0.0.1", 0))
-    port = sock.getsockname()[1]
-    sock.close()
+    tests-quality-6：打桩 opener 立即抛连接被拒，不真连死端口（Windows 连 127.0.0.1
+    未监听端口要 ~1s）。
+    """
+
+    class _RefusedOpener:
+        def open(self, request, timeout=None):  # noqa: ANN001, ANN201
+            raise urllib.error.URLError(ConnectionRefusedError(111, "Connection refused"))
+
+    monkeypatch.setattr(relay.urllib.request, "build_opener", lambda *a, **k: _RefusedOpener())
     with pytest.raises(relay.RelayError, match="连不上中继"):
-        relay.wake_via_relay(f"http://127.0.0.1:{port}", MAC, TOKEN, timeout=1.0)
+        relay.wake_via_relay("http://127.0.0.1:1", MAC, TOKEN, timeout=1.0)
 
 
 def test_run_relay_token_env_and_shutdown(

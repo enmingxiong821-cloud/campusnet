@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import socket
 import ssl
 import threading
@@ -50,6 +51,10 @@ PORTAL_BODY_MARKERS = (
 # 限制单次探活的请求次数，避免把监控循环变成门户的压力源。
 MAX_REDIRECTS = 5
 
+# 探活正文读取上限（压缩字节数）。gzip 登录页常超过 4KB，必须在解压前
+# 留够整个压缩流（审查 login-protocols-5）；解压后仍受 charset 的 4MB 上限约束。
+PROBE_READ_LIMIT = 64 * 1024
+
 
 @dataclass
 class ProbeResult:
@@ -92,6 +97,11 @@ def _build_opener(insecure: bool) -> urllib.request.OpenerDirector:
     opener = urllib.request.build_opener(*handlers)
     opener.addheaders = stealth.opener_headers()
     return opener
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D102, ANN001
+        return None
 
 
 class _HttpOnlyRedirect(urllib.request.HTTPRedirectHandler):
@@ -146,6 +156,74 @@ def _build_follow_opener(insecure: bool = False) -> urllib.request.OpenerDirecto
     return opener
 
 
+def is_tls_verify_error(exc: BaseException | None) -> bool:
+    """连接异常是否出在 TLS 握手 / 证书校验上（审查 login-protocols-6）。
+
+    沿 __cause__ / __context__ 链查找：协议模块常把 URLError 包成自己的
+    RuijieError / DrcomError / SrunError，原始 SSL 原因在 cause 上。
+    """
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        reason = getattr(current, "reason", None)
+        for item in (current, reason):
+            if item is None:
+                continue
+            if isinstance(item, ssl.SSLError):
+                return True
+            text = f"{type(item).__name__}: {item}".upper()
+            if "CERTIFICATE_VERIFY_FAILED" in text:
+                return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
+def _accepts_stop(func: Any) -> bool:
+    """func 是否接受 stop 关键字参数（兼容旧打桩签名）。"""
+    try:
+        params = inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        return False
+    return "stop" in params or any(
+        param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()
+    )
+
+
+def build_portal_opener(
+    insecure: bool,
+    *,
+    follow: bool = True,
+    cookies: Any = None,
+) -> urllib.request.OpenerDirector:
+    """协议专用直连 opener：只装 HTTP/HTTPS 处理器与 http(s)-only 重定向（审查 login-protocols-1）。
+
+    不用 urllib.request.build_opener：它会补上默认的 FileHandler / FTPHandler /
+    DataHandler，且默认重定向处理器放行 ftp://（302 Location: ftp://host:port
+    会让本机真的去连那个端口）。与 _build_follow_opener 同口径；
+    follow=False 时不跟随任何重定向。
+    """
+    ctx = tls_mod.portal_context(insecure)
+    opener = urllib.request.OpenerDirector()
+    handlers: list[Any] = [
+        _NoProxy(),
+        _HttpOnlyRedirect() if follow else _NoRedirect(),
+    ]
+    if cookies is not None:
+        handlers.append(urllib.request.HTTPCookieProcessor(cookies))
+    handlers.extend(
+        (
+            *bind_mod.handlers(ctx),
+            urllib.request.HTTPDefaultErrorHandler(),
+            urllib.request.HTTPErrorProcessor(),
+            urllib.request.UnknownHandler(),
+        )
+    )
+    for handler in handlers:
+        opener.add_handler(handler)
+    return opener
+
+
 def _decode_body(raw: bytes, headers: Any = None) -> str:
     """解压后按页面声明的字符集解码，中文门户大量使用 GBK。"""
     if not raw:
@@ -189,6 +267,7 @@ def probe(
     _depth: int = 0,
     _opener: urllib.request.OpenerDirector | None = None,
     _canary: bool | None = None,
+    stop: threading.Event | None = None,
 ) -> ProbeResult:
     """请求一个明文探测地址；被劫持到门户页才视为未认证。
 
@@ -221,13 +300,20 @@ def probe(
         )
     if _depth >= MAX_REDIRECTS:
         return ProbeResult(False, "redirect_loop", f"跳转超过 {MAX_REDIRECTS} 层，判定为跳转环", url)
+    # 审查 login-protocols-7：跳转链每一跳发请求前都检查停止事件，
+    # 否则 5 跳 × 5 秒超时能把 stop() 的等待拖到 25 秒以上。
+    if stop is not None and stop.is_set():
+        return ProbeResult(False, "stopped", "收到停止指令，已中断探测", url)
     # 同一次探活只建一个 opener：每层重建一次，Cookie 与处理器状态
     # 都丢在重来里，跟跳转深度叠加后纯属白烧。
     opener = _opener if _opener is not None else _build_opener(insecure)
     request = urllib.request.Request(url, headers=stealth.headers())
     try:
         with opener.open(request, timeout=timeout) as resp:
-            body = _decode_body(resp.read(4096), resp.headers)
+            # 审查 login-protocols-5：先读到压缩体上限再解压。原来只读 4096
+            # 字节，gzip 流在这里被截断，解压失败退回压缩字节，登录页会被
+            # 当文本解成乱码判成 online（掉线报在线）。
+            body = _decode_body(resp.read(PROBE_READ_LIMIT), resp.headers)
             final = resp.geturl()
             # 跟到门户页也算被劫持：某些门户直接 200 吐登录表单
             if is_portal_url(final) or looks_like_portal_body(body):
@@ -268,6 +354,7 @@ def probe(
                     _depth=_depth + 1,
                     _opener=opener,
                     _canary=_canary,
+                    stop=stop,
                 )
             except Exception:  # noqa: BLE001
                 followed = ProbeResult(False, "redirected", f"HTTP {exc.code} -> {location}", location)
@@ -314,17 +401,31 @@ def probe_any(
     for candidate in urls:
         if stop is not None and stop.is_set():
             return ProbeResult(False, "stopped", "收到停止指令，跳过剩余探测", candidate)
-        last = probe(candidate, timeout=timeout, insecure=insecure)
+        if stop is not None and _accepts_stop(probe):
+            last = probe(candidate, timeout=timeout, insecure=insecure, stop=stop)
+        else:
+            last = probe(candidate, timeout=timeout, insecure=insecure)
         if last.online:
             return last
     return last
 
 
-def _plugin_probe(raw: str, timeout: float) -> ProbeResult | None:
-    """启用中的 probe 插件可接管本次探活；返回 None 则走内置探针。"""
+def _plugin_probe(raw: str, timeout: float, stop: threading.Event | None = None) -> ProbeResult | None:
+    """启用中的 probe 插件可接管本次探活；返回 None 则走内置探针。
+
+    stop（审查 login-protocols-7）：已叫停就不启动插件；插件运行期间叫停时
+    plugins.run_kind / run_plugin 会杀掉子进程，这里不再采信其结果。
+    """
     from . import plugins as plugins_mod
 
-    for result in plugins_mod.run_kind("probe", {"probe_url": raw, "timeout": timeout}):
+    if stop is not None and stop.is_set():
+        return ProbeResult(False, "stopped", "收到停止指令，跳过剩余探测", raw)
+    payload = {"probe_url": raw, "timeout": timeout}
+    extra: dict[str, Any] = {}
+    if stop is not None and _accepts_stop(plugins_mod.run_kind):
+        extra["stop"] = stop
+    results = plugins_mod.run_kind("probe", payload, **extra)
+    for result in results:
         data = result.data if isinstance(result.data, dict) else {}
         if result.ok and isinstance(data.get("online"), bool):
             return ProbeResult(
@@ -333,6 +434,8 @@ def _plugin_probe(raw: str, timeout: float) -> ProbeResult | None:
                 str(data.get("detail") or ""),
                 str(data.get("final_url") or ""),
             )
+    if stop is not None and stop.is_set():
+        return ProbeResult(False, "stopped", "收到停止指令，跳过剩余探测", raw)
     return None
 
 
@@ -367,7 +470,7 @@ def probe_configured(
     分隔符用空格、逗号或换行都行，例如：
         http://www.msftconnecttest.com/connecttest.txt, http://captive.apple.com/hotspot-detect.html
     """
-    plugin_result = _plugin_probe(raw, timeout)
+    plugin_result = _plugin_probe(raw, timeout, stop=stop)
     if plugin_result is not None:
         return plugin_result
     targets = [item for item in (raw or "").replace(",", " ").split() if item]
@@ -375,6 +478,8 @@ def probe_configured(
         insecure = _targets_use_https(targets)
     if not targets:
         # 留空时沿用默认 canary，与 probe() 的行为保持一致。
+        if stop is not None and _accepts_stop(probe):
+            return probe(raw, timeout=timeout, insecure=bool(insecure), stop=stop)
         return probe(raw, timeout=timeout, insecure=bool(insecure))
     return probe_any(tuple(targets), timeout=timeout, insecure=bool(insecure), stop=stop)
 

@@ -520,7 +520,8 @@
           <label><span class="lbl">质量采样间隔（秒）</span><input type="number" id="setQualityInterval" min="5" max="3600"></label>
           <label><span class="lbl">质量告警分数线（低于则告警）</span><input type="number" id="setQualityScore" min="0" max="100"></label>
           <label><span class="lbl">连续几次低分后告警</span><input type="number" id="setQualityAfter" min="1" max="99"></label>
-          <label><span class="lbl">用量自动采样间隔（秒，0=关闭）</span><input type="number" id="setUsageInterval" min="0" max="86400" placeholder="1800"></label>
+          <!-- 审查 review6 frontend-web-7：后端 usage.sample_interval() 对非 0 值取 max(60, v)，1–59 秒一律按 60 生效 -->
+          <label><span class="lbl">用量自动采样间隔（秒，0=关闭，非 0 时最低 60）</span><input type="number" id="setUsageInterval" min="0" max="86400" placeholder="1800"></label>
           <label><span class="lbl">余额告警阈值（原始值，0=关闭）</span><input type="number" id="setUsageAlertBalance" min="0" placeholder="0"></label>
           <label><span class="lbl">已用流量告警（GB，0=关闭）</span><input type="number" id="setUsageAlertGB" min="0" step="0.1" placeholder="0"></label>
           <label><span class="lbl">暂停时段（HH:MM-HH:MM，留空关闭）</span><input id="setQuietHours" placeholder="23:30-07:00" maxlength="16"></label>
@@ -532,7 +533,7 @@
               <option value="random">随机（进程内固定）</option>
             </select>
           </label>
-          <label><span class="lbl">轮询抖动（%，0–50）</span><input type="number" id="setStealthJitter" min="0" max="50"></label>
+          <label><span class="lbl">轮询抖动（%，0–100；超过 50 按 50 生效）</span><input type="number" id="setStealthJitter" min="0" max="100"></label>
           <label><span class="lbl">日志/事件脱敏</span>
             <select id="setStealthRedact"><option value="1">开启</option><option value="0">关闭</option></select>
           </label>
@@ -895,9 +896,11 @@ let _authReturnFocus = null;
 function showAuth(message = '') {
   authPending = true;
   if (!_authReturnFocus) _authReturnFocus = document.activeElement;
-  setBackgroundInert(true);
   $('authHint').textContent = message;
+  // 审查 review6 frontend-web-4：先挂 open 类再算 inert——setBackgroundInert 按两个
+  // 遮罩的 open 状态决定谁在上层，令牌框弹在编辑弹窗上时 #modalBg 要一起 inert。
   $('authBg').classList.add('open');
+  setBackgroundInert(true);
   $('authToken').focus();
 }
 
@@ -973,7 +976,9 @@ async function initAuth() {
 // 配合 _progressReq 在途锁，避免把历史进度拉回面板或并发 poll 重复 push。
 // hold：审查 frontend-web-8，手动登录不走 monitor.running，请求在途期间由调用方
 // 置位，避免 pollProgress 因 data.checking=false 把进度面板提前藏掉。
-const progress = { seq: 0, items: [], active: false, gen: 0, synced: false, hold: false };
+// holds：审查 review6 frontend-web-3，hold 的计数（并发登录各自持一份；hold 仍是
+// 「是否还有登录在途」的汇总位，pollProgress 只读它）。
+const progress = { seq: 0, items: [], active: false, gen: 0, synced: false, hold: false, holds: 0 };
 let _progressReq = null;
 
 // 审查 P2-35：以服务端当前 seq 作为基线。页面刚打开或刚 reset 时先走这一步，
@@ -1216,8 +1221,13 @@ function accountUnknownNote(a, map) {
   const r = (map || lastResultMap())[a.id];
   if (!r) return '';
   // 审查 frontend-web-2：last_results 只在整轮检测结束时整体更新，手动登录成功后的
-  // last_state=logged_in/online 会与陈旧的 check_error 结果并存。只有账号还没有结论
-  // （last_state=unknown）时才算「检测异常」，不能盖住最新状态。
+  // last_state=logged_in/online 会与陈旧的 check_error 结果并存，不能盖住最新状态。
+  // 审查 review6 frontend-web-1：但 check_error 分支不写 last_state——上一轮在线/已登录、
+  // 本轮检测异常时 last_state 还是旧值，按 last_state 一概压掉会让异常完全不可见。
+  // 这里只压「账号状态是本页手动登录/下线刚写下的、且 last_results 从那以后没再换过
+  // （_stateWrittenGen[id] === _resultsGen）」这一种陈旧组合；其余 check_error 照常算
+  // 「检测异常」，不管账号上一轮是什么状态。
+  if (r.reason === 'check_error' && a.last_state !== 'unknown' && _stateWrittenGen[a.id] !== _resultsGen) return '检测异常';
   if (a.last_state !== 'unknown') return '';
   if (r.reason === 'check_error') return '检测异常';
   if (r.reason === 'quiet_hours') return '暂停时段';
@@ -1240,12 +1250,15 @@ function netState() {
   const active = list.filter(a => pauseLeftSec(a) <= 0);
   if (!active.length) return 'paused';
   if (active.some(a => ['offline', 'failed'].includes(a.last_state))) return 'offline';
-  if (active.some(a => ['online', 'logged_in'].includes(a.last_state))) return 'online';
-  // 审查 frontend-web-3：剩下的都是 unknown。顶栏要和卡片/行徽标同口径——被暂停时段
-  // 挡下、被网络规则跳过、本轮检测异常都不是「在线未确认」：按最近一轮结果的 reason
-  // 归类，只有真没法解释的 unknown 才继续报「在线未确认」。
+  // 审查 frontend-web-3：剩下的按最近一轮结果的 reason 与卡片/行徽标同口径——被暂停时段
+  // 挡下、被网络规则跳过、本轮检测异常都不是「在线未确认」，只有真没法解释的 unknown
+  // 才继续报「在线未确认」。
+  // 审查 review6 frontend-web-1：本轮检测异常（check_error）要排在线前面——上一轮还在线的
+  // 账号本轮异常时 last_state 仍是 online/logged_in，原来先返回 'online' 会把顶栏刷成绿色在线。
   const results = lastResultMap();
   const notes = active.map(a => accountUnknownNote(a, results) || accountSkipText(a, results));
+  if (notes.includes('检测异常')) return 'error';
+  if (active.some(a => ['online', 'logged_in'].includes(a.last_state))) return 'online';
   if (notes.some(n => !n)) return 'unknown';
   if (notes.includes('暂停时段')) return 'quiet';
   if (notes.includes('按规则跳过')) return 'skipped';
@@ -1459,34 +1472,49 @@ function esc(s) {
 async function rowAction(act, id, btn) {
   const acc = state.accounts.find(a => a.id === id);
   if (act === 'login') {
-    // 手动登录也可能跑十几秒（浏览器模式），期间持续拉进度
-    await resetProgress(); // 审查 P2-35：先对齐服务端 seq 基线再开始拉
+    // 审查 review6 frontend-web-3：连点/并发登录的竞态。原来按钮要等到 once() 里才禁用，
+    // 第二次点击会先 await resetProgress() 再被 once 拒掉，但它的 finally 仍去清共享的
+    // hold/active，把第一次登录的进度面板整段藏掉。现在先同步占住按钮：被拒的第二次
+    // 停在函数入口，碰不到 resetProgress / watcher / finally。
+    if (!btn || btn.disabled) return;
+    btn.disabled = true;
     // 审查 frontend-web-8：手动登录不走 monitor.try_check_all，/api/progress 的
     // checking 在整个登录期间都是 false。用 hold 撑住进度面板，避免 900ms 轮询
     // 在两条进度之间把它隐藏；失败时也在 finally 里显式收尾。
+    // 审查 review6 frontend-web-3：hold 改为计数（progress.holds）——两条登录并发在途时，
+    // 先结束的一条只减自己的那一份，不清掉另一条的 hold / active；后点的那条也不重置
+    // 进度，免得把先一条正在显示的进度条目 gen++ 清空。
+    const firstHold = progress.holds === 0;
+    progress.holds += 1;
     progress.hold = true;
+    // 手动登录也可能跑十几秒（浏览器模式），期间持续拉进度
+    if (firstHold) await resetProgress(); // 审查 P2-35：先对齐服务端 seq 基线再开始拉
     pollProgress();
     const watcher = setInterval(pollProgress, 900);
     try {
-      await once(btn, async () => {
-        // 关掉默认超时：浏览器模式下单个账号就能等十几秒（见 API_TIMEOUT_MS）
-        const r = await api(`/api/accounts/${id}/login`, { method:'POST', body:{}, timeout:0 });
-        await pollProgress();
-        // 审查 frontend-web-2：手动登录的失败大多是 state='error'（连不上门户、未配置
-        // 门户地址、人工模式提示等），只认 'failed' 会把它们弹成绿色成功样式。
-        // 与后端 LoginResult.ok 同口径：只有 success / already_online 算成功。
-        const okState = r.state === 'success' || r.state === 'already_online';
-        toast(`${acc.name}: ${r.message}`, okState ? 'ok' : 'err');
-        refresh();
-      });
+      // 关掉默认超时：浏览器模式下单个账号就能等十几秒（见 API_TIMEOUT_MS）
+      const r = await api(`/api/accounts/${id}/login`, { method:'POST', body:{}, timeout:0 });
+      // 审查 review6 frontend-web-1：服务端这次登录无论成败都会用更新的时间戳写
+      // last_state，记下此刻的结果代数——那之前的旧 check_error 不该盖掉刚写下的状态。
+      _stateWrittenGen[id] = _resultsGen;
+      await pollProgress();
+      // 审查 frontend-web-2：手动登录的失败大多是 state='error'（连不上门户、未配置
+      // 门户地址、人工模式提示等），只认 'failed' 会把它们弹成绿色成功样式。
+      // 与后端 LoginResult.ok 同口径：只有 success / already_online 算成功。
+      const okState = r.state === 'success' || r.state === 'already_online';
+      toast(`${acc.name}: ${r.message}`, okState ? 'ok' : 'err');
+      refresh();
     } catch (e) { toast('登录失败: ' + e.message, 'err'); }
     finally {
       clearInterval(watcher);
       progress.hold = false;
+      progress.holds = Math.max(0, progress.holds - 1);
+      if (progress.holds > 0) progress.hold = true;
       await pollProgress();
       // 请求失败（如 409/断网）时轮询可能也失败，面板会停在「等待检测…」；
-      // 请求结束时显式收尾（后台监控在跑时交给它自己的 checking 状态）。
-      if (!state.monitor.checking) { progress.active = false; renderProgress(); }
+      // 请求结束时显式收尾（后台监控在跑、或还有别的登录在途时，交给它们的状态）。
+      if (!progress.hold && !state.monitor.checking) { progress.active = false; renderProgress(); }
+      btn.disabled = false;
     }
   } else if (act === 'logout') {
     if (!confirm(`确定让「${acc.name}」下线，并暂停自动重连 10 分钟？`)) return;
@@ -1495,6 +1523,8 @@ async function rowAction(act, id, btn) {
         const r = await api(`/api/accounts/${id}/logout`, {
           method:'POST', body:{ pause_seconds: 600 }, timeout:0,
         });
+        // 审查 review6 frontend-web-1：手动下线会写 last_state，旧 check_error 不再盖住它。
+        _stateWrittenGen[id] = _resultsGen;
         const out = r.logout || {};
         const bad = !out.ok || ['failed', 'unsupported', 'error'].includes(out.state);
         toast(`${acc.name}: ${out.message || '已提交注销请求'}`, bad ? 'err' : 'ok');
@@ -1569,6 +1599,15 @@ async function loadEvents(force = false) {
 let _refreshReq = 0;
 // 审查 frontend-web-6：事件页「账号筛选」下拉的 options 签名，没变就不重建。
 let _evtAccountSig = '';
+// 审查 review6 frontend-web-1：/api/monitor 的 last_results 没有轮次时间戳，前端自己给
+// 「当前这一份 last_results」记代数：内容变了、或观察到一轮检测从进行中结束（checking
+// true→false），都算新的一轮。手动登录/下线会由服务端用更新的时间戳写 last_state，那时
+// last_results 往往还是上一轮的旧结果（比如陈旧的 check_error）；只有代数在手动操作之后
+// 没有推进过，才把该账号的 check_error 当成旧结果压掉，新一轮的检测异常照常显示。
+let _resultsGen = 0;
+let _lastResultsSig = '';
+let _monitorWasChecking = false;
+const _stateWrittenGen = {};
 
 async function refresh() {
   // 审查 P3-37：与 loadEvents 的 _eventsReq 一样加请求序号，慢响应晚于
@@ -1579,6 +1618,11 @@ async function refresh() {
     if (req !== _refreshReq) return;
     state.accounts = a.accounts;
     state.monitor = s.status;
+    // 审查 review6 frontend-web-1：推进「当前 last_results 的代数」（见声明处注释）。
+    const resultsSig = JSON.stringify(state.monitor.last_results || []);
+    if (resultsSig !== _lastResultsSig || (_monitorWasChecking && !state.monitor.checking)) _resultsGen += 1;
+    _lastResultsSig = resultsSig;
+    _monitorWasChecking = !!state.monitor.checking;
     // 审查 frontend-web-4：线程真正退出后复位「正在停止」状态
     if (!state.monitor.alive) _monitorStopping = false;
     state.link.ok = true;
@@ -1602,14 +1646,19 @@ async function refresh() {
     // 令牌框开着时的 401 是登录流程的一部分：不改判可达性，也不挂过期错误 toast，
     // 否则登录成功关掉遮罩后会露出上一轮轮询留下的“加载失败: HTTP 401”。
     if (authPending) return;
-    state.link.fails += 1;
     // 只有「请求根本没到达」才算连不上服务。服务回了 500 说明它是活的，顶栏不该
     // 改判。令牌框开着的时候也不改判——用户正在输令牌，此时报「连不上服务」会把人
     // 引到完全错的方向。
     const unreachable = e.isNetwork && !authPending;
-    // 从来没连上过（手机上打开时电脑就是关着的）→ 立刻认账，别再说「连接中」；
-    // 之前连上过 → 连续两次失败才改判，免得一次抖动就把顶栏刷成不可达。
-    if (unreachable && (state.link.lastOk === 0 || state.link.fails >= 2)) state.link.ok = false;
+    // 审查 review6 frontend-web-8：只有网络类失败才计入连续失败的去抖计数。原来
+    // fails += 1 无条件执行，服务回的一次 500/403（isNetwork 为假）也占一个名额，
+    // 随后只要一次网络抖动就凑够两次，把顶栏误判成「连不上服务」。
+    if (unreachable) {
+      state.link.fails += 1;
+      // 从来没连上过（手机上打开时电脑就是关着的）→ 立刻认账，别再说「连接中」；
+      // 之前连上过 → 连续两次失败才改判，免得一次抖动就把顶栏刷成不可达。
+      if (state.link.lastOk === 0 || state.link.fails >= 2) state.link.ok = false;
+    }
     // 判定不可达之后顶栏会一直写着，这里就不必每 10 秒再弹一条一样的红条了。
     if (state.link.ok || wasOk) toast('加载失败: ' + e.message, 'err', 'loadfail');
     renderStatus();
@@ -1642,11 +1691,21 @@ let _modalReturnFocus = null;
 // 审查 P3-44：「检测门户地址」的结果存这里，供「+ 添加账号」弹窗预填
 let detectedPortal = '';
 
+// 审查 review6 frontend-web-4：焦点陷阱与 inert 以最上层弹层为准。令牌框（authBg）会在
+// 账号编辑弹窗打开期间弹出来（会话过期 401）：原来只把 header/main 置 inert，底下的
+// #modalBg 不在其中，Tab 会从令牌框跳进遮罩后的编辑表单。这里按两个遮罩的 open 状态
+// 计算：令牌框在上时 #modalBg 一起 inert；编辑弹窗在上时令牌框不可达；只要还有一层
+// 开着，背景就保持 inert（hideAuth 不会把仍打开的编辑弹窗解禁）。
 function setBackgroundInert(on) {
+  const authOpen = $('authBg').classList.contains('open');
+  const modalOpen = $('modalBg').classList.contains('open');
+  const covered = on || authOpen || modalOpen;
   ['header', 'main'].forEach(sel => {
     const el = document.querySelector(sel);
-    if (el) el.inert = on;
+    if (el) el.inert = covered;
   });
+  $('modalBg').inert = authOpen;
+  $('authBg').inert = modalOpen && !authOpen;
 }
 
 function focusables(root) {
@@ -1846,6 +1905,9 @@ let settingsLoaded = false;
 // /api/settings 响应慢时，响应回来前用户可能刚改了表单——回填前再比一次序号，
 // 改过就放弃这次回填（也不清 dirty），否则用户的输入会被旧值静默覆盖。
 let _settingsEditSeq = 0;
+// 审查 review6 frontend-web-2：用户在本页改过、还没保存的设置字段 id（保存成功后清空）。
+// 首次加载尚未成功时改过的字段要在后续回填里跳过，不能再被服务端旧值静默覆盖。
+const _settingsEdited = new Set();
 
 const SETTINGS_FIELDS = ['setInterval', 'setHeadless', 'setAutostart',
   'setNotifyChannel', 'setNotifyUrl', 'setNotifyKey', 'setNotifyAfter',
@@ -1857,8 +1919,8 @@ for (const id of SETTINGS_FIELDS) {
   const el = $(id);
   if (!el) continue;
   // 下面回填时是程序化赋值，不会触发 input/change，所以标脏不会自己踩自己
-  el.addEventListener('input', () => { settingsDirty = true; _settingsEditSeq += 1; });
-  el.addEventListener('change', () => { settingsDirty = true; _settingsEditSeq += 1; });
+  el.addEventListener('input', () => { settingsDirty = true; _settingsEditSeq += 1; _settingsEdited.add(id); });
+  el.addEventListener('change', () => { settingsDirty = true; _settingsEditSeq += 1; _settingsEdited.add(id); });
 }
 
 // 审查 frontend-web-5：设置页首次加载失败后，轮询按此计数节流补读（每 3 轮一次）。
@@ -1867,6 +1929,8 @@ let _settingsRetryTick = 0;
 async function loadSettings(opts = {}) {
   // 已成功加载后仍有未保存修改时不自动回填（原语义）；从未加载成功时不受脏标记
   // 阻塞，否则默认值上误输入一次就再也读不回服务端设置。
+  // 审查 review6 frontend-web-2：从未加载成功但已有用户改动时，下面按字段级合并——
+  // 只回填没改过的字段，改过的字段与 dirty 一起保留（原来整段回填会覆盖并清掉 dirty）。
   if (settingsLoaded && settingsDirty) {
     toast('设置页还有未保存的修改，未从服务重新读取', '', 'settings-dirty');
     return;
@@ -1880,36 +1944,47 @@ async function loadSettings(opts = {}) {
       if (!opts.silent) toast('设置页还有未保存的修改，未从服务重新读取', '', 'settings-dirty');
       return;
     }
+    // 审查 review6 frontend-web-2：这次响应可以回填，但表单里已有用户改过、还没保存的
+    // 字段时（只可能出现在首次加载成功之前），这些字段要跳过回填、dirty 也不清——否则
+    // 第一次慢加载期间改的值会在下一次自动/手动重读时被服务端旧值静默覆盖。
+    const pendingEdits = settingsDirty && _settingsEdited.size > 0;
+    const keepField = id => pendingEdits && _settingsEdited.has(id);
     // 审查 P3-46：后端 DEFAULT_INTERVAL=15；回退 60 会让新库首次打开显示 60，
     // 用户不改直接保存就把实际 15 秒静默改成 60 秒。
-    $('setInterval').value = settings.interval ?? 15;
-    $('setHeadless').value = (settings.headless === false) ? '0' : '1';
-    $('setAutostart').value = (settings.autostart === false) ? '0' : '1';
-    $('setNotifyChannel').value = settings.notify_channel ?? 'generic';
-    $('setNotifyUrl').value = settings.notify_url ?? '';
-    $('setNotifyKey').value = settings.notify_key ?? '';
-    $('setNotifyAfter').value = settings.notify_after_failures ?? 3;
+    if (!keepField('setInterval')) $('setInterval').value = settings.interval ?? 15;
+    if (!keepField('setHeadless')) $('setHeadless').value = (settings.headless === false) ? '0' : '1';
+    if (!keepField('setAutostart')) $('setAutostart').value = (settings.autostart === false) ? '0' : '1';
+    if (!keepField('setNotifyChannel')) $('setNotifyChannel').value = settings.notify_channel ?? 'generic';
+    if (!keepField('setNotifyUrl')) $('setNotifyUrl').value = settings.notify_url ?? '';
+    if (!keepField('setNotifyKey')) $('setNotifyKey').value = settings.notify_key ?? '';
+    if (!keepField('setNotifyAfter')) $('setNotifyAfter').value = settings.notify_after_failures ?? 3;
     const ev = Array.isArray(settings.notify_events) ? settings.notify_events : ['recovered', 'failing'];
     state.notifyEvents = ev;
-    $('setQualityNotify').value = ev.includes('quality') ? '1' : '0';
-    $('setDdnsNotify').value = ev.includes('ddns') ? '1' : '0';
-    $('setQualityEnabled').value = (settings.quality_enabled === false) ? '0' : '1';
-    $('setQualityInterval').value = settings.quality_interval ?? 60;
-    $('setQualityScore').value = settings.quality_alert_score ?? 50;
-    $('setQualityAfter').value = settings.quality_alert_after ?? 3;
-    $('setUsageInterval').value = settings.usage_sample_interval ?? 1800;
-    $('setUsageAlertBalance').value = settings.usage_alert_balance ?? 0;
-    $('setUsageAlertGB').value = settings.usage_alert_used_gb ?? 0;
-    $('setQuietHours').value = settings.quiet_hours ?? '';
-    $('setStealthProfile').value = settings.stealth_profile || 'chrome';
-    $('setStealthJitter').value = settings.stealth_jitter_pct ?? 15;
-    $('setStealthRedact').value = (settings.stealth_redact === false) ? '0' : '1';
-    $('setStealthMask').value = settings.stealth_mask_network ? '1' : '0';
+    if (!keepField('setQualityNotify')) $('setQualityNotify').value = ev.includes('quality') ? '1' : '0';
+    if (!keepField('setDdnsNotify')) $('setDdnsNotify').value = ev.includes('ddns') ? '1' : '0';
+    if (!keepField('setQualityEnabled')) $('setQualityEnabled').value = (settings.quality_enabled === false) ? '0' : '1';
+    if (!keepField('setQualityInterval')) $('setQualityInterval').value = settings.quality_interval ?? 60;
+    if (!keepField('setQualityScore')) $('setQualityScore').value = settings.quality_alert_score ?? 50;
+    if (!keepField('setQualityAfter')) $('setQualityAfter').value = settings.quality_alert_after ?? 3;
+    if (!keepField('setUsageInterval')) $('setUsageInterval').value = settings.usage_sample_interval ?? 1800;
+    if (!keepField('setUsageAlertBalance')) $('setUsageAlertBalance').value = settings.usage_alert_balance ?? 0;
+    if (!keepField('setUsageAlertGB')) $('setUsageAlertGB').value = settings.usage_alert_used_gb ?? 0;
+    if (!keepField('setQuietHours')) $('setQuietHours').value = settings.quiet_hours ?? '';
+    if (!keepField('setStealthProfile')) $('setStealthProfile').value = settings.stealth_profile || 'chrome';
+    if (!keepField('setStealthJitter')) $('setStealthJitter').value = settings.stealth_jitter_pct ?? 15;
+    if (!keepField('setStealthRedact')) $('setStealthRedact').value = (settings.stealth_redact === false) ? '0' : '1';
+    if (!keepField('setStealthMask')) $('setStealthMask').value = settings.stealth_mask_network ? '1' : '0';
     toggleNotifyFields();
     settingsLoaded = true;
-    settingsDirty = false;
     $('btnSaveSettings').disabled = false;
-    if ($('settingsLoadHint')) $('settingsLoadHint').textContent = '';
+    if (pendingEdits) {
+      // 审查 review6 frontend-web-2：用户改过的字段与脏标记一起保留；设置已经读过一次，
+      // 保存按钮解锁，确认后直接保存即可。
+      if ($('settingsLoadHint')) $('settingsLoadHint').textContent = '有未保存的修改：已保留你填写的字段（未用服务端旧值覆盖），其余字段已从服务读取；确认后可直接保存设置。';
+    } else {
+      settingsDirty = false;
+      if ($('settingsLoadHint')) $('settingsLoadHint').textContent = '';
+    }
   } catch (e) {
     // 没成功读回过就不要放行保存（成功读过时表单里仍是上次的服务端值，可以保留）。
     if (!settingsLoaded) $('btnSaveSettings').disabled = true;
@@ -1987,7 +2062,7 @@ async function saveSettings() {
       // 监控没开时改「间隔 / 无头 / 开机自启」会被静默丢弃，提示语却照样说
       // 「设置已保存」——用户改完、重启程序，看到的还是老值。
       // 审查 frontend-web-6：各整数字段按 server._SETTING_RANGES 取整 + 钳位。
-      await api('/api/settings', { method:'PUT', body: {
+      const putBody = {
         ...body,
         notify_channel: $('setNotifyChannel').value,
         notify_url: $('setNotifyUrl').value.trim(),
@@ -2010,12 +2085,24 @@ async function saveSettings() {
         stealth_jitter_pct: intVal(stealthJitterText, '轮询抖动', 0, 0, 100),
         stealth_redact: $('setStealthRedact').value === '1',
         stealth_mask_network: $('setStealthMask').value === '1',
-      }});
+      };
+      // 审查 review6 frontend-web-7：后端 usage.sample_interval() 对任何非 0 值取
+      // max(60, v)（MIN_SAMPLE_INTERVAL=60）——用量采样间隔填 1–59 秒实际一律按 60 生效，
+      // 界面却回显原值。这里按同一口径把 1–59 调成 60 并明确提示（0=关闭保持不动）。
+      if (putBody.usage_sample_interval > 0 && putBody.usage_sample_interval < 60) {
+        adjusted.push(`用量自动采样间隔 已调整为 60（需为 0 或 60–86400 的整数）`);
+        putBody.usage_sample_interval = 60;
+      }
+      await api('/api/settings', { method:'PUT', body: putBody });
       // 审查 frontend-web-6：有字段被取整/钳位时明确提示，不让用户以为原值生效了。
       if (adjusted.length) toast(adjusted.join('；'), '');
       // PUT 落库成功，表单里的值就是服务端值了，脏标记随之清掉，
       // 之后再切回设置页可以正常重新读取。
       settingsDirty = false;
+      // 审查 review6 frontend-web-2：表单里的值已经是服务端值，改过的字段集合也清空，
+      // 并把「有未保存的修改」的页内提示收掉。
+      _settingsEdited.clear();
+      if ($('settingsLoadHint')) $('settingsLoadHint').textContent = '';
       // 原来这里无条件调 monitor/start：只想改个通知渠道的人会连带把监控开起来，
       // 而「浏览器登录」在无头关着的时候会当场弹出一个窗口。监控本来就在跑，
       // 才重启它来套用新间隔（PUT 只落库，热更新要靠这一步）；没在跑就只存下来，
@@ -2254,14 +2341,27 @@ async function loadPlugins() {
   try {
     const r = await api('/api/plugins');
     const list = r.plugins || [];
+    // 审查 review6 frontend-web-6：清单损坏 / 插件名重复的插件会被 plugins.scan() 跳过并
+    // 放进 errors（/api/plugins 原样下发）。原来只读 plugins，坏清单静默消失，空表还写
+    // 死「没有插件（plugins/ 目录为空）」。现在把 errors 一并渲染（路径 + 异常原因）。
+    const errs = Array.isArray(r.errors) ? r.errors : [];
     const box = $('pluginList');
-    if (!list.length) { box.innerHTML = '<div class="hint">没有插件（plugins/ 目录为空）</div>'; return; }
-    box.innerHTML = list.map(p => `<div class="row" style="align-items:center;gap:8px;padding:4px 0">
+    const errHtml = errs.length
+      ? `<div class="hint" style="margin:6px 0 0;color:var(--warn)">${errs.length} 个插件清单无效（已跳过）：`
+        + errs.map(x => `<div class="hint mono" style="margin:2px 0 0;overflow-wrap:anywhere">${esc(x)}</div>`).join('')
+        + '</div>'
+      : '';
+    if (!list.length && !errs.length) {
+      box.innerHTML = '<div class="hint">没有插件（plugins/ 目录为空）</div>';
+      return;
+    }
+    const listHtml = list.map(p => `<div class="row" style="align-items:center;gap:8px;padding:4px 0">
         <strong>${esc(p.name)}</strong>
         <span class="badge s-unknown">${esc(p.kind)}</span>
         ${p.enabled ? '' : '<span class="badge s-unknown">已停用</span>'}
         <span class="hint" style="margin:0">${esc(p.description || '')}</span>
       </div>`).join('');
+    box.innerHTML = (listHtml || '<div class="hint">没有可用的插件（plugins/ 目录里没有有效清单）</div>') + errHtml;
   } catch (e) {
     $('pluginList').innerHTML = `<div class="hint">读取插件失败：${esc(e.message)}</div>`;
   }
@@ -3079,13 +3179,15 @@ $('btnDetectPortal').onclick = () => once($('btnDetectPortal'), async () => {
 });
 
 // 审查 P3-47：Escape 关闭账号弹窗并还原焦点；Tab 在打开的弹层内循环
+// 审查 review6 frontend-web-4：焦点陷阱以最上层弹层为准——令牌框（authBg）开着时
+// Tab 只在令牌框内循环，Escape 也不会把底下的编辑弹窗（可能已填一半）关掉。
 document.addEventListener('keydown', e => {
+  if ($('authBg').classList.contains('open')) { trapTab(e, $('authBg')); return; }
   if ($('modalBg').classList.contains('open')) {
     if (e.key === 'Escape') { closeModal(); return; }
     trapTab(e, $('modalBg'));
     return;
   }
-  if ($('authBg').classList.contains('open')) trapTab(e, $('authBg'));
 });
 
 $('authForm').onsubmit = async e => {
@@ -3141,10 +3243,35 @@ async function generatePair() {
   });
 }
 
+// 审查 review6 frontend-web-5：#pair= 的解析只此一处。原来 claimPairFromHash 用
+// /[#&]pair=([A-Za-z0-9]+)/ 不命中就 return false，而 initAuth/api() 401/轮询都用更宽松的
+// location.hash.includes('pair=') 判「待兑换」——#pair=（空码）或 #pair=!!! 这类被截断/
+// 改坏的链接既不会去 claim、也不会弹令牌框，轮询每轮都直接 return，页面永久停在「连接中…」。
+// 现在统一走 pairHashCode()：null = hash 里没有 pair 参数；'' = 有但格式不对（按终态处理，
+// 清 hash 并弹令牌框/toast）；否则是规范化后的大写码。
+function pairHashCode() {
+  const m = location.hash.match(/[#&]pair=([^&]*)/);
+  if (!m) return null;
+  const c = m[1].toUpperCase();
+  // 与后端 pair.generate_code() 同字符集（Crockford base32）：1–32 位大写字母/数字。
+  return /^[A-Z0-9]{1,32}$/.test(c) ? c : '';
+}
+
 async function claimPairFromHash() {
-  const m = location.hash.match(/[#&]pair=([A-Za-z0-9]+)/);
-  if (!m) return false;
-  const code = m[1].toUpperCase();
+  const code = pairHashCode();
+  if (code === null) return false;
+  if (!code) {
+    // 审查 review6 frontend-web-5：码为空/含非法字符是终态——清 hash 并给提示（需要令牌且
+    // 尚未认证时弹令牌框说明，否则 toast），不再静默 return 让轮询每 10 秒空转。
+    location.hash = '';
+    if (authRequired && !authAuthenticated) {
+      if ($('authBg').classList.contains('open')) $('authHint').textContent = '配对码格式不正确，请重新扫码或输入访问令牌';
+      else showAuth('配对码格式不正确，请重新扫码或输入访问令牌');
+    } else {
+      toast('配对码格式不正确，请重新扫码', 'err', 'pair');
+    }
+    return false;
+  }
   try {
     await api('/api/pair/claim', { method:'POST', body:{ code } });
     location.hash = '';

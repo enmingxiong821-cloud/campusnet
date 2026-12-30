@@ -7,6 +7,7 @@ import json
 import math
 import mimetypes
 import os
+import re
 import socket
 import sqlite3
 import sys
@@ -51,7 +52,7 @@ from .monitor import _int_setting as _monitor_int_setting
 from .monitor import _keep_setting as _monitor_keep_setting
 from .paths import API_HOST, API_PORT, FRONTEND_DIR, instance_lock_path, stdout_ready
 from .storage import Account, Device, Store, WakePlan, sqlite_row_id
-from .urlsafe import safe_urlsplit
+from .urlsafe import safe_urlsplit, strip_url_userinfo
 
 Handler = Callable[[dict[str, Any], "ApiHandler"], Any]
 MAX_REQUEST_BODY = 1024 * 1024
@@ -90,6 +91,56 @@ KEEPALIVE_IDLE_TIMEOUT = 2.5
 # （_MAXLINE）与 100 行（_MAXHEADERS），没有任何总字节上限：90 个 65KB 的头就能让
 # 单个未认证请求塞进约 6MB，并在 keep-alive 空闲期一直留在 self.headers 里。
 MAX_HEADER_BYTES = 64 * 1024
+# 审查 review6 security-core-2：非回环来源连上后必须在很短时间内发出首个请求行，
+# 否则只靠「连上不发字节 → 等满 HEADER_READ_TIMEOUT → 重连」就能把 32 个非回环
+# 槽位长期占满（回环保留只保住本机）。首请求总时限压到 3 秒，同时给每个非回环
+# 来源加新连接令牌桶（突发 16、每秒补 2 个）：2 个来源重连速率被限到约 4 条/秒，
+# 稳态只能占到少数槽位，局域网合法客户端始终有余量。回环来源不受限制。
+NON_LOOPBACK_FIRST_REQUEST_TIMEOUT = 3.0
+NON_LOOPBACK_CONN_BURST = 16
+NON_LOOPBACK_CONN_RATE = 2.0
+# 审查 review6 security-core-5：Host 头语法（reg-name 或 [IPv6]，可选 :port）。
+_HOST_HEADER_RE = re.compile(
+    r"^(?:\[([0-9A-Fa-f:.]+)\]|([A-Za-z0-9._-]+))(?::([0-9]{1,5}))?$"
+)
+
+
+def _host_header_valid(value: str, *, allow_at: bool = False) -> bool:
+    """Host 头的值是否符合 RFC 9112 §3.2 的 field-value 语法（host[:port]）。
+
+    allow_at 只给 /api/pair 开：该接口的配对链接由 _pair_public_host 自己按
+    白名单校验 Host 并回落监听地址，要保留它处理 evil@127.0.0.1 这类异常值
+    并安全回落的行为（既有回归用例）；其它接口一律严格拒绝。
+    """
+    if not isinstance(value, str) or not value:
+        return False
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        return False
+    if allow_at and "@" in value:
+        value = value.rsplit("@", 1)[1]
+    match = _HOST_HEADER_RE.fullmatch(value)
+    if match is None:
+        return False
+    ipv6, name, port = match.groups()
+    if ipv6 is not None:
+        try:
+            ipaddress.IPv6Address(ipv6)
+        except ValueError:
+            return False
+    elif name is not None:
+        if len(name) > 253:
+            return False
+        stripped = name[:-1] if name.endswith(".") else name
+        if not stripped or any(not label for label in stripped.split(".")):
+            return False
+        if all(ch.isdigit() or ch == "." for ch in name):
+            try:
+                ipaddress.IPv4Address(name)
+            except ValueError:
+                return False
+    if port is not None and not 1 <= int(port) <= 65535:
+        return False
+    return True
 
 
 class _DeadlineReader:
@@ -317,6 +368,8 @@ class _QuietServer(ThreadingHTTPServer):
         self._active_total = 0
         self._active_by_ip: dict[str, int] = {}
         self._loopback_reserved = self.max_connections // 2
+        # 审查 review6 security-core-2：非回环来源新连接令牌桶 ip -> (tokens, last)。
+        self._conn_buckets: dict[str, tuple[float, float]] = {}
 
     def handle_error(self, request: Any, client_address: Any) -> None:
         import ssl as _ssl
@@ -329,10 +382,13 @@ class _QuietServer(ThreadingHTTPServer):
     def _try_admit(self, client_address: Any) -> str | None:
         """按来源 IP、总槽位与回环保留位判断是否放行；放行时占住一个槽位。
 
+        审查 review6 security-core-2：非回环来源还要消耗一个「新连接令牌」，
+        连上不发请求再重连的循环不能按全速反复占满 32 个非回环槽位。
         返回来源 IP（释放时按同一个键归还）；不放行返回 None。
         """
         ip = _client_ip_of(client_address)
         loopback = _is_loopback_ip(ip)
+        now = time.monotonic()
         with self._slots_lock:
             if self._active_by_ip.get(ip, 0) >= self.max_connections_per_ip:
                 return None
@@ -343,8 +399,27 @@ class _QuietServer(ThreadingHTTPServer):
                 and self._active_total >= self.max_connections - self._loopback_reserved
             ):
                 return None
+            bucket: tuple[float, float] | None = None
+            if not loopback:
+                burst = float(NON_LOOPBACK_CONN_BURST)
+                tokens, last = self._conn_buckets.get(ip, (burst, now))
+                tokens = min(burst, tokens + max(0.0, now - last) * NON_LOOPBACK_CONN_RATE)
+                if tokens < 1.0:
+                    return None
+                bucket = (tokens - 1.0, now)
             if not self._connection_slots.acquire(blocking=False):
                 return None
+            if bucket is not None:
+                if len(self._conn_buckets) > 1024:
+                    for key in [
+                        k
+                        for k, (tok, ts) in self._conn_buckets.items()
+                        if k != ip
+                        and tok + max(0.0, now - ts) * NON_LOOPBACK_CONN_RATE
+                        >= float(NON_LOOPBACK_CONN_BURST)
+                    ]:
+                        self._conn_buckets.pop(key, None)
+                self._conn_buckets[ip] = bucket
             self._active_total += 1
             self._active_by_ip[ip] = self._active_by_ip.get(ip, 0) + 1
         return ip
@@ -401,9 +476,24 @@ def _endpoint_of(url: str) -> str:
     审查 P1（security-core-1）：只比 hostname 会放过「同主机换端口」——密码会被
     提交到同主机的另一个服务（例如攻击者监听的 9999）；把端口算进去，换成
     https 默认端口也算换目标。
+
+    审查 review6 security-core-1：Python urlsplit 以最后一个 @ 之后为 host，
+    而 Chromium 的 WHATWG URL 在特殊 scheme 下遇反斜杠会截断 authority——
+    `http://evil\\@10.20.30.40:8080/x` 在 Python 眼里是 10.20.30.40:8080，
+    浏览器眼里却是 evil。含反斜杠/控制字符/空白的地址一律视作无效端点（返回
+    空串），下游按 400 / 重填密码处理，绝不放行浏览器登录把已存密码送到另一个
+    主机。普通 userinfo 在 Python 与 WHATWG 里都以最后一个 @ 分隔（不构成解析
+    分歧），抓包模板的 ``[[USER]]:[[PW]]@`` 占位符又是受支持形态——先在文本
+    层摘掉 userinfo 再解析 host（顺带绕开 3.11+ urlsplit 对方括号占位符的
+    ValueError）。
     """
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    if any(ch == "\\" or ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        return ""
     try:
-        parts = safe_urlsplit(str(url or "").strip())
+        parts = safe_urlsplit(strip_url_userinfo(raw))
         host = (parts.hostname or "").lower()
         if not host:
             return ""
@@ -444,12 +534,19 @@ def _require_pw_for_host_change(existing: Account, account: Account) -> None:
     except Exception:  # noqa: BLE001 - 模板坏了按没有处理（回放时自然失败）
         capture = None
     if isinstance(capture, dict):
-        cap_ep = _endpoint_of(str(capture.get("url") or ""))
-        if cap_ep and cap_ep != new_ep:
-            raise ApiError(
-                HTTPStatus.BAD_REQUEST,
-                "抓包回放的提交地址必须与门户地址同一主机端口；修改请同时填写密码确认",
-            )
+        cap_url = str(capture.get("url") or "").strip()
+        if cap_url:
+            cap_ep = _endpoint_of(cap_url)
+            if not cap_ep:
+                raise ApiError(
+                    HTTPStatus.BAD_REQUEST,
+                    "抓包回放的提交地址格式不合法（主机部分不能带反斜杠、用户信息或控制字符）",
+                )
+            if cap_ep != new_ep:
+                raise ApiError(
+                    HTTPStatus.BAD_REQUEST,
+                    "抓包回放的提交地址必须与门户地址同一主机端口；修改请同时填写密码确认",
+                )
     # 审查 P1（security-surface-2）：extra_fields 也能改登录目标（capport 的
     # user-portal-url / 不校验证书），改这些键同样要重新填密码确认。
     for key in _ENDPOINT_CHANGING_EXTRA_KEYS:
@@ -473,6 +570,15 @@ def _account_from_payload(
         value = payload.get(key, default)
         return default if value is None else value
 
+    def text_field(key: str, default: str) -> str:
+        """审查 cli-api-13：字符串字段不再用 str() 强转对象/数字/布尔成 repr 值。"""
+        value = payload.get(key, default)
+        if value is None:
+            return default
+        if not isinstance(value, str):
+            raise ApiError(HTTPStatus.BAD_REQUEST, f"{key} 必须是字符串")
+        return value
+
     # 审查 cli-api-2 / P2-1：密码字段只接受字符串或 JSON null。
     # - null / 缺省 / 纯空白字符串 = 没提供密码（保留已存密码，主机门禁按未提供处理）；
     # - 非字符串（false、数字等）直接 400，不再 str() 成 'False' 覆盖已存密码。
@@ -489,36 +595,39 @@ def _account_from_payload(
 
     account = Account(
         id=base.id,
-        name=str(take("name", base.name)).strip(),
-        portal_url=str(take("portal_url", base.portal_url)).strip(),
-        probe_url=str(
-            take("probe_url", base.probe_url)
+        name=text_field("name", base.name).strip(),
+        portal_url=text_field("portal_url", base.portal_url).strip(),
+        probe_url=(
+            text_field("probe_url", base.probe_url)
             or "http://www.msftconnecttest.com/connecttest.txt"
         ).strip(),
-        username=str(take("username", base.username)).strip(),
+        username=text_field("username", base.username).strip(),
         password=password_value,
-        username_field=str(take("username_field", base.username_field)).strip(),
-        password_field=str(take("password_field", base.password_field)).strip(),
-        password_mode=str(take("password_mode", base.password_mode) or "plain"),
-        login_mode=str(take("login_mode", base.login_mode) or "http"),
-        interface=str(take("interface", base.interface) or "").strip(),
-        submit_button=str(take("submit_button", base.submit_button)).strip(),
+        username_field=text_field("username_field", base.username_field).strip(),
+        password_field=text_field("password_field", base.password_field).strip(),
+        password_mode=text_field("password_mode", base.password_mode) or "plain",
+        login_mode=text_field("login_mode", base.login_mode) or "http",
+        interface=text_field("interface", base.interface or "").strip(),
+        submit_button=text_field("submit_button", base.submit_button).strip(),
         max_retries=base.max_retries,
         enabled=base.enabled,
     )
-    raw_retries = take("max_retries", base.max_retries)
-    try:
-        account.max_retries = int(raw_retries if raw_retries is not None else 3)
-    except (TypeError, ValueError, OverflowError):
-        # 审查 security-core-6：JSON 的 1e400 会解析成 inf，int(inf) 抛 OverflowError；
-        # 与类型错误一样按 400，而不是漏成 500。
-        raise ApiError(HTTPStatus.BAD_REQUEST, "max_retries 必须是整数") from None
+    raw_retries = payload.get("max_retries", base.max_retries)
+    if raw_retries is None:
+        raw_retries = base.max_retries if base.max_retries is not None else 3
+    # 审查 cli-api-13：只接受真正的整数（bool 是 int 子类，float/str 都拒绝），
+    # 不再 int(1.5)→1、int(True)→1、int("3")→3 静默改写。
+    if isinstance(raw_retries, bool) or not isinstance(raw_retries, int):
+        raise ApiError(HTTPStatus.BAD_REQUEST, "max_retries 必须是整数")
+    account.max_retries = raw_retries
     if not 1 <= account.max_retries <= 20:
         raise ApiError(HTTPStatus.BAD_REQUEST, "max_retries 应在 1–20 之间")
-    raw_enabled = take("enabled", base.enabled)
+    raw_enabled = payload.get("enabled", base.enabled)
     if isinstance(raw_enabled, bool):
         account.enabled = raw_enabled
-    elif raw_enabled in (0, 1):
+    elif raw_enabled is None:
+        account.enabled = base.enabled
+    elif isinstance(raw_enabled, int) and raw_enabled in (0, 1):
         account.enabled = bool(raw_enabled)
     else:
         raise ApiError(HTTPStatus.BAD_REQUEST, "enabled 必须是 true/false")
@@ -549,6 +658,27 @@ def _account_from_payload(
     invalid = credentials_mod.validate_account(account)
     if invalid:
         raise ApiError(HTTPStatus.BAD_REQUEST, invalid)
+    # 审查 review6 security-core-1：validate_account 只看 scheme/netloc，不看
+    # 反斜杠/userinfo——`http://evil\@10.0.0.1:8080/x` 在 Python 与 Chromium 眼里的
+    # 主机不同，必须按端点解析失败直接 400 拒掉（门户地址与抓包模板地址都校验）。
+    if account.portal_url and not _endpoint_of(account.portal_url):
+        raise ApiError(
+            HTTPStatus.BAD_REQUEST,
+            "门户地址格式不合法（主机部分不能带反斜杠、用户信息或控制字符）",
+        )
+    try:
+        from . import capture as capture_mod
+
+        captured = capture_mod.load(account.extra_fields)
+    except Exception:  # noqa: BLE001 - 模板坏了按没有处理（回放时自然失败）
+        captured = None
+    if isinstance(captured, dict):
+        cap_url = str(captured.get("url") or "").strip()
+        if cap_url and not _endpoint_of(cap_url):
+            raise ApiError(
+                HTTPStatus.BAD_REQUEST,
+                "抓包回放的提交地址格式不合法（主机部分不能带反斜杠、用户信息或控制字符）",
+            )
     if (
         existing is not None
         and existing.password
@@ -649,11 +779,16 @@ class ApiHandler(BaseHTTPRequestHandler):
         if isinstance(reader, _DeadlineReader):
             # 每条请求（keep-alive 复用同一连接时也一样）重新起算请求头总时限；
             # 已服务过的连接空闲等下一请求时用更短的 KEEPALIVE_IDLE_TIMEOUT。
-            total = (
-                HEADER_READ_TIMEOUT
-                if self._served_requests == 0
-                else KEEPALIVE_IDLE_TIMEOUT
-            )
+            if self._served_requests == 0:
+                total = HEADER_READ_TIMEOUT
+                # 审查 review6 security-core-2：非回环来源的首个请求必须在更短
+                # 的时限内发出，不能躺满整个 HEADER_READ_TIMEOUT 占槽。
+                if not _is_loopback_ip(
+                    _client_ip_of(getattr(self, "client_address", None))
+                ):
+                    total = min(total, NON_LOOPBACK_FIRST_REQUEST_TIMEOUT)
+            else:
+                total = KEEPALIVE_IDLE_TIMEOUT
             reader.start_request(total)
         writer = self.wfile
         if isinstance(writer, _DeadlineWriter):
@@ -668,14 +803,21 @@ class ApiHandler(BaseHTTPRequestHandler):
             self.__dict__.pop("_request_body", None)
 
     def parse_request(self) -> bool:
-        """给请求头加总字节上限（审查 security-core-2）；超限回 431 并关连接。"""
+        """给请求头加总字节上限（审查 security-core-2）；超限回 431 并关连接。
+
+        审查 review6 security-core-5：按 RFC 9112 §3.2 校验 Host——HTTP/1.1 缺
+        Host、多条 Host、非法 Host 值一律 400 并关连接。以前直接放行，所有 Host
+        判定（同源/回环/配对链接）只取 headers.get 的第一条，反代与本服务对多条
+        Host 的口径不一致时可被用于 Host 走私。
+        """
         reader = self.rfile
         if not isinstance(reader, _DeadlineReader):
-            return super().parse_request()
+            ok = super().parse_request()
+            return ok and self._validate_host_header()
         budget = _HeaderBudgetReader(reader, MAX_HEADER_BYTES)
         self.rfile = budget
         try:
-            return super().parse_request()
+            ok = super().parse_request()
         except _HeaderTooLarge:
             self.close_connection = True
             try:
@@ -689,6 +831,42 @@ class ApiHandler(BaseHTTPRequestHandler):
             return False
         finally:
             self.rfile = reader
+        if not ok:
+            return False
+        return self._validate_host_header()
+
+    def _validate_host_header(self) -> bool:
+        """RFC 9112 §3.2：HTTP/1.1 必须恰有一条合法的 Host，多条/非法一律 400。"""
+        hosts = (
+            self.headers.get_all("Host", []) if self.headers is not None else []
+        )
+        pair_request = False
+        if len(hosts) == 1:
+            try:
+                pair_request = safe_urlsplit(self.path).path.rstrip("/") in (
+                    "/api/pair",
+                    "/api/v1/pair",
+                )
+            except ValueError:
+                pair_request = False
+        if len(hosts) > 1:
+            bad = True
+        elif len(hosts) == 1:
+            bad = not _host_header_valid(hosts[0], allow_at=pair_request)
+        else:
+            bad = self.request_version == "HTTP/1.1"
+        if not bad:
+            return True
+        self.close_connection = True
+        try:
+            self.send_error(
+                HTTPStatus.BAD_REQUEST,
+                "Bad Request",
+                "HTTP/1.1 请求必须有且只有一个合法的 Host 头",
+            )
+        except (ConnectionError, TimeoutError):
+            pass
+        return False
 
     def handle_expect_100(self) -> bool:
         """写完临时 100 Continue 后重置写总预算（审查 security-core-1）。
@@ -1330,9 +1508,22 @@ def routes_actions(
 
         monitor = manager.ensure(store)
         if (query.get("latest") or [""])[0] not in ("", "0", "false"):
-            payload = monitor.latest_progress(
-                limit=int(_clamped_float((query.get("limit") or ["30"])[0], 30, 1, 1000))
+            limit_val = int(
+                _clamped_float((query.get("limit") or ["30"])[0], 30, 1, 1000)
             )
+            # 审查 cli-api-8：latest 模式同样遵守 account_id 过滤（之前静默忽略，
+            # 按契约带 latest=1&account_id=X 会拿到别的账号进度）。monitor 不在本组
+            # 可改范围，这里取足够窗口后在 server 侧按账号过滤再截尾 limit 条。
+            if account_id is not None:
+                cap = int(getattr(monitor, "progress_cap", limit_val) or limit_val)
+                payload = monitor.latest_progress(limit=max(limit_val, cap))
+                payload["items"] = [
+                    item
+                    for item in payload.get("items", [])
+                    if item.get("account_id") == account_id
+                ][-limit_val:]
+            else:
+                payload = monitor.latest_progress(limit=limit_val)
         else:
             payload = monitor.progress_since(seq, account_id=account_id)
         payload["ok"] = True
@@ -1384,6 +1575,12 @@ def routes_monitor(
     def start(ctx: dict[str, Any], h: ApiHandler) -> None:
         payload = h._read_body()
         monitor = manager.ensure(store)
+        # 审查 cli-api-4：与 PUT /api/settings 一致，先把整批字段解析校验完，
+        # 任何一项非法都在落库/热更新之前返回 400，不再出现「后面的字段报错、
+        # 前面的 interval/headless 已经写进库并改了运行中的 Monitor」。
+        new_interval: int | None = None
+        new_headless: bool | None = None
+        new_autostart: bool | None = None
         if "interval" in payload:
             from .monitor import Monitor
 
@@ -1396,13 +1593,19 @@ def routes_monitor(
                 # 以前 int() 抛 ValueError 会被兜成 500 并写事件，按 400 才对（审查 P2-32）。
                 # 审查 security-core-6：1e400 解析出的 inf 让 int() 抛 OverflowError，同样 400。
                 raise ApiError(HTTPStatus.BAD_REQUEST, "interval 必须是整数") from None
-            monitor.interval = Monitor._clamp(interval_val)
-            store.set_setting("interval", monitor.interval)
+            new_interval = Monitor._clamp(interval_val)
         if "headless" in payload:
-            monitor.headless = _bool_field(payload, "headless")
-            store.set_setting("headless", monitor.headless)
+            new_headless = _bool_field(payload, "headless")
         if "autostart" in payload:
-            store.set_setting("autostart", _bool_field(payload, "autostart"))
+            new_autostart = _bool_field(payload, "autostart")
+        if new_interval is not None:
+            monitor.interval = new_interval
+            store.set_setting("interval", new_interval)
+        if new_headless is not None:
+            monitor.headless = new_headless
+            store.set_setting("headless", new_headless)
+        if new_autostart is not None:
+            store.set_setting("autostart", new_autostart)
         started = monitor.start()
         store.add_event(
             f"监控{'已启动' if started else '已在运行中'}，间隔 {monitor.interval} 秒",
@@ -1837,9 +2040,18 @@ def routes_wake(store: Store) -> dict[tuple[str, str], Handler]:
 
     def _plan_from_payload(payload: dict[str, Any]) -> WakePlan:
         # 审查 cli-api-5：显式 JSON null 按缺省处理，str(None) 会变成字面量 "None"。
-        name = str(payload.get("name") or "").strip()
-        mac = str(payload.get("mac") or "").strip()
-        schedule = str(payload.get("schedule") or "").strip()
+        # 审查 cli-api-13：字符串字段只接受字符串；port 只接受整数（bool/float 拒绝）。
+        def plan_text(key: str) -> str:
+            value = payload.get(key)
+            if value is None:
+                return ""
+            if not isinstance(value, str):
+                raise ApiError(HTTPStatus.BAD_REQUEST, f"{key} 必须是字符串")
+            return value.strip()
+
+        name = plan_text("name")
+        mac = plan_text("mac")
+        schedule = plan_text("schedule")
         if not name or not mac or not schedule:
             raise ApiError(HTTPStatus.BAD_REQUEST, "唤醒计划需要 name / mac / schedule")
         if not _mac_valid(mac):
@@ -1851,17 +2063,19 @@ def routes_wake(store: Store) -> dict[tuple[str, str], Handler]:
                 HTTPStatus.BAD_REQUEST,
                 f"时间表格式不对：{schedule}（形如 07:30 或 mon-fri 07:30）",
             )
-        broadcast = str(payload.get("broadcast") or "").strip() or "255.255.255.255"
+        broadcast = plan_text("broadcast") or "255.255.255.255"
         try:
             ipaddress.IPv4Address(broadcast)
         except ValueError:
             raise ApiError(
                 HTTPStatus.BAD_REQUEST, f"广播地址格式不对：{broadcast}"
             ) from None
-        try:
-            port = int(payload.get("port", 9))
-        except (TypeError, ValueError, OverflowError):
-            raise ApiError(HTTPStatus.BAD_REQUEST, "port 必须是整数") from None
+        raw_port = payload.get("port", 9)
+        if raw_port is None:
+            raw_port = 9
+        if isinstance(raw_port, bool) or not isinstance(raw_port, int):
+            raise ApiError(HTTPStatus.BAD_REQUEST, "port 必须是整数")
+        port = raw_port
         if not 1 <= port <= 65535:
             raise ApiError(HTTPStatus.BAD_REQUEST, f"port 超出 1-65535：{port}")
         return WakePlan(
@@ -1908,15 +2122,22 @@ def routes_wake(store: Store) -> dict[tuple[str, str], Handler]:
     # ---------- 设备清单 ----------
     def _device_from_payload(payload: dict[str, Any]) -> Device:
         # 审查 cli-api-5：显式 JSON null 按缺省处理，避免 str(None) 变成 "None"。
-        name = str(payload.get("name") or "").strip()
-        mac = str(payload.get("mac") or "").strip()
+        # 审查 cli-api-13：name/mac/note 只接受字符串（数字不再被 str() 成 '5'）。
+        def device_text(key: str) -> str:
+            value = payload.get(key)
+            if value is None:
+                return ""
+            if not isinstance(value, str):
+                raise ApiError(HTTPStatus.BAD_REQUEST, f"{key} 必须是字符串")
+            return value.strip()
+
+        name = device_text("name")
+        mac = device_text("mac")
         if not name or not mac:
             raise ApiError(HTTPStatus.BAD_REQUEST, "设备需要 name / mac")
         if not _mac_valid(mac):
             raise ApiError(HTTPStatus.BAD_REQUEST, f"MAC 地址格式不对：{mac}")
-        return Device(
-            name=name, mac=mac, note=str(payload.get("note") or "").strip()
-        )
+        return Device(name=name, mac=mac, note=device_text("note"))
 
     def list_devices(_: dict[str, Any], h: ApiHandler) -> None:
         h._send(
@@ -2199,11 +2420,16 @@ def routes_failover(store: Store) -> dict[tuple[str, str], Handler]:
     def status_(ctx: dict[str, Any], h: ApiHandler) -> None:
         query = ctx["query"]
         target = (query.get("target") or [failover_mod.DEFAULT_PROBE_TARGET])[0]
-        report = failover_mod.status(
-            probe=(query.get("probe") or ["0"])[0] not in ("0", "false", "no"),
-            target=target,
-            include_virtual=(query.get("all") or ["0"])[0] not in ("0", "false", "no"),
-        )
+        try:
+            report = failover_mod.status(
+                probe=(query.get("probe") or ["0"])[0] not in ("0", "false", "no"),
+                target=target,
+                include_virtual=(query.get("all") or ["0"])[0] not in ("0", "false", "no"),
+            )
+        except failover_mod.FailoverError as exc:
+            # 审查 review6 cli-api-5：越界/非法 target 应回 400（与 switch_ 同口径），
+            # 不再被通用 500 兜底。
+            _handle_error(exc)
         h._send(HTTPStatus.OK, {"ok": True, "failover": report})
 
     def switch_(ctx: dict[str, Any], h: ApiHandler) -> None:
@@ -2605,7 +2831,10 @@ def routes_quality(
         name = payload.get("name", "")
         if not isinstance(name, str) or not name.strip():
             raise ApiError(HTTPStatus.BAD_REQUEST, "name 必须是非空字符串")
-        args = payload.get("payload") or {}
+        # 审查 cli-api-13：只有缺省 / null 才当空对象；[]、0、"" 等假值非 dict 一律 400。
+        args = payload.get("payload", {})
+        if args is None:
+            args = {}
         if not isinstance(args, dict):
             raise ApiError(HTTPStatus.BAD_REQUEST, "payload 必须是对象")
         result = plugins_mod.run_named(name.strip(), args)
@@ -3008,6 +3237,15 @@ def _install_dispatch(handler: type[ApiHandler]) -> None:
     handler.do_PUT = lambda self: _dispatch(self, "PUT")  # type: ignore[method-assign]
     handler.do_DELETE = lambda self: _dispatch(self, "DELETE")  # type: ignore[method-assign]
     handler.do_HEAD = lambda self: _dispatch(self, "HEAD")  # type: ignore[method-assign]
+    # 审查 cli-api-9：PATCH/TRACE/CONNECT 等标准方法以前落到 stdlib 的 501 HTML
+    # 错误页；显式绑定后走统一分发，返回契约承诺的 JSON 405 + Allow。
+    # （未知扩展方法如 FOO 仍按 stdlib 回 501，保留 review4 既有行为。）
+    for _method in ("PATCH", "TRACE", "CONNECT"):
+        setattr(
+            handler,
+            f"do_{_method}",
+            (lambda m: lambda self: _dispatch(self, m))(_method),
+        )
 
     def _options(self: ApiHandler) -> None:
         """处理浏览器或代理发出的预检，避免 BaseHTTPRequestHandler 返回 501。"""
@@ -3029,6 +3267,11 @@ def _install_dispatch(handler: type[ApiHandler]) -> None:
         except ApiError as exc:
             self._send(exc.status, {"ok": False, "error": exc.message})
             return
+        writer = self.wfile
+        if isinstance(writer, _DeadlineWriter):
+            # 审查 fix-regressions-3 纵深：读完请求体后重新起算 204 的写预算，
+            # 不沿用 100 Continue 阶段的计时（_options 不走 _send）。
+            writer.start_response(0)
         self.send_response(HTTPStatus.NO_CONTENT)
         self.send_header("Content-Length", "0")
         self.send_header("Cache-Control", "no-store")
@@ -3090,9 +3333,12 @@ def serve(
     try:
         try:
             store = store or Store()
-        except sqlite3.DatabaseError as exc:
+        except (sqlite3.DatabaseError, RuntimeError, OSError) as exc:
             # 审查 storage-config-11：库文件损坏时 Store() 抛裸的 DatabaseError，
             # 以前 serve 直接甩 traceback。给一句话结论 + 恢复入口，退出码 1。
+            # 审查 review6 storage-config-7：库版本过高时 init_db 抛 RuntimeError、
+            # CAMPUSNET_DB 指向不可建路径时 mkdir 抛 OSError，一并按同一友好提示
+            # 退出 1，而不是甩 Python traceback。
             print(
                 f"[错误] 数据库文件损坏或无法打开：{exc}\n"
                 "        若同目录下有 -wal / -shm 文件请一并保留（可能还能恢复）；"
@@ -3103,7 +3349,13 @@ def serve(
         manager = MonitorManager()
         if auth_required is None:
             auth_required = host not in ("127.0.0.1", "localhost", "::1")
-        auth = ApiAuth() if auth_required else None
+        try:
+            auth = ApiAuth() if auth_required else None
+        except RuntimeError as exc:
+            # 审查 review6 cli-api-3：令牌文件过短/不可读时 ApiAuth() 抛 RuntimeError；
+            # serve --host（需鉴权）以前直出 traceback，这里给一行错误 + 退出 1。
+            print(f"[错误] {exc}", file=sys.stderr)
+            raise SystemExit(1) from exc
         handler_cls = build_handler(
             store,
             manager,
@@ -3158,7 +3410,15 @@ def serve(
             try:
                 ctx.load_cert_chain(str(cert_path), str(key_path))
             except (OSError, _ssl.SSLError) as exc:
-                print(f"[错误] TLS 证书/私钥加载失败：{exc}", file=sys.stderr)
+                # 审查 review6 security-core-4：提示里给出要删除/替换的文件路径，
+                # 用户不必猜是哪个文件坏了（自签证书下次启动会自动重新生成）。
+                print(
+                    f"[错误] TLS 证书/私钥加载失败：{exc}\n"
+                    f"        证书：{cert_path}\n"
+                    f"        私钥：{key_path}\n"
+                    "        请删除或替换上述文件后重试（自签证书会自动重新生成）。",
+                    file=sys.stderr,
+                )
                 raise SystemExit(1) from exc
             # 握手放到各连接自己的处理线程里做：慢客户端不会卡住 accept
             httpd.socket = ctx.wrap_socket(

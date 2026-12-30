@@ -103,21 +103,35 @@ class Profile:
         )
 
 
-def _read_dir(directory: Path) -> list[Profile]:
+def _read_dir_report(directory: Path) -> tuple[list[Profile], list[str]]:
+    """逐文件读取规则目录，返回 (成功加载的规则, 每个坏文件的错误说明)。
+
+    审查 storage-config-6：以前任一文件失败就抛 ProfileError 让调用方把整个
+    目录丢弃，用户目录里一个坏文件（GBK/BOM/坏 JSON）会让同目录其它合法规则
+    全部失效。这里改为坏文件单独记错误、跳过它继续读其余文件。
+    读取用 utf-8-sig 兼容 Windows 记事本保存的 UTF-8 BOM。
+    """
     if not directory.is_dir():
-        return []
+        return [], []
     loaded: list[Profile] = []
+    errors: list[str] = []
     for path in sorted(directory.glob("*.json")):
         try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
+            raw = json.loads(path.read_text(encoding="utf-8-sig"))
+            loaded.append(Profile.from_dict(raw, source=path.name))
         except (OSError, ValueError, RecursionError) as exc:
             # 审查 storage-config-3：UnicodeDecodeError（记事本/ANSI 存成 GBK 的
             # 中文规则）与 json.JSONDecodeError 都是 ValueError；超深嵌套 JSON 抛
-            # RecursionError。以前只接 (OSError, JSONDecodeError)，解码错误会逃出
-            # load_profiles 的 except ProfileError，discovery 在 import 阶段就崩，
-            # CLI 连 --help 都起不来。统一转 ProfileError，让用户目录按既有逻辑跳过。
-            raise ProfileError(f"{path.name} 读取失败：{exc}") from exc
-        loaded.append(Profile.from_dict(raw, source=path.name))
+            # RecursionError。逐文件收进 errors，不再让解码错误逃出 load_profiles。
+            errors.append(f"{path.name} 读取失败：{exc}")
+    return loaded, errors
+
+
+def _read_dir(directory: Path) -> list[Profile]:
+    """读取规则目录；任一文件失败即抛 ProfileError（显式目录 / 内置目录语义）。"""
+    loaded, errors = _read_dir_report(directory)
+    if errors:
+        raise ProfileError(errors[0])
     return loaded
 
 
@@ -127,18 +141,18 @@ def user_dir() -> Path | None:
 
 
 def load_profiles(directory: Path | None = None) -> list[Profile]:
-    """内置规则 + 用户规则；同 id 时用户规则覆盖内置规则，其余按文件名顺序。"""
-    ordered = _read_dir(directory or BUILTIN_DIR)
+    """内置规则 + 用户规则；同 id 时用户规则覆盖内置规则，其余按文件名顺序。
+
+    审查 storage-config-6：用户目录逐文件容错——坏文件只跳过它自己，同目录
+    其余合法规则照常生效；显式传入的目录仍按「打包问题」语义抛 ProfileError。
+    """
+    if directory is not None:
+        return _read_dir(directory)
+    ordered = _read_dir(BUILTIN_DIR)
     extra = user_dir()
-    if directory is None and extra is not None:
-        try:
-            overrides = {item.id: item for item in _read_dir(extra)}
-        except ProfileError:
-            # 用户自己写的规则坏了，不该让整个程序起不来：discovery 在 import
-            # 时就调 load_profiles()，抛在这里等于 CLI、服务和 doctor 全打不开。
-            # 内置规则（或显式传入的目录）出错仍然照旧抛——那是打包问题，
-            # 测试也按这个语义断言。
-            overrides = {}
+    if extra is not None:
+        user_items, _user_errors = _read_dir_report(extra)
+        overrides = {item.id: item for item in user_items}
         if overrides:
             ordered = [overrides.pop(item.id, item) for item in ordered] + list(
                 overrides.values()
@@ -163,12 +177,28 @@ def identify(
 
 
 def validate_all(directory: Path | None = None) -> tuple[list[Profile], list[str]]:
-    """加载全部规则并返回 (规则, 错误列表)；供 CLI 与测试使用。"""
+    """加载全部规则并返回 (规则, 错误列表)；供 CLI 与测试使用。
+
+    审查 storage-config-6：同时显式校验用户目录，把每个坏文件的错误放进
+    errors（profiles --validate 据此退出非 0），不再静默跳过。
+    """
     errors: list[str] = []
-    try:
-        items = load_profiles(directory)
-    except ProfileError as exc:
-        return [], [str(exc)]
+    if directory is not None:
+        items, errors = _read_dir_report(directory)
+    else:
+        try:
+            items = _read_dir(BUILTIN_DIR)
+        except ProfileError as exc:
+            return [], [str(exc)]
+        extra = user_dir()
+        if extra is not None:
+            user_items, user_errors = _read_dir_report(extra)
+            errors.extend(user_errors)
+            overrides = {item.id: item for item in user_items}
+            if overrides:
+                items = [overrides.pop(item.id, item) for item in items] + list(
+                    overrides.values()
+                )
     seen: set[str] = set()
     for item in items:
         if item.id in seen:

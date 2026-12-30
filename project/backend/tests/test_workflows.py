@@ -310,14 +310,20 @@ def test_download_artifact_comment_matches_pinned_v8() -> None:
 
 
 def test_secrets_history_scan_covers_same_patterns_as_current_check() -> None:
-    """审查 P3-61 + round5 dev-process-6：历史扫描要覆盖当前文件检查的同一组敏感模式。
+    """审查 P3-61 + round5 dev-process-6 + review6 dev-process-2/3：当前树与历史同一套口径。
 
     签名材料（*.jks / *.keystore / key.properties）、移动端构建产物（*.apk /
-    *.aab）与本地运行产物（*.log / .coverage）与 release 的包内检查同口径：
-    只有把它们放进 PR/main 门禁，才能避免被 git add -f 的凭据先进入公开历史。
+    *.aab）、本地运行产物（*.log / .coverage）与入库红线目录（_tmp/、交付文件/、
+    协作记忆/）与 release 的包内检查同口径：只有把它们放进 PR/main 门禁，才能避免
+    被 git add -f 的凭据先进入公开历史。
+
+    dev-process-2：当前树逐个 `git ls-files --error-unmatch <pathspec>` 时，无通配
+    且无斜杠的 pathspec 只按仓库根匹配（a/b/.env 之类嵌套路径永远漏判）；现改为对
+    git ls-files 全量路径做与历史扫描相同的 (^|/) 正则匹配，两段循环必须同步。
     """
     text = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
-    for pattern in [
+    assert "git ls-files --error-unmatch" not in text, "当前树检查不能退回只认仓库根的 pathspec 匹配"
+    patterns = [
         r"(^|/)\.env$",
         r"(^|/)config\.json$",
         r"\.key$",
@@ -333,10 +339,20 @@ def test_secrets_history_scan_covers_same_patterns_as_current_check() -> None:
         r"\.keystore$",
         r"\.apk$",
         r"\.aab$",
-    ]:
-        assert pattern in text, f"历史扫描缺少模式 {pattern}"
-    for pattern in ["*.log", ".coverage", "key.properties", "*.jks", "*.keystore", "*.apk", "*.aab"]:
-        assert f"'{pattern}'" in text, f"当前树检查缺少模式 {pattern}"
+        r"(^|/)(_tmp|交付文件|协作记忆)/",
+    ]
+    current_start = text.index("检查敏感文件是否被提交")
+    history_start = text.index("检查数据库与密钥是否可恢复")
+    host_start = text.index("扫描当前树与历史中的主机标识")
+    current_block = text[current_start:history_start]
+    history_block = text[history_start:host_start]
+    for pattern in patterns:
+        assert pattern in text, f"敏感文件扫描缺少模式 {pattern}"
+        assert f"'{pattern}'" in current_block, f"当前树检查缺少模式 {pattern}"
+        assert f"'{pattern}'" in history_block, f"历史扫描缺少模式 {pattern}"
+    # 中文目录名不被 git 八进制转义，红线目录正则才匹配得到（两个步骤都要设）。
+    assert "git config core.quotepath false" in current_block
+    assert "git config core.quotepath false" in history_block
 
 
 def test_secrets_workflow_blocks_audit_artifacts_and_host_identifiers() -> None:
@@ -563,10 +579,14 @@ def test_host_identifier_history_scan_is_per_commit_not_net_diff(tmp_path: Path)
 
 
 def test_release_verify_covers_every_ci_job_gate() -> None:
-    """dev-process-2：发布前 verify 必须覆盖 ci.yml 每个作业的门禁，不只是六格矩阵。
+    """dev-process-2 + review6 dev-process-4：发布前 verify 与 ci.yml 互相覆盖每个作业的门禁。
 
     上次只同步了 python 矩阵：tag 推上去不触发 ci.yml（只监听 push main），
     ruff lint 与 console-browser 真浏览器交互就成了发布门禁的缺口。
+    review6 dev-process-4：旧实现只拿 release 的 verify steps 比对命令，ci.yml 自己
+    删掉 --cov-fail-under=90、ruff 或浏览器 env 时本测试仍全绿——现在两个方向都断言：
+    每条门禁命令必须同时出现在 ci.yml 对应作业与 release verify 里，且两侧的
+    test_console_browser.py 步骤都必须显式设 CAMPUSNET_BROWSER_CHANNEL=chromium。
     """
     yaml = pytest.importorskip("yaml")
     ci = yaml.safe_load((WORKFLOWS / "ci.yml").read_text(encoding="utf-8"))
@@ -574,6 +594,11 @@ def test_release_verify_covers_every_ci_job_gate() -> None:
     steps = release["jobs"]["verify"]["steps"]
     runs = "\n".join(str(step.get("run", "")) for step in steps)
     names = "\n".join(str(step.get("name", "")) for step in steps)
+    ci_runs = "\n".join(
+        str(step.get("run", ""))
+        for job in ci["jobs"].values()
+        for step in job.get("steps", [])
+    )
     gates = {
         "lint": [
             "python -m ruff check project/backend/campusnet utils detection audit",
@@ -594,7 +619,7 @@ def test_release_verify_covers_every_ci_job_gate() -> None:
             "node project/frontend/extension/test-background.js",
         ],
         "secrets": [
-            "git ls-files --error-unmatch",
+            "(^|/)(_tmp|交付文件|协作记忆)/",
             "legacy_base='9e00518'",
             "python utils/check_distribution.py --repo .",
         ],
@@ -602,12 +627,23 @@ def test_release_verify_covers_every_ci_job_gate() -> None:
     assert set(gates) == set(ci["jobs"]), "ci.yml 新增作业时，release verify 要补上对应门禁并更新本表"
     for job, commands in gates.items():
         for command in commands:
+            assert command in ci_runs, f"ci.yml 的 {job} 作业缺门禁：{command}"
             assert command in runs, f"release.yml 的 verify 缺 ci.yml {job} 作业的门禁：{command}"
     assert "扫描当前树与历史中的主机标识" in names
-    # 控制台浏览器交互那步必须显式设 CAMPUSNET_BROWSER_CHANNEL，否则 4 个用例全 skip
-    browser = [step for step in steps if "test_console_browser.py" in str(step.get("run", ""))]
-    assert browser, "release verify 缺 test_console_browser.py 步骤"
-    assert any(str(step.get("env", {}).get("CAMPUSNET_BROWSER_CHANNEL")) == "chromium" for step in browser)
+    # 控制台浏览器交互那步必须显式设 CAMPUSNET_BROWSER_CHANNEL，否则 4 个用例全 skip。
+    # review6 dev-process-4：ci.yml 与 release.yml 两侧都要钉住，不能只查 release。
+    for label, workflow in (("ci.yml", ci), ("release.yml", release)):
+        browser = [
+            step
+            for job in workflow["jobs"].values()
+            for step in job.get("steps", [])
+            if "test_console_browser.py" in str(step.get("run", ""))
+        ]
+        assert browser, f"{label} 缺 test_console_browser.py 步骤"
+        assert any(
+            str(step.get("env", {}).get("CAMPUSNET_BROWSER_CHANNEL")) == "chromium"
+            for step in browser
+        ), f"{label} 的 test_console_browser.py 步骤缺 CAMPUSNET_BROWSER_CHANNEL=chromium"
 
 
 def test_contributing_redline_lists_collab_memory_like_agents() -> None:
@@ -759,7 +795,7 @@ def test_release_verify_matrix_gate_steps_keep_their_if() -> None:
     gate_keywords = [
         "python -m ruff check",
         "test_console_browser.py",
-        "git ls-files --error-unmatch",
+        "(^|/)(_tmp|交付文件|协作记忆)/",
         "legacy_base='fe67d9b'",
         "S-1-5-21-",
         "check_distribution.py --repo .",

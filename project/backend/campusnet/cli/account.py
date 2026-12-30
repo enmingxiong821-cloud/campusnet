@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from pathlib import Path
 
 from ..paths import stdout_ready
 from ..storage import Account, Store
@@ -135,7 +136,12 @@ def cmd_add(args: argparse.Namespace) -> int:
             # 甩一整段 traceback，用户看不出是自己参数写错了。
             print("--extra 必须是 JSON 对象，例如 '{\"upass\":\"1\"}'", file=sys.stderr)
             return 2
-        extra = {str(key): str(value) for key, value in parsed.items()}
+        # 审查 cli-api-11：与 server._account_from_payload 同口径——键和值都必须是
+        # 字符串；数字/嵌套对象以前被 str() 强转成 '1' / "{'a': 2}" 落库。
+        if any(not isinstance(key, str) or not isinstance(value, str) for key, value in parsed.items()):
+            print("--extra 的键和值都必须是字符串，例如 '{\"upass\":\"1\"}'", file=sys.stderr)
+            return 2
+        extra = dict(parsed)
 
     # --option KEY=VALUE 逃生舱：任意附加字段直接注入，优先于 --extra。
     # 旧式 Dr.COM 的 R1/R3/para 这类学校特有字段不用再手写一长串 JSON。
@@ -306,7 +312,14 @@ def cmd_token(_: argparse.Namespace) -> int:
     stdout_ready()
     from ..auth import ApiAuth
 
-    print(ApiAuth().token)
+    # 审查 cli-api-3：令牌文件过短/不可读时 ApiAuth 抛 RuntimeError，
+    # 以前直出 traceback；按「一行错误 + 退出码 1」口径处理。
+    try:
+        token = ApiAuth().token
+    except RuntimeError as exc:
+        print(f"读不到 API 令牌：{exc}", file=sys.stderr)
+        return 1
+    print(token)
     return 0
 
 
@@ -334,6 +347,19 @@ def _plausible_passphrase_text(text: str) -> bool:
             continue
         return False
     return True
+
+
+def _printable_passphrase_text(text: str) -> bool:
+    """这段文本是否全是可打印 Unicode？（审查 cli-api-1）
+
+    用于「严格 UTF-8 解码成功且含多字节字符」的场合：白名单只放行
+    ASCII/Latin-1/CJK，会把合法的 emoji / 假名 / 谚文 / 西里尔口令判成
+    『不像』，再落到无 NUL 的 UTF-16 猜测解成乱码。合法 UTF-8 文本只要每个
+    字符可打印（或常见空白）就直接采用，不再受白名单限制。
+    """
+    if not text:
+        return False
+    return all(ch.isprintable() or ch in "\r\n\t" for ch in text)
 
 
 def _utf16_candidates(raw: bytes) -> list[str]:
@@ -377,13 +403,19 @@ def _decode_passphrase_bytes(raw: bytes) -> str:
             pass
     has_nul = b"\x00" in raw
     if not has_nul:
-        # 纯 UTF-8（含中文）先认领：真 UTF-16 的中文很少恰好是合法 UTF-8。
+        # 纯 UTF-8（含中文 / emoji / 假名等）先认领：真 UTF-16 的中文很少恰好是
+        # 合法 UTF-8。审查 cli-api-1：含多字节字符的合法 UTF-8 直接采用（只查
+        # 可打印性），不能再被窄白名单否掉后落到无 NUL 的 UTF-16 猜测解成乱码。
         try:
             text = raw.decode("utf-8")
         except UnicodeDecodeError:
             text = ""
-        if text and _plausible_passphrase_text(text):
-            return text
+        if text:
+            if not text.isascii():
+                if _printable_passphrase_text(text):
+                    return text
+            elif _plausible_passphrase_text(text):
+                return text
     for name in _utf16_candidates(raw):
         try:
             text = raw.decode(name)
@@ -450,11 +482,21 @@ def _read_passphrase(path: str, prompt: str, *, confirm: bool = False) -> str:
     return first
 
 
+def _cred_export_target(raw: str) -> Path:
+    """--out 路径规范化（审查 cli-api-2）。
+
+    --out '.' / '' / 已有目录时 Path.with_name() 会抛 ValueError（空 name），
+    以前直出 traceback；统一把文件落到该目录下的默认文件名。
+    """
+    target = Path(str(raw)).expanduser()
+    if not target.name or target.name in (".", "..") or target.is_dir():
+        target = target / "campusnet-credentials.json"
+    return target
+
+
 def cmd_cred(args: argparse.Namespace) -> int:
     """导出/导入账号凭据，用于换机或重装系统。"""
     stdout_ready()
-    from pathlib import Path
-
     from .. import credentials as cred_mod
 
     if args.cred_action == "export":
@@ -463,7 +505,7 @@ def cmd_cred(args: argparse.Namespace) -> int:
         if not accounts:
             print("还没有账号，没什么可导出的。")
             return 2
-        target = Path(args.out)
+        target = _cred_export_target(args.out)
         if target.exists() and not args.force:
             print(f"{target} 已存在；确认覆盖请加 --force。", file=sys.stderr)
             return 2
@@ -473,7 +515,7 @@ def cmd_cred(args: argparse.Namespace) -> int:
         try:
             envelope = cred_mod.export_accounts(store, passphrase)
             cred_mod.write_export(envelope, target)
-        except (cred_mod.ExportError, OSError) as exc:
+        except (cred_mod.ExportError, OSError, ValueError) as exc:
             print(f"导出失败：{exc}", file=sys.stderr)
             return 2
         print(f"已导出 {len(accounts)} 个账号到 {target}")

@@ -8,16 +8,28 @@ import threading
 from pathlib import Path
 
 import pytest
-
 from campusnet import selfcert
 
 
-def test_generated_cert_handshakes_with_hostname_check(tmp_path: Path) -> None:
+@pytest.fixture(scope="module")
+def shared_self_signed(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path]:
+    """2048 位 RSA 自签只生成一次，两条握手用例复用（tests-quality-5）。
+
+    单次生成实测 0.7–1.9s，两条用例各生成一次是 Windows/CI 耗时不稳的来源。
+    """
     cert_pem, key_pem = selfcert.generate_self_signed(bits=2048)
-    cert = tmp_path / "cert.pem"
-    key = tmp_path / "key.pem"
+    folder = tmp_path_factory.mktemp("selfcert_shared")
+    cert = folder / "cert.pem"
+    key = folder / "key.pem"
     cert.write_text(cert_pem, encoding="ascii")
     key.write_text(key_pem, encoding="ascii")
+    return cert, key
+
+
+def test_generated_cert_handshakes_with_hostname_check(
+    shared_self_signed: tuple[Path, Path],
+) -> None:
+    cert, key = shared_self_signed
 
     server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     server_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
@@ -52,12 +64,10 @@ def test_generated_cert_handshakes_with_hostname_check(tmp_path: Path) -> None:
         listener.close()
 
 
-def test_generated_cert_rejects_wrong_host(tmp_path: Path) -> None:
-    cert_pem, key_pem = selfcert.generate_self_signed(bits=2048)
-    cert = tmp_path / "cert.pem"
-    key = tmp_path / "key.pem"
-    cert.write_text(cert_pem, encoding="ascii")
-    key.write_text(key_pem, encoding="ascii")
+def test_generated_cert_rejects_wrong_host(
+    shared_self_signed: tuple[Path, Path],
+) -> None:
+    cert, key = shared_self_signed
     server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     server_ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     server_ctx.load_cert_chain(str(cert), str(key))

@@ -12,6 +12,10 @@ import subprocess
 from pathlib import Path
 
 SENSITIVE_NAMES = {"config.json", ".env", ".campusnet_obf.key", ".coverage", "key.properties"}
+#: 入库红线目录（CONTRIBUTING / AGENTS 的清单与 .gitignore 同口径）。.gitignore 只能
+#: 挡住普通 git add，git add -f 或 cp -r 会把它们带进分发树；扫描时按路径分量一律
+#: 当作敏感文件名拦下，不再只靠文档自觉（dev-process-3）。
+RESTRICTED_PATH_DIRS = frozenset({"_tmp", "交付文件", "协作记忆"})
 SENSITIVE_SUFFIXES = (
     ".db",
     ".db-wal",
@@ -150,9 +154,13 @@ def is_distribution_source(relative: Path) -> bool:
         # _tmp / tmp 是抓包与验证工作区，release.yml 打包前会把它们删掉（那边写着
         # 原因：里面是从门户抓下来的第三方 JS 与明文账号口令，cp -r 不受 .gitignore
         # 约束）。它们既然不进包，就不该拿敏感串规则去卡本地抓包产物。
+        # dev-process-1：utils/mock_portal.py 随源码 zip 发（release.yml 的
+        # `cp -r project utils plugins …` 把整个 utils 收进包，rm 清单里没有它），
+        # 必须留在 --repo 扫描面内。它的固定夹具口令由 scan() 的 fixture=True 只
+        # 豁免明文凭据规则，学号 / 手机号 / 本机路径 / 本地标识照查。
         if "_tmp" in parts or "tmp" in parts:
             return False
-        return relative.as_posix() != "utils/mock_portal.py"
+        return True
     if parts[0] in DISTRIBUTION_DIRS:
         return True
     posix = relative.as_posix()
@@ -196,7 +204,9 @@ def scan_file(
     local: list[re.Pattern[str]] | None = None,
 ) -> list[str]:
     name = relative.name.lower()
-    if name in SENSITIVE_NAMES:
+    if name in SENSITIVE_NAMES or any(
+        part in RESTRICTED_PATH_DIRS for part in relative.parts
+    ):
         return ["敏感文件名"]
     if name.endswith(SENSITIVE_SUFFIXES) and name not in DEPENDENCY_LOCKFILES:
         return ["敏感文件名"]

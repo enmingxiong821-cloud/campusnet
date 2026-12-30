@@ -58,6 +58,37 @@ WRITE_TIMEOUT = 10.0
 WRITE_CHUNK = 16 * 1024
 # 审查 security-core-1：keep-alive 空闲等下一请求的超时（HTTP/1.0 下一般用不到，防御性保留）。
 KEEPALIVE_IDLE_TIMEOUT = 2.5
+# 审查 review6 security-core-2：中继侧与 server 同样的防槽位饿死措施——
+# 给回环来源预留一部分槽位；非回环来源首请求总时限压到 3 秒，并加新连接令牌桶
+# （突发 16、每秒补 2 个），少数来源靠「连上不发字节→超时→重连」占不满全部槽位。
+LOOPBACK_RESERVED_SLOTS = MAX_CONNECTIONS // 4
+NON_LOOPBACK_FIRST_REQUEST_TIMEOUT = 3.0
+NON_LOOPBACK_CONN_BURST = 16
+NON_LOOPBACK_CONN_RATE = 2.0
+
+
+def _is_loopback_ip(ip: str) -> bool:
+    """来源是否回环地址（IPv4 127.0.0.0/8、IPv6 ::1，含 IPv4 映射地址）。"""
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return addr.is_loopback
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """审查 review6 security-core-3：拒绝跟随任何 3xx 重定向。
+
+    urllib 的默认 HTTPRedirectHandler 会把请求头（含 Authorization: Bearer 中继
+    令牌）原样复制到重定向后的 URL，且不比对主机——中继被反代/写错/302 到登录页
+    时令牌就泄露给重定向目标。redirect_request 返回 None 让 urllib 把 3xx 当
+    HTTPError 抛出，由 wake_via_relay 折成 RelayError。
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001, D102
+        return None
 
 
 class _DeadlineReader:
@@ -238,6 +269,9 @@ class _RelayServer(ThreadingHTTPServer):
         self._slots_lock = threading.Lock()
         self._active_total = 0
         self._active_by_ip: dict[str, int] = {}
+        # 审查 review6 security-core-2：回环保留位与非回环来源新连接令牌桶。
+        self._loopback_reserved = self.max_connections // 4
+        self._conn_buckets: dict[str, tuple[float, float]] = {}
 
     def handle_error(self, request: Any, client_address: Any) -> None:
         exc = sys.exc_info()[1]
@@ -246,15 +280,48 @@ class _RelayServer(ThreadingHTTPServer):
         super().handle_error(request, client_address)
 
     def _try_admit(self, client_address: Any) -> str | None:
-        """按来源 IP 与总槽位判断是否放行；放行时占住一个槽位并返回来源 IP。"""
+        """按来源 IP 与总槽位判断是否放行；放行时占住一个槽位并返回来源 IP。
+
+        审查 review6 security-core-2：回环来源可用预留位；非回环来源另受令牌桶
+        限制，连上不发请求再重连的循环不能长期占满全部并发槽位。
+        """
         ip = _client_ip_of(client_address)
+        loopback = _is_loopback_ip(ip)
+        now = time.monotonic()
         with self._slots_lock:
             if self._active_by_ip.get(ip, 0) >= self.max_connections_per_ip:
                 return None
             if self._active_total >= self.max_connections:
                 return None
+            if (
+                not loopback
+                and self._active_total
+                >= self.max_connections - self._loopback_reserved
+            ):
+                return None
+            bucket: tuple[float, float] | None = None
+            if not loopback:
+                burst = float(NON_LOOPBACK_CONN_BURST)
+                tokens, last = self._conn_buckets.get(ip, (burst, now))
+                tokens = min(
+                    burst, tokens + max(0.0, now - last) * NON_LOOPBACK_CONN_RATE
+                )
+                if tokens < 1.0:
+                    return None
+                bucket = (tokens - 1.0, now)
             if not self._connection_slots.acquire(blocking=False):
                 return None
+            if bucket is not None:
+                if len(self._conn_buckets) > 1024:
+                    for key in [
+                        k
+                        for k, (tok, ts) in self._conn_buckets.items()
+                        if k != ip
+                        and tok + max(0.0, now - ts) * NON_LOOPBACK_CONN_RATE
+                        >= float(NON_LOOPBACK_CONN_BURST)
+                    ]:
+                        self._conn_buckets.pop(key, None)
+                self._conn_buckets[ip] = bucket
             self._active_total += 1
             self._active_by_ip[ip] = self._active_by_ip.get(ip, 0) + 1
         return ip
@@ -360,12 +427,24 @@ def wake_via_relay(
             "User-Agent": "campusnet-relay-client",
         },
     )
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    # 审查 review6 security-core-3：拒绝自动重定向（默认 handler 会把
+    # Authorization: Bearer 令牌原样转发给 302 目标）；3xx 折成 RelayError。
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({}), _NoRedirect()
+    )
     try:
         with opener.open(request, timeout=timeout) as resp:
             raw = resp.read(8192)
             status = resp.status
     except urllib.error.HTTPError as exc:
+        if 300 <= exc.code < 400:
+            try:
+                exc.close()
+            except Exception:  # noqa: BLE001 - 关闭响应失败不影响报错
+                pass
+            raise RelayError(
+                f"中继返回 HTTP {exc.code} 重定向，已拒绝跟随（避免把令牌发往其它地址）"
+            ) from exc
         raw = exc.read(8192) if exc.fp else b""
         try:
             detail = _parse_json(raw)
@@ -445,11 +524,15 @@ def make_server(
             reader = self.rfile
             if isinstance(reader, _DeadlineReader):
                 # 每条请求（keep-alive 复用同一连接时也一样）重新起算请求头总时限。
-                total = (
-                    HEADER_READ_TIMEOUT
-                    if self._served_requests == 0
-                    else KEEPALIVE_IDLE_TIMEOUT
-                )
+                # 审查 review6 security-core-2：非回环来源的首请求时限压短。
+                if self._served_requests == 0:
+                    total = HEADER_READ_TIMEOUT
+                    if not _is_loopback_ip(
+                        _client_ip_of(getattr(self, "client_address", None))
+                    ):
+                        total = min(total, NON_LOOPBACK_FIRST_REQUEST_TIMEOUT)
+                else:
+                    total = KEEPALIVE_IDLE_TIMEOUT
                 reader.start_request(total)
             writer = self.wfile
             if isinstance(writer, _DeadlineWriter):

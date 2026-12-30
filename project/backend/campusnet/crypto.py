@@ -170,6 +170,20 @@ class KeyPermissionError(RuntimeError):
     """POSIX 上密钥文件权限无法收紧：拒绝继续，不能按「损坏」改名换新密钥。"""
 
 
+class KeyReadError(KeyPermissionError):
+    """密钥文件读不出（权限 / IO 错误）：同样拒绝改名换新密钥，不能把好密钥晾到一边。"""
+
+
+def key_file_path() -> Path:
+    """本机密钥文件的生效路径：CAMPUSNET_KEY_FILE（strip 后非空）否则默认路径。
+
+    审查 storage-config-10：crypto 与 doctor 共用这一份解析，避免 doctor 在空白
+    环境变量下检查名为空格的文件、crypto 却用 ~/.campusnet_obf.key 的口径漂移。
+    """
+    raw_path = os.environ.get("CAMPUSNET_KEY_FILE", "").strip()
+    return Path(raw_path).expanduser() if raw_path else Path(_key_file_path())
+
+
 def _restrict_key_permissions(key_file: Path) -> None:
     """POSIX 上把已有密钥文件收紧到 0600（与 auth 令牌同一口径，security-core-7）。
 
@@ -192,10 +206,29 @@ def _restrict_key_permissions(key_file: Path) -> None:
 
 
 def _read_key_file(key_file: Path) -> bytes:
-    """读取已有密钥；损坏时抛错而不是覆盖——覆盖等于永久丢掉所有旧密文。"""
+    """读取已有密钥；内容损坏时抛 RuntimeError，读文件 OSError 抛 KeyReadError。
+
+    审查 storage-config-2：读文件本身失败（PermissionError/EIO/EMFILE 等）属于
+    权限/IO 故障，不是「文件损坏」，必须转成 KeyReadError 让 _local_key 直接向上抛，
+    绝不能走改名备份 + 换新密钥的分支——那会让全部 v2 密文静默解不开。
+    """
     try:
-        raw = base64.urlsafe_b64decode(key_file.read_text(encoding="utf-8").strip().encode("ascii"))
-    except Exception as exc:  # noqa: BLE001 - 统一转成可读的说明
+        text = key_file.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise KeyReadError(
+            f"密钥文件 {key_file} 读不出（{type(exc).__name__}: {exc}）。"
+            "该文件可解开库里所有账号密码与门户会话 Cookie；"
+            "这是权限或 IO 故障，不会改名换新密钥，请修复后重试。"
+        ) from exc
+    except UnicodeDecodeError as exc:
+        # 内容不是合法 UTF-8：属于文件损坏，仍按损坏处理（改名备份 + 新密钥）。
+        raise RuntimeError(
+            f"密钥文件 {key_file} 读不出或已损坏。"
+            "请先备份它，确认内容后删除再重试（删掉会生成新密钥，旧密文将无法解密）。"
+        ) from exc
+    try:
+        raw = base64.urlsafe_b64decode(text.strip().encode("ascii"))
+    except Exception as exc:  # noqa: BLE001 - 内容损坏统一转成可读的说明
         raise RuntimeError(
             f"密钥文件 {key_file} 读不出或已损坏。"
             "请先备份它，确认内容后删除再重试（删掉会生成新密钥，旧密文将无法解密）。"
@@ -240,8 +273,8 @@ def _local_key() -> bytes:
     # 审查 storage-config-8：与 paths.db_path 同一写法——strip 后空串回退默认路径。
     # 以前不 strip：空串被当成 Path('.')（当前目录），_local_key 在 with_name 处
     # 抛未捕获 ValueError；空白串则在 cwd 建一个带空格的密钥文件，换目录即换密钥。
-    raw_path = os.environ.get("CAMPUSNET_KEY_FILE", "").strip()
-    key_file = Path(raw_path).expanduser() if raw_path else Path(_key_file_path())
+    # 审查 storage-config-10：路径解析抽到 key_file_path()，doctor 共用同一份。
+    key_file = key_file_path()
     if key_file.exists():
         if not key_file.is_file():
             # 审查 storage-config-2：CAMPUSNET_KEY_FILE 指到目录（或其它非普通文件）

@@ -29,7 +29,9 @@ def test_failover_powershell_uses_bootstart_fallback_and_env(monkeypatch) -> Non
 
     assert failover._powershell_json("Get-NetIPConfiguration") == []
     assert seen["args"][0] == "/usr/bin/pwsh"
-    assert "PowerShell\\v1.0\\Modules" in seen["kwargs"]["env"]["PSModulePath"]
+    env = seen["kwargs"]["env"]
+    ps_values = [v for k, v in env.items() if k.lower() == "psmodulepath"]
+    assert len(ps_values) == 1 and "PowerShell\\v1.0\\Modules" in ps_values[0]
 
     # 没有 PowerShell 时返回 None，不去启动子进程
     monkeypatch.setattr(boot_mod.shutil, "which", lambda name: None)
@@ -46,7 +48,7 @@ def test_failover_powershell_uses_bootstart_fallback_and_env(monkeypatch) -> Non
     assert "env" not in seen["kwargs"]
     seen.clear()
     failover._run(["powershell", "-NoProfile", "-Command", "x"])
-    assert "PSModulePath" in seen["kwargs"]["env"]
+    assert any(k.lower() == "psmodulepath" for k in seen["kwargs"]["env"])
 
 
 def test_boot_acceptance_usage_matches_argparse_flags() -> None:

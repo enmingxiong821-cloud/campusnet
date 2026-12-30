@@ -6,7 +6,7 @@ import json
 import logging
 import math
 import os
-import shutil
+import secrets
 import sqlite3
 import threading
 from contextlib import contextmanager
@@ -22,6 +22,10 @@ from .paths import db_path as db_path_default
 _WRITE_LOCK = threading.Lock()
 SCHEMA_VERSION = 9
 _JOURNAL_MODE_WARNED = False
+# 审查 security-surface-9：删号时把被删账号的 name/username 记到 settings 的内部键当
+# tombstone，bundle 把它并进日志尾部打码表；all_settings() 会过滤这个内部键，不随
+# API / settings.json 外泄。
+_DELETED_ALIASES_KEY = "internal.deleted_account_aliases"
 
 
 def _note_journal_mode(mode: str) -> None:
@@ -536,7 +540,50 @@ class Store:
                 # 把该 account_id 的事件正文里的账号名/用户名打码（与 bundle 同口径）。
                 self._anonymize_events_for(conn, account_id, old["name"], old["username"])
                 self._forget_portal_session_for(conn, old["portal_url"], old["username"])
+                # 审查 storage-config-8：用量采样与登录尝试同样按 account_id 清掉，
+                # 否则删号后个人用量历史永远留在库里并继续出现在 /api/usage/history。
+                conn.execute(
+                    "DELETE FROM usage_samples WHERE account_id = ?", (account_id,)
+                )
+                conn.execute(
+                    "DELETE FROM login_attempts WHERE account_id = ?", (account_id,)
+                )
+                # 审查 security-surface-9：记下被删账号的 name/username，bundle 的
+                # 日志尾部打码把它并进 name_map，删号后历史日志也不再带旧姓名/学号。
+                self._remember_deleted_aliases(conn, old["name"], old["username"])
             return cur.rowcount > 0
+
+    @staticmethod
+    def _remember_deleted_aliases(conn: sqlite3.Connection, *aliases: str) -> None:
+        """把被删账号的 name/username 追加进 tombstone（审查 security-surface-9）。
+
+        存在 settings 的内部键里，只供 bundle 对历史日志尾部做打码；all_settings()
+        过滤该键，API 与排查包 settings.json 都看不到它。
+        """
+        values: list[str] = []
+        for item in aliases:
+            text = str(item or "")
+            if len(text) >= 2 and text not in values:
+                values.append(text)
+        if not values:
+            return
+        row = conn.execute(
+            "SELECT value FROM settings WHERE key = ?", (_DELETED_ALIASES_KEY,)
+        ).fetchone()
+        existing: list[str] = []
+        if row is not None:
+            try:
+                parsed = json.loads(row["value"])
+            except (TypeError, json.JSONDecodeError):
+                parsed = None
+            if isinstance(parsed, list):
+                existing = [str(item) for item in parsed if isinstance(item, str)]
+        merged = list(dict.fromkeys([*existing, *values]))[-500:]
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (_DELETED_ALIASES_KEY, json.dumps(merged, ensure_ascii=False)),
+        )
 
     @staticmethod
     def _anonymize_events_for(
@@ -772,11 +819,22 @@ class Store:
             rows = conn.execute("SELECT key, value FROM settings").fetchall()
         out: dict[str, Any] = {}
         for row in rows:
+            # 审查 security-surface-9：删号 tombstone 是内部键（原始姓名/学号），
+            # 不随 GET /api/settings 与排查包 settings.json 返回。
+            if row["key"] == _DELETED_ALIASES_KEY:
+                continue
             try:
                 out[row["key"]] = json.loads(row["value"])
             except json.JSONDecodeError:
                 out[row["key"]] = row["value"]
         return out
+
+    def deleted_account_aliases(self) -> list[str]:
+        """已删账号的 name/username 清单（审查 security-surface-9，供 bundle 日志打码）。"""
+        raw = self.get_setting(_DELETED_ALIASES_KEY, [])
+        if not isinstance(raw, list):
+            return []
+        return [str(item) for item in raw if isinstance(item, str) and len(item) >= 2]
 
     # ---------- wake plans ----------
     def list_wake_plans(self, enabled_only: bool = False) -> list[WakePlan]:
@@ -1180,6 +1238,64 @@ def _restrict_db_file(path: Path) -> None:
         pass
 
 
+_RESTORE_REQUIRED_TABLES = ("accounts", "settings", "events")
+
+
+def _sqlite_tables(path: Path) -> set[str] | None:
+    """读一个 SQLite 文件的表名集合；打不开/不是库返回 None（审查 storage-config-1）。"""
+    try:
+        conn = sqlite3.connect(path, timeout=5)
+    except sqlite3.Error:
+        return None
+    try:
+        rows = conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        ).fetchall()
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+    return {str(row[0]) for row in rows if row and row[0] is not None}
+
+
+def _copy_db_via_backup(src_path: Path, dst_path: Path) -> None:
+    """用 sqlite3 backup API 把 src 落成自洽单文件 dst，含未 checkpoint 的 WAL 改动。"""
+    src_conn = sqlite3.connect(src_path, timeout=10)
+    try:
+        dst_conn = sqlite3.connect(dst_path, timeout=10)
+        try:
+            src_conn.backup(dst_conn)
+        finally:
+            dst_conn.close()
+    finally:
+        src_conn.close()
+
+
+def _pre_restore_backup(dst_path: Path) -> Path | None:
+    """还原前把现有库另存一份带时间戳的 .pre-restore 备份（审查 storage-config-1）。
+
+    当前库不存在/0 字节或打不开（已损坏）时跳过；备份失败不阻断还原本身。
+    """
+    try:
+        if not dst_path.is_file() or dst_path.stat().st_size == 0:
+            return None
+    except OSError:
+        return None
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+    backup = dst_path.with_name(f"{dst_path.name}.pre-restore-{stamp}.bak")
+    try:
+        _copy_db_via_backup(dst_path, backup)
+    except (sqlite3.Error, OSError):
+        try:
+            if backup.exists():
+                backup.unlink()
+        except OSError:
+            pass
+        return None
+    _restrict_db_file(backup)
+    return backup
+
+
 def backup_database(target: Path | str, *, source: Path | str | None = None) -> Path:
     """把数据库完整备份到 target，返回备份文件路径（审查 storage-config-11）。
 
@@ -1187,7 +1303,9 @@ def backup_database(target: Path | str, *, source: Path | str | None = None) -> 
     也会一起带进备份，备份出来的库自洽可打开。备份里同样有加密凭据与设置，
     POSIX 上以 0600 落盘；目标与源是同一个文件时拒绝。
     """
-    src_path = Path(source) if source is not None else db_path_default()
+    # 审查 storage-config-5：source 与 target 一样做 expanduser，'~/data.db' 不能
+    # 在 cwd 下当字面量 ~ 目录处理。
+    src_path = Path(source).expanduser() if source is not None else db_path_default()
     dst_path = Path(target).expanduser()
     if not src_path.is_file():
         raise FileNotFoundError(f"数据库不存在：{src_path}")
@@ -1219,9 +1337,18 @@ def restore_database(source: Path | str, *, target: Path | str | None = None) ->
     审查 storage-config-11：先对备份做 quick_check 并拒绝还原比当前程序更新的
     结构版本；再写同目录临时文件、原子替换，最后清掉旧库遗留的 -wal / -shm /
     -journal——不回删的话旧 WAL 会被 SQLite 回放到新库上，库就又被带坏了。
+
+    审查 storage-config-1：备份必须是 campusnet 库（结构版本 1..SCHEMA_VERSION 且
+    含 accounts/settings/events 表），0 字节文件或无关 SQLite 库直接拒绝；替换前
+    自动把当前库另存为带时间戳的 .pre-restore 备份。
+    审查 storage-config-3：旧旁挂文件在 os.replace 之前先改名移走，失败即中止。
+    审查 storage-config-4：用 sqlite3 backup API 复制，带 -wal 的备份不丢未 checkpoint 改动。
+    审查 storage-config-5：target 做 expanduser，'~/xxx.db' 不再在 cwd 建 ~ 目录。
+    审查 storage-config-11：临时名随机 + O_EXCL（不 O_TRUNC），避免共享目录预置
+    同名文件/链接或并发恢复互踩。
     """
     src_path = Path(source).expanduser()
-    dst_path = Path(target) if target is not None else db_path_default()
+    dst_path = Path(target).expanduser() if target is not None else db_path_default()
     if not src_path.is_file():
         raise FileNotFoundError(f"备份文件不存在：{src_path}")
     if dst_path.exists() and src_path.resolve() == dst_path.resolve():
@@ -1230,30 +1357,98 @@ def restore_database(source: Path | str, *, target: Path | str | None = None) ->
     if not ok:
         raise ValueError(f"备份文件不是可用的 SQLite 数据库：{detail}")
     version = _read_user_version(src_path)
-    if version is not None and version > SCHEMA_VERSION:
+    if version is None:
+        raise ValueError("备份文件读不出结构版本，不是可用的 campusnet 数据库备份")
+    if version > SCHEMA_VERSION:
         raise ValueError(
             f"备份的数据库结构版本 {version} 高于当前支持的 {SCHEMA_VERSION}，拒绝还原"
         )
+    if version < 1:
+        raise ValueError(
+            f"备份的数据库结构版本为 {version}，不是 campusnet 数据库备份，拒绝还原"
+        )
+    tables = _sqlite_tables(src_path)
+    if tables is None:
+        raise ValueError("备份文件无法读取表结构，拒绝还原")
+    missing = [name for name in _RESTORE_REQUIRED_TABLES if name not in tables]
+    if missing:
+        raise ValueError(
+            "备份文件不是 campusnet 数据库（缺少表：" + "、".join(missing) + "），拒绝还原"
+        )
     dst_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dst_path.with_name(dst_path.name + ".restore.tmp")
+
+    # 审查 storage-config-1：替换前把现有库另存一份，误还原时还能回退。
+    _pre_restore_backup(dst_path)
+
+    tmp: Path | None = None
+    token = secrets.token_hex(6)
+    for _ in range(8):
+        candidate = dst_path.with_name(
+            f"{dst_path.name}.restore.{secrets.token_hex(6)}.tmp"
+        )
+        try:
+            fd = os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            continue
+        except OSError as exc:
+            raise OSError(f"无法创建还原临时文件：{exc}") from exc
+        os.close(fd)
+        tmp = candidate
+        break
+    if tmp is None:
+        raise RuntimeError("无法创建还原临时文件：连续重名")
+    moved: list[tuple[Path, Path]] = []
     try:
-        if os.name == "posix":
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            os.close(fd)
-        shutil.copyfile(src_path, tmp)
-        os.replace(tmp, dst_path)
+        # 审查 storage-config-4：用 backup API 复制源库，源带 -wal 时未 checkpoint
+        # 的改动也会一起进临时库（旧实现 shutil.copyfile 只拷主文件，静默丢 WAL）。
+        _copy_db_via_backup(src_path, tmp)
+        tmp_ok, tmp_detail = integrity_check(tmp)
+        if not tmp_ok:
+            raise ValueError(f"备份复制结果校验失败：{tmp_detail}")
+        _restrict_db_file(tmp)
+
+        # 审查 storage-config-3：旧库的 -wal/-shm/-journal 必须在 os.replace 之前
+        # 改名移走——残留的旧 WAL 会被 SQLite 回放（覆写）到刚恢复的新库上。
+        try:
+            for suffix in ("-wal", "-shm", "-journal"):
+                side = Path(f"{dst_path}{suffix}")
+                if not side.exists():
+                    continue
+                hiding = side.with_name(f"{side.name}.old-{token}")
+                os.replace(side, hiding)
+                moved.append((side, hiding))
+            os.replace(tmp, dst_path)
+        except OSError as exc:
+            # 还原失败则把移走的旧旁挂文件放回原位，保持原库原样。
+            for original, hiding in reversed(moved):
+                try:
+                    os.replace(hiding, original)
+                except OSError:
+                    pass
+            raise OSError(f"还原数据库失败：{type(exc).__name__}: {exc}") from exc
     finally:
+        for leftover in (
+            tmp,
+            Path(f"{tmp}-wal"),
+            Path(f"{tmp}-shm"),
+            Path(f"{tmp}-journal"),
+        ):
+            try:
+                if leftover.exists():
+                    leftover.unlink()
+            except OSError:
+                pass
+    # 移走的旧旁挂文件已不在 dst 的旁挂位置（不会被回放）；删不掉要报错而不是静默继续。
+    cleanup_failed: list[str] = []
+    for _original, hiding in moved:
         try:
-            if tmp.exists():
-                tmp.unlink()
+            hiding.unlink()
         except OSError:
-            pass
-    for suffix in ("-wal", "-shm", "-journal"):
-        side = Path(f"{dst_path}{suffix}")
-        try:
-            if side.exists():
-                side.unlink()
-        except OSError:
-            pass
+            cleanup_failed.append(str(hiding))
     _restrict_db_file(dst_path)
+    if cleanup_failed:
+        raise RuntimeError(
+            "数据库已还原，但旧 WAL/日志残留文件删不掉，请手工删除："
+            + "、".join(cleanup_failed)
+        )
     return dst_path

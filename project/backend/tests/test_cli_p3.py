@@ -475,7 +475,9 @@ def test_relaunch_elevated_uses_bootstart_powershell_env(
 
     assert rc == 0
     assert seen["cmd"][0] == "/usr/bin/pwsh"
-    assert "PowerShell\\v1.0\\Modules" in seen["kwargs"]["env"]["PSModulePath"]
+    env = seen["kwargs"]["env"]
+    ps_values = [v for k, v in env.items() if k.lower() == "psmodulepath"]
+    assert len(ps_values) == 1 and "PowerShell\\v1.0\\Modules" in ps_values[0]
 
 
 # ---------- P3-58 / P3-59 install.sh ----------

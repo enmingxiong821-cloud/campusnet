@@ -20,6 +20,8 @@ from .charset import decode_bytes
 
 CREATE_NO_WINDOW = 0x08000000
 WOL_PORT = 9
+#: Windows `shutdown /t` 的延迟上限（秒）；审查 cli-api-6：CLI 入口按它校验 --delay。
+MAX_SHUTDOWN_DELAY = 315360000
 
 # getmac 的「传输名称」列是本地化的，断开的网卡在这些系统上都带下面某一段。
 _DISCONNECTED_TOKENS = (

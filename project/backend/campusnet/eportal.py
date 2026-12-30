@@ -20,11 +20,10 @@ import urllib.request
 from http.cookiejar import CookieJar
 from typing import Any, Callable
 
-from . import bind as bind_mod
 from . import charset as charset_mod
 from . import stealth
-from . import tls as tls_mod
 from .drcom import local_ip, local_mac
+from .probe import build_portal_opener, is_tls_verify_error
 from .urlsafe import safe_urlsplit
 
 ProgressCallback = Callable[[str, str], None]
@@ -32,21 +31,15 @@ TIMEOUT = 10.0
 EXTRA_PORTS = (801, 803)
 
 
-class _NoProxy(urllib.request.ProxyHandler):
-    """强制直连，不读系统代理（门户是内网地址）。"""
-
-    def __init__(self) -> None:
-        super().__init__({})
-
-
 def _opener(insecure: bool, cookies: CookieJar | None = None) -> urllib.request.OpenerDirector:
-    ctx = tls_mod.portal_context(insecure)
-    opener = urllib.request.build_opener(
-        _NoProxy(),
-        urllib.request.HTTPCookieProcessor(cookies if cookies is not None else CookieJar()),
-        *bind_mod.handlers(ctx),
-    )
+    jar = cookies if cookies is not None else CookieJar()
+    # 审查 login-protocols-1：直连 + 只认 http(s) 重定向的 opener（不挂默认
+    # FTP/File 处理器，避免 302 Location: ftp:// 让本机真的去连那个端口）。
+    opener = build_portal_opener(insecure, follow=True, cookies=jar)
     opener.addheaders = stealth.opener_headers()
+    # 审查 login-protocols-6：_request 遇 TLS 证书校验失败时据此换 insecure opener 重试一次
+    opener._campusnet_insecure = bool(insecure)  # type: ignore[attr-defined]
+    opener._campusnet_cookies = jar  # type: ignore[attr-defined]
     return opener
 
 
@@ -68,17 +61,11 @@ def _origins(portal_url: str) -> list[str]:
     ]
 
 
-def _request(
+def _perform(
     opener: urllib.request.OpenerDirector,
-    url: str,
-    data: bytes | None = None,
-    referer: str = "",
-    timeout: float = TIMEOUT,
+    request: urllib.request.Request,
+    timeout: float,
 ) -> tuple[int, str]:
-    headers = {"Referer": referer} if referer else {}
-    request = urllib.request.Request(
-        url, data=data, headers=headers, method="POST" if data is not None else "GET"
-    )
     try:
         with opener.open(request, timeout=timeout) as resp:
             raw = resp.read(200_000)
@@ -91,7 +78,44 @@ def _request(
             raw = b""
         content_type = (exc.headers or {}).get("Content-Type", "")
         return exc.code, charset_mod.decode(raw, content_type=content_type)
-    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException, ValueError):
+
+
+def _request(
+    opener: urllib.request.OpenerDirector,
+    url: str,
+    data: bytes | None = None,
+    referer: str = "",
+    timeout: float = TIMEOUT,
+) -> tuple[int, str]:
+    headers = {"Referer": referer} if referer else {}
+
+    def build() -> urllib.request.Request:
+        return urllib.request.Request(
+            url, data=data, headers=headers, method="POST" if data is not None else "GET"
+        )
+
+    try:
+        return _perform(opener, build(), timeout)
+    except urllib.error.URLError as exc:
+        if (
+            not getattr(opener, "_campusnet_insecure", True)
+            and is_tls_verify_error(exc)
+        ):
+            # 审查 login-protocols-6：http 门户 302 到 https 自签（校园网关常见），
+            # 按配置 scheme 判出来的 opener 还在校验证书，换 insecure 重试一次。
+            retry_opener = _opener(True, getattr(opener, "_campusnet_cookies", None))
+            try:
+                return _perform(retry_opener, build(), timeout)
+            except (
+                urllib.error.URLError,
+                TimeoutError,
+                OSError,
+                http.client.HTTPException,
+                ValueError,
+            ):
+                return 0, ""
+        return 0, ""
+    except (TimeoutError, OSError, http.client.HTTPException, ValueError):
         return 0, ""
 
 

@@ -472,7 +472,7 @@ def test_browser_login_submits_encoded_password(monkeypatch: pytest.MonkeyPatch)
     page = _FullPage()
     account = Account(
         name="Dr.COM",
-        portal_url="http://x/login",
+        portal_url=CAMPUS_LOGIN_URL,
         probe_url="http://127.0.0.1:9/probe",
         username="20240001",
         password="campus@2024",
@@ -497,7 +497,7 @@ def test_browser_login_plain_mode_sends_plain(monkeypatch: pytest.MonkeyPatch) -
     page = _FullPage()
     account = Account(
         name="普通门户",
-        portal_url="http://x/login",
+        portal_url=CAMPUS_LOGIN_URL,
         probe_url="http://127.0.0.1:9/probe",
         username="u",
         password="plainpw",

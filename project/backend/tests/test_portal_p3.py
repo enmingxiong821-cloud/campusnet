@@ -636,7 +636,22 @@ def _https_portal_handler():
     return _Handler
 
 
-def _start_https_server(handler_cls):
+@pytest.fixture(scope="module")
+def shared_https_cert(tmp_path_factory: pytest.TempPathFactory) -> tuple[str, str]:
+    """整个模块共享一份 2048 位自签证书，免去每条用例重跑 RSA 生成（tests-quality-5）。"""
+    from campusnet import selfcert
+
+    cert_pem, key_pem = selfcert.generate_self_signed(bits=2048)
+    folder = tmp_path_factory.mktemp("campusnet_tls_shared")
+    cert = folder / "cert.pem"
+    key = folder / "key.pem"
+    cert.write_text(cert_pem, encoding="ascii")
+    key.write_text(key_pem, encoding="ascii")
+    return str(cert), str(key)
+
+
+def _start_https_server(handler_cls, cert_file=None, key_file=None):
+    """起 https 假门户；传 cert_file/key_file 就复用共享证书，不再现场生成 RSA。"""
     import shutil
     import ssl
     import tempfile
@@ -644,18 +659,21 @@ def _start_https_server(handler_cls):
     from http.server import ThreadingHTTPServer
     from pathlib import Path
 
-    from campusnet import selfcert
+    tmp = None
+    if cert_file is None or key_file is None:
+        from campusnet import selfcert
 
-    cert_pem, key_pem = selfcert.generate_self_signed(bits=2048)
-    tmp = tempfile.mkdtemp(prefix="campusnet_tls_")
-    cert = Path(tmp) / "cert.pem"
-    key = Path(tmp) / "key.pem"
-    cert.write_text(cert_pem, encoding="ascii")
-    key.write_text(key_pem, encoding="ascii")
+        cert_pem, key_pem = selfcert.generate_self_signed(bits=2048)
+        tmp = tempfile.mkdtemp(prefix="campusnet_tls_")
+        cert = Path(tmp) / "cert.pem"
+        key = Path(tmp) / "key.pem"
+        cert.write_text(cert_pem, encoding="ascii")
+        key.write_text(key_pem, encoding="ascii")
+        cert_file, key_file = str(cert), str(key)
     httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-    ctx.load_cert_chain(str(cert), str(key))
+    ctx.load_cert_chain(cert_file, key_file)
     httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
     thread = threading.Thread(
         target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
@@ -665,14 +683,14 @@ def _start_https_server(handler_cls):
 
 
 def test_http_login_follows_https_self_signed_redirect(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, shared_https_cert: tuple[str, str]
 ) -> None:
     """http 门户 302 到 https 自签：登录不能卡在 CERTIFICATE_VERIFY_FAILED。"""
     import threading
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
     https_cls = _https_portal_handler()
-    httpsd, thread, tmp, shutil = _start_https_server(https_cls)
+    httpsd, thread, tmp, shutil = _start_https_server(https_cls, *shared_https_cert)
     httpd = None
     rthread = None
     try:
@@ -713,17 +731,18 @@ def test_http_login_follows_https_self_signed_redirect(
         httpsd.shutdown()
         httpsd.server_close()
         thread.join(timeout=5)
-        shutil.rmtree(tmp, ignore_errors=True)
+        if tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
     assert result.ok, result
     assert https_cls.seen_post == ["/do"]
 
 
 def test_http_login_submits_to_https_action_without_cert_check(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, shared_https_cert: tuple[str, str]
 ) -> None:
     """http 门户页里的表单 action 是 https 自签：提交同样要跳过证书校验。"""
     https_cls = _https_portal_handler()
-    httpsd, thread, tmp, shutil = _start_https_server(https_cls)
+    httpsd, thread, tmp, shutil = _start_https_server(https_cls, *shared_https_cert)
     try:
         port = httpsd.server_address[1]
         page = (
@@ -747,9 +766,220 @@ def test_http_login_submits_to_https_action_without_cert_check(
         httpsd.shutdown()
         httpsd.server_close()
         thread.join(timeout=5)
-        shutil.rmtree(tmp, ignore_errors=True)
+        if tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
     assert result.ok, result
     assert https_cls.seen_post == ["/do"]
+
+
+# ---------- 审查 review5 login-protocols-10：http→https 自签重试覆盖 capture/auto/session_state ----------
+
+
+def _https_ok_handler():
+    """https 门户：GET 回一页带「登录成功」文案的已认证页面（session_state 用）。"""
+    from http.server import BaseHTTPRequestHandler
+
+    class _Handler(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            raw = "<html><body>登录成功</body></html>".encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, *args) -> None:  # noqa: ANN002
+            return
+
+    return _Handler
+
+
+def _start_http_redirect_server(target: str):
+    """http 门户只回 302 → target；POST 回 {"result":1}（抓包提交用）。"""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    class _Handler(BaseHTTPRequestHandler):
+        posts: list = []
+
+        def do_GET(self) -> None:  # noqa: N802
+            self.send_response(302)
+            self.send_header("Location", target)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length") or 0)
+            self.rfile.read(length)
+            type(self).posts.append(self.path)
+            raw = b'{"result":1}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, *args) -> None:  # noqa: ANN002
+            return
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    thread = threading.Thread(
+        target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    )
+    thread.start()
+    return httpd, thread, _Handler
+
+
+class _RedirectPair:
+    """同时起 https 假门户和 302 到它的 http 门户，退出时一起关。"""
+
+    def __init__(self, shared_cert: tuple[str, str], https_handler_cls) -> None:
+        self._httpsd, self._hthread, tmp, self._shutil = _start_https_server(
+            https_handler_cls, *shared_cert
+        )
+        self._tmp = tmp
+        target = f"https://127.0.0.1:{self._httpsd.server_address[1]}/login"
+        self._httpd, self._rthread, self.post_handler = _start_http_redirect_server(target)
+
+    @property
+    def http_base(self) -> str:
+        return f"http://127.0.0.1:{self._httpd.server_address[1]}"
+
+    def close(self) -> None:
+        import contextlib
+
+        # 关服务时个别客户端已断开，shutdown 偶发异常不影响清理
+        with contextlib.suppress(Exception):
+            self._httpd.shutdown()
+            self._httpd.server_close()
+            self._rthread.join(timeout=5)
+        with contextlib.suppress(Exception):
+            self._httpsd.shutdown()
+            self._httpsd.server_close()
+            self._hthread.join(timeout=5)
+        if self._tmp:
+            self._shutil.rmtree(self._tmp, ignore_errors=True)
+
+
+def _record_opener_insecure(monkeypatch) -> list[bool]:  # noqa: ANN001
+    """记录每次 portal._opener(insecure=...) 的实参，同时返回真 opener。"""
+    real_opener = portal._opener
+    seen: list[bool] = []
+
+    def recording(cookies, insecure=False):  # noqa: ANN001, ANN202
+        seen.append(bool(insecure))
+        return real_opener(cookies, insecure=insecure)
+
+    monkeypatch.setattr(portal, "_opener", recording)
+    return seen
+
+
+def test_capture_login_follows_https_self_signed_redirect(
+    monkeypatch: pytest.MonkeyPatch, shared_https_cert: tuple[str, str]
+) -> None:
+    """抓包回放：落地页 http 302 到 https 自签时换 insecure opener 重抓再提交。"""
+    pair = _RedirectPair(shared_https_cert, _https_portal_handler())
+    try:
+        acc = _acc(
+            portal_url=f"{pair.http_base}/",
+            probe_url="http://probe.invalid/ok",
+            login_mode="http",
+        )
+        monkeypatch.setattr(
+            portal.probe_mod,
+            "probe_configured",
+            lambda *a, **k: ProbeResult(True, "online", "ok", ""),
+        )
+        seen_insecure = _record_opener_insecure(monkeypatch)
+        result = portal.capture_login(
+            acc,
+            {
+                "url": f"{pair.http_base}/login",
+                "method": "POST",
+                "fields": {"user": "u", "pwd": "p"},
+            },
+            timeout=5.0,
+        )
+        posts = list(pair.post_handler.posts)
+    finally:
+        pair.close()
+    assert result.ok, result
+    assert seen_insecure == [False, True]
+    assert posts == ["/login"]
+
+
+def test_auto_login_follows_https_self_signed_redirect(
+    monkeypatch: pytest.MonkeyPatch, shared_https_cert: tuple[str, str]
+) -> None:
+    """自动识别：门户页 302 到 https 自签时重抓成功后才进入候选登录。"""
+    pair = _RedirectPair(shared_https_cert, _https_portal_handler())
+    modes: list[str] = []
+    try:
+        acc = _acc(
+            portal_url=f"{pair.http_base}/",
+            probe_url="http://probe.invalid/ok",
+            login_mode="auto",
+        )
+        seen_insecure = _record_opener_insecure(monkeypatch)
+
+        def fake_by_mode(mode, account, **kw):  # noqa: ANN001, ANN202
+            modes.append(mode)
+            return portal.LoginResult("success", "ok", "fake")
+
+        monkeypatch.setattr(portal, "_login_by_mode", fake_by_mode)
+        result = portal.auto_login(acc)
+    finally:
+        portal._PAGE_HINTS.clear()
+        pair.close()
+    assert result.ok, result
+    assert seen_insecure == [False, True]
+    assert modes, "重抓后应进入候选登录"
+
+
+def test_session_state_follows_https_self_signed_redirect(
+    monkeypatch: pytest.MonkeyPatch, shared_https_cert: tuple[str, str]
+) -> None:
+    """会话复核：门户 302 到 https 自签时按跳过校验重抓并判定已认证。"""
+    pair = _RedirectPair(shared_https_cert, _https_ok_handler())
+    try:
+        acc = _acc(portal_url=f"{pair.http_base}/", probe_url="http://probe.invalid/ok")
+        seen_insecure = _record_opener_insecure(monkeypatch)
+        ok, detail = portal.session_state(acc, timeout=5.0)
+    finally:
+        pair.close()
+    assert ok is True, detail
+    assert seen_insecure == [False, True]
+
+
+def test_https_retry_not_triggered_by_non_tls_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    """非 TLS 错误（超时）不触发 insecure 重试：capture / auto / session_state 各只抓一次。"""
+    calls: list[str] = []
+
+    def fake_fetch(opener, url, **kw):  # noqa: ANN001, ANN202
+        calls.append(url)
+        return 0, "", "https://10.0.0.9/login", {"error": "TimeoutError: timed out"}
+
+    monkeypatch.setattr(portal, "_fetch_follow", fake_fetch)
+    seen_insecure = _record_opener_insecure(monkeypatch)
+    acc = _acc(portal_url="http://10.0.0.9/", probe_url="http://probe.invalid/ok")
+
+    cap = portal.capture_login(
+        acc, {"url": "http://10.0.0.9/login", "method": "POST", "fields": {"u": "x"}}
+    )
+    assert cap.state == "error" and "连不上门户" in cap.message
+    assert len(calls) == 1 and seen_insecure == [False]
+
+    calls.clear()
+    seen_insecure.clear()
+    auto = portal.auto_login(acc)
+    assert auto.state == "error" and "连不上门户" in auto.message
+    assert len(calls) == 1 and seen_insecure == [False]
+
+    calls.clear()
+    seen_insecure.clear()
+    ok, detail = portal.session_state(acc)
+    assert ok is None and "连不上门户" in detail
+    assert len(calls) == 1 and seen_insecure == [False]
 
 
 # ---------- 审查 review5 login-protocols-3：包装函数把 stop 传进协议实现 ----------

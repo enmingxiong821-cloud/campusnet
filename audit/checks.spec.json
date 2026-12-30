@@ -216,11 +216,23 @@
             "{{RUN_PY}}",
             "events",
             "--limit",
-            "50"
+            "2000"
           ],
-          "pass_on": "(?ms)\\A(?=.*^(?P<d>\\d{4}-\\d{2}-\\d{2}) \\d{2}:\\d{2}:\\d{2} \\[[^\\]]+\\]\\s+probe\\s+(?P<a>[^:\\r\\n]+):)(?=.*^(?P=d) \\d{2}:\\d{2}:\\d{2} \\[[^\\]]+\\]\\s+portal_state\\s+(?P=a):)(?=.*^(?P=d) \\d{2}:\\d{2}:\\d{2} \\[[^\\]]+\\]\\s+login\\s+(?P=a):)",
+          "pass_on": "(?ms)\\A(?:[^\\n]*\\n)*?^(?P<d>\\d{4}-\\d{2}-\\d{2}) \\d{2}:\\d{2}:\\d{2} \\[[^\\]]+\\]\\s+(?:(?P<probe>probe)\\s+(?P<a1>[^:\\r\\n]+):(?=.*^(?P=d) \\d{2}:\\d{2}:\\d{2} \\[[^\\]]+\\]\\s+portal_state\\s+(?P=a1):)(?=.*^(?P=d) \\d{2}:\\d{2}:\\d{2} \\[[^\\]]+\\]\\s+login\\s+(?P=a1):)|(?P<portal_state>portal_state)\\s+(?P<a2>[^:\\r\\n]+):(?=.*^(?P=d) \\d{2}:\\d{2}:\\d{2} \\[[^\\]]+\\]\\s+probe\\s+(?P=a2):)(?=.*^(?P=d) \\d{2}:\\d{2}:\\d{2} \\[[^\\]]+\\]\\s+login\\s+(?P=a2):)|(?P<login>login)\\s+(?P<a3>[^:\\r\\n]+):(?=.*^(?P=d) \\d{2}:\\d{2}:\\d{2} \\[[^\\]]+\\]\\s+probe\\s+(?P=a3):)(?=.*^(?P=d) \\d{2}:\\d{2}:\\d{2} \\[[^\\]]+\\]\\s+portal_state\\s+(?P=a3):))",
+          "pass_on_groups": {
+            "line_re": "^(?P<date>\\d{4}-\\d{2}-\\d{2}) \\d{2}:\\d{2}:\\d{2} \\[[^\\]]+\\]\\s+(?P<stage>\\S+)\\s+(?P<account>[^:\\r\\n]+):",
+            "stages": [
+              "probe",
+              "portal_state",
+              "login"
+            ],
+            "group_by": [
+              "date",
+              "account"
+            ]
+          },
           "fail_on": "(?i)Traceback|^\\s*$",
-          "pass_criteria": "最近 50 条事件中，同一账号在同一天内出现 probe/portal_state/login 三类 stage 记录（一次检测周期，时间戳同日期前缀）",
+          "pass_criteria": "最近 2000 条事件（events 表保留上限；15s 探活节奏下约覆盖 8.3 小时，不再只看最近 50 条约 12.5 分钟）中，同一账号在同一天内各出现至少 1 条 probe/portal_state/login 三类 stage 记录（一次检测周期，时间戳同日期前缀；三行不要求相邻或挤在最近 50 条内）",
           "fail_criteria": "事件缺失、三类记录分属不同日期/不同账号，或只有一条笼统『失败』记录",
           "side_effects": [
             "production-db"

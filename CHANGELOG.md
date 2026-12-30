@@ -10,6 +10,17 @@
 
 <!-- 发版前的改动先记在这里；打 tag 时改成对应版本的 `## [x.y.z] - YYYY-MM-DD` 段。 -->
 
+### 修复（v2.19.0 全量审查 review6：P1 1 条 + P2 20 条 + P3 101 条）
+- **P1 1 条**：`_endpoint_of` 与账号校验拒绝反斜杠/控制字符的门户地址（Python urlsplit 与 Chromium 对
+  authority 的解析分歧不再能绕过「换门户主机要重填密码」门禁，抓包模板 userinfo 占位符仍可用）；
+  browser 登录 goto 后核对落地 host:port，不一致即中止不填表。
+- **P2 20 条**：脱敏（SENSITIVE_VALUE_PATTERN 转义、URL userinfo、capture 回显）、协议（协议 opener
+  重定向白名单、https 自签门户、表单识别、session_state 传 account、probe gzip 截断）、监控（tune DNS
+  备份记录、质量采样 loss_pct、凭据冷却期事件刷屏）、存储（restore 校验业务表、密钥文件读不出不再改名
+  换钥）、扩展（探活对齐后端、自带登录凭据冷却）、检测/审计（原子写 .tmp 漏报、C5-01 事件窗口、
+  Redactor 用户名）、classify_response 回归。
+- **P3 101 条**：CLI 参数/JSON 契约、前端交互、扩展与移动端、检测规则与审计工具、文档与测试质量等。
+
 ## [2.19.0] - 2026-12-30
 
 ### 修复（v2.18.0 全量审查 review5：P2 19 条 + P3 102 条）
@@ -1355,6 +1366,10 @@ GHCR 多架构镜像、四平台单文件分发）、**远程开关机**（前�
 - 开源发布准备（README / LICENSE / CI / Release）、自测指南、
   端口冲突应对说明，以及「提交目标为 `origin/main`」的入库约定。
 
+[2.19.0]: https://github.com/enmingxiong821-cloud/campusnet/compare/v2.18.0...v2.19.0
+[2.18.0]: https://github.com/enmingxiong821-cloud/campusnet/compare/v2.17.0...v2.18.0
+[2.17.0]: https://github.com/enmingxiong821-cloud/campusnet/compare/v2.16.0...v2.17.0
+[2.16.0]: https://github.com/enmingxiong821-cloud/campusnet/compare/v2.15.0...v2.16.0
 [2.15.0]: https://github.com/enmingxiong821-cloud/campusnet/compare/v2.14.0...v2.15.0
 [2.14.0]: https://github.com/enmingxiong821-cloud/campusnet/compare/v2.13.0...v2.14.0
 [2.13.0]: https://github.com/enmingxiong821-cloud/campusnet/compare/v2.12.1...v2.13.0

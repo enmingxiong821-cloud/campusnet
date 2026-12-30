@@ -195,13 +195,22 @@ jobs:
         run: |
           set -e
           fail=0
+          # 路径按仓库根输出且不做八进制转义：中文目录（交付文件/协作记忆）不被转成
+          # \344\272\244 形式，下面的正则才匹配得到。
+          git config core.quotepath false
           # dev-process-3：审计运行产物（evidence.json/workpaper.md）含主机路径/输出尾部，
           # 与凭据同级：当前树与历史里都不许出现。
           # dev-process-6：模式与「校验包内无凭据」及 CONTRIBUTING 入库红线对齐——
           # 签名材料（*.jks / *.keystore / key.properties）、移动端构建产物
           # （*.apk / *.aab）与本地运行产物（*.log / .coverage）同样不许入库。
-          for pattern in '*.db' '*.db-wal' '*.db-shm' '.env' '*.key' 'config.json' 'audit/evidence.json' 'audit/workpaper.md' '*.log' '.coverage' 'key.properties' '*.jks' '*.keystore' '*.apk' '*.aab'; do
-            if git ls-files --error-unmatch "$pattern" >/dev/null 2>&1; then
+          # dev-process-2：原来针对 pathspec 用 --error-unmatch 逐个查——无通配
+          # 且无斜杠的 pathspec 只按仓库根匹配，a/b/.env、project/mobile/android/
+          # key.properties 这类嵌套路径永远漏判。改为对 git ls-files 的全量路径做与
+          # 历史扫描同口径的正则（(^|/) 锚定任意深度），当前树与历史不再两套口径。
+          # dev-process-3：_tmp/、交付文件/、协作记忆/ 是入库红线目录，.gitignore 只能
+          # 挡普通 git add（git add -f 即绕过），当前树与历史里都不许出现。
+          for pattern in '\.db$' '\.db-wal$' '\.db-shm$' '(^|/)\.env$' '\.key$' '\.api-token$' '(^|/)config\.json$' '(^|/)audit/evidence\.json$' '(^|/)audit/workpaper\.md$' '(^|/)database/backup/' '\.log$' '(^|/)\.coverage$' '(^|/)key\.properties$' '\.jks$' '\.keystore$' '\.apk$' '\.aab$' '(^|/)(_tmp|交付文件|协作记忆)/'; do
+            if git ls-files | grep -Eq "$pattern"; then
               echo "::error::敏感文件被提交: $pattern"
               fail=1
             fi
@@ -214,6 +223,8 @@ jobs:
       - name: 检查数据库与密钥是否可恢复
         run: |
           set -e
+          # 中文目录名不被转义（core.quotepath=false），红线目录正则才匹配得到。
+          git config core.quotepath false
           # 数据库、备份、密钥、令牌、本地配置都不能出现在 git 历史里。
           # 用正则而不是精确路径：早先只写了 database/campusnet.db，
           # 结果 database/backup/*.db 被提交进历史却一路放行（已用 filter-branch 清除）。
@@ -234,7 +245,8 @@ jobs:
           history=$(git log --all --name-only --pretty=format:)
           leaked=""
           # dev-process-6：与当前树检查同一组口径，补上日志/覆盖率/签名材料/移动端产物。
-          for pattern in '(^|/)\.env$' '(^|/)config\.json$' '\.key$' '\.api-token$' '\.db$' '\.db-wal$' '\.db-shm$' '(^|/)database/backup/' '\.log$' '(^|/)\.coverage$' '(^|/)key\.properties$' '\.jks$' '\.keystore$' '\.apk$' '\.aab$'; do
+          # dev-process-3：红线目录 _tmp/、交付文件/、协作记忆/ 同样不许进入历史。
+          for pattern in '(^|/)\.env$' '(^|/)config\.json$' '\.key$' '\.api-token$' '\.db$' '\.db-wal$' '\.db-shm$' '(^|/)database/backup/' '\.log$' '(^|/)\.coverage$' '(^|/)key\.properties$' '\.jks$' '\.keystore$' '\.apk$' '\.aab$' '(^|/)(_tmp|交付文件|协作记忆)/'; do
             if printf '%s\n' "$history" | grep -Eq "$pattern"; then
               echo "::error::历史中存在匹配 $pattern 的敏感文件"
               leaked="$leaked $pattern"

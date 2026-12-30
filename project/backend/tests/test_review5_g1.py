@@ -167,11 +167,21 @@ def _http(
 def test_expect_100_continue_does_not_start_write_budget(
     store: Store, monkeypatch: pytest.MonkeyPatch
 ) -> None:  # noqa: ANN001
-    """审查 security-core-1：100 Continue 的临时写不占最终响应的写总预算。"""
+    """审查 security-core-1：100 Continue 的临时写不占最终响应的写总预算。
+
+    审查 fix-regressions-3：原断言只靠「慢处理 0.4s > WRITE_TIMEOUT 0.25s 仍 200」
+    守不住 handle_expect_100 覆盖——_send 里 start_response(len(body)) 本来就会
+    重置截止时间，把覆盖删掉也照样绿。这里在路由入口（写完 100 Continue 之后、
+    _send 之前）直接断言写出器的 deadline 已被 handle_expect_100 清掉。
+    """
     monkeypatch.setattr(server_mod, "WRITE_TIMEOUT", 0.25)
     handler = server_mod.build_handler(store, MonitorManager())
+    deadline_at_entry: list[float | None] = []
 
     def slow(_ctx, h) -> None:  # noqa: ANN001
+        # 100 Continue 已写出（write 会把 _deadline 设为非 None）；只有
+        # handle_expect_100 的覆盖会在进入处理器前把它重置回 None。
+        deadline_at_entry.append(getattr(h.wfile, "_deadline", "missing"))
         time.sleep(0.4)
         h._send(200, {"ok": True, "slow": True})
 
@@ -214,6 +224,9 @@ def test_expect_100_continue_does_not_start_write_budget(
         assert b" 200 " in final_head.split(b"\r\n")[0], final_head
         payload = json.loads(final_body.decode("utf-8"))
         assert payload == {"ok": True, "slow": True}
+        assert deadline_at_entry == [None], (
+            "handle_expect_100 必须在 100 Continue 写出后重置写总预算（_deadline=None）"
+        )
     finally:
         httpd.shutdown()
         httpd.server_close()
@@ -437,36 +450,55 @@ def test_events_limit_nan_falls_back_to_default(
 
 
 class _RateSocket:
-    """按固定速率收数据的假 socket：每次 send 最多收 bytes_per_tick，耗时 delay。"""
+    """按固定速率收数据的假 socket：每次 send 最多收 bytes_per_tick，消耗假时钟 delay。
 
-    def __init__(self, bytes_per_tick: int, delay: float) -> None:
+    审查 tests-quality-8：以前每次 send 真实 sleep(0.05)，21 次约 1.05 秒；
+    现在时间由注入的假 monotonic 时钟推进，用例降到毫秒级、不随机器抖动。
+    """
+
+    def __init__(self, bytes_per_tick: int, delay: float, clock: list[float]) -> None:
         self.bytes_per_tick = bytes_per_tick
         self.delay = delay
+        self.clock = clock
         self.timeouts: list[float] = []
 
     def settimeout(self, value: float) -> None:
         self.timeouts.append(value)
 
     def send(self, data: object) -> int:
-        time.sleep(self.delay)
+        self.clock[0] += self.delay
         return min(len(data), self.bytes_per_tick)  # type: ignore[arg-type]
 
 
-def test_deadline_writer_scales_budget_with_response_size() -> None:
+def test_deadline_writer_scales_budget_with_response_size(
+    monkeypatch: pytest.MonkeyPatch
+) -> None:  # noqa: ANN001
     """审查 security-core-6：写总预算随响应体大小缩放，慢链路不截断大响应。"""
     body = b"x" * 168111  # 与 frontend/index.html 同量级
     # 8192 字节 / 50ms ≈ 160 KiB/s：整段约 1.03 秒；固定 0.2 秒预算必超时。
-    scaled = _RateSocket(bytes_per_tick=8192, delay=0.05)
+    # 注入假时钟：每次 send 只推进 0.05 秒，不真实 sleep（审查 tests-quality-8）。
+    clock = [0.0]
+    fake_time = SimpleNamespace(monotonic=lambda: clock[0])
+    monkeypatch.setattr(server_mod, "time", fake_time)
+    scaled = _RateSocket(bytes_per_tick=8192, delay=0.05, clock=clock)
     writer = server_mod._DeadlineWriter(scaled, 0.2)
     writer.start_response(len(body))
+    started = time.monotonic()
     assert writer.write(body) == len(body)
+    # 21 次分块 × 0.05 秒 ≈ 1.05 秒虚拟时间；真实耗时不到 0.5 秒。
+    assert clock[0] == pytest.approx(0.05 * 21)
+    assert time.monotonic() - started < 0.5
 
     # 对照：不告知响应体大小时仍是固定预算，到点即超时（旧行为）。
-    fixed = _RateSocket(bytes_per_tick=8192, delay=0.05)
+    clock2 = [0.0]
+    fake_time2 = SimpleNamespace(monotonic=lambda: clock2[0])
+    monkeypatch.setattr(server_mod, "time", fake_time2)
+    fixed = _RateSocket(bytes_per_tick=8192, delay=0.05, clock=clock2)
     writer2 = server_mod._DeadlineWriter(fixed, 0.2)
     writer2.start_response()
     with pytest.raises(TimeoutError):
         writer2.write(body)
+    assert clock2[0] <= 0.3, "固定预算应在约 0.2 秒虚拟时间到点即停"
 
 
 def test_send_passes_response_size_to_deadline_writer(

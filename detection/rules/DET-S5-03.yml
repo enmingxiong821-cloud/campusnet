@@ -4,7 +4,7 @@ status: experimental
 author: campusnet detection engineering
 date: 2026/12/22
 description: cred export 默认写出 campusnet-credentials.json（PBKDF2 口令封套，内含全部账号明文密码），由 python.exe 创建。导出后文件离开本机即脱离 DPAPI
-  保护。
+  保护。审查 detection-audit-2：credentials.write_export 先写原子临时名 .campusnet-credentials.json.<12位hex>.tmp 再 replace，Sysmon 11 记录的是临时名，规则须同时匹配最终名与临时名。
 references:
 - https://attack.mitre.org/techniques/T1552/001/
 tags:
@@ -21,7 +21,7 @@ detection:
     - \pythonw.exe
     - \campusnet.exe
     - \campusnet-*.exe
-    TargetFilename|endswith: campusnet-credentials.json
+    TargetFilename|re: '(?i)campusnet-credentials\.json(\.[0-9a-f]{12}\.tmp)?$'
   condition: selection
 falsepositives:
 - 用户主动备份账号（预期行为，按操作留痕）

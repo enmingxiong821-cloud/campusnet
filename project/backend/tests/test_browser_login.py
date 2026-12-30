@@ -387,7 +387,7 @@ def test_browser_login_falls_back_to_keyboard_when_fill_fails(
     monkeypatch: pytest.MonkeyPatch, account: Account
 ) -> None:
     """有些门户的输入框不接受 fill，得靠点击后敲键盘。"""
-    page = _Page(fail_fill=['input[name="DDDDD"]'], content='{"result":1}', url="http://x/ok")
+    page = _Page(fail_fill=['input[name="DDDDD"]'], content='{"result":1}', url="http://10.0.0.1/ok")
     _install_fake_playwright(monkeypatch, page, {})
     _patch_probe(monkeypatch, online=True)
 
@@ -488,7 +488,7 @@ def test_browser_login_closes_context_and_browser(
     monkeypatch: pytest.MonkeyPatch, account: Account
 ) -> None:
     """浏览器必须关闭，否则长期运行会堆积 Chromium 进程。"""
-    page = _Page(content='{"result":1}', url="http://x/ok")
+    page = _Page(content='{"result":1}', url="http://10.0.0.1/ok")
     captured: dict = {}
     _install_fake_playwright(monkeypatch, page, captured)
     _patch_probe(monkeypatch, online=True)
@@ -514,7 +514,7 @@ def test_browser_login_closes_browser_even_when_submit_fails(
 
 
 def test_browser_login_passes_user_agent(monkeypatch: pytest.MonkeyPatch, account: Account) -> None:
-    page = _Page(content='{"result":1}', url="http://x/ok")
+    page = _Page(content='{"result":1}', url="http://10.0.0.1/ok")
     captured: dict = {}
     _install_fake_playwright(monkeypatch, page, captured)
     _patch_probe(monkeypatch, online=True)
@@ -527,7 +527,7 @@ def test_browser_login_uses_generous_goto_timeout(
     monkeypatch: pytest.MonkeyPatch, account: Account
 ) -> None:
     """goto 超时要按秒转毫秒，且不能小于 1 秒。"""
-    page = _Page(content='{"result":1}', url="http://x/ok")
+    page = _Page(content='{"result":1}', url="http://10.0.0.1/ok")
     _install_fake_playwright(monkeypatch, page, {})
     _patch_probe(monkeypatch, online=True)
 
@@ -538,7 +538,7 @@ def test_browser_login_uses_generous_goto_timeout(
 
 def test_browser_login_emits_progress(monkeypatch: pytest.MonkeyPatch, account: Account) -> None:
     """浏览器模式可能要跑十几秒，必须有进度反馈。"""
-    page = _Page(content='{"result":1}', url="http://x/ok")
+    page = _Page(content='{"result":1}', url="http://10.0.0.1/ok")
     _install_fake_playwright(monkeypatch, page, {})
     _patch_probe(monkeypatch, online=True)
 
@@ -555,7 +555,7 @@ def test_browser_login_emits_progress(monkeypatch: pytest.MonkeyPatch, account: 
 def test_browser_login_without_callback_is_safe(
     monkeypatch: pytest.MonkeyPatch, account: Account
 ) -> None:
-    page = _Page(content='{"result":1}', url="http://x/ok")
+    page = _Page(content='{"result":1}', url="http://10.0.0.1/ok")
     _install_fake_playwright(monkeypatch, page, {})
     _patch_probe(monkeypatch, online=True)
 
@@ -564,7 +564,7 @@ def test_browser_login_without_callback_is_safe(
 
 def test_browser_login_waits_after_submit(monkeypatch: pytest.MonkeyPatch, account: Account) -> None:
     """点完登录要等页面跳转，否则过早取 content。"""
-    page = _Page(content='{"result":1}', url="http://x/ok")
+    page = _Page(content='{"result":1}', url="http://10.0.0.1/ok")
     _install_fake_playwright(monkeypatch, page, {})
     _patch_probe(monkeypatch, online=True)
 
@@ -576,7 +576,7 @@ def test_browser_login_tolerates_wait_failure(
     monkeypatch: pytest.MonkeyPatch, account: Account
 ) -> None:
     """wait_for_timeout 失败不该毁掉整次登录。"""
-    page = _Page(content='{"result":1}', url="http://x/ok")
+    page = _Page(content='{"result":1}', url="http://10.0.0.1/ok")
     _install_fake_playwright(monkeypatch, page, {})
     _patch_probe(monkeypatch, online=True)
 

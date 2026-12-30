@@ -13,6 +13,7 @@ URL 里的令牌），贴到 issue / PR 里；我们拿它做离线回放测试�
 
 from __future__ import annotations
 
+import html
 import re
 from dataclasses import dataclass
 from html.parser import HTMLParser
@@ -78,7 +79,11 @@ class _Scrubber(HTMLParser):
         for name, value in attrs:
             if name not in _KEEP_ATTRS:
                 continue
-            kept.append(f'{name}="{_scrub_text(value or "")}"')
+            # 审查 login-protocols-8：HTMLParser(convert_charrefs=True) 已把属性值
+            # 里的实体解码（&quot; 变成 "），直接拼回去会截断属性；先转义再脱敏。
+            # 脱敏占位符（<学号> 等）在转义之后替换，仍按纯文本显示。
+            escaped = html.escape(value or "", quote=True)
+            kept.append(f'{name}="{_scrub_text(escaped)}"')
         attributes = (" " + " ".join(kept)) if kept else ""
         self.parts.append(f"<{tag}{attributes}>")
 
@@ -96,7 +101,9 @@ class _Scrubber(HTMLParser):
     def handle_data(self, data: str) -> None:
         if self._skip_depth:
             return
-        text = _scrub_text(data).strip()
+        # 审查 login-protocols-8：正文里解码后的 &lt;form&gt; 不能再变回真标签，
+        # 统一转义后再做学号/手机号/内网地址脱敏（占位符保持字面文本）。
+        text = _scrub_text(html.escape(data)).strip()
         if text:
             self.parts.append(text)
 
@@ -162,6 +169,7 @@ def fetch_page(url: str, timeout: float = 8.0) -> str:
     stdlib 的 FileHandler 会把 file:// 读成本地文件写进 fixture；重定向目标由
     probe._build_follow_opener 的 http(s)-only 重定向处理器把关（审查 security-surface-3）。
     """
+    import urllib.error
     import urllib.request
 
     from . import charset as charset_mod
@@ -180,14 +188,25 @@ def fetch_page(url: str, timeout: float = 8.0) -> str:
     # 响应必须按 Content-Encoding 解压后再解码，否则 gzip 门户页会被当文本解成乱码，
     # 导出的 fixture 拿不到表单。同时改用 probe 的直连跟随 opener（不读系统代理、
     # 带网卡绑定）并给正文设 200KB 上限，与项目其他抓取路径一致。
-    opener = probe_mod._build_follow_opener(insecure=url.lower().startswith("https"))
-    request = urllib.request.Request(url, headers=stealth.headers())
-    with opener.open(request, timeout=timeout) as response:
-        raw = charset_mod.decompress(
-            response.read(200_000), response.headers.get("Content-Encoding")
-        )
-        content_type = response.headers.get("Content-Type", "")
-    return charset_mod.decode(raw, content_type=content_type)
+    def _fetch_once(insecure: bool) -> str:
+        opener = probe_mod._build_follow_opener(insecure=insecure)
+        request = urllib.request.Request(url, headers=stealth.headers())
+        with opener.open(request, timeout=timeout) as response:
+            raw = charset_mod.decompress(
+                response.read(200_000), response.headers.get("Content-Encoding")
+            )
+            content_type = response.headers.get("Content-Type", "")
+        return charset_mod.decode(raw, content_type=content_type)
+
+    insecure = url.lower().startswith("https")
+    try:
+        return _fetch_once(insecure)
+    except urllib.error.URLError as exc:
+        # 审查 login-protocols-6：http 门户 302 到 https 自签时按 https 自动
+        # 跳过证书校验重抓一次（与 http_login / probe 同口径）。
+        if insecure or not probe_mod.is_tls_verify_error(exc):
+            raise
+        return _fetch_once(True)
 
 
 def replay(path: Path | str) -> dict[str, object]:

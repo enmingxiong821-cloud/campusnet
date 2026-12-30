@@ -25,11 +25,10 @@ import urllib.request
 from http.cookiejar import CookieJar
 from typing import Any, Callable
 
-from . import bind as bind_mod
 from . import charset as charset_mod
 from . import stealth
-from . import tls as tls_mod
 from .drcom import local_ip, local_mac
+from .probe import build_portal_opener, is_tls_verify_error
 from .urlsafe import safe_urlsplit
 
 ProgressCallback = Callable[[str, str], None]
@@ -45,16 +44,6 @@ _QUERY_RE = re.compile(r"""['"]([^'"]*index\.jsp\?[^'"]+)['"]""", re.I)
 
 class RuijieError(Exception):
     """锐捷 ePortal 调用失败。"""
-
-
-class _NoProxy(urllib.request.ProxyHandler):
-    def __init__(self) -> None:
-        super().__init__({})
-
-
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D102, ANN001
-        return None
 
 
 def eportal_root(portal_url: str) -> str:
@@ -82,15 +71,11 @@ def _origin(url: str) -> str:
 def _opener(
     insecure: bool, follow: bool = True, cookies: CookieJar | None = None
 ) -> urllib.request.OpenerDirector:
-    ctx = tls_mod.portal_context(insecure)
-    handlers: list[Any] = [_NoProxy()]
-    if not follow:
-        handlers.append(_NoRedirect())
-    handlers.extend([
-        urllib.request.HTTPCookieProcessor(cookies if cookies is not None else CookieJar()),
-        *bind_mod.handlers(ctx),
-    ])
-    opener = urllib.request.build_opener(*handlers)
+    # 审查 login-protocols-1：直连 + 只认 http(s) 重定向的 opener
+    # （follow=False 时不跟随任何跳转；不挂默认 FTP/File 处理器）。
+    opener = build_portal_opener(
+        insecure, follow=follow, cookies=cookies if cookies is not None else CookieJar()
+    )
     opener.addheaders = stealth.opener_headers()
     return opener
 
@@ -250,6 +235,26 @@ def login(
         insecure = base.lower().startswith("https")
     opener = _opener(insecure, follow=True, cookies=cookies)
 
+    def send(url: str, **kwargs: Any) -> tuple[int, str, dict[str, str]]:
+        """发请求；TLS 证书校验失败且还没跳过校验时换 insecure opener 重试一次。
+
+        审查 login-protocols-6：http 门户 302 到 https 自签时，按配置 scheme
+        判出来的 opener 还在校验证书，pageInfo / login 会卡在 CERTIFICATE_VERIFY_FAILED。
+        """
+        nonlocal insecure, opener
+        try:
+            return _request(opener, url, **kwargs)
+        except RuijieError as exc:
+            if (
+                insecure
+                or not is_tls_verify_error(exc)
+                or (stop is not None and stop.is_set())
+            ):
+                raise
+            insecure = True
+            opener = _opener(True, follow=True, cookies=cookies)
+            return _request(opener, url, **kwargs)
+
     if stop is not None and stop.is_set():
         return "error", "收到停止指令，已中断锐捷登录", ""
     qs = query_string or query_string_from_portal(base)
@@ -272,8 +277,8 @@ def login(
 
     emit("connect", f"正在获取锐捷 RSA 公钥（{root}）")
     referer = base if "?" in base else f"{root}/index.jsp?{qs}"
-    status, text, _ = _request(
-        opener, f"{root}/InterFace.do?method=pageInfo",
+    status, text, _ = send(
+        f"{root}/InterFace.do?method=pageInfo",
         method="POST", form={"queryString": qs}, referer=referer, xhr=True, timeout=timeout,
     )
     if stop is not None and stop.is_set():
@@ -310,8 +315,8 @@ def login(
         "passwordEncrypt": encrypt_flag,
         "_": str(int(time.time() * 1000)),
     }
-    status, text, _ = _request(
-        opener, f"{root}/InterFace.do?method=login",
+    status, text, _ = send(
+        f"{root}/InterFace.do?method=login",
         method="POST", form=form, referer=referer, xhr=True, timeout=timeout,
     )
     if stop is not None and stop.is_set():

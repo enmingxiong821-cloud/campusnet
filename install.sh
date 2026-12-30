@@ -39,9 +39,22 @@ done
 
 if [ -z "$INSTALL_DIR" ]; then
   if [ "$(uname -s)" = "Darwin" ]; then
-    INSTALL_DIR="$HOME/Library/Application Support/campusnet"
+    LEGACY_DIR="$HOME/Library/Application Support/campusnet"
+    DEFAULT_DIR="$HOME/Library/Application Support/campusnet-src"
   else
-    INSTALL_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/campusnet"
+    LEGACY_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/campusnet"
+    DEFAULT_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/campusnet-src"
+  fi
+  # 审查 ops-platform-4：旧默认目录与单文件版数据目录 data_home() 同路径，跑过单文件
+  # 版后里面已有 database/，git clone 进非空目录会失败。源码安装默认改到独立的
+  # campusnet-src；只有旧目录里已经装着源码版（有 utils/run.py）时才沿用它走升级分支。
+  if [ -f "$LEGACY_DIR/utils/run.py" ]; then
+    INSTALL_DIR="$LEGACY_DIR"
+  else
+    INSTALL_DIR="$DEFAULT_DIR"
+    if [ -d "$LEGACY_DIR" ] && [ -n "$(ls -A "$LEGACY_DIR" 2>/dev/null)" ]; then
+      printf '%s\n' "[信息] 检测到已有数据目录 $LEGACY_DIR（可能是单文件版留下的），源码安装改用独立目录 $INSTALL_DIR"
+    fi
   fi
 fi
 
@@ -103,17 +116,42 @@ if [ -f "$RUN_PY" ]; then
     say "[信息] 目录存在但非 git 仓库，跳过升级，直接复用现有文件"
   fi
 elif [ "$IN_PLACE" -eq 0 ]; then
+  # 审查 ops-platform-4：目录已存在且非空、又没有 utils/run.py（例如单文件版留下的
+  # data_home 目录）：git clone 会报 "destination path already exists and is not an
+  # empty directory"。先克隆/解压到临时目录再合并，保留已有 database/ 等数据文件。
+  DIR_NONEMPTY=0
+  if [ -d "$INSTALL_DIR" ] && [ -n "$(ls -A "$INSTALL_DIR" 2>/dev/null)" ]; then
+    DIR_NONEMPTY=1
+  fi
   if [ "$DRY_RUN" -eq 1 ]; then
-    say "[预演] 会执行：git clone --depth 1 --branch $BRANCH $REPO $INSTALL_DIR"
+    if [ "$DIR_NONEMPTY" -eq 1 ]; then
+      say "[信息] 检测到已有非空目录 $INSTALL_DIR（可能是单文件版数据目录），安装时会保留其中已有文件并合入仓库内容"
+      say "[预演] 会先 git clone --depth 1 --branch $BRANCH $REPO 到临时目录，再合并进 $INSTALL_DIR"
+    else
+      say "[预演] 会执行：git clone --depth 1 --branch $BRANCH $REPO $INSTALL_DIR"
+    fi
   else
     # clone 会建出目标目录本身，但不会建它的父目录：默认安装目录在
-    # ~/.local/share/campusnet，而 ~/.local/share 在最小化系统上并不存在，
+    # ~/.local/share/campusnet-src，而 ~/.local/share 在最小化系统上并不存在，
     # 那时 git clone 直接报 "could not create leading directories"。
     # 归档分支下面本来就有 mkdir -p，这里是补上另一条路。
     mkdir -p "$(dirname "$INSTALL_DIR")"
+    if [ "$DIR_NONEMPTY" -eq 1 ]; then
+      say "[信息] 目录 $INSTALL_DIR 已存在且非空，保留已有文件并合并源码……"
+    fi
     if command -v git >/dev/null 2>&1; then
-      say "[信息] 正在 git clone --depth 1（约几 MB）……"
-      git clone --depth 1 --branch "$BRANCH" "$REPO" "$INSTALL_DIR"
+      if [ "$DIR_NONEMPTY" -eq 1 ]; then
+        TMP_CLONE=$(mktemp -d)
+        if ! git clone --depth 1 --branch "$BRANCH" "$REPO" "$TMP_CLONE/repo"; then
+          rm -rf "$TMP_CLONE"
+          die "git clone 失败，检查网络或直接下载仓库归档"
+        fi
+        cp -R "$TMP_CLONE/repo"/. "$INSTALL_DIR"/
+        rm -rf "$TMP_CLONE"
+      else
+        say "[信息] 正在 git clone --depth 1（约几 MB）……"
+        git clone --depth 1 --branch "$BRANCH" "$REPO" "$INSTALL_DIR"
+      fi
     else
       # 没 git：拉分支归档兜底。raw.githubusercontent.com 只发单个文件，
       # 取分支要用 codeload 的归档地址；这里的归档没有随附校验和，
@@ -126,12 +164,16 @@ elif [ "$IN_PLACE" -eq 0 ]; then
       elif command -v wget >/dev/null 2>&1; then
         wget -qO "$TMP_DIR/repo.tar.gz" "$ARCHIVE_URL"
       else
+        rm -rf "$TMP_DIR"
         die "没找到 git / curl / wget，装一个再跑，或手动下载仓库归档"
       fi
       tar -xzf "$TMP_DIR/repo.tar.gz" -C "$TMP_DIR"
       # 归档里套着一层 campusnet-<分支>/，把它里面的东西平铺进安装目录
       INNER=$(find "$TMP_DIR" -maxdepth 1 -type d -name 'campusnet-*' | head -n 1)
-      [ -n "$INNER" ] || die "归档解出来的目录结构不认识，请手动下载仓库归档"
+      if [ -z "$INNER" ]; then
+        rm -rf "$TMP_DIR"
+        die "归档解出来的目录结构不认识，请手动下载仓库归档"
+      fi
       mkdir -p "$INSTALL_DIR"
       cp -R "$INNER"/. "$INSTALL_DIR"/
       rm -rf "$TMP_DIR"

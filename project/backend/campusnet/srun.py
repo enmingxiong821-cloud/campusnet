@@ -34,11 +34,10 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Any
 
-from . import bind as bind_mod
 from . import stealth
 from .charset import decode as decode_body
 from .charset import decompress
-from .tls import portal_context
+from .probe import build_portal_opener, is_tls_verify_error
 from .urlsafe import safe_urlsplit
 
 # SRUN 加密常量，三段密文都依赖它们，错一个就是 sign_error
@@ -560,23 +559,9 @@ class SrunConfig:
         return f"{self.origin}/srun_portal_pc?ac_id={self.ac_id}&theme=pro"
 
 
-class _NoProxy(urllib.request.ProxyHandler):
-    """强制直连，不读 http_proxy 环境变量。
-
-    SRUN 的认证服务器是内网地址（实测某高校门户在 172.26.0.0/16 段），
-    走系统代理必然到不了。同类项目普遍这么处理。
-    """
-
-    def __init__(self) -> None:
-        super().__init__({})
-
-
 def _opener(insecure: bool):
-    ctx = portal_context(insecure)
-    opener = urllib.request.build_opener(
-        _NoProxy(),
-        *bind_mod.handlers(ctx),
-    )
+    # 审查 login-protocols-1：直连 + 只认 http(s) 重定向的 opener（不挂默认 FTP/File 处理器）
+    opener = build_portal_opener(insecure, follow=True)
     opener.addheaders = stealth.opener_headers(xhr=True)
     return opener
 
@@ -607,11 +592,24 @@ def _get(opener, url: str, params: dict[str, str], referer: str, timeout: float)
     return parse_jsonp(body)
 
 
+def _config_get(config: "SrunConfig", url: str, params: dict[str, str]) -> dict[str, Any]:
+    """带 TLS 证书失败重试的 _get（审查 login-protocols-6）。
+
+    http 门户 302 到 https 自签时，按 base_url scheme 判出来的 insecure=False
+    opener 会卡在 CERTIFICATE_VERIFY_FAILED；换 insecure opener 重试一次。
+    """
+    try:
+        return _get(_opener(config.insecure), url, params, config.referer, config.timeout)
+    except SrunError as exc:
+        if config.insecure or not is_tls_verify_error(exc):
+            raise
+        return _get(_opener(True), url, params, config.referer, config.timeout)
+
+
 def get_challenge(config: SrunConfig) -> str:
     """第一步：取 challenge token。有效期由门户给，通常 60 秒。"""
-    referer = config.referer
-    data = _get(
-        _opener(config.insecure),
+    data = _config_get(
+        config,
         config.challenge_url,
         {
             "callback": f"jQuery{int(time.time() * 1000)}",
@@ -619,8 +617,6 @@ def get_challenge(config: SrunConfig) -> str:
             "ip": config.ip,
             "_": str(int(time.time() * 1000)),
         },
-        referer,
-        config.timeout,
     )
     token = str(data.get("challenge", "")).strip()
     if not token:
@@ -653,9 +649,8 @@ def srun_login(config: SrunConfig, on_progress=None, stop=None) -> tuple[bool, s
     )
     emit("submit", "三段密文已算好（hmd5 / info / chksum），提交登录")
 
-    referer = config.referer
-    data = _get(
-        _opener(config.insecure),
+    data = _config_get(
+        config,
         config.auth_url,
         {
             "callback": f"jQuery{int(time.time() * 1000)}",
@@ -675,8 +670,6 @@ def srun_login(config: SrunConfig, on_progress=None, stop=None) -> tuple[bool, s
             "captchaVal": "",
             "_": str(int(time.time() * 1000)),
         },
-        referer,
-        config.timeout,
     )
 
     ok, reason = interpret(data)
@@ -688,10 +681,9 @@ def srun_logout(config: SrunConfig, on_progress=None) -> tuple[bool, str]:
     """注销。部分门户要求带 chksum，缺失时返回 false 而非崩溃。"""
     emit = on_progress or (lambda stage, msg: None)
     emit("connect", "正在注销")
-    referer = config.referer
     try:
-        data = _get(
-            _opener(config.insecure),
+        data = _config_get(
+            config,
             config.auth_url,
             {
                 "callback": f"jQuery{int(time.time() * 1000)}",
@@ -701,8 +693,6 @@ def srun_logout(config: SrunConfig, on_progress=None) -> tuple[bool, str]:
                 "ip": config.ip,
                 "_": str(int(time.time() * 1000)),
             },
-            referer,
-            config.timeout,
         )
     except SrunError as exc:
         emit("fail", str(exc))
@@ -745,6 +735,22 @@ def _positive_int(value: object) -> int:
     return parsed
 
 
+def _device_count(value: object) -> int | None:
+    """把门户回的在线设备数解析成 int | None；越界/非法按「未知」返回 None。
+
+    审查 fix-regressions-2：_positive_int 把越界值归 0（既有测试锁死该语义），
+    但用量采样里 0 与「未知」必须可区分——落库时 None 走 NULL，不能被写成
+    「0 台设备」。session_info 用本函数，_positive_int 留给只判真假的在线状态。
+    """
+    try:
+        parsed = int(str(value).strip() or "0")
+    except (TypeError, ValueError):
+        return None
+    if parsed < 0 or parsed > _SQLITE_INT_MAX:
+        return None
+    return parsed
+
+
 def auth_state(config: SrunConfig) -> tuple[bool | None, str]:
     """查门户的在线状态，返回 (是否在线, 说明)。
 
@@ -756,15 +762,12 @@ def auth_state(config: SrunConfig) -> tuple[bool | None, str]:
     这种情况必须让调用方回退到别的探活方式，不能当成「掉线」，
     否则门户版本一变就会无意义地反复登录。
     """
-    referer = config.referer
     ts = int(time.time() * 1000)
     try:
-        data = _get(
-            _opener(config.insecure),
+        data = _config_get(
+            config,
             f"{config.origin}{AUTH_STATE_PATH}",
             {"callback": f"jQuery{ts}", "_": str(ts)},
-            referer,
-            config.timeout,
         )
     except SrunError as exc:
         return None, str(exc)
@@ -827,19 +830,16 @@ def session_info(config: SrunConfig) -> dict[str, Any]:
     不做换算——各校单位不一致，换错比不换更糟）。`online=False` 表示
     门户在线表里没有本机会话；接口不可达或响应不是 JSON 时抛 SrunError。
     """
-    referer = config.referer
     ts = int(time.time() * 1000)
-    data = _get(
-        _opener(config.insecure),
+    data = _config_get(
+        config,
         f"{config.origin}{AUTH_STATE_PATH}",
         {"callback": f"jQuery{ts}", "_": str(ts)},
-        referer,
-        config.timeout,
     )
     name = str(data.get("user_name") or "").strip()
-    devices = _positive_int(data.get("online_device_total"))
+    devices = _device_count(data.get("online_device_total"))
     info: dict[str, Any] = {
-        "online": bool(name) or devices > 0,
+        "online": bool(name) or (devices is not None and devices > 0),
         "user_name": name,
         "online_ip": str(data.get("online_ip") or ""),
         "client_ip": str(data.get("client_ip") or ""),

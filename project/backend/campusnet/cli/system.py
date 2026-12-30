@@ -42,6 +42,13 @@ def cmd_bootstart(args: argparse.Namespace) -> int:
 
     if args.bootstart_action == "install":
         password = ""
+        # 审查 cli-api-14：参数校验必须在 getpass 索要 Windows 账户密码之前——
+        # 以前端口/主机非法时要等用户输完密码、install() 里 launch_args 才报错。
+        try:
+            bootstart_mod.launch_args(args.host, args.port)
+        except ValueError as exc:
+            print(f"启动参数无效：{exc}", file=sys.stderr)
+            return 2
         # 先确认平台再要密码：`--mode task` 在非 Windows 上本来就装不了，
         # 在这里先拦一下，别让 Linux 用户对着「Windows 账户密码」输一遍再被告知不支持。
         if args.mode == "task" and bootstart_mod.platform_name() == "windows":

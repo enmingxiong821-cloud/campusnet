@@ -26,7 +26,7 @@
 | **通电就自动联网**（含校园网认证） | ✅ 本程序 | 注册自启后随系统拉起，探活发现断网就自动登录门户 |
 | **断线自动重连 + 网络质量监控** | ✅ 本程序 | 默认 15 秒探活、掉线后 5 秒即重试；后台每 60 秒采样延迟 / 抖动 / 丢包 / DNS / 门户往返并打分告警 |
 | **本机链路提速** | ✅ 本程序 | 网速体检 → 一键调优（TCP 自动调谐 / RSS / ECN / RSC / 拥塞控制 / 系统节流 / 无线节能 / 可选 DNS）→ 多线程测速；可一键恢复默认 |
-| **隐身与防追踪** | ✅ 本程序 | 出站指纹统一（UA / Client Hints / Sec-Fetch / Accept-Language）、自动化特征抹除、节奏抖动、日志脱敏（临时文件擦除函数 `stealth.wipe_file()` 已实现，当前无生产调用点） |
+| **隐身与防追踪** | ✅ 本程序 | 出站指纹统一（UA / Client Hints / Sec-Fetch / Accept-Language）、自动化特征抹除、节奏抖动、日志脱敏（临时文件擦除 `stealth.wipe_file()` 先覆写再删除，已接入 802.1X 临时 EAP XML 与过期浏览器失败截图清理） |
 | **远程关机 / 重启** | ✅ 本程序 | 控制台一键操作（关机、重启），需控制台令牌 |
 | **远程开机**（机器已经彻底断电） | ⚠️ 硬件 | 软件做不到——断电后机器上没有任何程序在运行 |
 | **802.1X / PPPoE 认证** | ✅ 本程序 | 有线 802.1X 走 `netsh lan`（PEAP-MSCHAPv2 配置 + EAP 凭据 + 重连），无线 WPA2-Enterprise 走 `netsh wlan` + `WlanSetProfileEapXmlUserData` 注入凭据（不再弹账号密码框）；PPPoE 走 `rasdial` 拨号，宽带条目可用 `pppoe --create` 自动建（拨号时条目不存在也会先建再拨）。账号 `login_mode` 填 `dot1x` / `pppoe` 即纳入断线自动重连；专有客户端协议仍需厂商软件 |
@@ -484,10 +484,10 @@ POST /api/plugins/run       {"name": "notify_echo", "payload": {}}
 |---|---|---|
 | 浏览器指纹 | `stealth_profile` 取 `chrome` / `edge` / `firefox` / `random`；同一组 UA、`Accept-Language`、`Accept-Encoding`（`gzip, deflate`）、`sec-ch-ua`、`Sec-Fetch-*` 保持一致；`random` 在进程内固定一个档位，不会每个请求换脸 | `stealth_profile`（默认 `chrome`） |
 | 浏览器自动化 | Playwright 上下文注入 `locale=zh-CN`、`timezoneId=Asia/Shanghai`、随机视口、`navigator.webdriver` 抹除脚本 | 自动 |
-| 请求节奏 | 监控循环等待时间加 ±15% 抖动，避免固定节拍 | `stealth_jitter_pct`（生效范围 0–50，默认 15；API 校验放行 0–100，超过 50 按 50 生效，控制台保存时已夹到 0–50） |
+| 请求节奏 | 监控循环等待时间加 ±15% 抖动，避免固定节拍 | `stealth_jitter_pct`（生效范围 0–50，默认 15；API 与控制台都放行 0–100，输入超过 50 会被原样保存但运行时按 50 生效） |
 | 日志脱敏 | 事件、日志、异常里的密码、`{MD5}`/`{SRBX1}` 密文、`passwd=`/`token=` 等键值、`Authorization`/`Cookie` 头、门户 URL（`/eportal/`、`/cgi-bin/`）的查询串与敏感查询参数（`passwd`/`token`/`rcn` 等）统一替换为 `[REDACTED]`；本机家目录路径（`Path.home()`）替换为 `~` | `stealth_redact`（默认开） |
 | 网络地址 | 可选把日志里的 IPv4 与 MAC 一并打码（分别替换为 `[IP]` / `[MAC]`） | `stealth_mask_network`（默认关） |
-| 临时文件 | `stealth.wipe_file()` 先覆写再删除（函数已实现，当前无生产调用点，未接入凭据导出/截图等路径） | — |
+| 临时文件 | `stealth.wipe_file()` 先覆写再删除；生产调用点：802.1X 临时 EAP 用户数据 XML（`dot1x`）与过期浏览器失败截图清理（`logging_setup`） | — |
 
 环境变量可覆盖默认值：`CAMPUSNET_STEALTH_PROFILE`、`CAMPUSNET_STEALTH_JITTER`、`CAMPUSNET_STEALTH_REDACT`、`CAMPUSNET_STEALTH_MASK_NETWORK`。
 设置项没写过时用环境变量；写过之后以库里的值为准，保存设置后立即生效，无需重启。
@@ -508,8 +508,10 @@ PUT  /api/settings   {"stealth_profile":"firefox","stealth_jitter_pct":15,"steal
 python utils/run.py check
 ```
 
-显示 `FAIL` 或 `logged_in` 说明网络是通的，此时配置不影响真实登录流程。
-要测真实门户，需要先断开认证（拔网线 / 退出 Wi-Fi）。
+显示 `online`（或本次 `logged_in`）说明网络已通，此时配置不影响真实登录流程。
+显示 `FAIL` 表示仍未放行 / 登录失败，不能当成功信号。
+要测真实门户，请保持与校园网的物理连接，退出门户会话（或等会话过期）进入未认证态；
+不要拔网线 / 断 Wi-Fi——那样门户也不可达，`discover` 会找不到门户。
 
 ### 步骤二：自动发现门户
 
@@ -947,6 +949,11 @@ Report a vulnerability，或已有的私密联系方式），不要在公开 iss
 
 ## 开发
 
+> 本节命令面向 `git clone` 下来的仓库：测试目录（`project/backend/tests`、`detection`、
+> `audit`）与 `pyproject.toml` 只随仓库提供。Release 页的源码 zip 不含它们（测试目录在
+> 打包时被删、`pyproject.toml` 也不入包），解压后照抄下面的 pytest 命令会报
+> `file or directory not found`；要跑测试请 clone 仓库。
+
 ```
 # 全部测试
 python -m pip install -r utils/requirements-dev.txt
@@ -956,7 +963,7 @@ python -m pytest project/backend/tests detection audit -q
 node project/frontend/extension/test-background.js
 ```
 
-`pyproject.toml` 的 `testpaths` 已把裸 `python -m pytest -q` 限定到
+`pyproject.toml`（同样只在仓库里）的 `testpaths` 已把裸 `python -m pytest -q` 限定到
 `project/backend/tests`、`detection`、`audit`，与上面显式写目录的命令等价；显式写出来
 更醒目。`detection` 与 `audit` 是仓库里的另外两个测试目录，漏掉它们会少跑工装用例
 （与 CI 一致）。

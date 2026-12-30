@@ -41,7 +41,8 @@
 退出码: 0 全部 PASS（或 dry-run / --list）; 1 有 FAIL/INCONCLUSIVE/ERROR;
 2 配置错误（参数、模板/目标档案校验失败、--target 非文件、输出目录不可写、
 --timeout 非正数或非有限值、--only/--skip 前缀未匹配任何检查项、--only/--skip 合并后无可执行项，
-含 --skip 单独排空全部检查项）。
+含 --skip 单独排空全部检查项；以及判据占位符替换后正则非法；--run 时没有任何自动检查项真正执行
+——全部 SKIPPED（平台不匹配 / --skip / side_effects 默认跳过）也按 2 处理，不再报 PASS 0/N 退出 0）。
 """
 
 from __future__ import annotations
@@ -81,8 +82,25 @@ PLACEHOLDER = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}")
 PLATFORM_TOKENS = {"windows", "win32", "linux", "darwin", "macos", "posix", "any"}
 BAD_STATUSES = ("FAIL", "INCONCLUSIVE", "ERROR")
 SID_RE = re.compile(r"\bS-1-\d+(?:-\d+){2,}\b")
-WINDOWS_USERS_RE = re.compile(r"(?i)([A-Za-z]:[\\/]+Users[\\/]+)[^\\/\s\"'<>]+")
-UNIX_USERS_RE = re.compile(r"(?i)(/home/|/Users/)[^/\s\"'<>]+")
+# 审查 detection-audit-4：用户名段允许空格，必须匹配到下一个路径分隔符为止
+# （旧实现 [^\s] 遇到 `C:\Users\Alice Smith\` 只脱掉 Alice，Smith 原样泄露）。
+WINDOWS_USERS_RE = re.compile(r"(?i)([A-Za-z]:[\\/]+Users[\\/]+)[^\\/\r\n\"'<>]+")
+UNIX_USERS_RE = re.compile(r"(?i)(/home/|/Users/)[^/\r\n\"'<>]+")
+# 审查 detection-audit-4：schtasks XML 的 <User_Id>/<UserId>/<Author> 里是 HOST\user，
+# 路径规则不覆盖；显式脱敏反斜杠后的账号名（用户名允许空格，到标签结束）。
+WINDOWS_ACCOUNT_XML_RE = re.compile(
+    r"(?i)(<(?:User_?Id|Author)>[^\s<>\\]+\\)([^<>\\]+?)(?=</)"
+)
+# /RU "DOMAIN\user" 与「运行身份: DOMAIN\user」上下文里的账号名。
+WINDOWS_ACCOUNT_CONTEXT_RE = re.compile(
+    r"(?i)((?:/RU\s+|\u8fd0\u884c\u8eab\u4efd[:\uff1a]?\s*)[\"']?[^\s<>\\\"']+\\)([^\s<>\"']+)"
+)
+# 通用 DOMAIN\user：全大写域名 + 含小写字母的账号名，仅匹配独立的单段反斜杠对，
+# 不碰注册表/路径（HKLM\SYSTEM 全大写且多段反斜杠、C:\Windows\System32\... 多段）。
+WINDOWS_DOMAIN_ACCOUNT_RE = re.compile(
+    r"(?<![\\A-Za-z0-9_])([A-Z][A-Z0-9_-]*\\)"
+    r"([A-Za-z](?=[A-Za-z0-9_.-]*[a-z])[A-Za-z0-9_.-]*)(?![\\A-Za-z0-9_-])"
+)
 
 
 def _config_error(message: str):
@@ -165,7 +183,8 @@ def unresolved_names(value) -> list[str]:
 
 
 class Redactor:
-    """写证据前脱敏：SID、主机名、Users 路径 + 目标档案 redact.extra 自定义规则。
+    """写证据前脱敏：SID、主机名、Users 路径、Windows 账号名（HOST\\user / DOMAIN\\user）
+    + 目标档案 redact.extra 自定义规则。
 
     目标档案写 `"redact": false` 可关闭；`"redact": {"extra": [["regex", "repl"]]}`
     可追加规则（审查 P2-66）。
@@ -188,11 +207,31 @@ class Redactor:
         self.patterns: list[tuple[re.Pattern[str], str]] = []
         if not self.enabled:
             return
+        # 审查 detection-audit-4：schtasks 输出里的 <User_Id>HOST\user</User_Id>、DOMAIN\user、
+        # /RU "HOST\user" 带着本机账号名，旧脱敏表只认 C:\Users 与 /home 路径。
         self.patterns = [
             (SID_RE, "<SID>"),
             (WINDOWS_USERS_RE, r"\1<user>"),
             (UNIX_USERS_RE, r"\1<user>"),
+            (WINDOWS_ACCOUNT_XML_RE, r"\1<user>"),
+            (WINDOWS_ACCOUNT_CONTEXT_RE, r"\1<user>"),
+            (WINDOWS_DOMAIN_ACCOUNT_RE, r"\1<user>"),
         ]
+        # 用环境里的真实账号名兜住裸 DOMAIN\user / HOST\user：仅替换紧跟在 \ 或 /
+        # 之后、边界完整的账号名，不会误伤注册表键（HKLM\SYSTEM）或普通路径。
+        usernames: set[str] = set()
+        for env in ("USERNAME", "USER", "LOGNAME"):
+            value = os.environ.get(env, "").strip()
+            if value:
+                usernames.add(value)
+        for username in sorted(usernames):
+            if len(username) >= 2:
+                self.patterns.append((
+                    re.compile(
+                        r"(?i)(?<=[\\/])" + re.escape(username) + r"(?=[\\/\s\"'<>]|$)"
+                    ),
+                    "<user>",
+                ))
         for host in sorted(hostnames):
             if host and len(host) >= 3:
                 self.patterns.append((re.compile(re.escape(host), re.I), "<HOST>"))
@@ -238,7 +277,9 @@ def load_target(path: Path) -> dict:
         return {}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError) as exc:
+    except (json.JSONDecodeError, OSError, UnicodeDecodeError) as exc:
+        # 审查 detection-audit-7：GBK/ANSI 另存的档案抛 UnicodeDecodeError（不是
+        # JSONDecodeError），按同类输入错误退出 2，不抛 traceback。
         _config_error(f"目标档案不是合法 JSON: {path}: {exc}")
     if not isinstance(data, dict):
         _config_error(f"目标档案顶层必须是对象: {path}")
@@ -252,7 +293,8 @@ def load_spec(path: Path) -> dict:
     """读并校验模板。空壳、缺字段、坏正则或空判据在这里就拦下，别等到执行到一半才炸。"""
     try:
         spec = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+        # 审查 detection-audit-7：非 UTF-8 模板同样按配置错误退出 2
         _config_error(f"模板不是合法 JSON: {path}: {exc}")
     if not isinstance(spec, dict):
         _config_error(f"模板顶层必须是对象: {path}")
@@ -340,6 +382,43 @@ def load_spec(path: Path) -> dict:
                         re.compile(pat)
                     except re.error as exc:
                         errors.append(f"{cid}: 判据正则非法 {pat!r} ({exc})")
+                # 审查 detection-audit-3：可选的结构化判据 pass_on_groups（多阶段同组判定）
+                groups_cfg = ck.get("pass_on_groups")
+                if groups_cfg is not None:
+                    if not isinstance(groups_cfg, dict):
+                        errors.append(f"{cid}: pass_on_groups 必须是对象")
+                    else:
+                        line_re = groups_cfg.get("line_re")
+                        stages = groups_cfg.get("stages")
+                        group_by = groups_cfg.get("group_by", [])
+                        compiled = None
+                        if not isinstance(line_re, str) or not line_re.strip():
+                            errors.append(f"{cid}: pass_on_groups.line_re 必须是非空字符串")
+                        else:
+                            try:
+                                compiled = re.compile(line_re)
+                            except re.error as exc:
+                                errors.append(f"{cid}: pass_on_groups.line_re 正则非法 ({exc})")
+                        if (
+                            not isinstance(stages, list)
+                            or not stages
+                            or not all(isinstance(s, str) and s.strip() for s in stages)
+                        ):
+                            errors.append(f"{cid}: pass_on_groups.stages 必须是非空字符串数组")
+                        if not isinstance(group_by, list) or not all(
+                            isinstance(g, str) and g for g in group_by
+                        ):
+                            errors.append(f"{cid}: pass_on_groups.group_by 必须是字符串数组")
+                        elif compiled is not None:
+                            missing_groups = [
+                                g for g in group_by + ["stage"]
+                                if g not in compiled.groupindex
+                            ]
+                            if missing_groups:
+                                errors.append(
+                                    f"{cid}: pass_on_groups.line_re 缺少命名分组："
+                                    f"{', '.join(missing_groups)}"
+                                )
             platforms = ck.get("platforms")
             if platforms is not None:
                 if not isinstance(platforms, list) or not platforms:
@@ -359,6 +438,33 @@ def load_spec(path: Path) -> dict:
     if errors:
         _config_error("配置校验失败:\n- " + "\n- ".join(errors))
     return spec
+
+
+def validate_substituted_criteria(spec: dict) -> None:
+    """审查 detection-audit-6：占位符替换后再编译一次 pass_on/fail_on。
+
+    load_spec 编译的是含 {{VAR}} 的原样模板；--var / 目标档案的值带正则元字符
+    （如 `(unclosed`、Windows 路径里的 `\\U`）时替换后的判据可能非法，必须在这里
+    按配置错误退出 2，不能等 judge 抛 re.PatternError 中途崩溃（无证据/底稿）。
+    """
+    errors: list[str] = []
+    for cat in spec.get("categories") or []:
+        for ck in cat.get("checks") or []:
+            if not isinstance(ck, dict) or "manual" in ck:
+                continue
+            cid = ck.get("id", "?")
+            for label in ("pass_on", "fail_on"):
+                pattern = ck.get(label)
+                if not isinstance(pattern, str):
+                    continue
+                try:
+                    re.compile(pattern)
+                except re.error as exc:
+                    errors.append(
+                        f"{cid}: {label} 替换占位符后正则非法 {pattern!r} ({exc})"
+                    )
+    if errors:
+        _config_error("配置校验失败（占位符替换后）:\n- " + "\n- ".join(errors))
 
 
 # ---------------------------------------------------------------- 平台
@@ -412,6 +518,42 @@ def decode_output(raw: bytes) -> str:
     return raw.decode("utf-8", errors="replace")
 
 
+def _match_pass_groups(ck: dict, out: str) -> bool | None:
+    """审查 detection-audit-3：可选的结构化判据 `pass_on_groups`。
+
+    行格式由 line_re 解析出命名分组（date/stage/account 等）；同一 group_by 组合
+    下出现 stages 列出的全部 stage 即通过（不看行序、不要求相邻）。C5-01 用它在
+    2000 条保留事件里找「同一账号同一天」的 probe/portal_state/login 三条记录，
+    避免在 15s 探活节奏下只盯最近 50 条造成假阴性。未配置该键时返回 None。
+    """
+    cfg = ck.get("pass_on_groups")
+    if cfg is None:
+        return None
+    if not isinstance(cfg, dict):
+        return False
+    try:
+        line_re = re.compile(str(cfg["line_re"]))
+    except (KeyError, re.error):
+        return False
+    stages = [str(s) for s in (cfg.get("stages") or [])]
+    group_by = [str(name) for name in (cfg.get("group_by") or [])]
+    if not stages:
+        return False
+    wanted = set(stages)
+    seen: dict[tuple[str, ...], set[str]] = {}
+    for line in out.splitlines():
+        match = line_re.match(line)
+        if not match:
+            continue
+        parts = match.groupdict()
+        stage = parts.get("stage")
+        if stage not in wanted:
+            continue
+        key = tuple(str(parts.get(name, "")) for name in group_by)
+        seen.setdefault(key, set()).add(stage)
+    return any(wanted <= found for found in seen.values())
+
+
 def judge(ck: dict, out: str, rc: int | None) -> tuple[str, str]:
     """判定语义（审查 P2-65）：fail_on 优先于 pass_on；PASS 必须以 rc==0 为前提；
     非零退出且未命中 fail_on 记为 ERROR，命令崩溃时输出里带 pass 关键字也不再误判 PASS。"""
@@ -419,7 +561,12 @@ def judge(ck: dict, out: str, rc: int | None) -> tuple[str, str]:
         return "FAIL", f"命中 fail_on（exit={rc}）"
     if rc != 0:
         return "ERROR", f"非零退出（exit={rc}）"
-    if re.search(ck["pass_on"], out, re.S):
+    grouped = _match_pass_groups(ck, out)
+    if grouped is None:
+        matched = re.search(ck["pass_on"], out, re.S) is not None
+    else:
+        matched = grouped
+    if matched:
         return "PASS", "命中 pass_on"
     return "INCONCLUSIVE", f"无命中（exit={rc}）"
 
@@ -466,9 +613,11 @@ def run_check(
         text_err = decode_output(raw_err) if isinstance(raw_err, bytes) else str(raw_err)
         out = _join_streams(text_out, text_err)
         status, note = "ERROR", f"超时（>{timeout}s）"
-    except (OSError, ValueError, OverflowError) as exc:
+    except (OSError, ValueError, OverflowError, re.error) as exc:
         # 审查 detection-audit-11：timeout=inf/nan 等非法值由 main 提前拦下，
         # OverflowError 兜底仍记 ERROR，不把未捕获 traceback 抛给调用方
+        # 审查 detection-audit-6：re.error/re.PatternError 不是 ValueError，
+        # 判据正则替换后才非法时也映射为 ERROR 兜底
         status, note = "ERROR", f"执行失败: {type(exc).__name__}: {exc}"
     command = shlex.join(cmd)
     tail = out[-4000:]
@@ -648,6 +797,8 @@ def main(argv: list[str] | None = None) -> int:
     overrides = _parse_overrides(args.var)
     mapping = build_mapping(target, overrides)
     spec = substitute(spec, mapping)
+    # 审查 detection-audit-6：判据里引用 {{VAR}} 时替换后的正则可能非法，先按配置错误拦下
+    validate_substituted_criteria(spec)
     engagement = substitute(
         {**spec.get("engagement", {}), **(target.get("engagement") or {})}, mapping
     )
@@ -704,9 +855,23 @@ def main(argv: list[str] | None = None) -> int:
     # 审查 detection-audit-5：--only 与 --skip 命中同一批检查项时，旧实现静默
     # continue 丢弃，--run 仍输出「PASS 0/0」并重写只有 _meta 的 evidence；
     # 合并后没有任何可执行项按配置错误退出 2（不写 evidence / workpaper）。
+    # 审查 detection-audit-5（review6）：manual 项不执行命令、平台不适用与
+    # side_effects 默认跳过的项都只会记 SKIPPED，不算「可执行项」——否则
+    # [自动项 A-01 + manual M-01] 跑 `--skip A-01` 仍会报 PASS 0/1 退出 0。
+    def _will_execute(ck: dict) -> bool:
+        if ck.get("manual"):
+            return False
+        if not platform_applies(ck):
+            return False
+        effects = side_effects_of(ck)
+        if effects and not (_matches(ck["id"], only) or args.allow_side_effects):
+            return False
+        return True
+
     effective = [
         ck for _cat, ck in checks
         if (not only or _matches(ck["id"], only)) and not _matches(ck["id"], skip)
+        and _will_execute(ck)
     ]
     # 审查 detection-audit-4：--skip 单独把全部检查项排掉时同样没有可执行项，
     # 旧守卫只在 only 非空时触发，会输出「PASS 0/9，未通过：无」并返回 0。
@@ -737,7 +902,9 @@ def main(argv: list[str] | None = None) -> int:
     if not args.fresh and evidence_path.is_file():
         try:
             raw = json.loads(evidence_path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
+        except (json.JSONDecodeError, OSError, UnicodeDecodeError):
+            # 审查 detection-audit-7：非 UTF-8 旧证据（外部编辑器改成 GBK）视为无旧证据，
+            # 不阻塞 --run / --dry-run
             raw = {}
         if isinstance(raw, dict):
             # 审查 P3-97：模板或目标档案换了（指纹不匹配）就丢弃旧证据，
@@ -871,9 +1038,24 @@ def main(argv: list[str] | None = None) -> int:
             cid: (results[cid].get("status") if isinstance(results[cid], dict) else None)
             for cid in current_ids
         }
-        bad = [cid for cid in current_ids if statuses[cid] in BAD_STATUSES]
-        passed = sum(1 for cid in current_ids if statuses[cid] == "PASS")
-        print(f"[结论] PASS {passed}/{len(current_ids)}，未通过：{bad or '无'}")
+        # 审查 detection-audit-5（review6）：SKIPPED（平台不匹配 / --skip / side_effects
+        # 默认跳过）不是 PASS，也不该进分母；真正执行过的自动项为空时不能输出
+        # 「PASS 0/N，未通过：无」并退出 0 —— 按无操作/配置错误返回 2。
+        executed = [cid for cid in current_ids if statuses[cid] != "SKIPPED"]
+        skipped = [cid for cid in current_ids if statuses[cid] == "SKIPPED"]
+        if not executed:
+            print(
+                f"[错误] 没有实际执行的自动检查项（SKIPPED {len(skipped)}；"
+                "请检查 --only/--skip/platforms/side_effects，"
+                "或加 --only <ID> / --allow-side-effects 显式启用）",
+                file=sys.stderr,
+            )
+            print(f"[结论] 未执行任何自动检查项（SKIPPED {len(skipped)}）")
+            return 2
+        bad = [cid for cid in executed if statuses[cid] in BAD_STATUSES]
+        passed = sum(1 for cid in executed if statuses[cid] == "PASS")
+        suffix = f"（SKIPPED {len(skipped)}）" if skipped else ""
+        print(f"[结论] PASS {passed}/{len(executed)}，未通过：{bad or '无'}{suffix}")
         return 0 if not bad else 1
     return 0
 

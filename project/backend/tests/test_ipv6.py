@@ -113,7 +113,7 @@ def test_run_injects_psmodulepath_only_for_powershell(monkeypatch) -> None:  # n
 
     ok, _ = ipv6._run(["powershell", "-NoProfile", "-Command", "Get-NetIPAddress"])
     assert ok is True
-    assert "PowerShell\\v1.0\\Modules" in seen["kwargs"]["env"]["PSModulePath"]
+    assert "powershell\\v1.0\\modules" in seen["kwargs"]["env"]["PSModulePath"].lower()
 
     ok, _ = ipv6._run(["/usr/bin/pwsh", "-NoProfile", "-Command", "x"])
     assert ok is True and "env" in seen["kwargs"]

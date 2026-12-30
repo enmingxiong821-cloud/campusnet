@@ -31,6 +31,9 @@ class WakeView extends StatefulWidget {
     required this.onAwoke,
     required this.onEditRelay,
     this.tlsFailure = false,
+    this.onWaitingChanged,
+    this.pingFn,
+    this.wakeSender,
   });
 
   final String baseUrl;
@@ -48,6 +51,17 @@ class WakeView extends StatefulWidget {
 
   /// 最近一次探活是否失败在 TLS 证书校验上（审查 extension-mobile-12）。
   final bool tlsFailure;
+
+  /// 审查 extension-mobile-9：等待开机状态变化回调。外层（ConsolePage）据此在
+  /// 等待期间禁用 AppBar 刷新——否则刷新会把 WakeView 换下树，dispose 里的
+  /// _generation++ 让等待循环静默退出。
+  final ValueChanged<bool>? onWaitingChanged;
+
+  /// 测试注入：等待期间的探活实现，省略时用顶层 [ping]。
+  final Future<bool> Function(String baseUrl)? pingFn;
+
+  /// 测试注入：UDP 发包实现，省略时走真实 socket。
+  final WolPacketSender? wakeSender;
 
   @override
   State<WakeView> createState() => _WakeViewState();
@@ -113,13 +127,18 @@ class _WakeViewState extends State<WakeView> {
       _error = '';
       _routes = '';
     });
+    widget.onWaitingChanged?.call(true);
 
     // 定向广播优先，全局广播由 wake() 自己补上，两个都发才有兜底。
     final directed = directedBroadcastFor(_host, target.broadcast);
     var localOk = false;
     var localNote = '';
     try {
-      final sent = await wake(target.mac, broadcast: directed);
+      final sent = await wake(
+        target.mac,
+        broadcast: directed,
+        sender: widget.wakeSender,
+      );
       localOk = true;
       localNote = '同网段广播（发往 ${sent.join('、')}）';
     } on WolError catch (error) {
@@ -165,6 +184,7 @@ class _WakeViewState extends State<WakeView> {
                     '广播出不了你的网络——到「设置」里配一台中转设备，请它代发。'
                 : '$localNote\n${_relayNote(relay)}\n\n两条路都没走通，魔术包根本没发出去。';
       });
+      widget.onWaitingChanged?.call(false);
       return;
     }
 
@@ -174,13 +194,15 @@ class _WakeViewState extends State<WakeView> {
     ].join('、');
     setState(() => _routes = routes);
 
+    final pingCheck = widget.pingFn ?? ping;
     final start = DateTime.now();
     while (DateTime.now().difference(start) < wakeWaitLimit) {
       await Future<void>.delayed(wakePollStep);
       if (!mounted || generation != _generation) return;
       setState(() => _waited = DateTime.now().difference(start).inSeconds);
-      if (await ping(widget.baseUrl)) {
+      if (await pingCheck(widget.baseUrl)) {
         if (!mounted || generation != _generation) return;
+        widget.onWaitingChanged?.call(false);
         await widget.onAwoke();
         return;
       }
@@ -201,6 +223,7 @@ class _WakeViewState extends State<WakeView> {
           '「网络唤醒」、BIOS 里没开 WOL、或者手机和电脑不在同一个二层网络里。'
           '$relayTrouble';
     });
+    widget.onWaitingChanged?.call(false);
   }
 
   void _stopWaiting() {
@@ -209,6 +232,7 @@ class _WakeViewState extends State<WakeView> {
       _waiting = false;
       _waited = 0;
     });
+    widget.onWaitingChanged?.call(false);
   }
 
   Future<void> _editMac() async {

@@ -1029,8 +1029,9 @@ def test_session_info_ignores_out_of_range_integers(monkeypatch) -> None:  # noq
     assert info["sum_seconds"] == 2**63 - 1
     assert "user_balance" not in info
     assert info["wallet_balance"] == 0
-    # 审查 fix-regressions-4：越界设备数按未知归 0，不再落 2**63-1 的假设备数。
-    assert info["devices"] == 0
+    # 审查 fix-regressions-4 / fix-regressions-2：越界设备数按「未知」返回 None，
+    # 不再落 2**63-1 的假设备数，也不写成「0 台设备」（落库为 NULL）。
+    assert info["devices"] is None
 
 
 def test_local_ip_helper_handles_no_host() -> None:

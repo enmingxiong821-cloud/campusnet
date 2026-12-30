@@ -185,9 +185,9 @@ def _keyfile_check() -> Check:
     """本机加密密钥文件权限（security-core-7）：POSIX 上读取时会收紧到 0600，这里只报状态。"""
     if os.environ.get("CAMPUSNET_OBF_KEY"):
         return Check("加密密钥", OK, "来自环境变量 CAMPUSNET_OBF_KEY，无本机密钥文件")
-    path = Path(
-        os.environ.get("CAMPUSNET_KEY_FILE") or crypto_mod._key_file_path()
-    ).expanduser()
+    # 审查 storage-config-10：与 crypto 共用同一份路径解析（strip + expanduser + 空回退
+    # 默认），空白环境变量下不再检查名为空格的文件、漏报真实默认密钥的权限。
+    path = crypto_mod.key_file_path()
     if not path.exists():
         return Check("加密密钥", OK, f"尚未生成（{path}），首次加密写入时创建（0600）")
     if os.name != "posix":

@@ -31,7 +31,7 @@ from . import session as session_mod
 from . import stealth
 from . import tls as tls_mod
 from .storage import Account
-from .urlsafe import safe_urlsplit
+from .urlsafe import safe_urlsplit, strip_url_userinfo
 
 if TYPE_CHECKING:  # srun 只在函数内延迟导入，避免模块级循环依赖
     from .srun import SrunConfig
@@ -111,20 +111,26 @@ class LoginForm:
         """没显式配置账号/密码字段名时，按字段名启发式猜测。"""
         if not self.username_field:
             def pick(preferred_only: bool) -> str:
+                prefilled = ""
                 for key, value in self.fields.items():
                     low = key.lower()
                     if not any(h in low for h in CREDENTIAL_HINTS) or "pass" in low:
                         continue
-                    # 账号输入框通常是空的；user_ip 这类带默认值的隐藏字段先跳过
-                    if value:
-                        continue
                     kind = (self.types.get(key) or "text").lower()
+                    # 隐藏域/按钮类控件由类型排除（user_ip 这类带默认值的隐藏字段
+                    # 不再靠 value 是否为空判断）
                     if kind in _USERNAME_SKIPPED_TYPES:
                         continue
                     if preferred_only and kind not in _USERNAME_PREFERRED_TYPES:
                         continue
+                    # 审查 login-protocols-9：可见文本框带预填 value（门户把上次
+                    # 学号回填进 value）时仍是账号候选，只降为第二优先级（空值框优先）。
+                    if value:
+                        if not prefilled:
+                            prefilled = key
+                        continue
                     return key
-                return ""
+                return prefilled
 
             # 先找文本类输入框，找不到再放宽到其余可见控件
             self.username_field = pick(True) or pick(False)
@@ -255,11 +261,13 @@ def parse_forms(page_html: str) -> list[LoginForm]:
 def _form_has_password(
     form: LoginForm, profile: object | None = None, account: object | None = None
 ) -> bool:
-    """表单是否带密码框：type=password、字段名像密码，或规则/账号写明了该字段（审查 login-protocols-3）。
+    """表单是否带密码框：type=password、字段名像密码，或规则/账号写明了密码字段（审查 login-protocols-3）。
 
-    审查 login-protocols-2：账号手动配的 username_field / password_field 同样算数——
-    门户表单字段名不在启发式表里（如 pw、mm）时，用户把字段名配好就得被认作登录表单，
-    不能因为启发式猜不到就丢掉表单报「没找到登录表单」。
+    审查 login-protocols-2：账号手动配的 password_field 同样算数——
+    门户表单字段名不在启发式表里（如 pw、mm）时，用户把字段名配好就得被认作登录表单。
+    审查 login-protocols-3（review6 回归）：account.username_field 单独出现不能算
+    「带密码框」证据——找回密码/搜索表单也常有同名字段，它只参与 pick_login_form
+    的 wanted 评分，否则会在真正的登录表单之前把错表单挑走。
     """
     if form.password_field:
         return True
@@ -274,15 +282,8 @@ def _form_has_password(
         if wanted_pw & {key.lower() for key in form.fields}:
             return True
     if account is not None:
-        wanted_account = {
-            str(name).strip().lower()
-            for name in (
-                getattr(account, "username_field", ""),
-                getattr(account, "password_field", ""),
-            )
-            if str(name or "").strip()
-        }
-        if wanted_account & {key.lower() for key in form.fields}:
+        wanted_pass = str(getattr(account, "password_field", "") or "").strip().lower()
+        if wanted_pass and wanted_pass in {key.lower() for key in form.fields}:
             return True
     return False
 
@@ -792,17 +793,21 @@ def _redirected_to_https(final_url: str, insecure: bool) -> bool:
 
 
 def _detail_url(url: str) -> str:
-    """detail 里回显的 URL 去掉查询串与片段（审查 login-protocols-5）。
+    """detail 里回显的 URL 去掉查询串、片段与 userinfo（审查 login-protocols-5 / security-surface-2）。
 
-    GET 登录表单会把账号密码拼在 query 里，提交后的 final_url 带着密码（或编码值），
-    而 detail 会回给 API 调用方并写进检测结果——只保留 scheme://host/path。
+    GET 登录表单会把账号密码拼在 query 里，门户地址也可能带 http://user:pass@host/
+    的 userinfo；而 detail 会回给 API 调用方并写进检测结果——只保留
+    scheme://host/path（照 bundle._strip_url_secrets 的写法）。
     """
     raw = str(url or "")
     try:
         parts = safe_urlsplit(raw)
-        return urllib.parse.urlunsplit(parts._replace(query="", fragment=""))
     except ValueError:
         return raw.split("?", 1)[0].split("#", 1)[0]
+    netloc = parts.netloc
+    if "@" in netloc:
+        netloc = netloc.rsplit("@", 1)[1]
+    return urllib.parse.urlunsplit(parts._replace(netloc=netloc, query="", fragment=""))
 
 
 def _probe_insecure(account: Account) -> bool:
@@ -850,28 +855,39 @@ _ALREADY_ONLINE_MARKERS = (
 )
 
 
+# SPA 空壳页的可见文案（加载占位）——这类页面的失败提示只写在 <script> i18n 里，
+# 只有它们才允许回退到原文匹配失败标记（审查 fix-regressions-1）。
+_SPA_SHELL_TEXTS = ("loading", "loading...", "加载中", "加载中...", "请稍候", "请稍候...")
+
+
 def classify_response(body: str, status: int, final_url: str) -> LoginResult:
     """判断门户返回的是成功、已在线还是失败。"""
-    # 审查 login-protocols-6：文案标记只在「可见文本」上匹配——<script>/<style>/注释
-    # 里的提示串（如 SPA 的 msgMap 同时写着「密码错误」「登录成功」）不算门户表态；
-    # 规则识别（厂商特征常写在 script src / 属性里）与 result 仍看原文。
+    # 审查 login-protocols-6 + fix-regressions-1：文案标记优先只在「可见文本」上
+    # 匹配——<script>/<style>/注释里的提示串（成功页内联脚本的 msgMap 常同时写着
+    # 「密码错误」「登录成功」）不算门户表态。只有可见文本为空或只是 SPA 加载占位
+    # 空壳、且 URL 不是成功页时，才允许回退到原文：SPA 失败页的提示常只写在
+    # <script> i18n 文案里（可见 DOM 还是空的）。规则识别与 result 仍看原文。
     raw_text = html.unescape(body or "")
     text = _page_visible_text(body or "")
     low = text.lower()
     raw_low = raw_text.lower()
+    visible_stripped = low.strip()
+    allow_raw_markers = (
+        (not visible_stripped or visible_stripped in _SPA_SHELL_TEXTS)
+        and not looks_already_authenticated(final_url)
+    )
 
     # 先看规则层：命中的规则可以带 success_markers / failure_markers，
     # 这样「新增一所学校」只要加一条数据，不必再改这里的判定顺序。
     from . import profiles as profiles_mod
 
     profile, _ = profiles_mod.identify(raw_text, final_url)
-    # 审查 login-protocols-1：成功/失败标记统一口径——都同时查可见文本与原文，
-    # 且失败优先于成功。SPA 门户的失败提示常只写在 <script> i18n 文案里（可见
-    # DOM 还是空的登录壳），只匹配可见文本会把失败响应漏判成 success：不落
-    # terminal、不进凭据冷却，monitor 拿着错密码一轮轮重登（与 P2-19 同型）。
+    # 失败标记优先于成功标记；口径是「可见文本为主，SPA 空壳才看原文」。
     def _marker_hit(marker: str) -> bool:
         m = marker.lower()
-        return m in low or m in raw_low
+        if m in low:
+            return True
+        return allow_raw_markers and m in raw_low
 
     # 规则层「失败标记优先于成功标记」：门户失败时常把原登录页连同模板/JS 里的
     # 「登录成功」指导文案一起回显，先看成功标记会把错密码判成成功——又不带
@@ -1011,9 +1027,20 @@ def _endpoint_of(url: str) -> str:
 
     与 server._endpoint_of / monitor._endpoint_key 同一口径（审查 security-surface-3）：
     抓到模板的提交地址与账号门户必须同 host:port，同主机换端口也算另一端点。
+
+    审查 review6 security-core-1：同 server._endpoint_of——Python urlsplit 以最后一个
+    @ 之后为 host，而 Chromium 的 WHATWG URL 在特殊 scheme 下遇反斜杠会截断 authority
+    （http://evil\\@10.20.30.40:8080/x 浏览器落到 evil）。含反斜杠/空白/控制字符的
+    地址一律视作无效端点（返回空串）；普通 userinfo（含抓包模板的 [[USER]]:[[PW]]@
+    占位符）先在文本层摘掉再解析 host。
     """
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    if any(ch == "\\" or ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        return ""
     try:
-        parts = safe_urlsplit(str(url or "").strip())
+        parts = safe_urlsplit(strip_url_userinfo(raw))
         host = (parts.hostname or "").lower()
         if not host:
             return ""
@@ -1135,7 +1162,9 @@ def capture_login(
         submit_data = b""
     if _stop_requested(stop):
         return _interrupted_login()
-    emit("submit", f"回放抓包请求 {method} {request_url.split('?')[0]}")
+    # 审查 security-surface-2：回显地址去 userinfo 与查询串（userinfo 里会是渲染后的
+    # 明文密码；查询串带票据），与 _detail_url 同口径。
+    emit("submit", f"回放抓包请求 {method} {capture_mod.display_url(request_url)}")
     st, body, res_url, _hdrs = _fetch(
         opener,
         request_url,
@@ -1428,13 +1457,48 @@ def http_login(
 
 _SCRUB_INPUTS_JS = """
 () => {
-  for (const el of document.querySelectorAll('input, textarea')) {
+  const visit = (root) => {
+    if (!root) return;
+    let nodes = [];
     try {
-      el.value = '';
-      el.setAttribute('value', '');
-    } catch (e) {}
-  }
+      nodes = root.querySelectorAll('input, textarea, [contenteditable]');
+    } catch (e) {
+      nodes = [];
+    }
+    for (const el of nodes) {
+      try {
+        if (el.hasAttribute('contenteditable') || el.isContentEditable) {
+          el.textContent = '';
+        }
+        if ('value' in el) {
+          el.value = '';
+          el.setAttribute('value', '');
+        }
+      } catch (e) {}
+    }
+    let all = [];
+    try {
+      all = root.querySelectorAll('*');
+    } catch (e) {
+      all = [];
+    }
+    for (const el of all) {
+      if (el.shadowRoot) visit(el.shadowRoot);
+    }
+  };
+  visit(document);
 }
+"""
+
+_READBACK_INPUTS_JS = """
+(els) => els.reduce((n, el) => {
+  try {
+    if ('value' in el && typeof el.value === 'string' && el.value) return n + 1;
+    const ce = el.getAttribute && el.getAttribute('contenteditable');
+    if (ce !== null && ce !== 'false' && el.textContent) return n + 1;
+  } catch (e) {}
+  return n;
+}, 0)
 """
 
 
@@ -1454,6 +1518,19 @@ def _browser_failure_shot(page: Any, tag: str = "browser", *, scrub: bool = Fals
             if not callable(scrubber):
                 return ""
             scrubber(_SCRUB_INPUTS_JS)
+            # 审查 security-surface-6：清表脚本要覆盖 open shadow root 与
+            # contenteditable（page.fill 两者都能填）；清完用 Playwright 的
+            # 穿透式 CSS 定位器回读，仍有非空值就 fail-closed 不截图。
+            locator = getattr(page, "locator", None)
+            if callable(locator):
+                try:
+                    remaining = locator(
+                        "input, textarea, [contenteditable]"
+                    ).evaluate_all(_READBACK_INPUTS_JS)
+                except Exception:  # noqa: BLE001 - 回读失败按清不干净处理
+                    return ""
+                if remaining:
+                    return ""
         directory = logging_setup.log_dir()
         directory.mkdir(parents=True, exist_ok=True)
         target = directory / f"{tag}-fail-{time.strftime('%Y%m%d-%H%M%S')}.png"
@@ -1521,7 +1598,12 @@ def browser_login(
                     "error", f"启动浏览器失败: {launch_error}", f"url={portal}"
                 )
             try:
-                ctx = browser.new_context(**stealth.playwright_context_options())
+                context_options = dict(stealth.playwright_context_options())
+                # 审查 login-protocols-2：https 门户多为自签证书（与 http_login /
+                # probe 同口径跳过校验）。stealth.py 不在本组改动范围，这里显式传，
+                # 否则 page.goto 直接 ERR_CERT_AUTHORITY_INVALID。
+                context_options["ignore_https_errors"] = True
+                ctx = browser.new_context(**context_options)
                 try:
                     ctx.add_init_script(stealth.PLAYWRIGHT_INIT_SCRIPT)
                 except Exception:  # noqa: BLE001 - 旧版 Playwright 或测试替身没有该方法
@@ -1537,6 +1619,20 @@ def browser_login(
                 )
                 if _stop_requested(stop):
                     return _interrupted_login()
+                # 审查 review6 security-core-1：goto 之后核对浏览器实际落地的 host:port
+                # 与 _endpoint_of(portal) 一致——门户 302 到异主机（或解析差异导致
+                # Chromium 落到别的 host）时绝不把已存密码填给那个页面；不一致立即
+                # 关闭上下文返回 error。
+                landed_ep = _endpoint_of(getattr(page, "url", "") or "")
+                target_ep = _endpoint_of(portal)
+                if not target_ep or not landed_ep or landed_ep != target_ep:
+                    landed_url = getattr(page, "url", "") or ""
+                    ctx.close()
+                    return LoginResult(
+                        "error",
+                        f"浏览器落点与门户主机不一致（{landed_ep or '无法解析'} ≠ {target_ep or '无法解析'}），已中止登录",
+                        f"url={_detail_url(landed_url)}",
+                    )
 
                 # 登录区由 JS 渲染，domcontentloaded 时还没出现。
                 # 先确认是不是已经认证过了——按 IP 判定的门户会直接跳成功页。
@@ -2076,14 +2172,20 @@ def auto_login(
         return _interrupted_login()
     if status == 0:
         return LoginResult(
-            "error", f"连不上门户（{hdrs.get('error', '未知原因')}）", f"url={final_url}"
+            "error",
+            f"连不上门户（{hdrs.get('error', '未知原因')}）",
+            f"url={_detail_url(final_url)}",
         )
     # 跳转后的地址带 wlanuserip/wlanacip 等参数时记下来，eportal 候选直接用。
     remember_redirect_hints(final_url)
     if (status or 0) >= 400:
-        return LoginResult("error", f"打开门户失败 HTTP {status}", f"url={final_url}")
+        return LoginResult(
+            "error", f"打开门户失败 HTTP {status}", f"url={_detail_url(final_url)}"
+        )
     if looks_already_authenticated(final_url):
-        return LoginResult("already_online", "门户显示已认证，无需登录", final_url)
+        return LoginResult(
+            "already_online", "门户显示已认证，无需登录", _detail_url(final_url)
+        )
 
     from . import profiles as profiles_mod
 
@@ -2250,14 +2352,16 @@ def session_state(
     if (status or 0) >= 400:
         return None, f"门户 HTTP {status}"
     if looks_already_authenticated(final_url):
-        return True, f"门户跳转到成功页（{final_url}）"
+        return True, f"门户跳转到成功页（{_detail_url(final_url)}）"
     from . import profiles as profiles_mod
 
     profile, _ = profiles_mod.identify(page, final_url or base)
-    form = pick_login_form(parse_forms(page), profile)
+    # 审查 login-protocols-4：account 传进去，自定义字段名的门户才能认出登录表单
+    # （与 http_login 同口径）；否则可见文案含「登录成功」的登录页会被误判已认证。
+    form = pick_login_form(parse_forms(page), profile, account)
     # 审查 login-protocols-3：只有带密码框的表单才算「门户仍返回登录表单」，
     # 已登录成功页上的搜索/反馈/投票表单不能把会话判成未登录。
-    if form is not None and _form_has_password(form, profile):
+    if form is not None and _form_has_password(form, profile, account):
         return False, "门户仍返回登录表单"
     if _stop_requested(stop):
         return None, "收到停止指令，已中断门户复核"
@@ -2269,6 +2373,7 @@ def session_state(
             timeout=timeout,
             stop=stop,
             deadline=deadline,
+            account=account,
         )
         is not None
     ):

@@ -26,10 +26,9 @@ import uuid
 from http.cookiejar import CookieJar
 from typing import Any, Callable
 
-from . import bind as bind_mod
 from . import charset as charset_mod
 from . import stealth
-from . import tls as tls_mod
+from .probe import build_portal_opener, is_tls_verify_error
 from .urlsafe import safe_urlsplit
 
 ProgressCallback = Callable[[str, str], None]
@@ -57,11 +56,6 @@ class DrcomError(Exception):
     """Dr.COM ePortal 调用失败。"""
 
 
-class _NoProxy(urllib.request.ProxyHandler):
-    def __init__(self) -> None:
-        super().__init__({})
-
-
 def eportal_root(portal_url: str) -> str:
     """从门户地址推出 `/eportal` 根路径（保留非标准端口）。"""
     try:
@@ -77,13 +71,11 @@ def eportal_root(portal_url: str) -> str:
 
 
 def _opener(insecure: bool, cookies: CookieJar | None = None) -> urllib.request.OpenerDirector:
-    ctx = tls_mod.portal_context(insecure)
-    opener = urllib.request.build_opener(
-        _NoProxy(), urllib.request.HTTPCookieProcessor(cookies if cookies is not None else CookieJar()),
-        *bind_mod.handlers(ctx),
+    # 审查 login-protocols-1：直连 + 只认 http(s) 重定向的 opener
+    opener = build_portal_opener(
+        insecure, follow=True, cookies=cookies if cookies is not None else CookieJar()
     )
-    first = stealth.opener_headers()
-    opener.addheaders = first
+    opener.addheaders = stealth.opener_headers()
     return opener
 
 
@@ -242,7 +234,16 @@ def login(
     if stop is not None and stop.is_set():
         emit("fail", "收到停止指令，已中断 Dr.COM 登录")
         return "error", "收到停止指令，已中断 Dr.COM 登录", ""
-    rcn = fetch_rcn(opener, root, base, timeout)
+    try:
+        rcn = fetch_rcn(opener, root, base, timeout)
+    except DrcomError as exc:
+        # 审查 login-protocols-6：http 门户 302 到 https 自签时按 https 自动跳过
+        # 证书校验重试一次（与 http_login / probe 同口径）。
+        if insecure or not is_tls_verify_error(exc) or (stop is not None and stop.is_set()):
+            raise
+        insecure = True
+        opener = _opener(True, cookies)
+        rcn = fetch_rcn(opener, root, base, timeout)
     if stop is not None and stop.is_set():
         emit("fail", "收到停止指令，已中断 Dr.COM 登录")
         return "error", "收到停止指令，已中断 Dr.COM 登录", ""
@@ -279,7 +280,14 @@ def login(
         return "error", "收到停止指令，已中断 Dr.COM 登录", ""
     url = f"{root}/portal/login?{urllib.parse.urlencode(params)}"
     emit("submit", f"{'令牌已取到' if rcn else '旧版接口'}，提交登录（账号 {username}）")
-    status, text = _request(opener, url, method="POST", body={}, referer=base, xhr=True, timeout=timeout)
+    try:
+        status, text = _request(opener, url, method="POST", body={}, referer=base, xhr=True, timeout=timeout)
+    except DrcomError as exc:
+        if insecure or not is_tls_verify_error(exc) or (stop is not None and stop.is_set()):
+            raise
+        insecure = True
+        opener = _opener(True, cookies)
+        status, text = _request(opener, url, method="POST", body={}, referer=base, xhr=True, timeout=timeout)
     if stop is not None and stop.is_set():
         emit("fail", "收到停止指令，已中断 Dr.COM 登录")
         return "error", "收到停止指令，已中断 Dr.COM 登录", ""

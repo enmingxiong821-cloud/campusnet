@@ -588,12 +588,106 @@ def test_portal_rules_content_matches_signatures() -> None:
             ), (fam, content)
 
     # 编码条件：S2-01 与 S3-04 的 Accept-Encoding 约束必须两边一致
+    # 审查 detection-audit-13：pcre 收紧为 /^gzip, deflate$/i，与 Python/Sigma 的
+    # 精确（casefold）比较一致，不再放行 "gzip,deflate" / 多余空白。
     for fam in ("NET-S2-01", "NET-S3-04"):
         item = by_family[fam][0]
         text = "\n".join(rule_lines[fam])
         assert item["match"]["accept_encoding"] == ["gzip, deflate"]
         assert "http.accept_enc;" in text
-        assert r'pcre:"/^\s*gzip,\s*deflate\s*$/i"' in text
+        assert r'pcre:"/^gzip, deflate$/i"' in text
+        # UA pcre 必须 /i：与 Python/Sigma 的 casefold 子串一致，小写 UA 变体不能只被
+        # Sigma/Python 命中而 Suricata 漏告警
+        assert r'http.user_agent; pcre:"/(Chrome|Firefox|Edg)\//i"' in text
+
+    # 审查 detection-audit-13：query content 必须带 nocase（Python query_contains_* 与
+    # Sigma query|contains 都是 casefold），path content 保持大小写敏感与 Python 一致。
+    for fam in ("NET-S3-01", "NET-S3-02", "NET-S3-03", "NET-S3-05"):
+        text = "\n".join(rule_lines[fam])
+        query_values = [
+            str(v)
+            for s in by_family[fam]
+            for key in ("query_contains_all", "query_contains_any")
+            for v in (s["match"].get(key) or [])
+        ]
+        assert query_values, fam
+        for value in query_values:
+            assert re.search(
+                r'content:"' + re.escape(value) + r'";\s*nocase;', text, re.I
+            ), (fam, value)
+
+    # 审查 detection-audit-12：Sigma DET-S3-* / DET-S2-02 各 selection 的关键约束
+    # （method / path / query / body / UA / host / accept_encoding）必须与对应 NET-*
+    # 网络签名同构——旧同步测试只比 NET-* 与 portal.rules，DET-S3-01 缺
+    # program_index= 的漂移才发现不了。
+    rules = {r["id"]: r for r in sigma_lite.load_rules(sig.DEFAULT_RULES)}
+    by_id = {item["id"]: item for item in signatures}
+
+    def _sigma_values(sel: dict, field: str, want_all: bool | None = None) -> list[str]:
+        for spec_key, expected in sel.items():
+            bits = spec_key.split("|")
+            if bits[0] != field:
+                continue
+            mods = bits[1:]
+            if want_all is not None and want_all != ("all" in mods):
+                continue
+            vals = expected if isinstance(expected, list) else [expected]
+            return [str(v) for v in vals]
+        return []
+
+    sigma_pairs = [
+        ("DET-S3-01", "selection_config", "NET-S3-01A"),
+        ("DET-S3-01", "selection_login", "NET-S3-01B"),
+        ("DET-S3-02", "selection_challenge", "NET-S3-02A"),
+        ("DET-S3-02", "selection_login", "NET-S3-02B"),
+        ("DET-S3-03", "selection_pageinfo", "NET-S3-03A"),
+        ("DET-S3-03", "selection_login", "NET-S3-03B"),
+        ("DET-S3-04", "selection", "NET-S3-04"),
+        ("DET-S3-05", "selection_login", "NET-S3-05"),
+        ("DET-S2-02", "selection", "NET-S2-01"),
+    ]
+    for rid, sel_name, net_id in sigma_pairs:
+        sel = rules[rid]["detection"][sel_name]
+        match = by_id[net_id]["match"]
+        sigma_methods = [str(sel["method"]).upper()] if "method" in sel else []
+        assert sigma_methods == list(match.get("method") or []), (rid, sel_name)
+        assert _sigma_values(sel, "path", want_all=False) == list(
+            match.get("path_suffix") or []
+        ), (rid, sel_name)
+        for field in ("query", "body"):
+            # Sigma 单值 `|contains` 与 NET 的 *_contains_all/*_contains_any 单元素写法
+            # 语义等价（NET-S3-05 把单个 method=login 写在 all 键下），按值集合比对。
+            sigma_all = sorted(
+                v.casefold() for v in _sigma_values(sel, field, want_all=True)
+            )
+            sigma_single = sorted(
+                v.casefold() for v in _sigma_values(sel, field, want_all=False)
+            )
+            net_all = sorted(
+                str(v).casefold() for v in (match.get(f"{field}_contains_all") or [])
+            )
+            net_any = sorted(
+                str(v).casefold() for v in (match.get(f"{field}_contains_any") or [])
+            )
+            assert sigma_all + sigma_single != [] or not (net_all + net_any), (
+                rid, sel_name, field
+            )
+            assert sorted(sigma_all + sigma_single) == sorted(net_all + net_any), (
+                rid, sel_name, field, sigma_all, sigma_single, net_all, net_any
+            )
+            if len(sigma_single) > 1:
+                assert sigma_single == net_any, (rid, sel_name, field)
+            if len(sigma_all) > 1:
+                assert sigma_all == net_all, (rid, sel_name, field)
+        assert sorted(
+            v.casefold() for v in _sigma_values(sel, "user_agent")
+        ) == sorted(str(v).casefold() for v in (match.get("user_agent_contains") or []))
+        assert sorted(
+            v.casefold() for v in _sigma_values(sel, "host")
+        ) == sorted(str(v).casefold() for v in (match.get("host") or []))
+        assert sorted(
+            v.casefold() for v in _sigma_values(sel, "accept_encoding")
+        ) == sorted(str(v).casefold() for v in (match.get("accept_encoding") or []))
 
 
 class _FakeResponse:

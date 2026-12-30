@@ -498,7 +498,7 @@ def test_relaunch_elevated_injects_psmodulepath_and_pwsh_fallback(monkeypatch) -
 
     assert menu_mod._relaunch_elevated(["power", "off"]) == 0
     assert seen["args"][0] == "/usr/bin/pwsh"
-    assert "PowerShell\\v1.0\\Modules" in seen["kwargs"]["env"]["PSModulePath"]
+    assert "powershell\\v1.0\\modules" in seen["kwargs"]["env"]["PSModulePath"].lower()
 
 
 def test_register_bootstart_aborts_on_interrupt(monkeypatch) -> None:  # noqa: ANN001

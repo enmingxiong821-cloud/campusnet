@@ -14,6 +14,7 @@ import base64
 import hashlib
 import os
 import secrets
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -259,6 +260,71 @@ def generate_self_signed(
     return _pem("CERTIFICATE", cert), _pem("RSA PRIVATE KEY", _pkcs1_private(key))
 
 
+def _cert_pair_valid(cert_path: Path, key_path: Path) -> bool:
+    """证书与私钥是否成对且可加载（审查 review6 security-core-4）。
+
+    只看文件存在会沿用写坏/截断/不匹配的 cert/key，随后 serve --tls 每次都在
+    load_cert_chain 失败退出。这里用 OpenSSL 真加载一遍（同时校验配对），失败即
+    视为损坏。校验用 SECLEVEL=0：测试/旧配置可能用 1024 位密钥，OpenSSL 3 默认
+    安全级别会以 EE_KEY_TOO_SMALL 拒绝，但不影响校验 PEM 结构与配对关系。
+    """
+    try:
+        import ssl as _ssl
+    except ImportError:  # pragma: no cover - ssl 是标准库
+        return False
+    try:
+        ctx = _ssl.SSLContext(_ssl.PROTOCOL_TLS_SERVER)
+        try:
+            ctx.set_ciphers("DEFAULT:@SECLEVEL=0")
+        except _ssl.SSLError:  # pragma: no cover - 老 OpenSSL 没有 SECLEVEL
+            pass
+        ctx.load_cert_chain(str(cert_path), str(key_path))
+    except (OSError, _ssl.SSLError, ValueError):
+        return False
+    return True
+
+
+def _backup_corrupt(path: Path) -> Path:
+    """把损坏的 cert/key 改名成 .corrupt-<ts> 备份，不静默删除（审查 review6 security-core-4）。"""
+    stamp = int(time.time())
+    backup = path.with_name(f"{path.name}.corrupt-{stamp}")
+    counter = 1
+    while backup.exists():
+        backup = path.with_name(f"{path.name}.corrupt-{stamp}-{counter}")
+        counter += 1
+    os.replace(path, backup)
+    return backup
+
+
+def _atomic_write(path: Path, text: str, *, private: bool = False) -> None:
+    """同目录临时文件 + os.replace 原子落盘（审查 review6 security-core-4）。
+
+    旧实现 key 用 O_TRUNC 直写、cert 用 write_text：进程在两步之间或写 cert 中途
+    被杀会留下截断/不匹配的证书对。这里两个文件都先写临时文件再原子替换。
+    """
+    data = text.encode("ascii")
+    tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}-{secrets.token_hex(4)}")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    try:
+        fd = os.open(tmp, flags, 0o600 if private else 0o644)
+        try:
+            os.write(fd, data)
+            try:
+                os.fsync(fd)
+            except OSError:  # pragma: no cover - 某些文件系统不支持 fsync
+                pass
+        finally:
+            os.close(fd)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
 def ensure_self_signed(
     cert_path: Path,
     key_path: Path,
@@ -267,25 +333,29 @@ def ensure_self_signed(
     days: int = 825,
     bits: int = 2048,
 ) -> tuple[Path, Path]:
-    """证书与私钥缺任一就重新生成一对；已存在则原样返回（私钥权限照样收紧）。"""
+    """证书与私钥缺任一、或已存在但损坏/不匹配时重新生成；有效则原样返回。"""
     cert_path = Path(cert_path)
     key_path = Path(key_path)
     if cert_path.is_file() and key_path.is_file():
-        # 审查 security-core-4：从备份/旧机拷来的 key.pem 可能是 0644，以前直接
-        # return 永远不收紧；这里与 crypto._restrict_key_permissions / auth 令牌
-        # 同一口径，收紧失败拒绝继续（这把私钥能解局域网的 HTTPS 控制台流量）。
-        _restrict_key_permissions(key_path)
-        return cert_path, key_path
+        if _cert_pair_valid(cert_path, key_path):
+            # 审查 security-core-4：从备份/旧机拷来的 key.pem 可能是 0644，以前直接
+            # return 永远不收紧；这里与 crypto._restrict_key_permissions / auth 令牌
+            # 同一口径，收紧失败拒绝继续（这把私钥能解局域网的 HTTPS 控制台流量）。
+            _restrict_key_permissions(key_path)
+            return cert_path, key_path
+        # 审查 review6 security-core-4：坏文件改名备份后重新生成，serve --tls 能自愈。
+        _backup_corrupt(cert_path)
+        _backup_corrupt(key_path)
     cert_pem, key_pem = generate_self_signed(hosts=hosts, days=days, bits=bits)
     cert_path.parent.mkdir(parents=True, exist_ok=True)
     key_path.parent.mkdir(parents=True, exist_ok=True)
     if key_path.exists():
-        # 先收紧再截断覆写：权限收不紧就拒绝继续，也不留下被 O_TRUNC 清空的私钥。
+        # 先收紧再覆写：权限收不紧就拒绝继续，也不留下被清空的私钥。
         _restrict_key_permissions(key_path)
-    _write_private(key_path, key_pem)
+    _atomic_write(key_path, key_pem, private=True)
     # os.open 的 mode 只在新建时生效（且受 umask 影响），写完再统一收紧一次。
     _restrict_key_permissions(key_path)
-    cert_path.write_text(cert_pem, encoding="ascii")
+    _atomic_write(cert_path, cert_pem)
     return cert_path, key_path
 
 

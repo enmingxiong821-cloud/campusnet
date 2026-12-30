@@ -77,6 +77,86 @@ def test_cred_passphrase_prompt_eof_cancels_cleanly(  # noqa: ANN001
     assert not (tmp_path / "c.json").exists()
 
 
+# ---------- tests-quality-3：_read_passphrase(confirm=True) 的第二问/不一致/空串与可打印性判定 ----------
+
+
+def test_read_passphrase_confirm_matching_returns_first(monkeypatch) -> None:  # noqa: ANN001
+    """tests-quality-3：两次输入一致时返回第一问的口令，且第二问带「确认」提示。"""
+    prompts: list[str] = []
+    answers = iter(["s3cret", "s3cret"])
+
+    def fake_getpass(prompt: str = "") -> str:
+        prompts.append(prompt)
+        return next(answers)
+
+    monkeypatch.setattr("getpass.getpass", fake_getpass)
+    assert account_cli._read_passphrase("", "设置导出密码：", confirm=True) == "s3cret"
+    assert len(prompts) == 2 and "确认" in prompts[1]
+
+
+@pytest.mark.parametrize("exc_type", [EOFError, KeyboardInterrupt])
+def test_read_passphrase_confirm_second_prompt_eof_cancels_cleanly(
+    monkeypatch, capsys: pytest.CaptureFixture, exc_type: type[BaseException]  # noqa: ANN001
+) -> None:
+    """tests-quality-3：确认问上 EOF / Ctrl+C 按取消退 2，无 traceback。"""
+    answers = iter(["first-pass"])
+
+    def fake_getpass(prompt: str = "") -> str:
+        try:
+            return next(answers)
+        except StopIteration:
+            raise exc_type() from None
+
+    monkeypatch.setattr("getpass.getpass", fake_getpass)
+    with pytest.raises(SystemExit) as excinfo:
+        account_cli._read_passphrase("", "设置导出密码：", confirm=True)
+    err = capsys.readouterr().err
+    assert excinfo.value.code == 2
+    assert "未读到确认口令" in err and "已取消" in err and "Traceback" not in err
+
+
+def test_read_passphrase_confirm_mismatch_cancels_cleanly(
+    monkeypatch, capsys: pytest.CaptureFixture  # noqa: ANN001
+) -> None:
+    """tests-quality-3：两次输入不一致退 2 并提示「两次输入不一致」。"""
+    answers = iter(["first", "second"])
+    monkeypatch.setattr("getpass.getpass", lambda prompt="": next(answers))
+    with pytest.raises(SystemExit) as excinfo:
+        account_cli._read_passphrase("", "设置导出密码：", confirm=True)
+    err = capsys.readouterr().err
+    assert excinfo.value.code == 2
+    assert "两次输入不一致" in err and "Traceback" not in err
+
+
+def test_read_passphrase_empty_first_cancels_cleanly(
+    monkeypatch, capsys: pytest.CaptureFixture  # noqa: ANN001
+) -> None:
+    """tests-quality-3：第一问返回空串退 2，不再去问确认。"""
+    calls: list[str] = []
+    monkeypatch.setattr(
+        "getpass.getpass", lambda prompt="": (calls.append(prompt) or "")
+    )
+    with pytest.raises(SystemExit) as excinfo:
+        account_cli._read_passphrase("", "设置导出密码：", confirm=True)
+    err = capsys.readouterr().err
+    assert excinfo.value.code == 2
+    assert "口令不能为空" in err and "Traceback" not in err
+    assert len(calls) == 1
+
+
+def test_plausible_passphrase_text_boundaries() -> None:
+    """tests-quality-3：空串/非白名单 Unicode 判假；中文标点、全角、Latin-1 判真。"""
+    plausible = account_cli._plausible_passphrase_text
+    assert plausible("") is False
+    assert plausible("p@ss W0rd\t\r\n") is True
+    assert plausible("口令、测试—！") is True  # CJK + 中文标点(3000-303F/2000-206F) + 全角
+    assert plausible("ＡＢＣ１２３") is True  # 全角形式（FF00-FFEF）
+    assert plausible("café") is True  # Latin-1 可打印
+    assert plausible("가") is False  # 韩文音节（GBK 误按 UTF-16 解的典型落点）
+    assert plausible("\ue000") is False  # 私用区
+    assert plausible("\ua000") is False  # 彝文
+
+
 # ---------- cli-api-2：egress 参数校验与 --json 错误体 ----------
 
 

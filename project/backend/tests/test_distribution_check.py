@@ -207,10 +207,13 @@ def test_distribution_source_covers_every_shipped_file():
 
 
 def test_distribution_source_excludes_repo_only_files():
-    """留在仓库里、不进包的东西不要白扫一遍（内部文档还带本机绝对路径）。"""
+    """留在仓库里、不进包的东西不要白扫一遍（内部文档还带本机绝对路径）。
+
+    review6 dev-process-1：utils/mock_portal.py 随源码 zip 发（release.yml 的
+    `cp -r project utils plugins …`），不再是「留在仓库里」的样本，已移到扫描面。
+    """
     skipped = [
         "project/backend/tests/test_probe.py",
-        "utils/mock_portal.py",
         "utils/_tmp/portal.js",
         "utils/tmp/capture.py",
         "doc/工作状态存档.md",

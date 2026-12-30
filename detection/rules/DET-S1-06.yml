@@ -3,7 +3,7 @@ title: macOS LaunchAgent/LaunchDaemon plist 被写入 campusnet 自启项
 status: experimental
 author: campusnet detection engineering
 date: 2026/12/27
-description: bootstart 在 macOS 上写 LaunchAgent（~/Library/LaunchAgents/com.campusnet.autostart.plist）或系统级 LaunchDaemon（/Library/LaunchDaemons/com.campusnet.daemon.plist），ProgramArguments 指向 python 或冻结程序拉起 serve。审查 detection-audit-8：主机侧自启规则原先只覆盖 Windows，补齐 macOS 载体。
+description: bootstart 在 macOS 上写 LaunchAgent（~/Library/LaunchAgents/com.campusnet.autostart.plist）或系统级 LaunchDaemon（/Library/LaunchDaemons/com.campusnet.daemon.plist），ProgramArguments 指向 python 或冻结程序拉起 serve。审查 detection-audit-8：主机侧自启规则原先只覆盖 Windows，补齐 macOS 载体。审查 detection-audit-1：_write_entry 先写 .<name>.tmp 再 replace，TargetFilename 须覆盖 .plist.tmp。
 references:
 - https://attack.mitre.org/techniques/T1543/001/
 tags:
@@ -17,6 +17,8 @@ detection:
     TargetFilename|endswith:
     - com.campusnet.autostart.plist
     - com.campusnet.daemon.plist
+    # 原子写临时名（bootstart._write_entry: .<name>.tmp），file_event 只记临时文件创建
+    - .plist.tmp
     Image|endswith:
     - /python
     - /python3

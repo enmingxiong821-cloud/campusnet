@@ -51,10 +51,18 @@ def validate_account(account: Account) -> str | None:
     if not account.portal_url and not link_mode:
         return "门户地址不能为空"
     if account.portal_url:
+        # 审查 review6 security-core-1：与 server._endpoint_of 同口径——含反斜杠/
+        # 空白/控制字符或 userinfo 的门户地址在 Chromium 眼里可能落到另一个主机
+        # （反斜杠截断 authority），凭据导入（CLI 路径）不能绕过 API 的 400 校验。
+        url = str(account.portal_url)
+        if any(ch == "\\" or ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
+            return "门户地址不能包含反斜杠、空白或控制字符"
         try:
-            parsed = safe_urlsplit(account.portal_url)
+            parsed = safe_urlsplit(url)
         except ValueError:
             return "门户地址格式不合法"
+        if parsed.username is not None or parsed.password is not None:
+            return "门户地址不能包含 userinfo（user:pass@）"
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
             return "门户地址必须是 http:// 或 https:// 开头的绝对地址"
     if account.probe_url:
@@ -241,16 +249,33 @@ def _account_from_record(item: object) -> tuple[Account | None, str]:
     """
     if not isinstance(item, dict):
         return None, "记录不是 JSON 对象"
+
+    def take(key: str, default: Any = "") -> Any:
+        # 审查 security-surface-5：显式 JSON null 与缺省同义——以前 str(None) 会把
+        # username / password / 字段名写成字面量 "None" 覆盖已有账号；与
+        # server._account_from_payload 的 take() 同口径。
+        value = item.get(key, default)
+        return default if value is None else value
+
     try:
-        name = str(item.get("name", "")).strip()
-        portal_url = str(item.get("portal_url", "")).strip()
-        username = str(item.get("username", "")).strip()
+        name = str(take("name", "")).strip()
+        portal_url = str(take("portal_url", "")).strip()
+        username = str(take("username", "")).strip()
         # 审查 security-core-4：portal_url / username 是否必填交给下面的
         # validate_account（pppoe/dot1x 允许空 portal_url，API 也允许空 username），
         # 这里只留名称预检，避免导出→导入静默丢掉合法账号。
         if not name:
             return None, "缺少账号名称"
-        probe_url = str(item.get("probe_url") or "").strip() or Account.probe_url
+        # 审查 security-surface-5：密码与 server 口径一致——只接受字符串或 JSON null，
+        # null/缺省 = 空密码，非字符串（数字/布尔）按单条跳过而不是 str() 成怪值。
+        raw_pass = item.get("password")
+        if raw_pass is None:
+            password = ""
+        elif not isinstance(raw_pass, str):
+            return None, "password 必须是字符串"
+        else:
+            password = raw_pass
+        probe_url = str(take("probe_url", "") or "").strip() or Account.probe_url
         raw_retries = item.get("max_retries")
         if raw_retries in (None, ""):
             max_retries = 3
@@ -262,20 +287,22 @@ def _account_from_record(item: object) -> tuple[Account | None, str]:
                 # OverflowError）按单条跳过，不能让整批 import_accounts 崩掉。
                 return None, "max_retries 必须是整数"
         max_retries = max(MIN_RETRIES, min(MAX_RETRIES, max_retries))
+        raw_enabled = take("enabled", True)
+        enabled = raw_enabled if isinstance(raw_enabled, bool) else bool(raw_enabled)
         account = Account(
             name=name,
             portal_url=portal_url,
             probe_url=probe_url,
             username=username,
-            password=str(item.get("password", "")),
-            username_field=str(item.get("username_field", "")),
-            password_field=str(item.get("password_field", "")),
-            password_mode=str(item.get("password_mode") or "plain"),
-            login_mode=str(item.get("login_mode") or "http"),
-            interface=str(item.get("interface") or "").strip(),
-            submit_button=str(item.get("submit_button", "")),
+            password=password,
+            username_field=str(take("username_field", "")),
+            password_field=str(take("password_field", "")),
+            password_mode=str(take("password_mode", "") or "plain"),
+            login_mode=str(take("login_mode", "") or "http"),
+            interface=str(take("interface", "") or "").strip(),
+            submit_button=str(take("submit_button", "")),
             max_retries=max_retries,
-            enabled=bool(item.get("enabled", True)),
+            enabled=enabled,
         )
     except (TypeError, ValueError) as exc:
         return None, f"字段类型不合法：{exc}"
@@ -284,7 +311,7 @@ def _account_from_record(item: object) -> tuple[Account | None, str]:
         return None, reason
     extra = item.get("extra_fields")
     account.extra_fields = (
-        {str(key): str(value) for key, value in extra.items()}
+        {str(key): ("" if value is None else str(value)) for key, value in extra.items()}
         if isinstance(extra, dict)
         else {}
     )

@@ -7,9 +7,7 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
-
 from campusnet import eportal, portal
-from campusnet.portal import LoginResult
 from campusnet.probe import ProbeResult
 from campusnet.storage import Account
 
@@ -367,16 +365,17 @@ def test_eportal_login_follows_302_to_success(eportal_server) -> None:  # noqa: 
 
 
 def test_request_unreachable_returns_zero() -> None:
-    """_request 的 URLError/OSError 分支：连不上返回 (0, '') 而不是抛异常（审查 P2-51）。"""
-    import socket
+    """_request 的 URLError/OSError 分支：连不上返回 (0, '') 而不是抛异常（审查 P2-51）。
 
-    sock = socket.socket()
-    sock.bind(("127.0.0.1", 0))
-    port = sock.getsockname()[1]
-    sock.close()
-    status, text = eportal._request(
-        eportal._opener(False), f"http://127.0.0.1:{port}/eportal/", timeout=1
-    )
+    tests-quality-6：不真连 127.0.0.1 的死端口——Windows 连接被拒要等 ~1s。
+    """
+    import urllib.error
+
+    class _RefusedOpener:
+        def open(self, request, timeout=None):  # noqa: ANN001, ANN201
+            raise urllib.error.URLError(ConnectionRefusedError(111, "Connection refused"))
+
+    status, text = eportal._request(_RefusedOpener(), "http://127.0.0.1:1/eportal/", timeout=1)
     assert status == 0 and text == ""
 
 

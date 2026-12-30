@@ -13,6 +13,11 @@ python utils/run.py console      # 在浏览器打开控制台（局域网访问
 
 ## 测试
 
+> 本节命令面向 `git clone` 下来的仓库：测试目录（`project/backend/tests`、`detection`、
+> `audit`）与 `pyproject.toml` 只随仓库提供。Release 页的源码 zip 不含它们（测试目录在
+> 打包时被删、`pyproject.toml` 也不入包），解压后照抄下面的 pytest 命令会报
+> `file or directory not found`；要跑测试请 clone 仓库。
+
 ```bash
 # 后端全量（CI 同款命令，含 detection / audit 测试目录）
 python -m pytest project/backend/tests detection audit -q

@@ -145,13 +145,21 @@ def _scrub_mapping(
         }
     if isinstance(value, list):
         return [_scrub_mapping(item, forms, masked, key) for item in value]
-    if not isinstance(value, str):
-        return value
     low = key.lower()
     if low and any(hint in low for hint in _SENSITIVE_VALUE_HINTS):
-        if value not in ("", "***") and not _has_placeholder(value):
-            masked.append(key)
-            return "***"
+        # 审查 security-surface-4：敏感键判断要先于类型判断——JSON 里的数字 token /
+        # sessionId / 验证码以前在 isinstance(value, str) 处被原样返回，随模板落库；
+        # 命中敏感键的非占位符值不论 str/int/float/bool 一律打码（None 保持原样）。
+        if isinstance(value, str):
+            if value not in ("", "***") and not _has_placeholder(value):
+                masked.append(key)
+                return "***"
+            return value
+        if value is None:
+            return value
+        masked.append(key)
+        return "***"
+    if not isinstance(value, str):
         return value
     text = _scrub_text(value, forms)
     text, hit = _scrub_kv(text)
@@ -517,6 +525,42 @@ def _templated_userinfo(
     if netloc == parts.netloc:
         return url, False
     return urlunsplit(parts._replace(netloc=netloc)), masked
+
+
+def strip_url_userinfo(url: str) -> str:
+    """剥掉 URL netloc 里的 userinfo，保留 scheme/host/path/query。
+
+    审查 security-surface-2：抓包模板本身就是 ``[[USER]]:[[PW]]@host`` 形态，回放时
+    render_value 会还原成明文密码；回显、落盘与进度事件前必须先经过这里。
+    """
+    raw = str(url or "")
+    try:
+        parts = safe_urlsplit(raw)
+    except ValueError:
+        return raw.rsplit("@", 1)[-1]
+    netloc = parts.netloc
+    if "@" in netloc:
+        netloc = netloc.rsplit("@", 1)[1]
+    if netloc == parts.netloc:
+        return raw
+    return urlunsplit(parts._replace(netloc=netloc))
+
+
+def display_url(url: str) -> str:
+    """给进度回显/日志用的地址：去 userinfo、查询串与片段（审查 security-surface-2）。
+
+    与 portal._detail_url 同口径只留 scheme://host[:port]/path，避免回放请求地址里的
+    明文 userinfo 与查询串票据进入 /api/progress、events 与日志。
+    """
+    raw = str(url or "")
+    try:
+        parts = safe_urlsplit(raw)
+    except ValueError:
+        return raw.split("?", 1)[0].split("#", 1)[0].rsplit("@", 1)[-1]
+    netloc = parts.netloc
+    if "@" in netloc:
+        netloc = netloc.rsplit("@", 1)[1]
+    return urlunsplit((parts.scheme, netloc, parts.path, "", ""))
 
 
 def _landing_from(parsed: ParsedCurl) -> str:

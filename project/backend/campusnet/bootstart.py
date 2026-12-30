@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import ipaddress
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -204,11 +205,26 @@ def _child_env_with_modules(base: dict[str, str] | None = None) -> dict[str, str
     于是 ScheduledTasks / Microsoft.PowerShell.Security 这些自带模块会加载失败。
     """
     env = dict(os.environ if base is None else base)
-    current = env.get("PSModulePath", "")
+    # 审查 ops-platform-1：Windows 上环境变量名大小写不敏感，dict(os.environ) 的键
+    # 全是大写（PSMODULEPATH）。原来用大小写敏感的 get("PSModulePath") 会落空，
+    # 于是又新建一个仅大小写不同的 PSModulePath 键——子进程拿到重复变量，PowerShell
+    # 取到的是新写的那条，父进程继承的 PSModulePath（含用户自定义模块目录）反而丢了。
+    # 所以按大小写无关匹配现有键：写回同一个键并清掉其它大小写变体。
+    keys = [k for k in env if k.lower() == "psmodulepath"]
+    parts: list[str] = []
+    for k in keys:
+        value = env.get(k, "")
+        if value and value not in parts:
+            parts.append(value)
+    current = ";".join(parts)
     if WINDOWS_PS_MODULES.lower() not in current.lower():
-        env["PSModulePath"] = (
-            f"{current};{WINDOWS_PS_MODULES}" if current else WINDOWS_PS_MODULES
-        )
+        current = f"{current};{WINDOWS_PS_MODULES}" if current else WINDOWS_PS_MODULES
+    for k in keys:
+        del env[k]
+    # 统一写回规范大小写 PSModulePath：不同宿主传进来的键大小写不一样（cmd/PowerShell
+    # 多为 PSModulePath，Git Bash 是 PSMODULEPATH），写回唯一规范键既避免重复变量，也
+    # 让各端父进程继承的 PSModulePath 内容都保留在同一条里。
+    env["PSModulePath"] = current
     return env
 
 
@@ -332,6 +348,80 @@ def task_enabled() -> bool | None:
         if parsed is not None:
             return parsed
     return _task_state_via_powershell()
+
+
+def _xml_field(block: str, tag: str) -> str | None:
+    """从一小段任务计划 XML 里取某个标签的文本；标签缺失返回 None，空标签返回空串。"""
+    match = re.search(rf"<{tag}>(.*?)</{tag}>", block, re.DOTALL)
+    if not match:
+        if re.search(rf"<{tag}\s*/>", block):
+            return ""
+        return None
+    return saxutils.unescape(match.group(1).strip(), {"&quot;": '"', "&apos;": "'"})
+
+
+def _task_action_from_xml(text: str) -> tuple[str, str] | None:
+    """从 schtasks /Query /TN ... /XML 里读第一个 Exec 动作的 (Command, Arguments)。
+
+    审查 ops-platform-5：XML 标签名不随系统语言变（和 task_enabled 读 <Settings>
+    同一个理由）。读不到 Command 返回 None，由调用方按「无法核对」处理。
+    """
+    start = text.find("<Actions")
+    end = text.find("</Actions>", start + 1)
+    block = text[start:end] if start >= 0 and end > start else text
+    exec_match = re.search(r"<Exec\b[^>]*>(.*?)</Exec>", block, re.DOTALL)
+    body = exec_match.group(1) if exec_match else block
+    command = _xml_field(body, "Command")
+    if not command:
+        return None
+    arguments = _xml_field(body, "Arguments")
+    return command, arguments or ""
+
+
+def _task_action_via_powershell() -> tuple[str, str] | None:
+    """schtasks XML 读不到时的兜底：用 Get-ScheduledTask 取 Actions[0]。"""
+    if not powershell_exe():
+        return None
+    script = (
+        "$ErrorActionPreference = 'Stop';"
+        f"$a = (Get-ScheduledTask -TaskName {_ps_quote(TASK_NAME)} -ErrorAction Stop).Actions[0];"
+        "Write-Output ('EXEC=' + $a.Execute);"
+        "Write-Output ('ARGS=' + $a.Arguments)"
+    )
+    ok, output = _run_powershell_script(script)
+    if not ok:
+        return None
+    facts = _parse_task_facts(output)
+    exe = facts.get("EXEC", "").strip()
+    if not exe:
+        return None
+    return exe, facts.get("ARGS", "").strip()
+
+
+def task_action_args() -> tuple[str, str] | None:
+    """读取已注册计划任务当前的动作 (Execute, Arguments)；读不到返回 None。
+
+    审查 ops-platform-5：auto 重装沿用已有计划任务前要拿它的启动参数和本次
+    task_action(host, port) 比对——否则改过端口后仍沿用旧任务，开机监听旧端口。
+    优先用 schtasks /Query /TN ... /XML（标签名语言无关），失败再退 PowerShell。
+    """
+    if platform_name() != "windows" or not shutil.which("schtasks"):
+        return None
+    ok, text = _run_quiet(["schtasks", "/Query", "/TN", TASK_NAME, "/XML"])
+    if ok and text.strip():
+        parsed = _task_action_from_xml(text)
+        if parsed is not None:
+            return parsed
+    return _task_action_via_powershell()
+
+
+def _task_action_matches(current: tuple[str, str], expected: tuple[str, str]) -> bool:
+    """已注册任务的 (Execute, Arguments) 是否与本次要注册的一致。"""
+    cur_exe, cur_args = current
+    exp_exe, exp_args = expected
+    left = os.path.normcase(cur_exe.strip().strip('"'))
+    right = os.path.normcase(exp_exe.strip().strip('"'))
+    return left == right and cur_args.strip() == exp_args.strip()
 
 
 def _looks_like_permission_denied(message: str) -> bool:
@@ -585,6 +675,10 @@ def windows_launcher_text(host: str = API_HOST, port: int = API_PORT) -> str:
     logging_setup 会把 print 双写进 database/logs/ 的按天文件（有保留策略），
     这里再重定向既让每条输出写两遍，又留下一个永不轮转的 autostart.log。
     """
+    # 审查 ops-platform-2：cd 的路径里如果有 `%`（目录名带 % 或字面量 %TEMP%），
+    # 批处理同样会展开——不转义的话 cd 失败、服务从调用方目录启动，和下面 start
+    # 行一样按 .cmd 规则把 % 写成 %%。
+    root_literal = str(ROOT).replace("%", "%%")
     # cmd 的 .cmd 里 `%` 在双引号内照样展开（要写 %%）；
     # `& | < > ^` 在双引号内安全。所以每个参数都加引号，并转义 %。
     command = " ".join(
@@ -593,7 +687,7 @@ def windows_launcher_text(host: str = API_HOST, port: int = API_PORT) -> str:
     return (
         "@echo off\r\n"
         "chcp 65001 >nul\r\n"
-        f'cd /d "{ROOT}"\r\n'
+        f'cd /d "{root_literal}"\r\n'
         "set PYTHONIOENCODING=utf-8\r\n"
         "set PYTHONUTF8=1\r\n"
         f'start "" {command}\r\n'
@@ -813,32 +907,77 @@ def install(
         # 审查 ops-platform-8：auto 模式在已有「无需登录」计划任务时不能再写启动文件夹
         # .cmd——那正是旧代码自己随后会警告的「两种载体并存、登录时各拉一份」；
         # 而且旧提示让人「先 bootstart uninstall 再重装」，uninstall 会把计划任务
-        # 一起删掉，等于把无需登录的载体换成登录后载体。这里沿用计划任务，顺手清理旧 .cmd。
+        # 一起删掉，等于把无需登录的载体换成登录后载体。
+        # 审查 ops-platform-5：沿用前必须核对已注册任务的启动参数是不是本次的
+        # host/port——改过端口后旧任务仍指向旧端口，不能退 0 说「沿用」。
+        # 审查 fix-regressions-4：先查任务启用状态；只有确认任务启用（会运行）时才删
+        # 旧 .cmd，被禁用/查不清时保留（或补写）启动文件夹载体，别把唯一能工作的也删了。
+        launcher = _windows_launcher_path()
+        state = task_enabled()
+        expected = task_action(host, port)
+        current = task_action_args()
+        if current is not None and not _task_action_matches(current, expected):
+            # 参数不一致：按本次参数重新注册（auto 没给密码时走 S4U）。
+            ok, message = register_task(host, port, password)
+            if ok:
+                detail = (
+                    f"检测到已注册计划任务「{TASK_NAME}」的启动参数与本次 host/port "
+                    "不一致，已按本次参数重新注册计划任务（开机触发，无需登录即运行）"
+                )
+                if launcher.exists():
+                    try:
+                        launcher.unlink()
+                        detail += "；已清理启动文件夹里的旧脚本"
+                    except OSError:
+                        detail += f"；启动文件夹里还有旧脚本删不掉：{launcher}，请手动删除"
+                return BootStatus(True, True, None, detail, True, effective=True)
+            detail = (
+                f"已注册计划任务「{TASK_NAME}」的启动参数指向旧的 host/port"
+                f"（与本次 {host}:{port} 不一致），自动重新注册失败：{message}；"
+                "请用管理员权限执行 bootstart install --mode task 按新参数重注册"
+                f"（或先 schtasks /Delete /TN {TASK_NAME} /F 再重装）"
+            )
+            return BootStatus(True, False, None, detail, False, effective=False)
         detail = (
             f"已注册计划任务「{TASK_NAME}」（开机触发，无需登录即运行），"
             "沿用现有计划任务，不再写启动文件夹载体"
         )
-        launcher = _windows_launcher_path()
-        if launcher.exists():
-            try:
-                launcher.unlink()
-                detail += "；已清理启动文件夹里的旧脚本"
-            except OSError:
-                detail += f"；启动文件夹里还有旧脚本删不掉：{launcher}，请手动删除"
-        effective = True
-        state = task_enabled()
+        if current is None:
+            detail += "（无法读取该计划任务的启动参数，未能核对 host/port 是否与本次一致）"
+        if state is True:
+            if launcher.exists():
+                try:
+                    launcher.unlink()
+                    detail += "；已清理启动文件夹里的旧脚本"
+                except OSError:
+                    detail += f"；启动文件夹里还有旧脚本删不掉：{launcher}，请手动删除"
+            return BootStatus(True, True, None, detail, True, effective=True)
+        # state 为 False（任务被禁用）或 None（无法确认是否启用）：任务不会/不确定会
+        # 运行，不能把启动文件夹载体删掉——保留并按本次 host/port 补写（或改写），
+        # 登录后仍能拉起服务（审查 fix-regressions-4）。
+        try:
+            existed = launcher.exists()
+            _write_entry(launcher, windows_launcher_text(host, port))
+            launcher_note = (
+                "；保留了启动文件夹里的登录脚本（登录后仍会拉起）"
+                if existed
+                else "；已补写启动文件夹登录脚本（登录后仍会拉起）"
+            )
+        except OSError as exc:
+            launcher_note = (
+                f"；启动文件夹脚本写入失败：{type(exc).__name__}: {exc}，"
+                "登录后不会自启，请手动检查该目录权限"
+            )
         if state is False:
             # 计划任务被禁用时沿用不等于生效：如实报，别再把「已注册」说成会运行。
-            effective = False
             detail += (
                 "；但该计划任务已被禁用——开机时不会运行，"
                 f"用 schtasks /Change /TN {TASK_NAME} /ENABLE 启用，"
                 "或重新执行 bootstart install --mode task"
             )
-        elif state is None:
-            effective = False
+        else:
             detail += "；但无法确认该计划任务是否已启用，请在任务计划程序里确认"
-        return BootStatus(True, True, None, detail, True, effective=effective)
+        return BootStatus(True, True, None, detail + launcher_note, True, effective=False)
     systemctl = shutil.which("systemctl") if name == "linux" else None
     desktop_note = ""
     try:
@@ -1118,13 +1257,20 @@ def status() -> BootStatus:
                 "请在任务计划程序里确认它没有被禁用"
             )
         # 审查 P3-90：两种载体并存时不能只报任务，启动文件夹里的旧脚本也要点出来。
+        # 审查 fix-regressions-4：任务被禁用/状态未知时，启动文件夹脚本不是「多余的
+        # 重复载体」，而是当前唯一会在登录后拉起服务的载体，别再建议删它。
         launcher = _windows_launcher_path()
         if launcher.exists():
-            detail += (
-                f"；启动文件夹里还有旧的登录脚本（{launcher}），"
-                "登录后会重复拉起，建议删除它，或重跑 bootstart install"
-                "（会保留计划任务并清理旧脚本）"
-            )
+            if enabled_state is True:
+                detail += (
+                    f"；启动文件夹里还有旧的登录脚本（{launcher}），"
+                    "登录后会重复拉起，建议删除它，或重跑 bootstart install"
+                    "（会保留计划任务并清理旧脚本）"
+                )
+            else:
+                detail += (
+                    f"；启动文件夹里的登录脚本（{launcher}）仍会在登录后拉起服务"
+                )
         return BootStatus(
             True,
             True,

@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import http.client
+import inspect
 import ipaddress
 import os
 import platform
@@ -137,29 +138,170 @@ def _tune_lock_path() -> Path | None:
 
 
 @contextmanager
-def _tune_process_lock():
-    """跨进程文件锁；等待超时 yield False，调用方给出明确「正在执行」结果。"""
+def _tune_process_lock(stop: Any = None):
+    """跨进程文件锁；yield (状态, 原因)：ok / busy / stopped / unavailable。
+
+    审查 monitor-concurrency-11：照 ddns._ddns_lock 重写——先建/检查锁路径
+    （路径是目录/父目录建不起来时立刻按不可用返回），等锁循环感知 stop，
+    不再把 SingleInstance 的 False 一律当成「另一个进程持锁」白等满 30 秒。
+    """
     path = _tune_lock_path()
     if path is None:
-        yield True
+        yield ("ok", "")
         return
     from .lockfile import SingleInstance
 
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        yield ("unavailable", f"tune 锁路径不可用：{exc}")
+        return
+    if path.is_dir():
+        yield ("unavailable", f"tune 锁路径不可用：{path} 是一个目录")
+        return
     lock = SingleInstance(path)
     deadline = time.monotonic() + max(0.0, float(CROSS_PROCESS_LOCK_TIMEOUT))
-    while not lock.acquire():
+    missing = 0
+    acquired = lock.acquire()
+    while not acquired:
+        if stop is not None and stop.is_set():
+            yield ("stopped", "")
+            return
+        if path.exists():
+            missing = 0
+        else:
+            # 真正的持锁者一定已经把锁文件建出来了；始终看不到文件说明
+            # acquire 失败在 open 一步（目录不可写/ACL/只读盘），不是有人在用。
+            missing += 1
+            if missing >= 4:
+                yield ("unavailable", f"tune 锁路径不可用：无法创建锁文件 {path}")
+                return
         if time.monotonic() >= deadline:
-            yield False
+            yield ("busy", "")
             return
         time.sleep(0.05)
+        acquired = lock.acquire()
+    if stop is not None and stop.is_set():
+        lock.release()
+        yield ("stopped", "")
+        return
     try:
-        yield True
+        yield ("ok", "")
     finally:
         lock.release()
 
 
 def _tune_busy_result(key: str) -> FixResult:
     return FixResult(key, "网速调优", "", False, "另一个 tune 正在执行，请稍后重试")
+
+
+def _tune_unavailable_result(key: str, detail: str) -> FixResult:
+    return FixResult(key, "网速调优", "", False, detail or "tune 锁路径不可用")
+
+
+def _tune_stopped_result(key: str) -> FixResult:
+    return FixResult(key, "网速调优", "", False, "收到停止指令，已放弃等待 tune 锁")
+
+
+# 审查 monitor-concurrency-12：测速入口原先没有任何并发互斥，两个
+# /api/speed/test 请求（或 HTTP 与 CLI 同时）各起最多 16 条流互相抢带宽，
+# 结果双双失真并写入历史。进程内非阻塞锁 + 基于数据库路径的跨进程文件锁；
+# 拿不到时返回 skipped=busy（不写历史），同线程重入直接放行。
+_SPEED_LOCK = threading.Lock()
+_SPEED_LOCK_STATE = threading.local()
+
+
+def _speed_lock_path() -> Path | None:
+    """跨进程测速锁文件路径：与数据库同目录；路径解析失败时只做进程内互斥。"""
+    try:
+        from .paths import db_path
+
+        db = Path(str(db_path()))
+    except Exception:  # noqa: BLE001 - 路径解析失败时只做进程内互斥
+        return None
+    if not str(db):
+        return None
+    return db.with_name(db.name + ".speed.lock")
+
+
+def _speed_busy_result(kind: str = "") -> dict[str, Any]:
+    """拿不到测速锁时的结果：ok=False + skipped=busy，不写历史（skip-records）。"""
+    out: dict[str, Any] = {
+        "ok": False,
+        "skipped": "busy",
+        "error": "另一个测速正在进行，请稍后重试",
+        "mbps": 0.0,
+    }
+    if kind == "upload":
+        out["upload"] = True
+    if kind == "ipv6":
+        out["ipv6"] = True
+    if kind == "interfaces":
+        out["interfaces"] = []
+    if kind == "bufferbloat":
+        out["grade"] = ""
+    return out
+
+
+@contextmanager
+def _speed_guard():
+    """测速互斥：同线程重入放行；其它线程/进程持锁时 yield False。
+
+    进程内用非阻塞 Lock；跨进程用 SingleInstance 锁文件（db.speed.lock）。
+    锁路径不可用（目录/只读盘）时降级为仅进程内互斥，不阻塞测速。
+    """
+    depth = getattr(_SPEED_LOCK_STATE, "depth", 0)
+    if depth:
+        _SPEED_LOCK_STATE.depth = depth + 1
+        try:
+            yield True
+        finally:
+            _SPEED_LOCK_STATE.depth = depth
+        return
+    if not _SPEED_LOCK.acquire(blocking=False):
+        yield False
+        return
+    lock = None
+    try:
+        path = _speed_lock_path()
+        if path is not None:
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                path = None
+            if path is not None and path.is_dir():
+                path = None
+            if path is not None:
+                from .lockfile import SingleInstance
+
+                candidate = SingleInstance(path)
+                if candidate.acquire():
+                    lock = candidate
+                elif path.exists():
+                    # 锁文件在但锁被别的进程持有：不等待，直接 busy。
+                    yield False
+                    return
+                # 锁文件建不出来（只读盘/ACL）时降级为仅进程内互斥。
+        _SPEED_LOCK_STATE.depth = 1
+        try:
+            yield True
+        finally:
+            _SPEED_LOCK_STATE.depth = 0
+            if lock is not None:
+                lock.release()
+    finally:
+        _SPEED_LOCK.release()
+
+
+def _accepts_kwarg(fn: Any, name: str) -> bool:
+    """fn 是否接受关键字参数 name（含 **kwargs）；注入的旧测试桩常没新参数。"""
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(
+        p.name == name or p.kind is inspect.Parameter.VAR_KEYWORD for p in params
+    )
 
 
 def is_windows() -> bool:
@@ -442,7 +584,40 @@ def _dns_is_auto(alias: str) -> bool:
 
 #: 审查 P2-57：tune --dns 改前记录的原始 DNS 配置（按接口名索引）。
 DNS_BACKUP_SETTING = "tune_dns_backup"
+#: 审查 monitor-concurrency-1：改过 DNS 的接口名，只在 DNS 修改成功时写入。
+DNS_INTERFACE_SETTING = "tune_dns_interface"
 _IPV4_RE = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])")
+
+
+def _save_dns_interface(alias: str) -> bool:
+    """记录 tune --dns 改过的接口（"" 表示清掉）。
+
+    审查 monitor-concurrency-1：改由 apply_fixes 在锁内、DNS 命令成功后才写，
+    不再依赖 server.speed_fix / cmd_tune 无条件 set_setting。
+    """
+    try:
+        from .storage import Store
+
+        Store().set_setting(DNS_INTERFACE_SETTING, str(alias or ""))
+        return True
+    except Exception:  # noqa: BLE001 - 记不住接口名不影响本次调优
+        return False
+
+
+def _dns_backup_recorded() -> bool:
+    """tune_dns_backup 这个设置是否曾经写入过（含空表）。
+
+    审查 monitor-concurrency-1：旧版本只记 tune_dns_interface、完全没有备份表，
+    那类存量记录才允许沿用「恢复自动获取」的迁移兜底；新版本留下的备份表存在
+    （哪怕是 {}），就不会再对没有备份的接口执行 source=dhcp。
+    """
+    try:
+        from .storage import Store
+
+        raw = Store().get_setting(DNS_BACKUP_SETTING, None)
+    except Exception:  # noqa: BLE001 - 读不到按从未写过处理
+        return False
+    return isinstance(raw, dict)
 
 
 def _dns_snapshot(alias: str) -> dict[str, Any] | None:
@@ -957,6 +1132,7 @@ def apply_fixes(
     dns_servers_to_set: list[str] | None = None,
     aggressive: bool = False,
     allow_static_dns_overwrite: bool = False,
+    stop: Any = None,
 ) -> list[FixResult]:
     """应用提速设置；每项独立，失败不拦后续。dry_run 只回报要做什么。
 
@@ -967,11 +1143,17 @@ def apply_fixes(
     静态列表）记进 settings 供 restore 回滚；接口当前是静态 DNS 时必须显式
     传 allow_static_dns_overwrite=True 才覆盖，避免悄悄换掉校内 DNS。
     审查 monitor-concurrency-9：与 restore_defaults/CLI 串行执行。
+    审查 monitor-concurrency-1：tune_dns_interface 的记录收敛到锁内、只在 DNS
+    实际修改成功后才写（不再由 server/CLI 在门禁拦下时也无条件写）。
     """
     with _TUNE_LOCK:
-        with _tune_process_lock() as acquired:
-            if not acquired:
+        with _tune_process_lock(stop) as (status, detail):
+            if status == "busy":
                 return [_tune_busy_result("tune_busy")]
+            if status == "unavailable":
+                return [_tune_unavailable_result("tune_busy", detail)]
+            if status == "stopped":
+                return [_tune_stopped_result("tune_busy")]
             return _apply_fixes_locked(
                 include_dns=include_dns,
                 dry_run=dry_run,
@@ -1060,6 +1242,12 @@ def _apply_fixes_locked(
             if not alias:
                 results.append(FixResult("dns", "切换 DNS", "", False, "读不到网卡名"))
             else:
+                # 审查 monitor-concurrency-1：先落一个空备份表作为「新版本已接管 DNS
+                # 回滚」的标记：即使本次被静态 DNS 门禁拦下（server/CLI 仍可能无条件
+                # 写 tune_dns_interface），restore 见到备份表存在就不再走旧版的
+                # source=dhcp 迁移兜底。
+                if not dry_run and not _dns_backup_recorded():
+                    _save_dns_backup({})
                 # 审查 P2-57：先备份原 DNS 配置；静态 DNS 要显式确认才覆盖。
                 blocked = (
                     None if dry_run else _prepare_dns_change(alias, allow_static_dns_overwrite)
@@ -1067,11 +1255,20 @@ def _apply_fixes_locked(
                 if blocked is not None:
                     results.append(blocked)
                 else:
+                    dns_mark = len(results)
                     run_cmd("dns", f"首选 DNS → {servers[0]}（{alias}）",
                             ["netsh", "interface", "ipv4", "set", "dnsservers", "name=" + alias, "static", servers[0], "primary"])
                     if len(servers) > 1:
                         run_cmd("dns", f"备用 DNS → {servers[1]}（{alias}）",
                                 ["netsh", "interface", "ipv4", "add", "dnsservers", "name=" + alias, servers[1], "index=2"])
+                    # 审查 monitor-concurrency-1：tune_dns_interface 只在 DNS 真的
+                    # 改成功时、在同一个 _TUNE_LOCK 临界区内记录（server/CLI 不再
+                    # 在门禁拦下时也无条件写，restore 就不会把受保护的静态 DNS
+                    # 兜底成 source=dhcp）。
+                    if not dry_run:
+                        dns_results = results[dns_mark:]
+                        if dns_results and all(r.ok for r in dns_results):
+                            _save_dns_interface(alias)
     return results
 
 
@@ -1080,6 +1277,7 @@ def restore_defaults(
     *,
     dns_interface: str = "",
     aggressive: bool = False,
+    stop: Any = None,
 ) -> list[FixResult]:
     """把 apply_fixes 改过的项恢复成 Windows 默认值。
 
@@ -1088,11 +1286,18 @@ def restore_defaults(
     时也不再碰本机其他手动配置的静态 DNS 接口（审查 P2-57 复核补充），只恢复
     自己改过、留有备份的接口；旧版本只记了接口名没备份时保留 source=dhcp 兜底。
     审查 monitor-concurrency-9：与 apply_fixes/CLI 串行执行。
+    审查 monitor-concurrency-1/5：有 dns_interface 但备份里没有该接口时不再
+    执行 source=dhcp（旧版本迁移兜底另行限定）；成功恢复的接口条目从备份删除，
+    备份清空且 DNS 命令全成功时清掉 tune_dns_interface。
     """
     with _TUNE_LOCK:
-        with _tune_process_lock() as acquired:
-            if not acquired:
+        with _tune_process_lock(stop) as (status, detail):
+            if status == "busy":
                 return [_tune_busy_result("tune_busy")]
+            if status == "unavailable":
+                return [_tune_unavailable_result("tune_busy", detail)]
+            if status == "stopped":
+                return [_tune_stopped_result("tune_busy")]
             return _restore_defaults_locked(
                 dry_run=dry_run, dns_interface=dns_interface, aggressive=aggressive
             )
@@ -1106,13 +1311,14 @@ def _restore_defaults_locked(
 ) -> list[FixResult]:
     results: list[FixResult] = []
 
-    def run_cmd(key: str, name: str, args: list[str]) -> None:
+    def run_cmd(key: str, name: str, args: list[str]) -> bool:
         command = " ".join(args)
         if dry_run:
             results.append(FixResult(key, name, command, True, "dry-run"))
-            return
+            return True
         rc, out = _run(args)
         results.append(FixResult(key, name, command, rc == 0, out[-200:] if out else ""))
+        return rc == 0
 
     if not is_windows():
         results.append(FixResult("platform", "平台", "", False, "仅 Windows"))
@@ -1168,13 +1374,14 @@ def _restore_defaults_locked(
 
     # 审查 P2-57：DNS 恢复优先按改前备份回滚原始静态列表 / 自动获取。
     backup = _load_dns_backup()
+    backup_recorded = _dns_backup_recorded()
+    aliases: list[str] = []
     if dns_interface:
-        aliases = [dns_interface]
-    else:
-        # 没记录 tune_dns_interface 时绝不把本机所有静态 DNS 接口重置成 DHCP
-        # （从未跑过 tune --dns 的用户跑一次 --restore 会被静默改掉校内 DNS）：
-        # 只恢复自己改过、留有备份的接口。
-        aliases = list(backup)
+        aliases.append(dns_interface)
+    # 备份里其它接口（apply 成功但 tune_dns_interface 写失败/过期）也要恢复。
+    for alias in backup:
+        if alias not in aliases:
+            aliases.append(alias)
     if not aliases:
         results.append(FixResult(
             "dns",
@@ -1183,21 +1390,25 @@ def _restore_defaults_locked(
             True,
             "跳过：未记录到 tune --dns 改过的接口，不动手动配置的静态 DNS",
         ))
+    dns_ok_all = True
+    backup_changed = False
     for alias in aliases:
         entry = backup.get(alias)
         if isinstance(entry, dict):
             auto = bool(entry.get("auto", True))
             servers = [str(s).strip() for s in entry.get("servers") or [] if str(s).strip()]
+            alias_ok = True
             if auto:
-                run_cmd("dns", f"DNS 恢复自动获取（{alias}）",
-                        ["netsh", "interface", "ipv4", "set", "dnsservers", "name=" + alias, "source=dhcp"])
+                alias_ok = run_cmd("dns", f"DNS 恢复自动获取（{alias}）",
+                        ["netsh", "interface", "ipv4", "set", "dnsservers", "name=" + alias, "source=dhcp"]) and alias_ok
             elif servers:
-                run_cmd("dns", f"DNS 恢复原静态首选 {servers[0]}（{alias}）",
-                        ["netsh", "interface", "ipv4", "set", "dnsservers", "name=" + alias, "static", servers[0], "primary"])
+                alias_ok = run_cmd("dns", f"DNS 恢复原静态首选 {servers[0]}（{alias}）",
+                        ["netsh", "interface", "ipv4", "set", "dnsservers", "name=" + alias, "static", servers[0], "primary"]) and alias_ok
                 for index, server in enumerate(servers[1:], start=2):
-                    run_cmd("dns", f"DNS 恢复原静态备用 {server}（{alias}）",
-                            ["netsh", "interface", "ipv4", "add", "dnsservers", "name=" + alias, server, f"index={index}"])
+                    alias_ok = run_cmd("dns", f"DNS 恢复原静态备用 {server}（{alias}）",
+                            ["netsh", "interface", "ipv4", "add", "dnsservers", "name=" + alias, server, f"index={index}"]) and alias_ok
             else:
+                alias_ok = False
                 results.append(FixResult(
                     "dns",
                     f"DNS 原配置没有记录到服务器地址（{alias}）",
@@ -1205,10 +1416,42 @@ def _restore_defaults_locked(
                     True,
                     "跳过：无法恢复原静态 DNS 列表",
                 ))
-        elif dns_interface:
-            # 旧版本只记了接口名、没存原始配置：保留原来的「恢复自动获取」兜底。
-            run_cmd("dns", f"DNS 恢复自动获取（{alias}）",
+            if alias_ok and not dry_run:
+                # 审查 monitor-concurrency-5：恢复成功后删掉该接口的备份条目，
+                # 否则下一次 --restore 还会拿旧快照把用户后来手动配的 DNS 改掉。
+                backup.pop(alias, None)
+                backup_changed = True
+            elif not alias_ok:
+                dns_ok_all = False
+        elif dns_interface and alias == dns_interface and not backup_recorded:
+            # 旧版本只记了接口名、没存原始配置：保留「恢复自动获取」的迁移兜底。
+            # 审查 monitor-concurrency-1：新版本备份表存在（哪怕 {}）时不再兜底，
+            # 防止「静态 DNS 被门禁拦下 → 仍记了接口名 → restore 误发 source=dhcp」。
+            ok = run_cmd("dns", f"DNS 恢复自动获取（{alias}）",
                     ["netsh", "interface", "ipv4", "set", "dnsservers", "name=" + alias, "source=dhcp"])
+            if ok:
+                backup_changed = True
+            else:
+                dns_ok_all = False
+        elif dns_interface and alias == dns_interface:
+            results.append(FixResult(
+                "dns",
+                f"DNS 未改动（{alias}）",
+                "",
+                True,
+                "跳过：没有该接口的原始 DNS 备份，不把它改成自动获取",
+            ))
+            backup_changed = True
+    if backup_changed and not dry_run:
+        saved = _save_dns_backup(backup)
+        if not saved:
+            results.append(FixResult(
+                "dns", "清理 DNS 回滚记录", "", False, "回滚记录清理失败，下次恢复可能重复回滚"
+            ))
+        elif not backup and dns_ok_all:
+            # 备份清空且本轮回滚命令全部成功：清掉 tune_dns_interface，
+            # 之后再来 --restore 不会对已恢复的接口重复动作（审查 monitor-concurrency-5）。
+            _save_dns_interface("")
     return results
 
 
@@ -1308,15 +1551,18 @@ def _speedtest_targets(
     timeout: float = 15.0,
     source_ip: str = "",
     ipv6: bool = False,
+    stop: threading.Event | None = None,
 ) -> dict[str, Any]:
     """在给定的测速源集合上跑并发下载；第 idx 条流固定用 targets[idx % len]。
 
     流到源的分配是轮询：N 条流分给 M 个源，每个源分到 ceil/floor(N/M) 条。
     每条流独立计数，单条流挂了只在 errors 里记一笔，不影响其它流与总和。
+    stop：调用方（bufferbloat）传入的外部停止事件；不传时内部新建。
     """
     streams = max(1, min(int(streams), 16))
     seconds = max(1.0, min(float(seconds), 60.0))
-    stop = threading.Event()
+    if stop is None:
+        stop = threading.Event()
     counts = [0] * streams
     errors: list[str] = []
 
@@ -1327,7 +1573,9 @@ def _speedtest_targets(
             with opener.open(target, timeout=timeout) as resp:
                 while not stop.is_set():
                     chunk = resp.read(SPEEDTEST_CHUNK)
-                    if not chunk:
+                    # 审查 monitor-concurrency-7：stop 之后才读完的整块不能再计入
+                    # 分子（elapsed 在 stop 时刻就截断了，慢链路会虚高数倍）。
+                    if not chunk or stop.is_set():
                         break
                     counts[idx] += len(chunk)
         except Exception as exc:  # noqa: BLE001 - 单个流失败只记录
@@ -1339,11 +1587,13 @@ def _speedtest_targets(
         t.start()
     _wait_speedtest_seconds(seconds, threads)
     stop.set()
-    # 计时到「停止」为止：join 等待卡住的流可能多出十几秒，算进去会低估吞吐
+    # 计时到「停止」为止：join 等待卡住的流可能多出十几秒，算进去会低估吞吐。
+    # 审查 monitor-concurrency-7：分子在 stop 时刻立刻快照，与 elapsed 同一时刻，
+    # 不再等 join 之后才 sum（那时 stop 后才读完的块已被计入）。
     elapsed = max(0.001, time.perf_counter() - t0)
+    total = sum(counts)
     for t in threads:
         t.join(timeout=timeout)
-    total = sum(counts)
     mbps = total * 8 / elapsed / 1_000_000
     out: dict[str, Any] = {
         "ok": total > 0,
@@ -1379,6 +1629,7 @@ def speedtest(
     streams: int = DEFAULT_STREAMS,
     seconds: float = DEFAULT_SPEEDTEST_SECONDS,
     timeout: float = 15.0,
+    stop: threading.Event | None = None,
 ) -> dict[str, Any]:
     """多线程并发下载，返回总吞吐 Mbps（bytes*8/elapsed/1e6）。"""
     target = (url or DEFAULT_SPEEDTEST_URL).strip()
@@ -1389,7 +1640,17 @@ def speedtest(
         return {"ok": False, "error": f"url 不合法: {target}", "mbps": 0.0}
     if parts.scheme.lower() not in ("http", "https"):
         return {"ok": False, "error": f"只支持 http/https: {target}", "mbps": 0.0}
-    return _speedtest_targets([target], streams=streams, seconds=seconds, timeout=timeout)
+    if stop is not None and stop.is_set():
+        return {"ok": False, "skipped": "stopped", "mbps": 0.0, "error": "测速已停止"}
+    with _speed_guard() as acquired:
+        if not acquired:
+            return _speed_busy_result()
+        kwargs: dict[str, Any] = {}
+        if stop is not None and _accepts_kwarg(_speedtest_targets, "stop"):
+            kwargs["stop"] = stop
+        return _speedtest_targets(
+            [target], streams=streams, seconds=seconds, timeout=timeout, **kwargs
+        )
 
 
 def speedtest_multi(
@@ -1397,6 +1658,7 @@ def speedtest_multi(
     streams: int = DEFAULT_STREAMS,
     seconds: float = DEFAULT_SPEEDTEST_SECONDS,
     timeout: float = 15.0,
+    stop: threading.Event | None = None,
 ) -> dict[str, Any]:
     """多源并发聚合测速：并发流轮询摊到多个镜像上，吞吐相加。
 
@@ -1409,7 +1671,15 @@ def speedtest_multi(
     valid = [u for u in candidates if _is_http_url(u)]
     if not valid:
         return {"ok": False, "error": "没有可用的 http/https 测速地址", "mbps": 0.0}
-    return _speedtest_targets(valid, streams=streams, seconds=seconds, timeout=timeout)
+    if stop is not None and stop.is_set():
+        return {"ok": False, "skipped": "stopped", "mbps": 0.0, "error": "测速已停止"}
+    with _speed_guard() as acquired:
+        if not acquired:
+            return _speed_busy_result()
+        kwargs: dict[str, Any] = {}
+        if stop is not None and _accepts_kwarg(_speedtest_targets, "stop"):
+            kwargs["stop"] = stop
+        return _speedtest_targets(valid, streams=streams, seconds=seconds, timeout=timeout, **kwargs)
 
 
 def speedtest_ipv6(
@@ -1423,7 +1693,10 @@ def speedtest_ipv6(
     valid = [u for u in candidates if _is_http_url(u)]
     if not valid:
         return {"ok": False, "error": "没有可用的 http/https 测速地址", "mbps": 0.0, "ipv6": True}
-    result = _speedtest_targets(valid, streams=streams, seconds=seconds, timeout=timeout, ipv6=True)
+    with _speed_guard() as acquired:
+        if not acquired:
+            return _speed_busy_result("ipv6")
+        result = _speedtest_targets(valid, streams=streams, seconds=seconds, timeout=timeout, ipv6=True)
     result["ipv6"] = True
     return result
 
@@ -1475,7 +1748,13 @@ def _upload_stream(
             while sent < UPLOAD_REQUEST_BYTES and not stop.is_set():
                 conn.send(chunk)
                 sent += len(chunk)
+                # 审查 monitor-concurrency-7：stop 之后才从 send 阻塞里返回的块
+                # 不能再计入分子（elapsed 在 stop 时刻截断，上传同样会虚高）。
+                if stop.is_set():
+                    break
                 counts[idx] += len(chunk)
+            if stop.is_set():
+                break
             if sent >= UPLOAD_REQUEST_BYTES:
                 resp = conn.getresponse()
                 resp.read()
@@ -1508,27 +1787,31 @@ def speedtest_upload(
         return {"ok": False, "error": "没有可用的 http/https 上传测速地址", "mbps": 0.0, "upload": True}
     streams = max(1, min(int(streams), 16))
     seconds = max(1.0, min(float(seconds), 60.0))
-    stop = threading.Event()
-    counts = [0] * streams
-    errors: list[str] = []
+    with _speed_guard() as acquired:
+        if not acquired:
+            return _speed_busy_result("upload")
+        stop = threading.Event()
+        counts = [0] * streams
+        errors: list[str] = []
 
-    def worker(idx: int) -> None:
-        target = valid[idx % len(valid)]
-        try:
-            _upload_stream(target, stop, timeout, counts, idx, source_ip=source_ip)
-        except Exception as exc:  # noqa: BLE001 - 单个流失败只记录
-            errors.append(f"{type(exc).__name__}: {exc}")
+        def worker(idx: int) -> None:
+            target = valid[idx % len(valid)]
+            try:
+                _upload_stream(target, stop, timeout, counts, idx, source_ip=source_ip)
+            except Exception as exc:  # noqa: BLE001 - 单个流失败只记录
+                errors.append(f"{type(exc).__name__}: {exc}")
 
-    threads = [threading.Thread(target=worker, args=(i,), daemon=True) for i in range(streams)]
-    t0 = time.perf_counter()
-    for t in threads:
-        t.start()
-    _wait_speedtest_seconds(seconds, threads, counts)
-    stop.set()
-    elapsed = max(0.001, time.perf_counter() - t0)
-    for t in threads:
-        t.join(timeout=timeout)
-    total = sum(counts)
+        threads = [threading.Thread(target=worker, args=(i,), daemon=True) for i in range(streams)]
+        t0 = time.perf_counter()
+        for t in threads:
+            t.start()
+        _wait_speedtest_seconds(seconds, threads, counts)
+        stop.set()
+        elapsed = max(0.001, time.perf_counter() - t0)
+        # 审查 monitor-concurrency-7：分子与 elapsed 同一时刻快照，不再等 join。
+        total = sum(counts)
+        for t in threads:
+            t.join(timeout=timeout)
     mbps = total * 8 / elapsed / 1_000_000
     return {
         "ok": total > 0,
@@ -1581,7 +1864,10 @@ def speedtest_bound(
     valid = [u for u in candidates if _is_http_url(u)]
     if not valid:
         return {"ok": False, "error": "没有可用的 http/https 测速地址", "mbps": 0.0}
-    result = _speedtest_targets(valid, streams=streams, seconds=seconds, timeout=timeout, source_ip=ip)
+    with _speed_guard() as acquired:
+        if not acquired:
+            return _speed_busy_result("bind")
+        result = _speedtest_targets(valid, streams=streams, seconds=seconds, timeout=timeout, source_ip=ip)
     result["bind"] = {"name": name, "ip": ip}
     return result
 
@@ -1606,20 +1892,23 @@ def speedtest_interfaces(
     adapters = access_mod.physical_ipv4_addresses()
     if not adapters:
         return {"ok": False, "error": "没有找到活动的物理网卡（IPv4）", "mbps": 0.0, "interfaces": []}
-    rows: list[dict[str, Any]] = []
-    for name, ip in adapters:
-        r = _speedtest_targets(valid, streams=streams, seconds=seconds, timeout=timeout, source_ip=ip)
-        rows.append(
-            {
-                "name": name,
-                "ip": ip,
-                "ok": bool(r.get("ok")),
-                "mbps": r.get("mbps", 0.0),
-                "bytes": r.get("bytes", 0),
-                "seconds": r.get("seconds", 0.0),
-                "errors": list(r.get("errors") or []),
-            }
-        )
+    with _speed_guard() as acquired:
+        if not acquired:
+            return _speed_busy_result("interfaces")
+        rows: list[dict[str, Any]] = []
+        for name, ip in adapters:
+            r = _speedtest_targets(valid, streams=streams, seconds=seconds, timeout=timeout, source_ip=ip)
+            rows.append(
+                {
+                    "name": name,
+                    "ip": ip,
+                    "ok": bool(r.get("ok")),
+                    "mbps": r.get("mbps", 0.0),
+                    "bytes": r.get("bytes", 0),
+                    "seconds": r.get("seconds", 0.0),
+                    "errors": list(r.get("errors") or []),
+                }
+            )
     best = max((r for r in rows if r["ok"]), key=lambda r: r["mbps"], default=None)
     return {"ok": best is not None, "mbps": best["mbps"] if best else 0.0, "best": best, "interfaces": rows}
 
@@ -1628,16 +1917,30 @@ def speedtest_auto(
     urls: tuple[str, ...] | list[str] | None = None,
     streams: int = DEFAULT_STREAMS,
     seconds: float = DEFAULT_SPEEDTEST_SECONDS,
+    stop: threading.Event | None = None,
 ) -> dict[str, Any]:
-    """按候选列表依次测速，返回第一个测到数据的源，并附上尝试过的源。"""
+    """按候选列表依次测速，返回第一个测到数据的源，并附上尝试过的源。
+
+    stop：外部停止事件（bufferbloat 用）。置位后候选之间不再继续尝试，
+    并透传给 speedtest → _speedtest_targets，让慢连接尽早放弃。
+    """
     tried: list[str] = []
     last: dict[str, Any] = {"ok": False, "mbps": 0.0, "errors": ["没有可用测速地址"]}
-    for url in urls or SPEEDTEST_CANDIDATES:
-        tried.append(url)
-        last = speedtest(url=url, streams=streams, seconds=seconds)
-        last["tried"] = tried
-        if last.get("ok"):
-            return last
+    with _speed_guard() as acquired:
+        if not acquired:
+            return _speed_busy_result()
+        for url in urls or SPEEDTEST_CANDIDATES:
+            if stop is not None and stop.is_set():
+                last["skipped"] = "stopped"
+                break
+            tried.append(url)
+            kwargs: dict[str, Any] = {"url": url, "streams": streams, "seconds": seconds}
+            if stop is not None and _accepts_kwarg(speedtest, "stop"):
+                kwargs["stop"] = stop
+            last = speedtest(**kwargs)
+            last["tried"] = tried
+            if last.get("ok"):
+                return last
     last["tried"] = tried
     return last
 
@@ -1660,31 +1963,34 @@ def speedtest_squeeze(
     ramp: list[dict[str, Any]] = []
     best: dict[str, Any] | None = None
     last: dict[str, Any] = {"ok": False, "mbps": 0.0, "errors": ["没有可用测速地址"]}
-    for streams in schedule:
-        if multi:
-            result = speedtest_multi(urls=urls, streams=streams, seconds=seconds)
-        else:
-            result = speedtest_auto(urls=urls, streams=streams, seconds=seconds)
-        last = result
-        mbps = float(result.get("mbps", 0.0) or 0.0)
-        ramp.append(
-            {
-                "streams": streams,
-                "ok": bool(result.get("ok")),
-                "mbps": mbps,
-                "url": result.get("url", ""),
-            }
-        )
-        if not result.get("ok"):
-            break
-        if best is None:
-            best = result
-            continue
-        prev = float(best.get("mbps", 0.0) or 0.0)
-        if prev <= 0 or (mbps - prev) / prev < gain:
-            break  # 加流不再明显上涨：已经摸到天花板
-        if mbps > prev:
-            best = result
+    with _speed_guard() as acquired:
+        if not acquired:
+            return _speed_busy_result()
+        for streams in schedule:
+            if multi:
+                result = speedtest_multi(urls=urls, streams=streams, seconds=seconds)
+            else:
+                result = speedtest_auto(urls=urls, streams=streams, seconds=seconds)
+            last = result
+            mbps = float(result.get("mbps", 0.0) or 0.0)
+            ramp.append(
+                {
+                    "streams": streams,
+                    "ok": bool(result.get("ok")),
+                    "mbps": mbps,
+                    "url": result.get("url", ""),
+                }
+            )
+            if not result.get("ok"):
+                break
+            if best is None:
+                best = result
+                continue
+            prev = float(best.get("mbps", 0.0) or 0.0)
+            if prev <= 0 or (mbps - prev) / prev < gain:
+                break  # 加流不再明显上涨：已经摸到天花板
+            if mbps > prev:
+                best = result
     out = dict(best if best is not None else last)
     out["squeezed"] = True
     out["ramp"] = ramp
@@ -1695,6 +2001,11 @@ def speedtest_squeeze(
 
 BLOAT_GRADES = ((5.0, "A"), (30.0, "B"), (60.0, "C"), (100.0, "D"))
 BLOAT_SECONDS = 5.0
+# 审查 monitor-concurrency-8：每个候选测速最坏要等满一次连接超时（出站被封时
+# 阻塞在 open 而不是立即拒绝）。bufferbloat 的 join 超时按候选数折算，不能再用
+# 固定的 seconds+20 盖不住「3 候选 × 15 秒」。
+DEFAULT_SPEEDTEST_TIMEOUT = 15.0
+BLOAT_JOIN_GRACE = 5.0
 
 
 def bloat_grade(bloat_ms: float) -> str:
@@ -1730,18 +2041,69 @@ def bufferbloat(
     idle_ms = float(idle["avg_ms"])
 
     holder: dict[str, Any] = {}
+    stop = threading.Event()
 
     def _download() -> None:
-        if multi:
-            holder["speed"] = speedtest_multi(urls=urls, streams=streams, seconds=seconds)
-        else:
-            holder["speed"] = speedtest_auto(urls=urls, streams=streams, seconds=seconds)
+        # 审查 monitor-concurrency-12：下载线程纳入测速互斥（直到退出才释放）；
+        # 在 worker 线程里拿锁，主线程只管 ping，避免主线程持锁让 worker 误判 busy。
+        try:
+            with _speed_guard() as acquired:
+                if not acquired:
+                    holder["busy"] = True
+                    return
+                try:
+                    if multi:
+                        kwargs: dict[str, Any] = {
+                            "urls": urls, "streams": streams, "seconds": seconds,
+                        }
+                        if _accepts_kwarg(speedtest_multi, "stop"):
+                            kwargs["stop"] = stop
+                        holder["speed"] = speedtest_multi(**kwargs)
+                    else:
+                        kwargs = {"urls": urls, "streams": streams, "seconds": seconds}
+                        if _accepts_kwarg(speedtest_auto, "stop"):
+                            kwargs["stop"] = stop
+                        holder["speed"] = speedtest_auto(**kwargs)
+                except Exception as exc:  # noqa: BLE001 - 后台线程异常转成失败结果
+                    holder["error"] = f"{type(exc).__name__}: {exc}"
+        finally:
+            holder["done"] = True
 
     worker = threading.Thread(target=_download, daemon=True)
     worker.start()
     time.sleep(min(1.0, max(0.2, seconds / 3)))
-    loaded = quality_mod.ping_stats(gw, count=max(4, min(10, int(seconds) + 3)), timeout_ms=1000)
-    worker.join(timeout=seconds + 20.0)
+    # 审查 monitor-concurrency-9：满载 ping 次数取约 seconds 个（去掉 +3），
+    # 让 ping 覆盖下载窗口而不是在下载结束后还空载测一大截把 bloat 稀释。
+    loaded = quality_mod.ping_stats(
+        gw, count=max(2, min(10, int(seconds) - 1)), timeout_ms=1000
+    )
+    # 审查 monitor-concurrency-8：join 超时要盖住 speedtest_auto 最坏耗时
+    # （每个候选可能阻塞在连接超时上，不是立即拒绝）；超时返回前先发 stop，
+    # 别让后台下载线程继续跑。
+    candidates = [u for u in (urls or SPEEDTEST_CANDIDATES) if u and str(u).strip()]
+    candidate_count = max(1, len(candidates))
+    join_timeout = (
+        float(seconds) + DEFAULT_SPEEDTEST_TIMEOUT * candidate_count + BLOAT_JOIN_GRACE
+    )
+    worker.join(timeout=join_timeout)
+    if worker.is_alive():
+        stop.set()
+        return {
+            "ok": False,
+            "error": "下载超时，已停止后台测速",
+            "gateway": gw,
+            "idle_ms": round(idle_ms, 2),
+            "grade": "",
+        }
+    if holder.get("busy"):
+        return {
+            "ok": False,
+            "skipped": "busy",
+            "error": "另一个测速正在进行，请稍后重试",
+            "gateway": gw,
+            "idle_ms": round(idle_ms, 2),
+            "grade": "",
+        }
 
     speed = holder.get("speed") or {}
     if not speed.get("ok"):

@@ -115,12 +115,16 @@ def asset_platform_key(asset_name: str) -> str:
     name = (asset_name or "").lower()
     if name.endswith("windows-x64.exe"):
         return "windows-x64"
+    if name.endswith("windows-arm64.exe"):
+        return "windows-arm64"
     if name.endswith("linux-arm64"):
         return "linux-arm64"
     if name.endswith("linux-x64"):
         return "linux-x64"
     if name.endswith("macos-arm64"):
         return "macos-arm64"
+    if name.endswith("macos-x64"):
+        return "macos-x64"
     if name.endswith(".apk"):
         return "apk"
     if name.endswith(".sha256"):
@@ -131,15 +135,26 @@ def asset_platform_key(asset_name: str) -> str:
 
 
 def platform_key(platform_name: str | None = None, machine: str | None = None) -> str:
+    """当前机器的平台键（用于从 Release 资产里挑可运行的预编译产物）。
+
+    审查 ops-platform-3：原来 darwin 分支不看 arch，Intel Mac 也被映射成
+    macos-arm64，update 会推荐并下载在本机跑不了的 arm64 单文件。现在按真实
+    架构给键：没有对应资产的平台会得到 pick_asset -> None，CLI 如实提示
+    「没有找到 <key> 的预编译资产」，而不是匹配到不保证能运行的产物。
+    """
     system = (platform_name or sys.platform).lower()
     arch = (machine or platform.machine()).lower()
+    is_arm = "arm" in arch or "aarch64" in arch
     if system.startswith("win"):
-        return "windows-x64"
+        return "windows-arm64" if is_arm else "windows-x64"
     if system == "darwin":
-        return "macos-arm64"
-    if "arm" in arch or "aarch64" in arch:
+        return "macos-arm64" if is_arm else "macos-x64"
+    if is_arm:
         return "linux-arm64"
-    return "linux-x64"
+    if arch in ("x86_64", "amd64", "x64", ""):
+        return "linux-x64"
+    # i686 / x86 / 其它 32 位或未知架构不映射到 linux-x64（x64 二进制跑不了）。
+    return f"linux-{arch}"
 
 
 def pick_asset(assets: list[dict[str, Any]], key: str) -> dict[str, Any] | None:

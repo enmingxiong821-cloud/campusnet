@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 审查 extension-mobile-10：Android 12+ 的备份/迁移规则。
+     manifest 的 allowBackup=false 已关掉云备份；D2D 迁移（device-transfer）默认仍会
+     带走 shared_prefs，这里显式排除，避免中转设备 API 令牌（relay_token）、控制台
+     地址与唤醒目标 MAC 跟着换机离开设备。 -->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="sharedpref" path="."/>
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="sharedpref" path="."/>
+    </device-transfer>
+</data-extraction-rules>

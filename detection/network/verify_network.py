@@ -115,8 +115,17 @@ def validate_match(match: dict[str, Any]) -> None:
             f"（可用：{', '.join(sorted(MATCH_KEYS))}）"
         )
     for key in STRING_LIST_KEYS:
-        if key in match and not _is_str_list(match[key]):
+        if key not in match:
+            continue
+        value = match[key]
+        if not _is_str_list(value):
             raise ValueError(f"match.{key} 必须是字符串数组")
+        # 审查 detection-audit-8：空列表没有约束力，空字符串 needle 会让
+        # in / endswith 恒真（`"" in x`、`x.endswith("")`），签名静默退化成 catch-all。
+        if not value:
+            raise ValueError(f"match.{key} 不能为空数组")
+        if any(not item.strip() for item in value):
+            raise ValueError(f"match.{key} 不能含空字符串（会让条件恒真匹配任意请求）")
     if "path_re" in match:
         pattern = match["path_re"]
         if not isinstance(pattern, str) or not pattern:
@@ -132,8 +141,22 @@ def validate_match(match: dict[str, Any]) -> None:
             for name, needles in headers_contains.items()
         ):
             raise ValueError("match.headers_contains 必须是 {header: [字符串...]} 对象")
-    if "headers_absent" in match and not _is_str_list(match["headers_absent"]):
-        raise ValueError("match.headers_absent 必须是字符串数组")
+        if not headers_contains:
+            raise ValueError("match.headers_contains 不能为空对象")
+        for name, needles in headers_contains.items():
+            if not name.strip():
+                raise ValueError("match.headers_contains 不能含空 header 名")
+            if not needles:
+                raise ValueError(f"match.headers_contains.{name} 不能为空数组")
+            if any(not str(n).strip() for n in needles):
+                raise ValueError(f"match.headers_contains.{name} 不能含空字符串")
+    if "headers_absent" in match:
+        if not _is_str_list(match["headers_absent"]):
+            raise ValueError("match.headers_absent 必须是字符串数组")
+        if not match["headers_absent"]:
+            raise ValueError("match.headers_absent 不能为空数组")
+        if any(not name.strip() for name in match["headers_absent"]):
+            raise ValueError("match.headers_absent 不能含空字符串")
 
 
 def match_request(match: dict[str, Any], request: dict[str, Any]) -> bool:
@@ -252,7 +275,13 @@ def evaluate_beacon(fixtures: list[dict[str, Any]]) -> list[dict]:
         ):
             raise ValueError(f"beacon_fixtures.jsonl:{idx}: timestamps 必须是数值数组")
         result = beacon_analysis(timestamps)
-        expected = bool(row.get("expect"))
+        # 审查 detection-audit-10：expect 必须是布尔值，字符串 "false" 不能按 bool() 当 True
+        expected = row.get("expect")
+        if not isinstance(expected, bool):
+            raise ValueError(
+                f"beacon_fixtures.jsonl:{idx}: expect 必须是布尔值（true/false），"
+                f"不能是 {type(expected).__name__}"
+            )
         if result["is_beacon"] != expected:
             failures.append(
                 {
@@ -303,16 +332,31 @@ def evaluate_tls(fixtures: list[dict[str, Any]], baseline: dict[str, list[str]])
             continue
         digest = str(row.get("ja3", ""))
         ua = str(row.get("user_agent", ""))
+        # 审查 detection-audit-10：expect_class/expect_flagged 类型严格校验，
+        # bool("false") 会把错误夹具当 True 通过；缺字段同样按输入错误拦下。
+        expect_class = row.get("expect_class")
+        if not isinstance(expect_class, str) or not expect_class:
+            raise ValueError(f"tls_fixtures.jsonl:{idx}: expect_class 必须是非空字符串")
+        expect_flagged = row.get("expect_flagged")
+        if not isinstance(expect_flagged, bool):
+            raise ValueError(
+                f"tls_fixtures.jsonl:{idx}: expect_flagged 必须是布尔值（true/false），"
+                f"不能是 {type(expect_flagged).__name__}"
+            )
         # python=[]：只用记录在案的 python_baseline 列表，不掺本机解释器指纹
         cls = ja3_mod.classify(digest, baseline=baseline, python=[])
-        browser_ua = any(s in ua for s in ("Chrome/", "Firefox/", "Edg/"))
+        # 审查 detection-audit-13：与 DET-S6-01 的 user_agent|contains（casefold）一致，
+        # browser_ua 不再大小写敏感，小写 UA 变体不再漏判。
+        browser_ua = any(
+            s.casefold() in ua.casefold() for s in ("Chrome/", "Firefox/", "Edg/")
+        )
         flagged = browser_ua and cls == "python-ssl"
-        if cls != row.get("expect_class") or flagged != bool(row.get("expect_flagged")):
+        if cls != expect_class or flagged != expect_flagged:
             failures.append(
                 {
                     "line": idx,
                     "case": case,
-                    "expected": [row.get("expect_class"), bool(row.get("expect_flagged"))],
+                    "expected": [expect_class, expect_flagged],
                     "actual": [cls, flagged],
                 }
             )

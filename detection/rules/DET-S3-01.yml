@@ -3,8 +3,8 @@ title: Dr.COM ePortal 登录序列（loadConfig → portal/login）
 status: experimental
 author: campusnet detection engineering
 date: 2026/12/22
-description: drcom.login() 先 GET /portal/page/loadConfig 取一次性 rcn，再 POST /eportal/portal/login，查询串固定带 callback=dr1003、login_method=1、user_account、user_password、rcn、v=
-  随机数。
+description: drcom.login() 先 GET /portal/page/loadConfig 取一次性 rcn（查询串固定带 program_index=，与 NET-S3-01A / portal.rules sid 9003002 同构），再 POST /eportal/portal/login，查询串固定带 callback=dr1003、login_method=1、user_account、user_password、rcn、v=
+  随机数。审查 detection-audit-12：selection_config 补 query|contains 的 program_index= 条件，避免不带该参数的请求 Sigma 命中而网络签名不命中。
 references:
 - https://attack.mitre.org/techniques/T1071/001/
 tags:
@@ -17,6 +17,7 @@ detection:
   selection_config:
     method: GET
     path|endswith: /portal/page/loadConfig
+    query|contains: program_index=
   selection_login:
     method: POST
     path|endswith: /eportal/portal/login

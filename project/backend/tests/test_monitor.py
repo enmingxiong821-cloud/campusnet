@@ -428,9 +428,15 @@ def test_loop_catches_exception_from_iteration(store, account, monkeypatch) -> N
     monkeypatch.setattr(mon, "check_all", check_all_then_stop)
     monkeypatch.setattr(mon, "_maybe_sample_quality", lambda: None)
     monkeypatch.setattr(mon, "_dispatch_wake_plans", lambda: None)
+    # tests-quality-7：首轮异常后 _next_delay 返回 retry_interval（构造时被 max(1) 夹成 1 秒，
+    # 且 stealth.jitter_delay 还有 max(1.0) 下限），把等待事件打桩成立即返回，
+    # 与同文件相邻用例的写法一致，不再真睡 ~1s。
+    waits: list[float] = []
+    monkeypatch.setattr(mon._wake, "wait", lambda delay: waits.append(delay))
     mon._loop()
 
     assert calls["n"] == 2
+    assert len(waits) == 1 and waits[0] >= 1.0
     assert any("监控循环异常" in e["message"] for e in store.list_events(limit=50))
 
 
@@ -512,6 +518,9 @@ def test_check_outcome_as_dict_shape() -> None:
         "elapsed",
         "skipped",
         "reason",
+        # 审查 monitor-concurrency-3：冷却/每日上限的 deferred 标记
+        "deferred",
+        "defer_seconds",
     }
 
 

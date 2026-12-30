@@ -46,20 +46,46 @@ def _process_lock_path(store: Any) -> Path | None:
 
 
 @contextmanager
-def _failover_process_lock(store: Any):
-    """在进程内 RLock 之外再拿一把跨进程文件锁，等待超时抛 FailoverError。"""
+def _failover_process_lock(store: Any, stop: Any = None):
+    """在进程内 RLock 之外再拿一把跨进程文件锁，等待超时抛 FailoverError。
+
+    审查 monitor-concurrency-11：等锁循环感知 stop（置位即放弃等待），锁路径建不起来
+    时立刻报真实原因（mkdir 失败 / 路径是目录 / 锁文件始终没被创建），不再把
+    SingleInstance 的 False 一律当成「另一个进程持锁」白等满 CROSS_PROCESS_LOCK_TIMEOUT。
+    """
     path = _process_lock_path(store)
     if path is None:
         yield
         return
     from .lockfile import SingleInstance
 
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise FailoverError(f"双网卡切换锁路径不可用：{exc}") from exc
+    if path.is_dir():
+        raise FailoverError(f"双网卡切换锁路径不可用：{path} 是一个目录")
+
     lock = SingleInstance(path)
     deadline = time.monotonic() + max(0.0, float(CROSS_PROCESS_LOCK_TIMEOUT))
+    missing = 0
     while not lock.acquire():
+        if stop is not None and stop.is_set():
+            raise FailoverError("收到停止指令，放弃等待双网卡切换锁")
+        if path.exists():
+            missing = 0
+        else:
+            # 真正的持锁者一定已经把锁文件建出来了；始终看不到文件说明 acquire
+            # 失败在 open 一步（目录不可写/ACL/只读盘），不是有人在用。
+            missing += 1
+            if missing >= 4:
+                raise FailoverError(f"双网卡切换锁路径不可用：无法创建锁文件 {path}")
         if time.monotonic() >= deadline:
             raise FailoverError("另一个进程正在执行双网卡切换或恢复，请稍后重试")
         time.sleep(0.05)
+    if stop is not None and stop.is_set():
+        lock.release()
+        raise FailoverError("收到停止指令，放弃等待双网卡切换锁")
     try:
         yield
     finally:
@@ -237,13 +263,46 @@ def adapters(include_virtual: bool = False) -> list[Adapter]:
     return found
 
 
+def parse_target(target: str) -> tuple[str, int]:
+    """解析探测目标 host[:port]（审查 cli-api-5）。
+
+    缺省端口 443；给了端口就必须是 1–65535 的整数，主机不能为空。以前只
+    int(port) 不校验，Windows 下 getaddrinfo 会把 70000 回绕成 4464、-1 变成
+    65535，健康探测打到完全不同的端口；非数字端口则把整串当主机静默走 443。
+    """
+    text = str(target if target is not None else "").strip()
+    if not text:
+        raise FailoverError("探测目标不能为空（格式 host[:port]）")
+    if ":" not in text:
+        return text, 443
+    host, _, port_text = text.rpartition(":")
+    host = host.strip()
+    if not host:
+        raise FailoverError(f"探测目标缺少主机：{target!r}")
+    try:
+        port = int(port_text)
+    except ValueError as exc:
+        raise FailoverError(f"探测目标端口无效（应为 1–65535）：{target!r}") from exc
+    if not 1 <= port <= 65535:
+        raise FailoverError(f"探测目标端口必须在 1–65535 之间：{target!r}")
+    return host, port
+
+
 def probe_adapter(
     adapter: Adapter, host: str = "www.baidu.com", port: int = 443, timeout: float = 2.0
 ) -> dict[str, Any]:
     """把 TCP 连接绑到该网卡的源地址上，测它自己能不能出去。"""
     try:
-        addr = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)[0][4]
-    except OSError as exc:
+        port_value = int(port)
+    except (TypeError, ValueError):
+        return {"ok": False, "error": f"端口无效：{port!r}"}
+    if not 1 <= port_value <= 65535:
+        return {"ok": False, "error": f"端口必须在 1–65535 之间：{port_value}"}
+    try:
+        addr = socket.getaddrinfo(
+            host, port_value, socket.AF_INET, socket.SOCK_STREAM
+        )[0][4]
+    except (OSError, OverflowError) as exc:
         return {"ok": False, "error": f"解析 {host} 失败：{type(exc).__name__}"}
     started = time.perf_counter()
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -254,10 +313,14 @@ def probe_adapter(
         return {
             "ok": True,
             "latency_ms": round((time.perf_counter() - started) * 1000, 1),
-            "target": f"{host}:{port}",
+            "target": f"{host}:{port_value}",
         }
     except OSError as exc:
-        return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "target": f"{host}:{port}"}
+        return {
+            "ok": False,
+            "error": f"{type(exc).__name__}: {exc}",
+            "target": f"{host}:{port_value}",
+        }
     finally:
         sock.close()
 
@@ -267,15 +330,11 @@ def status(
     target: str = DEFAULT_PROBE_TARGET,
     include_virtual: bool = False,
 ) -> dict[str, Any]:
+    host, port = parse_target(target)
     items = adapters(include_virtual=include_virtual)
-    host, _, port_text = target.rpartition(":")
-    try:
-        port = int(port_text)
-    except ValueError:
-        host, port = target, 443
     for item in items:
         if probe:
-            item.health = probe_adapter(item, host=host or "1.1.1.1", port=port)
+            item.health = probe_adapter(item, host=host, port=port)
     return {
         "ok": True,
         "platform": "windows" if _is_windows() else "posix",
@@ -304,17 +363,13 @@ def select(
     include_virtual: bool = False,
 ) -> tuple[Adapter | None, str]:
     """按探测结果选主/备；返回 (目标网卡, 原因)。"""
+    host, port = parse_target(target)
     items = adapters(include_virtual=include_virtual)
     if not items:
         return None, "没有可用的 IPv4 出口"
-    host, _, port_text = target.rpartition(":")
-    try:
-        port = int(port_text)
-    except ValueError:
-        host, port = target, 443
     # 选择前逐个探测：调用方可以直接 select()，不必先 status(probe=True)。
     for item in items:
-        item.health = probe_adapter(item, host=host or "1.1.1.1", port=port)
+        item.health = probe_adapter(item, host=host, port=port)
     primary_item = _match(items, primary)
     backup_item = _match(items, backup)
     if primary_item and primary_item.health.get("ok"):
@@ -378,6 +433,7 @@ def switch_to(
     demote_others: bool = True,
     include_virtual: bool = False,
     dry_run: bool = False,
+    stop: Any = None,
 ) -> dict[str, Any]:
     """把 target 设为默认出口；返回执行的命令与保存的原度量。
 
@@ -387,7 +443,7 @@ def switch_to(
     """
     # 审查 P3-19：switch/restore 全程串行，防止并发切换互相覆盖原始度量、
     # 让两条 netsh 序列交错。审查 monitor-concurrency-8：跨进程再加文件锁。
-    with _FAILOVER_LOCK, _failover_process_lock(store):
+    with _FAILOVER_LOCK, _failover_process_lock(store, stop):
         # 先拒后写：不支持切换的平台不要先把原度量写进 settings，否则一份
         # 永远没法 restore 的脏记录会留在库里。
         if not dry_run and not _is_windows():
@@ -425,14 +481,14 @@ def switch_to(
         }
 
 
-def restore(store: Any, dry_run: bool = False) -> dict[str, Any]:
+def restore(store: Any, dry_run: bool = False, *, stop: Any = None) -> dict[str, Any]:
     """按切换前保存的度量恢复；没有保存记录时返回空。
 
     审查 monitor-concurrency-7：只清除本次实际恢复成功的网卡记录。当前不在
     adapters 列表里的已保存网卡（被拔线/禁用，或重启后 InterfaceIndex 变化）
     在结果里列为 missing，其原始度量记录继续保留，等网卡回来还能恢复。
     """
-    with _FAILOVER_LOCK, _failover_process_lock(store):
+    with _FAILOVER_LOCK, _failover_process_lock(store, stop):
         saved = _load_saved(store)
         if not saved:
             return {"ok": True, "restored": [], "missing": [], "dry_run": dry_run, "message": "没有保存的度量记录"}

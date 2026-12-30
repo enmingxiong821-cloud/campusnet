@@ -12,7 +12,6 @@ import sys
 from pathlib import Path
 
 import pytest
-
 from campusnet import bootstart as boot_mod
 from campusnet import cli as cli_mod
 
@@ -1319,7 +1318,12 @@ def test_run_powershell_script_merges_output_and_env(
     assert "已注册" in output and "警告" in output
     assert seen["args"][1] == "-NoProfile"
     assert seen["args"][3] == "-Command"
-    assert boot_mod.WINDOWS_PS_MODULES in seen["env"]["PSModulePath"]
+    # 审查 ops-platform-1：Windows 上环境变量键是大写 PSMODULEPATH，子进程环境里
+    # 只能有一个大小写无关的 PSModulePath 键，值里要含补上的自带模块目录。
+    ps_keys = [k for k in seen["env"] if k.lower() == "psmodulepath"]
+    assert len(ps_keys) == 1
+    # 本机原值里可能已经含系统模块目录（大小写不同），按大小写无关比较
+    assert boot_mod.WINDOWS_PS_MODULES.lower() in seen["env"][ps_keys[0]].lower()
     assert seen["timeout"] == 60  # 不能无限等，否则自启动会卡死
 
     seen["code"] = 1
@@ -2294,6 +2298,10 @@ def test_windows_auto_install_keeps_task_and_skips_launcher(
     monkeypatch.setattr(boot_mod, "verify_launch", lambda: (True, ""))
     monkeypatch.setattr(boot_mod, "task_registered", lambda: True)
     monkeypatch.setattr(boot_mod, "task_enabled", lambda: True)
+    # 审查 ops-platform-5：沿用前会核对已注册任务的启动参数；这里固定成本次参数。
+    monkeypatch.setattr(
+        boot_mod, "task_action_args", lambda: boot_mod.task_action(boot_mod.API_HOST, 2268)
+    )
 
     result = boot_mod.install(port=2268)
 
@@ -2313,6 +2321,9 @@ def test_windows_auto_install_cleans_existing_launcher_when_task_exists(
     monkeypatch.setattr(boot_mod, "verify_launch", lambda: (True, ""))
     monkeypatch.setattr(boot_mod, "task_registered", lambda: True)
     monkeypatch.setattr(boot_mod, "task_enabled", lambda: True)
+    monkeypatch.setattr(
+        boot_mod, "task_action_args", lambda: boot_mod.task_action(boot_mod.API_HOST, 2268)
+    )
     launcher = boot_mod._windows_launcher_path()
     launcher.parent.mkdir(parents=True, exist_ok=True)
     launcher.write_text("@echo off\r\n", encoding="utf-8")
@@ -2328,18 +2339,25 @@ def test_windows_auto_install_reports_disabled_task_as_ineffective(
     fake_home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """审查 ops-platform-8 + ops-platform-9：沿用的计划任务被禁用时，
-    auto 重装不能报 effective=True（也不会补写 .cmd 造成并存）。"""
+    auto 重装不能报 effective=True；审查 fix-regressions-4：此时任务不会运行，
+    必须保留/补写启动文件夹 .cmd 作为登录后的可用载体，不能把它删了。"""
     _force(monkeypatch, "windows")
     monkeypatch.setattr(boot_mod, "verify_launch", lambda: (True, ""))
     monkeypatch.setattr(boot_mod, "task_registered", lambda: True)
     monkeypatch.setattr(boot_mod, "task_enabled", lambda: False)
+    monkeypatch.setattr(
+        boot_mod, "task_action_args", lambda: boot_mod.task_action(boot_mod.API_HOST, 2268)
+    )
 
     result = boot_mod.install(port=2268)
 
     assert result.installed is True
     assert result.effective is False
     assert "禁用" in result.detail
-    assert not boot_mod._windows_launcher_path().exists()
+    launcher = boot_mod._windows_launcher_path()
+    assert launcher.exists()
+    assert "2268" in launcher.read_text(encoding="utf-8")
+    assert "启动文件夹" in result.detail
 
 
 # ---------- 审查 P3-92：公共 PowerShell 探测/环境 ----------

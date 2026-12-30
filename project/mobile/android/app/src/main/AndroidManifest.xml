@@ -6,7 +6,17 @@
         android:label="校园网自连"
         android:name="${applicationName}"
         android:icon="@mipmap/ic_launcher"
+        android:allowBackup="false"
+        android:fullBackupContent="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
         android:usesCleartextTraffic="true">
+        <!-- 审查 extension-mobile-10：关掉自动备份。默认 allowBackup=true 时
+             Auto Backup / 换机迁移会把 shared_prefs 一起带走——里面明文存着中转设备
+             的 API 令牌（relay_token）、控制台地址与唤醒目标 MAC，超出「仅本机有效」
+             的边界。allowBackup=false 关掉云备份，fullBackupContent=false 再关掉
+             全量备份内容；Android 12+ 的 D2D 迁移另由 res/xml/data_extraction_rules.xml
+             排除 shared_prefs，并用 android:dataExtractionRules 引用。
+        -->
         <!-- 明文放行是刻意的：控制台就是 http://192.168.x.x:2268（或 Tailscale 的
              内网名），Android 9+ 默认禁明文，不放行则 WebView 一律加载失败。
              门户侧同样只提供 HTTP，收紧它没有意义。 -->

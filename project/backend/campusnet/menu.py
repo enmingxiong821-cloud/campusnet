@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 import subprocess
 from dataclasses import dataclass
 from datetime import datetime
@@ -152,13 +153,20 @@ def guided_add(ask: Ask, out: Out) -> int:
         out("没填密码，已取消。")
         return 2
     fields = discovery_mod.to_account_fields(candidate)
-    store = Store()
-    new_id = store.add_account(
-        Account(name=name, username=username, password=password, **fields)
-    )
-    store.add_event(
-        f"菜单添加账号 {name}", level="info", stage="account", account_id=new_id
-    )
+    # 审查 cli-api-7：数据库损坏时 Store() 抛 DatabaseError，以前从菜单
+    # handler 直接逃出 run_menu 带着 traceback 退出；这里按一行说明 + 失败码返回。
+    try:
+        store = Store()
+        new_id = store.add_account(
+            Account(name=name, username=username, password=password, **fields)
+        )
+        store.add_event(
+            f"菜单添加账号 {name}", level="info", stage="account", account_id=new_id
+        )
+    except sqlite3.DatabaseError as exc:
+        out(f"数据库文件损坏或无法打开：{exc}")
+        out("可先跑 doctor 看完整性结论，或用 `python utils/run.py db-restore <备份文件>` 从备份恢复。")
+        return 1
     out(f"已添加账号 #{new_id}（登录方式 {fields.get('login_mode', 'http')}）。")
     out("建议接着选「立即检测网络」验证一次。")
     return 0
@@ -169,15 +177,25 @@ def configure_notify(ask: Ask, out: Out) -> int:
     from .notify import Notifier, send_test
     from .storage import Store
 
-    store = Store()
-    current = Notifier.from_store(store)
+    # 审查 cli-api-7：与 guided_add 同口径，库坏时打印一行说明并返回失败码。
+    try:
+        store = Store()
+        current = Notifier.from_store(store)
+    except sqlite3.DatabaseError as exc:
+        out(f"数据库文件损坏或无法打开：{exc}")
+        out("可先跑 doctor 看完整性结论，或用 `python utils/run.py db-restore <备份文件>` 从备份恢复。")
+        return 1
     out(f"当前 Webhook：{current.url or '（未配置）'}")
     url = ask("粘贴 webhook 地址（回车取消）: ").strip()
     if not url:
         return 0
-    store.set_setting("notify_url", url)
-    out("已保存，正在发测试通知…")
-    ok = send_test(Notifier.from_store(store))
+    try:
+        store.set_setting("notify_url", url)
+        out("已保存，正在发测试通知…")
+        ok = send_test(Notifier.from_store(store))
+    except sqlite3.DatabaseError as exc:
+        out(f"数据库文件损坏或无法打开：{exc}")
+        return 1
     out("测试通知已发送。" if ok else "测试通知发送失败（配置已保存，可稍后重试）。")
     return 0 if ok else 1
 
@@ -411,6 +429,12 @@ def run_menu(ask: Ask = input, out: Out = print) -> int:
             # EOFError 抛出来；统一接住按取消（退出码 2）处理，菜单不带着栈崩掉。
             out("")
             code = 2
+        except sqlite3.DatabaseError as exc:
+            # 审查 cli-api-7：数据库损坏（恰是用户会点菜单找原因的故障场景）时
+            # handler 里裸的 Store() 会抛 DatabaseError；打印一行说明并继续循环。
+            out(f"数据库文件损坏或无法打开：{exc}")
+            out("可先跑 doctor 看完整性结论，或用 `python utils/run.py db-restore <备份文件>` 从备份恢复。")
+            code = 1
         except SystemExit as exc:
             # 菜单里的动作会 SystemExit：`serve` 发现「已有实例在跑」或端口被占时
             # 就是这么退的。不接住的话整个菜单进程跟着结束——桌面快捷方式双击进来的

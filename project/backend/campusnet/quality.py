@@ -383,6 +383,12 @@ def sample(
     if latency_ms is None and portal_ms is not None:
         # 没有默认网关（或 ping 不出来）时用门户 TCP 往返顶上
         latency_ms, jitter_ms, loss_pct = portal_ms, None, portal_loss
+    if latency_ms is None:
+        # 审查 monitor-concurrency-2：ping 一个回包都没收到时 ping_stats 返回
+        # avg_ms=None / loss_pct=100；100% 只是「没测到」（网关不回 ICMP、AP 隔离
+        # 很常见），不是实测丢包。外网探针在线时不能拿它把样本短路成 0 分「断」，
+        # 应置空走 canary 曲线；离线时下面分支照样给 0 分。
+        loss_pct = None
     canary_used = False
     if latency_ms is None and online:
         # 只剩 HTTP 探针可测：不给 latency_ms 塞一个「ICMP 延迟」，改走 canary 曲线

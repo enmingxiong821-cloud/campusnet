@@ -16,6 +16,7 @@ import ctypes
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import time
@@ -292,6 +293,78 @@ def _safe_profile_filename(name: str, default: str = "campusnet") -> str:
     return cleaned or default
 
 
+_DOT1X_TMP_PREFIX = "campusnet_dot1x_"
+_DOT1X_STALE_SECONDS = 86400
+
+
+def _make_writable(path: Path) -> None:
+    """清掉只读位，让 wipe_file / rmtree 能处理只读临时文件（审查 security-surface-7）。"""
+    try:
+        if os.name == "nt":
+            os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
+        else:
+            os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def _wipe_temp_xml(path: Path) -> bool:
+    """零覆盖删除临时 XML；wipe_file 失败（只读/占用）时先清只读位再重试。"""
+    if not path.exists():
+        return True
+    if stealth.wipe_file(path):
+        return True
+    _make_writable(path)
+    return stealth.wipe_file(path)
+
+
+def _remove_tree(tmpdir: Path) -> list[str]:
+    """删临时目录并返回仍未清理掉的路径；删前逐项清只读位，不再 ignore_errors 吞失败。"""
+    if not tmpdir.exists():
+        return []
+    for root, dirs, files in os.walk(tmpdir):
+        for name in files:
+            _make_writable(Path(root) / name)
+        for name in dirs:
+            _make_writable(Path(root) / name)
+    try:
+        shutil.rmtree(tmpdir)
+    except OSError:
+        pass
+    if not tmpdir.exists():
+        return []
+    leftovers = [str(item) for item in tmpdir.rglob("*") if item.exists()]
+    if not leftovers and tmpdir.exists():
+        leftovers = [str(tmpdir)]
+    return leftovers
+
+
+def _sweep_stale_temp_dirs(max_age: float = _DOT1X_STALE_SECONDS) -> int:
+    """清理崩溃/被强杀后残留超龄的 campusnet_dot1x_* 临时目录（审查 security-surface-7）。
+
+    进程在 netsh 执行期间被强杀时 finally 不会执行，含明文凭据的 XML 会留在
+    %TEMP%；每次进入 _run_with_temp_xml 前按 mtime 清掉超过 1 天的残留。
+    """
+    base = Path(tempfile.gettempdir())
+    try:
+        entries = list(base.glob(f"{_DOT1X_TMP_PREFIX}*"))
+    except OSError:
+        return 0
+    now = time.time()
+    removed = 0
+    for entry in entries:
+        try:
+            if not entry.is_dir():
+                continue
+            if now - entry.stat().st_mtime < max_age:
+                continue
+        except OSError:
+            continue
+        if not _remove_tree(entry):
+            removed += 1
+    return removed
+
+
 def _run_with_temp_xml(
     xml_text: str,
     filename: str,
@@ -302,21 +375,40 @@ def _run_with_temp_xml(
     """把 XML 写进独立临时目录 → 让 build_args(路径) 给出命令 → 跑完删目录。
 
     stop 透传给 _run_netsh，置位即结束 netsh 子进程（审查 login-protocols-3）。
+    审查 security-surface-7：检查 wipe_file 返回值、失败先清只读位重试；仍清不掉
+    时把未清理路径写进返回消息，不能让含明文密码的 XML 无声留在 %TEMP%。
     """
-    tmpdir = tempfile.mkdtemp(prefix="campusnet_dot1x_")
-    path = Path(tmpdir) / filename
+    try:
+        _sweep_stale_temp_dirs()
+    except Exception:  # noqa: BLE001 - 清扫旧残留失败不该影响本次调用
+        pass
+    tmpdir = Path(tempfile.mkdtemp(prefix=_DOT1X_TMP_PREFIX))
+    path = tmpdir / filename
+    ok, message = False, ""
+    leftovers: list[str] = []
     try:
         # 审查 security-surface-12：XML 里带明文密码（PEAP/MSCHAPv2），文件用
         # 0600 建；删前先 stealth.wipe_file 零覆盖，再删临时目录，不留可恢复副本。
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(xml_text)
-        return _call_with_stop(_run_netsh, build_args(str(path)), timeout=timeout, stop=stop)
+        ok, message = _call_with_stop(
+            _run_netsh, build_args(str(path)), timeout=timeout, stop=stop
+        )
     except OSError as exc:
-        return False, f"{type(exc).__name__}: {exc}"
+        ok, message = False, f"{type(exc).__name__}: {exc}"
     finally:
-        stealth.wipe_file(path)
-        shutil.rmtree(tmpdir, ignore_errors=True)
+        wiped = _wipe_temp_xml(path)
+        leftovers = _remove_tree(tmpdir)
+        if not wiped and path.exists() and str(path) not in leftovers:
+            leftovers.append(str(path))
+    if leftovers:
+        warning = (
+            "警告：含明文凭据的 802.1X 临时文件未能清理，请手工删除："
+            + "、".join(leftovers)
+        )
+        message = f"{message} | {warning}" if message else warning
+    return ok, message
 
 
 def add_lan_profile(

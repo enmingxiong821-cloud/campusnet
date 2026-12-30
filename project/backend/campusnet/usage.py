@@ -52,22 +52,28 @@ def _sample_lock_path(store: Any) -> Path | None:
 
 
 @contextmanager
-def _sample_guard(store: Any):
-    """进程内 RLock + 跨进程文件锁；拿不到锁时 yield False（调用方回 skipped=busy）。
+def _sample_guard(store: Any, stop: Any = None):
+    """进程内 RLock + 跨进程文件锁；拿不到锁时 yield 状态（调用方回 skipped）。
 
     审查 fix-regressions-1：CLI `usage --save` 跑在独立进程里，旧实现只有进程内
     RLock，与服务端后台/手动采样互不阻塞（同轮 ddns/speedup 都已加跨进程锁）。
     同线程重入（depth>0）直接放行；等跨进程锁最长 CROSS_PROCESS_LOCK_TIMEOUT 秒。
+    审查 monitor-concurrency-11：照 ddns._ddns_lock 重写——等锁循环感知 stop
+    （置位即放弃等待，yield "stopped"），锁路径不可用（路径是目录/父目录建不起来/
+    锁文件始终建不出来）时立即 yield ("unavailable", 原因)，不再把 SingleInstance
+    的 False 一律当成「另一个进程持锁」白等满 30 秒再误报 busy。
+
+    yield: ("ok", "") / ("busy", "") / ("stopped", "") / ("unavailable", 原因)。
     """
     if not _SAMPLE_LOCK.acquire(blocking=False):
-        yield False
+        yield ("busy", "")
         return
     try:
         depth = getattr(_SAMPLE_LOCK_STATE, "depth", 0)
         if depth:
             _SAMPLE_LOCK_STATE.depth = depth + 1
             try:
-                yield True
+                yield ("ok", "")
             finally:
                 _SAMPLE_LOCK_STATE.depth = depth
             return
@@ -75,24 +81,49 @@ def _sample_guard(store: Any):
         if path is None:
             _SAMPLE_LOCK_STATE.depth = 1
             try:
-                yield True
+                yield ("ok", "")
             finally:
                 _SAMPLE_LOCK_STATE.depth = 0
             return
         from .lockfile import SingleInstance
 
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            yield ("unavailable", f"用量采样锁路径不可用：{exc}")
+            return
+        if path.is_dir():
+            yield ("unavailable", f"用量采样锁路径不可用：{path} 是一个目录")
+            return
         lock = SingleInstance(path)
         deadline = time.monotonic() + max(0.0, float(CROSS_PROCESS_LOCK_TIMEOUT))
+        missing = 0
         acquired = lock.acquire()
         while not acquired:
+            if stop is not None and stop.is_set():
+                yield ("stopped", "")
+                return
+            if path.exists():
+                missing = 0
+            else:
+                # 真正的持锁者一定已经把锁文件建出来了；始终看不到文件说明
+                # acquire 失败在 open 一步（目录不可写/ACL/只读盘），不是有人在用。
+                missing += 1
+                if missing >= 4:
+                    yield ("unavailable", f"用量采样锁路径不可用：无法创建锁文件 {path}")
+                    return
             if time.monotonic() >= deadline:
-                yield False
+                yield ("busy", "")
                 return
             time.sleep(0.05)
             acquired = lock.acquire()
+        if stop is not None and stop.is_set():
+            lock.release()
+            yield ("stopped", "")
+            return
         _SAMPLE_LOCK_STATE.depth = 1
         try:
-            yield True
+            yield ("ok", "")
         finally:
             _SAMPLE_LOCK_STATE.depth = 0
             lock.release()
@@ -211,8 +242,12 @@ def _int_setting(store: Store, key: str, default: int) -> int:
     raw = store.get_setting(key, default)
     if raw is None:
         return default
+    # 审查 storage-config-9：bool 是 int 的子类，旧写法把 True 落进 else 分支
+    # int(float(True))→1，存量脏值 true 会变成最小合法值而不是退回默认值。
+    if isinstance(raw, bool):
+        return default
     try:
-        if isinstance(raw, int) and not isinstance(raw, bool):
+        if isinstance(raw, int):
             value = raw
         else:
             value = int(float(raw))
@@ -228,6 +263,9 @@ def _int_setting(store: Store, key: str, default: int) -> int:
 def _float_setting(store: Store, key: str, default: float) -> float:
     raw = store.get_setting(key, default)
     if raw is None:
+        return default
+    # 审查 storage-config-9：bool 脏值不能 float(True)=1.0 当阈值用。
+    if isinstance(raw, bool):
         return default
     try:
         return float(raw)
@@ -399,17 +437,25 @@ def _finish_sample(store: Store, items: list[dict[str, Any]]) -> dict[str, Any]:
     return result
 
 
-def sample(store: Store, account_id: int = 0, timeout: float = 6.0) -> dict[str, Any]:
+def sample(
+    store: Store, account_id: int = 0, timeout: float = 6.0, stop: Any = None
+) -> dict[str, Any]:
     """查询 + 落库 + 阈值告警（跨阈值时写一条 warning 事件）。
 
     审查 monitor-concurrency-8：与后台定时采样共用 _SAMPLE_LOCK；并发触发时
     后到者直接返回 skipped=busy，不再重复采一次、重复写样本与告警。
     审查 fix-regressions-1：再叠一把基于 store.db_path 的跨进程文件锁，
     CLI `usage --save` 与服务端采样也互斥（等锁超时同样按 skipped=busy 返回）。
+    审查 monitor-concurrency-11：等锁可被 stop 打断（skipped=stopped），锁路径
+    不可用时快速返回 error（不再白等 30 秒）。
     """
-    with _sample_guard(store) as acquired:
-        if not acquired:
+    with _sample_guard(store, stop) as (status, detail):
+        if status == "stopped":
+            return {"ok": True, "skipped": "stopped", "items": []}
+        if status == "busy":
             return {"ok": True, "skipped": "busy", "items": []}
+        if status == "unavailable":
+            return {"ok": False, "skipped": "unavailable", "items": [], "error": detail}
         result = collect_all(store, account_id=account_id, timeout=timeout)
         if not result.get("items"):
             return {"ok": bool(result.get("ok")), "items": [], "error": result.get("error", "")}
@@ -426,10 +472,16 @@ def sample_enabled(
     审查 monitor-concurrency-8：与手动 sample 共用 _SAMPLE_LOCK，并发时后到者
     返回 skipped=busy（不落库、不写节流键）。
     审查 fix-regressions-1：同样走跨进程文件锁，与 CLI 采样进程互斥。
+    审查 monitor-concurrency-11：等跨进程锁时 stop 置位即放弃等待
+    （skipped=stopped）；锁路径不可用快速返回 error。
     """
-    with _sample_guard(store) as acquired:
-        if not acquired:
+    with _sample_guard(store, stop) as (status, detail):
+        if status == "stopped":
+            return {"ok": True, "skipped": "stopped", "items": []}
+        if status == "busy":
             return {"ok": True, "skipped": "busy", "items": []}
+        if status == "unavailable":
+            return {"ok": False, "skipped": "unavailable", "items": [], "error": detail}
         items: list[dict[str, Any]] = []
         for account in store.list_accounts(enabled_only=True):
             if stop is not None and stop.is_set():

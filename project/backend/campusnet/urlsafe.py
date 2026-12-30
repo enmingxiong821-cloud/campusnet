@@ -54,3 +54,27 @@ def safe_urlsplit(
         _check_bracketed_host(parts.netloc)
     _ = parts.port  # 端口越界/非数字也在这里抛 ValueError，不拖到属性访问
     return parts
+
+
+def strip_url_userinfo(url: str) -> str:
+    """去掉 URL authority 里的 userinfo（最后一个 @ 之前），其余原样返回。
+
+    审查 review6 security-core-1：抓包模板 URL 的 userinfo 可以是
+    ``[[USER]]:[[PW]]@`` 占位符——3.11+ 的 urlsplit 会把方括号当 IPv6 字面量
+    抛 ValueError。host 比较前先在文本层把 userinfo 摘掉即可（反斜杠/空白/控制
+    字符的拒绝由调用方负责：剩下的部分里 Python 与 WHATWG 都以最后一个 @ 分隔
+    userinfo）。无 ``://`` 或 netloc 里没有 @ 时原样返回。
+    """
+    raw = str(url or "")
+    head, sep, tail = raw.partition("://")
+    if not sep:
+        return raw
+    cut = len(tail)
+    for ch in "/?#":
+        idx = tail.find(ch)
+        if 0 <= idx < cut:
+            cut = idx
+    netloc, rest = tail[:cut], tail[cut:]
+    if "@" in netloc:
+        netloc = netloc.rsplit("@", 1)[1]
+    return head + sep + netloc + rest
