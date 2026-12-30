@@ -338,8 +338,11 @@ def test_dev_process_7_version_slug_for_slash_branch() -> None:
     for label, text in (("收集分发文件", collect), ("收拢产物", binary)):
         assert 'VERSION="${GITHUB_REF_NAME#v}"' in text, label
         assert slug_line in text, f"{label} 缺斜杠替换行"
-    if shutil.which("sh") is None:
-        pytest.skip("没有 sh，跳过 slug 实跑")
+    # 两步在 workflow 里都由 bash 执行（verify 在 ubuntu 默认 bash，收拢产物显式
+    # shell: bash）；${VAR//x/y} 是 bash 扩展，Linux 的 /bin/sh（dash）不支持。
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("没有 bash，跳过 slug 实跑")
     snippet = 'VERSION="${GITHUB_REF_NAME#v}"\n' + slug_line + '\nprintf "%s" "$VERSION"'
     for ref, expected in (
         ("feature/x", "feature-x"),
@@ -349,7 +352,7 @@ def test_dev_process_7_version_slug_for_slash_branch() -> None:
         env = dict(os.environ)
         env["GITHUB_REF_NAME"] = ref
         proc = subprocess.run(
-            [shutil.which("sh"), "-c", snippet],
+            [bash, "-c", snippet],
             env=env,
             capture_output=True,
             text=True,

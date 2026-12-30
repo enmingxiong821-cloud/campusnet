@@ -226,30 +226,26 @@ def test_ss7_dot1x_readonly_temp_xml_is_zeroed_and_removed(monkeypatch, tmp_path
 
 
 def test_ss7_dot1x_warns_when_temp_xml_stays_locked(monkeypatch, tmp_path) -> None:
-    """security-surface-7：文件被占用清不掉时，返回消息必须带未清理路径告警。"""
+    """security-surface-7：临时 XML 清不掉时，返回消息必须带未清理路径告警。
+
+    原实现靠「打开句柄 + chmod 只读」制造占用，只在 Windows 成立（共享锁阻止
+    写/删）；POSIX 下打开的文件不阻止 unlink，_make_writable 改回 0600 后就能删掉，
+    所以这里直接在结果层替身：wipe_file 返回 False、_remove_tree 什么都没删。
+    """
     monkeypatch.setattr(dot1x.tempfile, "gettempdir", lambda: str(tmp_path))
-    held: dict[str, object] = {}
+    monkeypatch.setattr(dot1x.stealth, "wipe_file", lambda _p: False)
+    monkeypatch.setattr(dot1x, "_remove_tree", lambda _d: [])
+    monkeypatch.setattr(dot1x, "_run_netsh", lambda args, timeout=15.0: (True, "确定。"))
 
-    def fake_netsh(args, timeout=15.0):  # noqa: ANN001, ANN201
-        target = Path(args[-1])
-        held["handle"] = open(target, "rb")  # noqa: SIM115 - 测试结束手动关闭
-        os.chmod(target, stat.S_IREAD)
-        return True, "确定。"
-
-    monkeypatch.setattr(dot1x, "_run_netsh", fake_netsh)
-    try:
-        ok, message = dot1x._run_with_temp_xml(
-            "<EapHostUserCredentials>pw</EapHostUserCredentials>",
-            "eapuserdata.xml",
-            lambda path: ["netsh", "lan", "x", path],
-            timeout=1,
-        )
-    finally:
-        handle = held.get("handle")
-        if handle is not None:
-            handle.close()  # type: ignore[union-attr]
-    assert ok is True
+    ok, message = dot1x._run_with_temp_xml(
+        "<EapHostUserCredentials>pw</EapHostUserCredentials>",
+        "eapuserdata.xml",
+        lambda path: ["netsh", "lan", "x", path],
+        timeout=1,
+    )
+    assert ok is True and "确定" in message
     assert "警告" in message and "campusnet_dot1x_" in message
+    assert "eapuserdata.xml" in message
     for entry in tmp_path.glob("campusnet_dot1x_*"):
         for item in entry.rglob("*"):
             try:
