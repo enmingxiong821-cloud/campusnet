@@ -10,6 +10,8 @@
 
 <!-- 发版前的改动先记在这里；打 tag 时改成对应版本的 `## [x.y.z] - YYYY-MM-DD` 段。 -->
 
+## [2.20.0] - 2026-12-30
+
 ### 修复（v2.19.0 全量审查 review6：P1 1 条 + P2 20 条 + P3 101 条）
 - **P1 1 条**：`_endpoint_of` 与账号校验拒绝反斜杠/控制字符的门户地址（Python urlsplit 与 Chromium 对
   authority 的解析分歧不再能绕过「换门户主机要重填密码」门禁，抓包模板 userinfo 占位符仍可用）；
@@ -1366,6 +1368,7 @@ GHCR 多架构镜像、四平台单文件分发）、**远程开关机**（前�
 - 开源发布准备（README / LICENSE / CI / Release）、自测指南、
   端口冲突应对说明，以及「提交目标为 `origin/main`」的入库约定。
 
+[2.20.0]: https://github.com/enmingxiong821-cloud/campusnet/compare/v2.19.0...v2.20.0
 [2.19.0]: https://github.com/enmingxiong821-cloud/campusnet/compare/v2.18.0...v2.19.0
 [2.18.0]: https://github.com/enmingxiong821-cloud/campusnet/compare/v2.17.0...v2.18.0
 [2.17.0]: https://github.com/enmingxiong821-cloud/campusnet/compare/v2.16.0...v2.17.0
