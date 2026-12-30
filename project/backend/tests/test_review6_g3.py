@@ -523,6 +523,10 @@ def test_bufferbloat_stops_background_download_on_join_timeout(monkeypatch) -> N
     assert out["ok"] is False and "超时" in out["error"]
     assert saw_stop.wait(1.0), "join 超时返回前必须给 worker 发 stop，不留后台下载"
     assert time.monotonic() - started < 2.0
+    # worker 收到 stop 后还要退出 _speed_guard 才会释放全局测速锁；不等它收尾，
+    # 下一个用例的 worker 会撞上 skipped=busy（CI Linux 3.10 实测偶发 ok=False）。
+    assert sp._SPEED_LOCK.acquire(timeout=2.0), "后台 worker 收到 stop 后没有释放测速锁"  # noqa: SLF001
+    sp._SPEED_LOCK.release()  # noqa: SLF001
 
 
 def test_bufferbloat_join_timeout_scales_with_candidates(monkeypatch) -> None:  # noqa: ANN001
@@ -530,14 +534,17 @@ def test_bufferbloat_join_timeout_scales_with_candidates(monkeypatch) -> None:  
     monkeypatch.setattr(
         quality_mod, "ping_stats", lambda host, count=4, timeout_ms=1000: {"avg_ms": 1.0}
     )
-    monkeypatch.setattr(sp, "DEFAULT_SPEEDTEST_TIMEOUT", 0.2)
+    # 时间预算按比例放大，给 CI 慢机留足调度余量：
+    # 3 候选 × 0.5s = 1.5s；缩放后的 join = 0.1 + 1.0×3 + 0.05 = 3.15s（余 1.65s）；
+    # 若退回不按候选数缩放的 seconds + 1.0 = 1.1s，1.5s 的 worker 会被判超时。
+    monkeypatch.setattr(sp, "DEFAULT_SPEEDTEST_TIMEOUT", 1.0)
     monkeypatch.setattr(sp, "BLOAT_JOIN_GRACE", 0.05)
     calls: list[int] = []
 
     def fake_auto(urls=None, streams=4, seconds=6.0, stop=None):  # noqa: ANN001, ANN201
         for i in range(3):
             calls.append(1)
-            time.sleep(0.15)
+            time.sleep(0.5)
             if i < 2:
                 continue
             return {"ok": True, "mbps": 50.0}
