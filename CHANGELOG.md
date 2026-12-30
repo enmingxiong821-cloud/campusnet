@@ -10,6 +10,19 @@
 
 <!-- 发版前的改动先记在这里；打 tag 时改成对应版本的 `## [x.y.z] - YYYY-MM-DD` 段。 -->
 
+### 修复（v2.18.0 全量审查 review5：P2 19 条 + P3 102 条）
+- **P2 19 条**：100-continue 写入不再抢跑响应写时限；discover 一键建号命令按 cmd/PowerShell 分开转义；
+  SENSITIVE_KV_RE 未闭合引号截断不再漏 token；probe 重定向只放行 http(s)；capture Referer 去查询串；
+  classify_response 规则成功/失败标记按可见文本判定；_form_has_pass 认手动字段名；https 自签重定向
+  不校验证书；存量超大设置值不再让 prune_* 抛 OverflowError；CAMPUSNET_KEY_FILE 指向目录不误改名；
+  非 UTF-8 规则 JSON 不再让 import 崩；配对 401 不再锁死 #pair= 补试；移动端广播地址按真实掩码、
+  中转 _call 关闭 followRedirects；bootstart.verify 的 Linux 用户级单元查 is-enabled/is-active；
+  macOS LaunchDaemon 补 HOME/CAMPUSNET_KEY_FILE；APK 命名与 release concurrency run_attempt 防呆；
+  DET-S1-05/06 的 Image 覆盖带版本文件名。
+- **P3 102 条**：CLI 参数与 JSON 契约、前端/扩展交互、monitor 并发与停止响应、storage 权限与裁剪、
+  bundle/portal/dot1x 脱敏与临时文件覆写、egress/doctor/ports 边界校验、检测规则与文档守卫等
+  （含 2 条复核存疑项：bundle 孤儿事件前缀按 account_id 限域打码、usage --save 撞 busy 提示稍后重试）。
+
 ## [2.18.0] - 2026-12-29
 
 ### 修复（v2.17.0 全量审查 review4：P1 1 条 + P2 17 条 + P3 112 条）
