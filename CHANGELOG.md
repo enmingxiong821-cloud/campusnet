@@ -10,6 +10,8 @@
 
 <!-- 发版前的改动先记在这里；打 tag 时改成对应版本的 `## [x.y.z] - YYYY-MM-DD` 段。 -->
 
+## [2.19.0] - 2026-12-30
+
 ### 修复（v2.18.0 全量审查 review5：P2 19 条 + P3 102 条）
 - **P2 19 条**：100-continue 写入不再抢跑响应写时限；discover 一键建号命令按 cmd/PowerShell 分开转义；
   SENSITIVE_KV_RE 未闭合引号截断不再漏 token；probe 重定向只放行 http(s)；capture Referer 去查询串；
