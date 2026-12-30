@@ -13,9 +13,16 @@ repo_root=$(git rev-parse --show-toplevel) || exit 0
 # 1) 敏感内容扫描：凭据 / 学号 / 手机号 / 密钥文件名，任何命中都拦下。
 # 审查 ops-platform-10：Linux/macOS 常见只有 python3（Ubuntu 默认无 python 别名，
 # install.sh 也是按 python3 → python → py 探测的），只认 python 会让敏感扫描整段跳过。
+# ops-platform-4：只查 `command -v` 存在不够——Windows 上 WindowsApps 里的 Microsoft
+# Store 占位 python3 也过得了 command -v，一跑就打印「Python was not found」并退出
+# 9009，会被选成扫描器，钩子每次提交都误报「疑似敏感内容」。与 install.sh 同口径：
+# 候选必须真的跑得起来且是 Python 3.10+ 才收下，否则继续试下一个候选。
 python_bin=""
 for candidate in python3 python; do
-    if command -v "$candidate" >/dev/null 2>&1; then
+    if ! command -v "$candidate" >/dev/null 2>&1; then
+        continue
+    fi
+    if "$candidate" -c "import sys; assert sys.version_info >= (3, 10)" >/dev/null 2>&1; then
         python_bin="$candidate"
         break
     fi

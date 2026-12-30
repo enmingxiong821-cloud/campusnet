@@ -133,6 +133,9 @@ def test_windows_install_writes_entry(
     fake_home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _force(monkeypatch, "windows")
+    # 审查 ops-platform-8：auto 模式遇到已注册计划任务就不再写 .cmd；这里测启动文件夹载体，
+    # 固定成「没有计划任务」的干净机器（本机可能真装过同名任务）。
+    monkeypatch.setattr(boot_mod, "task_registered", lambda: False)
     result = boot_mod.install(port=2268)
     assert result.installed
     assert result.path is not None and result.path.exists()
@@ -351,6 +354,8 @@ def test_install_overwrites_existing_entry(
 ) -> None:
     """重复安装要覆盖而不是报错，用户改端口后重装是常见路径。"""
     _force(monkeypatch, "windows")
+    # 审查 ops-platform-8：已有计划任务时 auto 不再写 .cmd，这里固定成没有计划任务
+    monkeypatch.setattr(boot_mod, "task_registered", lambda: False)
     boot_mod.install(port=2268)
     second = boot_mod.install(port=2270)
     assert second.installed
@@ -713,32 +718,102 @@ def test_status_reports_disabled_task_as_installed_but_ineffective(
     assert "不会生效" in boot_mod.activate(result)
 
 
-def test_task_enabled_parses_localized_schtasks_output(
+def test_status_unknown_task_enabled_state_is_not_effective(
+    fake_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """审查 ops-platform-9：非中英文 schtasks 输出解析不到（None）时，status 不能
+    默认 effective=True，要在 detail 里写明「无法确认启用状态」。"""
+    _force(monkeypatch, "windows")
+    monkeypatch.setattr(boot_mod, "task_registered", lambda: True)
+    monkeypatch.setattr(boot_mod, "task_enabled", lambda: None)
+
+    result = boot_mod.status()
+
+    assert result.installed is True
+    assert result.effective is False
+    assert "无法确认启用状态" in result.detail
+    assert "None" not in boot_mod.activate(result)
+
+
+def test_task_enabled_reads_xml_settings_any_locale(
     monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """中文机 / 英文机的标签与取值都认；「空闲时间: 已禁用」不能误判成任务被禁用。"""
+    """审查 ops-platform-9：优先读 schtasks /XML 的 <Settings>，XML 标签名不随
+    系统语言变（德语/法语 Windows 上也能判）。"""
     _force(monkeypatch, "windows")
-    monkeypatch.setattr(boot_mod.shutil, "which", lambda name: "schtasks")
-
-    chinese_on = (
-        "计划任务状态:                       已启用\n"
-        "空闲时间:                           已禁用\n"
+    monkeypatch.setattr(
+        boot_mod.shutil, "which", lambda name: "schtasks" if name == "schtasks" else None
     )
-    monkeypatch.setattr(boot_mod, "_run_quiet", lambda args: (True, chinese_on))
+    seen: list[list[str]] = []
+    enabled_xml = (
+        "<?xml version=\"1.0\" encoding=\"UTF-16\"?><Task><Settings>"
+        "<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"
+        "<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"
+        "</Settings><Triggers><BootTrigger /></Triggers></Task>"
+    )
+    monkeypatch.setattr(
+        boot_mod, "_run_quiet", lambda args: (seen.append(list(args)) or (True, enabled_xml))
+    )
+    assert boot_mod.task_enabled() is True
+    assert any("/XML" in arg for arg in seen[0])
+
+    disabled_xml = (
+        "<Task><Settings><Enabled>false</Enabled>"
+        "<ExecutionTimeLimit>PT0S</ExecutionTimeLimit></Settings></Task>"
+    )
+    monkeypatch.setattr(boot_mod, "_run_quiet", lambda args: (True, disabled_xml))
+    assert boot_mod.task_enabled() is False
+
+
+def test_task_enabled_ignores_disabled_trigger_flag(
+    monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """<Triggers> 里单个触发器的 <Enabled>false</Enabled> 不是任务被禁用——
+    只认 <Settings> 块里的任务级 Enabled。"""
+    _force(monkeypatch, "windows")
+    monkeypatch.setattr(
+        boot_mod.shutil, "which", lambda name: "schtasks" if name == "schtasks" else None
+    )
+    xml = (
+        "<Task><Settings><ExecutionTimeLimit>PT0S</ExecutionTimeLimit></Settings>"
+        "<Triggers><LogonTrigger><Enabled>false</Enabled></LogonTrigger></Triggers></Task>"
+    )
+    monkeypatch.setattr(boot_mod, "_run_quiet", lambda args: (True, xml))
     assert boot_mod.task_enabled() is True
 
-    chinese_off = "计划任务状态:                       已禁用\n"
-    monkeypatch.setattr(boot_mod, "_run_quiet", lambda args: (True, chinese_off))
-    assert boot_mod.task_enabled() is False
 
-    english_off = "Scheduled Task State:   Disabled\nIdle Time:              Disabled\n"
-    monkeypatch.setattr(boot_mod, "_run_quiet", lambda args: (True, english_off))
-    assert boot_mod.task_enabled() is False
+def test_task_enabled_falls_back_to_powershell_state(
+    monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """审查 ops-platform-9：XML 读不到时退到 PowerShell 的 Get-ScheduledTask.State
+    （固定英文枚举名）；连它也拿不到可识别结果时返回 None，不猜「启用」。"""
+    _force(monkeypatch, "windows")
+    monkeypatch.setattr(
+        boot_mod.shutil, "which", lambda name: "schtasks" if name == "schtasks" else None
+    )
+    # 德语 schtasks /V 输出：旧版只认中英文标签会解析失败；现在 XML 也失败后走 PowerShell
+    german = "Status des geplanten Tasks:        Deaktiviert\n"
+    monkeypatch.setattr(boot_mod, "_run_quiet", lambda args: (False, german))
+    monkeypatch.setattr(boot_mod, "powershell_exe", lambda: "powershell")
 
-    # 解析不到 / 命令失败：返回 None，交给调用方按原口径处理
-    monkeypatch.setattr(boot_mod, "_run_quiet", lambda args: (True, "无关输出"))
+    monkeypatch.setattr(
+        boot_mod, "_run_powershell_script", lambda script: (True, "STATE=Disabled")
+    )
+    assert boot_mod.task_enabled() is False
+    monkeypatch.setattr(
+        boot_mod, "_run_powershell_script", lambda script: (True, "STATE=Ready")
+    )
+    assert boot_mod.task_enabled() is True
+
+    monkeypatch.setattr(
+        boot_mod,
+        "_run_powershell_script",
+        lambda script: (True, "Status des geplanten Tasks: Deaktiviert"),
+    )
     assert boot_mod.task_enabled() is None
-    monkeypatch.setattr(boot_mod, "_run_quiet", lambda args: (False, "错误"))
+
+    # 没有 PowerShell 可退、schtasks 也失败：返回 None
+    monkeypatch.setattr(boot_mod, "powershell_exe", lambda: None)
     assert boot_mod.task_enabled() is None
 
 
@@ -1493,7 +1568,17 @@ def test_verify_linux_without_loginctl(
     unit = boot_mod._linux_unit_path()
     unit.parent.mkdir(parents=True, exist_ok=True)
     unit.write_text("[Unit]\n", encoding="utf-8")
-    monkeypatch.setattr(boot_mod.shutil, "which", lambda _name: None)
+    # 审查 ops-platform-1：先过 systemctl 的 is-enabled / is-active，再找 loginctl
+    monkeypatch.setattr(
+        boot_mod.shutil,
+        "which",
+        lambda name: "/usr/bin/systemctl" if name == "systemctl" else None,
+    )
+    monkeypatch.setattr(
+        boot_mod,
+        "_run_quiet",
+        lambda args: (True, "enabled" if "is-enabled" in args else "active"),
+    )
 
     ok, detail = boot_mod.verify()
 
@@ -1501,26 +1586,123 @@ def test_verify_linux_without_loginctl(
     assert "loginctl" in detail
 
 
+def _linux_verify_runner(enabled: bool, active: bool, linger: bool, calls: list):
+    """构造按命令分派的 _run_quiet 桩：is-enabled / is-active / loginctl 各给各的答案。"""
+
+    def fake(args):
+        calls.append(list(args))
+        if "is-enabled" in args:
+            return enabled, "enabled" if enabled else "disabled"
+        if "is-active" in args:
+            return active, "active" if active else "inactive"
+        if "show-user" in args:
+            return linger, "Linger=yes" if linger else "Linger=no"
+        return False, ""
+
+    return fake
+
+
 def test_verify_linux_reads_linger_state(
     fake_home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """linger 才是「未登录也运行」的前提，开着和没开着必须分开报。"""
+    """linger 才是「未登录也运行」的前提，开着和没开着必须分开报。
+    审查 ops-platform-1：unit 还得已启用并在运行，verify 与 status 同口径。"""
     _force(monkeypatch, "linux")
     unit = boot_mod._linux_unit_path()
     unit.parent.mkdir(parents=True, exist_ok=True)
     unit.write_text("[Unit]\n", encoding="utf-8")
-    monkeypatch.setattr(boot_mod.shutil, "which", lambda _name: "/usr/bin/loginctl")
+    monkeypatch.setattr(
+        boot_mod.shutil,
+        "which",
+        lambda name: f"/usr/bin/{name}" if name in ("systemctl", "loginctl") else None,
+    )
     monkeypatch.setenv("USER", "dorm")
 
-    monkeypatch.setattr(boot_mod, "_run_quiet", lambda args: (True, "Linger=yes"))
+    monkeypatch.setattr(
+        boot_mod, "_run_quiet", _linux_verify_runner(True, True, True, [])
+    )
     ok, detail = boot_mod.verify()
     assert ok is True
     assert "linger" in detail
 
-    monkeypatch.setattr(boot_mod, "_run_quiet", lambda args: (True, "Linger=no"))
+    monkeypatch.setattr(
+        boot_mod, "_run_quiet", _linux_verify_runner(True, True, False, [])
+    )
     ok, detail = boot_mod.verify()
     assert ok is False
     assert "enable-linger" in detail
+
+
+def test_verify_linux_user_unit_disabled_is_not_confirmed(
+    fake_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """审查 ops-platform-1：linger=yes 但 unit 被 disable 时，verify 不能报「已验证生效」
+    （旧实现只看 linger，与 status 的「单元未确认启用」结论互相矛盾）。"""
+    _force(monkeypatch, "linux")
+    unit = boot_mod._linux_unit_path()
+    unit.parent.mkdir(parents=True, exist_ok=True)
+    unit.write_text("[Unit]\n", encoding="utf-8")
+    monkeypatch.setattr(
+        boot_mod.shutil,
+        "which",
+        lambda name: f"/usr/bin/{name}" if name in ("systemctl", "loginctl") else None,
+    )
+    monkeypatch.setenv("USER", "dorm")
+    calls: list[list[str]] = []
+    monkeypatch.setattr(
+        boot_mod, "_run_quiet", _linux_verify_runner(False, False, True, calls)
+    )
+
+    ok, detail = boot_mod.verify()
+
+    assert ok is False
+    assert "未启用" in detail and "disabled" in detail
+    assert any("is-enabled" in args for args in calls)
+    # 未启用就停在这里，不拿 linger=yes 充数
+    assert not any("show-user" in args for args in calls)
+
+
+def test_verify_linux_user_unit_enabled_but_inactive_is_not_confirmed(
+    fake_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """审查 ops-platform-1：unit 已启用、linger 已开，但进程没跑起来也要如实报。"""
+    _force(monkeypatch, "linux")
+    unit = boot_mod._linux_unit_path()
+    unit.parent.mkdir(parents=True, exist_ok=True)
+    unit.write_text("[Unit]\n", encoding="utf-8")
+    monkeypatch.setattr(
+        boot_mod.shutil,
+        "which",
+        lambda name: f"/usr/bin/{name}" if name in ("systemctl", "loginctl") else None,
+    )
+    monkeypatch.setenv("USER", "dorm")
+    monkeypatch.setattr(
+        boot_mod, "_run_quiet", _linux_verify_runner(True, False, True, [])
+    )
+
+    ok, detail = boot_mod.verify()
+
+    assert ok is False
+    assert "未在运行" in detail and "inactive" in detail
+
+
+def test_verify_linux_user_unit_without_systemctl_is_not_confirmed(
+    fake_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _force(monkeypatch, "linux")
+    unit = boot_mod._linux_unit_path()
+    unit.parent.mkdir(parents=True, exist_ok=True)
+    unit.write_text("[Unit]\n", encoding="utf-8")
+    monkeypatch.setattr(
+        boot_mod.shutil,
+        "which",
+        lambda name: "/usr/bin/loginctl" if name == "loginctl" else None,
+    )
+
+    ok, detail = boot_mod.verify()
+
+    assert ok is False
+    assert "systemctl" in detail
 
 
 def test_verify_darwin_reports_launchagent_limits(
@@ -1683,6 +1865,8 @@ def test_cli_bootstart_install_prints_login_only_detail(
     """CLI 上 `activate()` 只会说「已开启」，detail 不补打出来就等于没说。"""
     _force(monkeypatch, "windows")
     monkeypatch.setattr(boot_mod, "verify_launch", lambda: (True, ""))
+    # 审查 ops-platform-8：本机可能已注册同名计划任务，这里固定成干净机器
+    monkeypatch.setattr(boot_mod, "task_registered", lambda: False)
 
     assert cli_mod.main(["bootstart", "install", "--port", "2268"]) == 0
 
@@ -2101,18 +2285,61 @@ def test_status_mentions_residual_windows_launcher(
     assert "None" not in boot_mod.activate(result)
 
 
-def test_windows_auto_install_warns_when_task_exists(
+def test_windows_auto_install_keeps_task_and_skips_launcher(
     fake_home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """审查 ops-platform-8：已有「无需登录」计划任务时，auto 重装不能再写启动文件夹
+    .cmd（否则自己制造重复载体），也不能提示「uninstall 再重装」（会把计划任务删掉）。"""
     _force(monkeypatch, "windows")
     monkeypatch.setattr(boot_mod, "verify_launch", lambda: (True, ""))
     monkeypatch.setattr(boot_mod, "task_registered", lambda: True)
+    monkeypatch.setattr(boot_mod, "task_enabled", lambda: True)
 
     result = boot_mod.install(port=2268)
 
     assert result.installed is True
-    assert "计划任务" in result.detail and "重复" in result.detail
-    assert boot_mod._windows_launcher_path().exists()
+    assert result.effective is True
+    assert "计划任务" in result.detail
+    assert "不再写启动文件夹" in result.detail
+    assert "uninstall" not in result.detail
+    assert not boot_mod._windows_launcher_path().exists()
+
+
+def test_windows_auto_install_cleans_existing_launcher_when_task_exists(
+    fake_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """审查 ops-platform-8：auto 重装遇到旧启动文件夹 .cmd 时顺手清掉，只留计划任务。"""
+    _force(monkeypatch, "windows")
+    monkeypatch.setattr(boot_mod, "verify_launch", lambda: (True, ""))
+    monkeypatch.setattr(boot_mod, "task_registered", lambda: True)
+    monkeypatch.setattr(boot_mod, "task_enabled", lambda: True)
+    launcher = boot_mod._windows_launcher_path()
+    launcher.parent.mkdir(parents=True, exist_ok=True)
+    launcher.write_text("@echo off\r\n", encoding="utf-8")
+
+    result = boot_mod.install(port=2268)
+
+    assert result.installed is True and result.effective is True
+    assert "清理" in result.detail
+    assert not launcher.exists()
+
+
+def test_windows_auto_install_reports_disabled_task_as_ineffective(
+    fake_home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """审查 ops-platform-8 + ops-platform-9：沿用的计划任务被禁用时，
+    auto 重装不能报 effective=True（也不会补写 .cmd 造成并存）。"""
+    _force(monkeypatch, "windows")
+    monkeypatch.setattr(boot_mod, "verify_launch", lambda: (True, ""))
+    monkeypatch.setattr(boot_mod, "task_registered", lambda: True)
+    monkeypatch.setattr(boot_mod, "task_enabled", lambda: False)
+
+    result = boot_mod.install(port=2268)
+
+    assert result.installed is True
+    assert result.effective is False
+    assert "禁用" in result.detail
+    assert not boot_mod._windows_launcher_path().exists()
 
 
 # ---------- 审查 P3-92：公共 PowerShell 探测/环境 ----------

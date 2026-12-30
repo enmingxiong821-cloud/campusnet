@@ -12,6 +12,8 @@ from __future__ import annotations
 import math
 import threading
 import time
+from contextlib import contextmanager
+from pathlib import Path
 from typing import Any
 
 from . import portal, srun
@@ -26,13 +28,76 @@ SAMPLE_LAST_KEY = "usage_sample_last_attempt"
 # 审查 storage-config-2：SQLite INTEGER 是有符号 64 位，越界整数绑定直接抛
 # OverflowError 把整批采样带崩。落库前把越界值清成 NULL（不伪造 0）。
 _SQLITE_INT_MAX = 2**63 - 1
+_SQLITE_INT_MIN = -(2**63)
 _SAMPLE_INT_FIELDS = ("sum_bytes", "sum_seconds", "user_balance", "wallet_balance", "devices")
 # 审查 storage-config-4：daily_usage 改为按账号分别查询，每个账号各自留足
 # 配额（storage.usage_samples_since 上限 50000），不再被全局 20000 条截掉。
 DAILY_SAMPLE_LIMIT = 50000
 # 手动采样（HTTP/CLI）与后台定时采样共用一把进程内可重入锁（审查
 # monitor-concurrency-8）：并发触发时后到者返回 skipped=busy，不再重复采样。
+# 审查 fix-regressions-1：进程内 RLock 对独立进程（CLI `usage --save` 与服务端）
+# 无效，照 ddns/speedup 再加一把基于 store.db_path 的跨进程文件锁。
 _SAMPLE_LOCK = threading.RLock()
+_SAMPLE_LOCK_STATE = threading.local()
+CROSS_PROCESS_LOCK_TIMEOUT = 30.0
+
+
+def _sample_lock_path(store: Any) -> Path | None:
+    """跨进程采样锁文件路径：与 store 的数据库放在一起；无数据库路径时不加锁。"""
+    db = getattr(store, "db_path", None) if store is not None else None
+    if not db:
+        return None
+    path = Path(str(db))
+    return path.with_name(path.name + ".usage.lock")
+
+
+@contextmanager
+def _sample_guard(store: Any):
+    """进程内 RLock + 跨进程文件锁；拿不到锁时 yield False（调用方回 skipped=busy）。
+
+    审查 fix-regressions-1：CLI `usage --save` 跑在独立进程里，旧实现只有进程内
+    RLock，与服务端后台/手动采样互不阻塞（同轮 ddns/speedup 都已加跨进程锁）。
+    同线程重入（depth>0）直接放行；等跨进程锁最长 CROSS_PROCESS_LOCK_TIMEOUT 秒。
+    """
+    if not _SAMPLE_LOCK.acquire(blocking=False):
+        yield False
+        return
+    try:
+        depth = getattr(_SAMPLE_LOCK_STATE, "depth", 0)
+        if depth:
+            _SAMPLE_LOCK_STATE.depth = depth + 1
+            try:
+                yield True
+            finally:
+                _SAMPLE_LOCK_STATE.depth = depth
+            return
+        path = _sample_lock_path(store)
+        if path is None:
+            _SAMPLE_LOCK_STATE.depth = 1
+            try:
+                yield True
+            finally:
+                _SAMPLE_LOCK_STATE.depth = 0
+            return
+        from .lockfile import SingleInstance
+
+        lock = SingleInstance(path)
+        deadline = time.monotonic() + max(0.0, float(CROSS_PROCESS_LOCK_TIMEOUT))
+        acquired = lock.acquire()
+        while not acquired:
+            if time.monotonic() >= deadline:
+                yield False
+                return
+            time.sleep(0.05)
+            acquired = lock.acquire()
+        _SAMPLE_LOCK_STATE.depth = 1
+        try:
+            yield True
+        finally:
+            _SAMPLE_LOCK_STATE.depth = 0
+            lock.release()
+    finally:
+        _SAMPLE_LOCK.release()
 
 
 def human_bytes(value: Any) -> str:
@@ -89,6 +154,13 @@ def _sqlite_safe(item: dict[str, Any]) -> dict[str, Any]:
             safe[key] = None
         elif isinstance(value, float) and not math.isfinite(value):
             safe[key] = None
+        elif key == "devices" and value == _SQLITE_INT_MAX:
+            # 审查 fix-regressions-4：srun._positive_int 把超出 SQLite INTEGER 上界的
+            # online_device_total 夹到恰好合法的 2**63-1（而不是返回 None），上面的
+            # 越界清洗对 devices 永远看不到它，库里会落下约 92 亿亿的假设备数。
+            # 恰好等于上界的 devices 只可能是夹出来的哨兵值，按未知（NULL）处理；
+            # srun 侧改为越界返回 None 后这一步自然不再触发。
+            safe[key] = None
     return safe
 
 
@@ -140,11 +212,17 @@ def _int_setting(store: Store, key: str, default: int) -> int:
     if raw is None:
         return default
     try:
-        return int(float(raw))
+        if isinstance(raw, int) and not isinstance(raw, bool):
+            value = raw
+        else:
+            value = int(float(raw))
     except (TypeError, ValueError, OverflowError):
         # 审查 storage-config-3：存量 Infinity/NaN 这类非有限值 int() 会抛
         # OverflowError/ValueError，与类型错误一样退回默认值。
         return default
+    # 审查 storage-config-1：1e19 这类有限但超出 SQLite INTEGER 上界的存量值
+    # 会让 prune_* 绑参抛 OverflowError，越界按脏值处理、退回默认值。
+    return value if _SQLITE_INT_MIN <= value <= _SQLITE_INT_MAX else default
 
 
 def _float_setting(store: Store, key: str, default: float) -> float:
@@ -257,10 +335,22 @@ def _finish_sample(store: Store, items: list[dict[str, Any]]) -> dict[str, Any]:
             saved += 1
         except Exception as exc:  # noqa: BLE001 - 单账号坏数据不能拖垮整批
             name = str(item.get("account_name") or f"#{aid}")
-            save_errors.append(f"{name}: {type(exc).__name__}: {exc}")
+            detail = f"{type(exc).__name__}: {exc}"
+            save_errors.append(f"{name}: {detail}")
             # 没落库的账号不参与跨阈值告警（没有基准可比）。
             previous.pop(aid, None)
-            safe_items[index] = {**item, "ok": False, "save_error": True}
+            # 审查 storage-config-4：落库失败的账号在 result['items'] 里也要
+            # ok=False/save_error=True（旧写法只改 safe_items 副本，调用方拿到的
+            # result['items'] 仍是 ok=True），并带上可读的失败原因。
+            safe_items[index] = {
+                **item,
+                "ok": False,
+                "save_error": True,
+                "error": f"用量样本落库失败：{detail}",
+            }
+    # 审查 storage-config-4：result['items'] 指向清洗+落库标记后的 safe_items，
+    # HTTP 响应与 CLI 才能看到 save_error/ok=False。
+    result["items"] = safe_items
     alerts: list[dict[str, Any]] = []
     for item in safe_items:
         if item.get("save_error"):
@@ -280,18 +370,28 @@ def _finish_sample(store: Store, items: list[dict[str, Any]]) -> dict[str, Any]:
                 pass
     result["alerts"] = alerts
     result["saved"] = saved
+    # 审查 storage-config-4：result['ok'] 以落库后的状态为准——查询成功但落库
+    # 失败的账号不能还报 ok=True（CLI 退出码据此判）。
+    result["ok"] = any(item.get("ok") for item in safe_items)
     # 审查 storage-config-2：supported=False（登录方式 http 等没有通用用量接口）
     # 是「不支持」而不是「采样失败」，不能汇总成 error 让 maybe_sample 每 30 分钟
     # 写一条误报 warning。只有 supported 项全部失败且至少有一个 supported 项时才算失败。
+    # 审查 storage-config-4：落库失败不算「查询失败」，只有查询阶段全失败时才写
+    # 「N 个账号查询失败」，落库失败只走 save_errors 汇总。
     supported_items = [item for item in safe_items if item.get("supported", True)]
+    query_failed = [
+        item
+        for item in supported_items
+        if not item.get("ok") and not item.get("save_error")
+    ]
     if supported_items and not any(item.get("ok") for item in supported_items):
-        errors = [
-            str(item.get("error") or item.get("message") or "").strip()
-            for item in supported_items
-            if not item.get("ok")
-        ]
-        first = next((text for text in errors if text), "")
-        result["error"] = first or f"{len(supported_items)} 个账号查询失败"
+        if query_failed:
+            errors = [
+                str(item.get("error") or item.get("message") or "").strip()
+                for item in query_failed
+            ]
+            first = next((text for text in errors if text), "")
+            result["error"] = first or f"{len(query_failed)} 个账号查询失败"
     if save_errors:
         text = "用量样本落库失败：" + "；".join(save_errors)
         result["errors"] = save_errors
@@ -304,16 +404,16 @@ def sample(store: Store, account_id: int = 0, timeout: float = 6.0) -> dict[str,
 
     审查 monitor-concurrency-8：与后台定时采样共用 _SAMPLE_LOCK；并发触发时
     后到者直接返回 skipped=busy，不再重复采一次、重复写样本与告警。
+    审查 fix-regressions-1：再叠一把基于 store.db_path 的跨进程文件锁，
+    CLI `usage --save` 与服务端采样也互斥（等锁超时同样按 skipped=busy 返回）。
     """
-    if not _SAMPLE_LOCK.acquire(blocking=False):
-        return {"ok": True, "skipped": "busy", "items": []}
-    try:
+    with _sample_guard(store) as acquired:
+        if not acquired:
+            return {"ok": True, "skipped": "busy", "items": []}
         result = collect_all(store, account_id=account_id, timeout=timeout)
         if not result.get("items"):
             return {"ok": bool(result.get("ok")), "items": [], "error": result.get("error", "")}
         return _finish_sample(store, result["items"])
-    finally:
-        _SAMPLE_LOCK.release()
 
 
 def sample_enabled(
@@ -325,10 +425,11 @@ def sample_enabled(
     （审查 monitor-concurrency-3）。
     审查 monitor-concurrency-8：与手动 sample 共用 _SAMPLE_LOCK，并发时后到者
     返回 skipped=busy（不落库、不写节流键）。
+    审查 fix-regressions-1：同样走跨进程文件锁，与 CLI 采样进程互斥。
     """
-    if not _SAMPLE_LOCK.acquire(blocking=False):
-        return {"ok": True, "skipped": "busy", "items": []}
-    try:
+    with _sample_guard(store) as acquired:
+        if not acquired:
+            return {"ok": True, "skipped": "busy", "items": []}
         items: list[dict[str, Any]] = []
         for account in store.list_accounts(enabled_only=True):
             if stop is not None and stop.is_set():
@@ -337,8 +438,6 @@ def sample_enabled(
         if stop is not None and stop.is_set():
             return {"ok": True, "skipped": "stopped", "items": []}
         return _finish_sample(store, items)
-    finally:
-        _SAMPLE_LOCK.release()
 
 
 def sample_interval(store: Store) -> int:
@@ -368,7 +467,9 @@ def maybe_sample(
     now = time.time()
     try:
         last = float(store.get_setting(SAMPLE_LAST_KEY, 0) or 0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        # 审查 storage-config-7：存量超大整数（10**400）float() 抛 OverflowError，
+        # 与类型错误一样按 0 处理，避免每轮被外层吞掉、自动采样永久停摆。
         last = 0.0
     # 审查 monitor-concurrency-9：墙钟被 NTP/手动回拨后 now - last 为负，旧写法
     # `< interval` 恒成立，采样会静默停摆到时钟追上。负差值视为已过期立即放行。

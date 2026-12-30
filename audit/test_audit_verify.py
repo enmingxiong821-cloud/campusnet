@@ -270,7 +270,7 @@ def _probe_run(script: str, *args: str) -> tuple[int, str]:
 
 
 def test_real_spec_c5_01_requires_three_stage_lines():
-    """审查 P2-65：C5-01 必须同时看到 probe/portal_state/login 三条 stage 行。"""
+    """审查 P2-65 / detection-audit-9：C5-01 要求同一账号、同一天的 probe/portal_state/login。"""
     ck = _real_checks()["C5-01"]
     lines = (
         "2026-12-22 16:03:33 [info   ] probe        校园网账号: 探活已放行\n"
@@ -278,9 +278,29 @@ def test_real_spec_c5_01_requires_three_stage_lines():
         "2026-12-22 16:03:35 [info   ] login        校园网账号: 第 1 次登录 -> success\n"
     )
     assert av.judge(ck, lines, 0)[0] == "PASS"
+    # events --limit 50 按 id DESC 倒序输出，时间倒序也应按同一组事件判 PASS
+    reversed_lines = (
+        "2026-12-22 16:03:35 [info   ] login        校园网账号: 第 1 次登录 -> success\n"
+        "2026-12-22 16:03:34 [info   ] portal_state 校园网账号: 门户会话存在\n"
+        "2026-12-22 16:03:33 [info   ] probe        校园网账号: 探活已放行\n"
+    )
+    assert av.judge(ck, reversed_lines, 0)[0] == "PASS"
     assert av.judge(ck, lines.splitlines(True)[0], 0)[0] == "INCONCLUSIVE"
     assert av.judge(ck, lines.replace("portal_state", "session"), 0)[0] == "INCONCLUSIVE"
     assert av.judge(ck, lines + "Traceback (most recent call last):\n", 0)[0] == "FAIL"
+    # detection-audit-9：跨天历史残留或分属不同账号的三行不得 PASS
+    stale = (
+        "2026-12-01 16:03:33 [info   ] probe        校园网账号: 探活已放行\n"
+        "2026-12-05 16:03:34 [info   ] portal_state 校园网账号: 门户会话存在\n"
+        "2026-12-29 16:03:35 [info   ] login        校园网账号: 第 1 次登录 -> success\n"
+    )
+    assert av.judge(ck, stale, 0)[0] == "INCONCLUSIVE"
+    other_accounts = (
+        "2026-12-22 16:03:33 [info   ] probe        账号A: 探活已放行\n"
+        "2026-12-22 16:03:34 [info   ] portal_state 账号B: 门户会话存在\n"
+        "2026-12-22 16:03:35 [info   ] login        账号C: 第 1 次登录 -> success\n"
+    )
+    assert av.judge(ck, other_accounts, 0)[0] == "INCONCLUSIVE"
 
 
 def test_real_spec_c4_02_requires_restart_on_failure():
@@ -297,6 +317,9 @@ def test_real_spec_c4_02_requires_restart_on_failure():
     assert av.judge(ck, no_restart, 0)[0] != "PASS"
     assert av.judge(ck, good.replace("<Count>3</Count>", "<Count>0</Count>"), 0)[0] == "FAIL"
     assert av.judge(ck, good.replace("PT0S", "P3D"), 0)[0] == "FAIL"
+    # detection-audit-8：任务被禁用（Settings Enabled=false）时不得 PASS
+    disabled = good.replace("</Settings>", "<Enabled>false</Enabled></Settings>")
+    assert av.judge(ck, disabled, 0)[0] == "FAIL"
 
 
 def test_real_template_marks_side_effect_checks():
@@ -702,6 +725,13 @@ def test_real_spec_c1_01_logon_type_whitelist():
     for logon in ("InteractiveToken", "InteractiveTokenOrPassword"):
         assert av.judge(ck, xml(logon), 0)[0] == "FAIL", logon
     assert av.judge(ck, xml("S4U", trigger="CalendarTrigger"), 0)[0] == "FAIL"
+    # detection-audit-8：禁用的任务（Settings 或 BootTrigger Enabled=false）不得 PASS
+    disabled_task = xml("S4U").replace(
+        "</Task>", "<Settings><Enabled>false</Enabled></Settings></Task>"
+    )
+    assert av.judge(ck, disabled_task, 0)[0] == "FAIL"
+    disabled_trigger = xml("S4U").replace("<Enabled>true</Enabled>", "<Enabled>false</Enabled>")
+    assert av.judge(ck, disabled_trigger, 0)[0] == "FAIL"
 
 
 def test_cli_dry_run_reports_engagement_placeholders(tmp_path, capsys):
@@ -1053,3 +1083,91 @@ def test_run_check_separates_stdout_and_stderr(tmp_path):
     # stderr 为空时 stdout 保持原样，不多补空行
     plain = av.run_check(_check(command=[sys.executable, "-c", "print('ok')"]), 10, tmp_path)
     assert plain["output_tail"] in ("ok\n", "ok\r\n")
+
+
+def test_cli_skip_all_checks_is_config_error(tmp_path, capsys):
+    """detection-audit-4：--skip 单独排空全部检查项（无 --only）时退出 2，不输出 PASS 0/N。"""
+    spec_path = _write(tmp_path, "s.json", _spec(_check(id="A-01"), _check(id="B-01")))
+    base = ["--spec", str(spec_path), "--target", str(tmp_path / "none.json"),
+            "--out-dir", str(tmp_path)]
+    for extra in (["--run"], ["--dry-run"], []):
+        with pytest.raises(SystemExit) as exc:
+            av.main(base + ["--skip", "A,B", *extra])
+        assert exc.value.code == 2
+        err = capsys.readouterr().err
+        assert "--skip" in err and "没有可执行的检查项" in err
+        assert not (tmp_path / "evidence.json").exists()
+        assert not (tmp_path / "workpaper.md").exists()
+    # 真实模板：--skip C1..C5 覆盖全部 11 项（含 manual）同样退出 2
+    with pytest.raises(SystemExit) as exc:
+        av.main(["--out-dir", str(tmp_path), "--run", "--skip", "C1,C2,C3,C4,C5"])
+    assert exc.value.code == 2
+    assert "--skip" in capsys.readouterr().err
+    assert not (tmp_path / "evidence.json").exists()
+
+
+def test_cli_skip_does_not_downgrade_manual_checks(tmp_path):
+    """detection-audit-4：--skip 命中 manual 项时仍记 MANUAL，不被提前判成 SKIPPED。"""
+    manual = _check(id="A-02", manual="现场确认 BIOS Restore AC Power Loss = Power On")
+    for key in ("command", "pass_on", "fail_on"):
+        del manual[key]
+    spec_path = _write(tmp_path, "s.json", _spec(_check(id="A-01"), manual))
+    rc = av.main([
+        "--spec", str(spec_path), "--target", str(tmp_path / "none.json"),
+        "--out-dir", str(tmp_path), "--run", "--skip", "A-02",
+    ])
+    assert rc == 0
+    ev = json.loads((tmp_path / "evidence.json").read_text(encoding="utf-8"))
+    assert ev["A-01"]["status"] == "PASS"
+    assert ev["A-02"]["status"] == "MANUAL"
+
+
+def test_run_check_redacts_oserror_note_path(tmp_path, monkeypatch):
+    """detection-audit-5：POSIX OSError 文本带 /home/alice/... 时 note 同样脱敏。"""
+    def boom(*args, **kwargs):
+        raise FileNotFoundError(2, "No such file or directory", "/home/alice/secret-tool")
+
+    monkeypatch.setattr(av.subprocess, "run", boom)
+    res = av.run_check(_check(), 10, tmp_path, redact=lambda s: s.replace("alice", "<user>"))
+    assert res["status"] == "ERROR"
+    assert "alice" not in res["note"] and "<user>" in res["note"]
+    # 不经 redact 时保持原样（回归对照）
+    res2 = av.run_check(_check(), 10, tmp_path)
+    assert "alice" in res2["note"]
+
+
+def test_cli_merge_drops_malformed_evidence_entries(tmp_path):
+    """detection-audit-6：旧 evidence 条目非对象/缺 status/note 时丢弃，不 traceback 退出 1。"""
+    spec_path = _write(tmp_path, "s.json", _spec(_check(id="A-01"), _check(id="A-02")))
+    base = ["--spec", str(spec_path), "--target", str(tmp_path / "none.json"),
+            "--out-dir", str(tmp_path)]
+    assert av.main(base + ["--run", "--only", "A-01"]) == 0
+    ev_path = tmp_path / "evidence.json"
+    ev = json.loads(ev_path.read_text(encoding="utf-8"))
+    ev["A-01"] = "oops"
+    ev_path.write_text(json.dumps(ev, ensure_ascii=False), encoding="utf-8")
+    assert av.main(base + ["--dry-run"]) == 0
+    ev["A-01"] = {"note": "缺 status"}
+    ev_path.write_text(json.dumps(ev, ensure_ascii=False), encoding="utf-8")
+    assert av.main(base + ["--run", "--only", "A-02"]) == 0
+    ev = json.loads(ev_path.read_text(encoding="utf-8"))
+    assert ev["A-02"]["status"] == "PASS"
+    assert "A-01" not in ev
+
+
+def test_render_tolerates_partial_result_entries():
+    """detection-audit-6：render 对缺 note/status 的条目安全取值，不抛 KeyError。"""
+    out = av.render(_spec(_check(id="A-01")), {"A-01": {"status": "PASS"}}, {})
+    assert "| A-01 测试检查 | PASS |" in out
+    out2 = av.render(_spec(_check(id="A-01")), {"A-01": {"note": "n"}}, {})
+    assert "| A-01 测试检查 | ? | n |" in out2
+
+
+def test_cli_list_forces_utf8_stdout_under_western_codepage():
+    """detection-audit-12：PYTHONIOENCODING=cp1252 重定向输出下 --list 中文不 traceback。"""
+    env = {**os.environ, "PYTHONIOENCODING": "cp1252"}
+    proc = subprocess.run(
+        [sys.executable, str(HERE / "audit_verify.py"), "--list"],
+        capture_output=True, env=env, timeout=120,
+    )
+    assert proc.returncode == 0, proc.stderr.decode("utf-8", "replace")

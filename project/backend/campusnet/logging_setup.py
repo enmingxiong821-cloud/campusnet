@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import sys
 import threading
 from datetime import date, datetime
@@ -28,6 +29,8 @@ from .paths import DATABASE_DIR
 DEFAULT_KEEP_DAYS = 7
 _PREFIX = "campusnet-"
 _SUFFIX = ".log"
+# 浏览器登录失败截图（portal._browser_failure_shot）：与日志同目录、同样按 keep_days 清理。
+_SCREENSHOT_GLOB = "*-fail-*.png"
 
 
 def _filename_for(moment: datetime) -> str:
@@ -38,6 +41,10 @@ def _date_from_name(name: str) -> date | None:
     if not name.startswith(_PREFIX) or not name.endswith(_SUFFIX):
         return None
     stamp = name[len(_PREFIX) : -len(_SUFFIX)]
+    # 审查 storage-config-5：strptime 宽松接受非零填充的日期（campusnet-2026-1-5.log），
+    # 这类手写/旧命名文件不是我们轮转出来的，必须跳过，不能被 prune 当过期历史删掉。
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", stamp) is None:
+        return None
     try:
         return datetime.strptime(stamp, "%Y-%m-%d").date()
     except ValueError:
@@ -99,6 +106,9 @@ class _DailySink:
 
         审查 storage-config-3：名字不是严格 YYYY-MM-DD 的 campusnet-*.log 是别人的
         文件（手存/导出/旧命名的日志），解析不出日期就跳过，不能当过期历史日志删掉。
+        审查 security-surface-11：浏览器登录失败截图（browser-fail-*.png，页面里已填
+        账号/密码/附加字段）同样落在本目录，原来从不清理；按修改时间与 keep_days
+        一起清掉，删前用 stealth.wipe_file 覆写，不留可恢复的明文图像。
         """
         removed: list[Path] = []
         today = datetime.now().date()
@@ -110,6 +120,31 @@ class _DailySink:
                     removed.append(item)
                 except OSError:
                     pass
+        removed.extend(self._prune_screenshots(today))
+        return removed
+
+    def _prune_screenshots(self, today: date) -> list[Path]:
+        """清掉过期的登录失败截图（审查 security-surface-11）。
+
+        只认 portal._browser_failure_shot 的命名 `{tag}-fail-*.png`，别的图片不碰；
+        时间按文件修改时间算（名字里的时间戳格式不保证一致）。
+        """
+        removed: list[Path] = []
+        try:
+            candidates = sorted(self.directory.glob(_SCREENSHOT_GLOB))
+        except OSError:
+            return removed
+        for item in candidates:
+            try:
+                if not item.is_file():
+                    continue
+                age = (today - datetime.fromtimestamp(item.stat().st_mtime).date()).days
+            except OSError:
+                continue
+            if age <= self.keep_days:
+                continue
+            if stealth.wipe_file(item):
+                removed.append(item)
         return removed
 
     def _stream_for_today(self) -> TextIO | None:
@@ -174,22 +209,44 @@ class _TeeStream:
     def __init__(self, stream: Any, sink: _DailySink) -> None:
         self._stream = stream if stream is not None else _NullStream()
         self._sink = sink
+        # 审查 security-surface-8：print('token=', v) 会拆成多次 write，逐次 scrub 时
+        # 「token=」和「 v」各在一段里，正则永远配不成键值对。落盘那份改成按行缓冲：
+        # 攒到换行（或 flush）再整行脱敏写入；终端那份仍然即时原样输出。
+        self._pending = ""
+        self._lock = threading.Lock()
 
-    def write(self, text: str) -> int:
+    def _write_sink(self, text: str) -> None:
         # security-surface-2：终端照原样显示，落盘那份与 logging 通道同口径脱敏，
         # 否则 print 出来的门户 URL 查询串/令牌/口令会原样进日志再被 bundle 收走。
         try:
             logged = stealth.scrub(text)
         except Exception:  # noqa: BLE001 - 脱敏失败退回原样，不能中断 print
             logged = text
-        for target, payload in ((self._stream, text), (self._sink, logged)):
-            try:
-                target.write(payload)
-            except Exception:  # noqa: BLE001 - 终端写失败不该中断程序
-                pass
+        try:
+            self._sink.write(logged)
+        except Exception:  # noqa: BLE001 - 日志写失败不该中断程序
+            pass
+
+    def write(self, text: str) -> int:
+        payload = str(text)
+        try:
+            self._stream.write(payload)
+        except Exception:  # noqa: BLE001 - 终端写失败不该中断程序
+            pass
+        with self._lock:
+            self._pending += payload
+            lines = self._pending.split("\n")
+            self._pending = lines.pop()
+            complete = [line + "\n" for line in lines]
+        for line in complete:
+            self._write_sink(line)
         return len(text)
 
     def flush(self) -> None:
+        with self._lock:
+            pending, self._pending = self._pending, ""
+        if pending:
+            self._write_sink(pending)
         for target in (self._stream, self._sink):
             flush = getattr(target, "flush", None)
             if flush is None:
@@ -263,6 +320,15 @@ def teardown_logging() -> None:
     global _configured_path, _sink, _handler
     if _handler is not None:
         logging.getLogger().removeHandler(_handler)
+    # 卸载前先把按行缓冲里没换行的尾巴落下去，否则最后一行（例如没有换行的提示）
+    # 会跟着双写流一起消失。
+    for name in ("stdout", "stderr"):
+        stream = getattr(sys, name, None)
+        if isinstance(stream, _TeeStream):
+            try:
+                stream.flush()
+            except Exception:  # noqa: BLE001 - 卸载失败不该影响退出
+                pass
     if _sink is not None:
         _sink.close()
     _handler = _sink = None

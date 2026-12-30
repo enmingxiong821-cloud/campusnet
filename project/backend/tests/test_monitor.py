@@ -2074,3 +2074,120 @@ def test_prune_aux_tables_uses_monotonic_clock(store, monkeypatch) -> None:  # n
     clock.wall -= 86400 * 365  # 模拟系统墙钟回拨一年
     mon._prune_aux_tables()
     assert calls == ["q", "q"], "单调时钟已到期就应裁剪，不受墙钟回拨影响"
+
+
+# ---------- review5 G3_monitor：质量采样互斥与存量越界设置值 ----------
+
+
+def _fake_quality(score: int = 10, grade: str = "差"):  # noqa: ANN201
+    from campusnet import quality as quality_mod
+
+    return quality_mod.QualitySample(
+        score=score,
+        grade=grade,
+        latency_ms=100.0,
+        jitter_ms=1.0,
+        loss_pct=0.0,
+        dns_ms=8.0,
+        portal_ms=5.0,
+        canary_ms=20.0,
+        online=True,
+        detail="online=True",
+    )
+
+
+def test_sample_quality_is_mutually_exclusive(store, monkeypatch) -> None:  # noqa: ANN001
+    """审查 monitor-concurrency-2：并发采样只采一次，streak 与样本都不双计。"""
+    from campusnet import quality as quality_mod
+
+    store.add_account(
+        Account(
+            name="甲",
+            portal_url="http://10.0.0.1/x",
+            username="u",
+            password="p",
+        )
+    )
+    store.set_setting("quality_alert_after", 2)
+    mon = Monitor(store, interval=15)
+    entered = threading.Event()
+    release = threading.Event()
+    calls: list[int] = []
+
+    def slow_sample(portal_url="", canary_url="", stop=None):  # noqa: ANN001
+        calls.append(1)
+        entered.set()
+        release.wait(5)
+        return _fake_quality(10, "差")
+
+    monkeypatch.setattr(quality_mod, "sample", slow_sample)
+    holder: dict[str, object] = {}
+
+    def run() -> None:
+        holder["first"] = mon.sample_quality()
+
+    thread = threading.Thread(target=run)
+    thread.start()
+    try:
+        assert entered.wait(2)
+        # 后到者（另一路手动/后台采样）不并行执行，直接 skipped=busy。
+        busy = mon.sample_quality()
+        assert busy is not None and busy.get("skipped") == "busy"
+        assert calls == [1]
+    finally:
+        release.set()
+        thread.join(timeout=5)
+
+    first = holder["first"]
+    assert isinstance(first, dict) and first["score"] == 10
+    assert len(calls) == 1
+    assert len(store.list_quality_samples(limit=10)) == 1
+    assert mon._quality_low_streak == 1  # noqa: SLF001
+    assert [
+        e for e in store.list_events(limit=20) if e.get("stage") == "quality"
+    ] == []
+
+
+def test_maybe_sample_quality_busy_does_not_double_count(store, monkeypatch) -> None:  # noqa: ANN001
+    """审查 monitor-concurrency-2：手动采样在途时后台那一轮得 busy、不推进 streak。"""
+    store.add_account(
+        Account(
+            name="甲",
+            portal_url="http://10.0.0.1/x",
+            username="u",
+            password="p",
+        )
+    )
+    mon = Monitor(store, interval=15)
+    monkeypatch.setattr(mon, "sample_quality", lambda stop=None: {"ok": True, "skipped": "busy"})
+    mon._maybe_sample_quality()  # noqa: SLF001
+    assert mon._quality_low_streak == 0  # noqa: SLF001
+    assert store.list_quality_samples(limit=10) == []
+
+
+def test_int_setting_clamps_sqlite_overflow_value(store) -> None:  # noqa: ANN001
+    """审查 storage-config-1：1e19 这类存量值不能带进 prune_* 抛 OverflowError。"""
+    assert monitor_mod._int_setting(store, "x", 7) == 7  # noqa: SLF001
+    store.set_setting("x", 2**63 - 1)
+    assert monitor_mod._int_setting(store, "x", 7) == 2**63 - 1  # noqa: SLF001
+    store.set_setting("x", 2**63)
+    assert monitor_mod._int_setting(store, "x", 7) == 7  # noqa: SLF001
+    store.set_setting("x", 1e19)
+    assert monitor_mod._int_setting(store, "x", 7) == 7  # noqa: SLF001
+
+    store.set_setting("max_events", 1e19)
+    assert (
+        monitor_mod._keep_setting(store, "max_events", monitor_mod.DEFAULT_MAX_EVENTS)  # noqa: SLF001
+        == monitor_mod.DEFAULT_MAX_EVENTS
+    )
+    mon = Monitor(store, interval=60)
+    for _ in range(3):
+        store.add_event("旧事件", level="info", stage="test")
+    mon._prune_events()  # noqa: SLF001
+    assert [
+        e for e in store.list_events(limit=20) if "事件裁剪失败" in e["message"]
+    ] == []
+
+    # 正常范围内的值仍然生效。
+    store.set_setting("max_events", 2)
+    assert monitor_mod._keep_setting(store, "max_events", monitor_mod.DEFAULT_MAX_EVENTS) == 2  # noqa: SLF001

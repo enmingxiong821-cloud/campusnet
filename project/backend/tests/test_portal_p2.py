@@ -1203,3 +1203,26 @@ def test_srun_login_stop_after_submit_skips_probe(monkeypatch: pytest.MonkeyPatc
     )
     result = portal.srun_login(acc, stop=stop)
     assert result.state == "error" and "中断" in result.message
+
+
+# ---------- 审查 review5 login-protocols-9：for 循环内复查 NESTED_PAGE_LIMIT ----------
+
+
+def test_nested_login_page_never_exceeds_page_limit_with_many_iframes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """首页 2 个 iframe、每个子页 6 个 iframe：抓取次数必须停在 NESTED_PAGE_LIMIT（以前 8 次）。"""
+    calls: list[str] = []
+
+    def fake_fetch(opener, url, **kwargs):  # noqa: ANN001, ANN202
+        calls.append(url)
+        if url.endswith("/a") or url.endswith("/b"):
+            kids = "".join(f'<iframe src="{url}/{i}"></iframe>' for i in range(6))
+            return 200, f"<html>{kids}</html>", url, {}
+        return 200, "<html>empty</html>", url, {}
+
+    monkeypatch.setattr(portal, "_fetch", fake_fetch)
+    page = '<iframe src="/a"></iframe><iframe src="/b"></iframe>'
+    got = portal._nested_login_page(object(), page, "http://10.0.0.1/", timeout=1.0)
+    assert got is None
+    assert len(calls) == portal.NESTED_PAGE_LIMIT

@@ -86,8 +86,11 @@ def plugin_dir() -> Path:
 def load_manifest(path: Path | str) -> Plugin:
     manifest = Path(path)
     try:
-        raw = json.loads(manifest.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        # 审查 storage-config-10：用记事本以 ANSI/GBK 保存的 plugin.json 会让
+        # read_text(utf-8) 抛 UnicodeDecodeError（ValueError 子类）逃出 PluginError；
+        # 深度嵌套的 JSON 还可能抛 RecursionError。这里统一按清单读取失败报。
+        raw = json.loads(manifest.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError, RecursionError) as exc:
         raise PluginError(f"{manifest}: 读取失败：{exc}") from exc
     if not isinstance(raw, dict):
         raise PluginError(f"{manifest}: 清单必须是 JSON 对象")
@@ -106,7 +109,9 @@ def load_manifest(path: Path | str) -> Plugin:
         raise PluginError(f"{manifest}: 入口不存在：{entry_rel}")
     try:
         timeout = float(raw.get("timeout", 10.0))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        # 审查 storage-config-10：10**400 这类超大整数 float() 抛 OverflowError，
+        # 不是 ValueError；脏值一律退回默认超时。
         timeout = 10.0
     timeout = max(0.1, min(MAX_TIMEOUT, timeout))
     return Plugin(
@@ -132,6 +137,9 @@ def scan(directory: Path | str | None = None) -> tuple[list[Plugin], list[str]]:
             plugins.append(load_manifest(manifest))
         except PluginError as exc:
             errors.append(str(exc))
+        except Exception as exc:  # noqa: BLE001 - 审查 storage-config-10：单个坏清单
+            # 不能把 scan()/plugin list/GET /api/plugins/每次探活带崩，记进 errors 跳过。
+            errors.append(f"{manifest}: 读取失败：{type(exc).__name__}: {exc}")
     names = [item.name for item in plugins]
     for name in sorted({n for n in names if names.count(n) > 1}):
         errors.append(f"插件名重复：{name}")
@@ -167,11 +175,37 @@ def _no_window_flags() -> int:
     return 0x08000000 if os.name == "nt" else 0
 
 
+def _stop_requested(stop: Any) -> bool:
+    """stop（threading.Event 或 None）是否已请求停止（审查 login-protocols-4）。"""
+    return stop is not None and bool(stop.is_set())
+
+
+def _wait_with_stop(proc: subprocess.Popen[bytes], limit: float, stop: Any) -> str:
+    """等子进程结束：返回 "exited" / "timeout" / "cancelled"。
+
+    stop 置位后不再傻等子进程自然超时（审查 login-protocols-4）：把 wait
+    切成 ~50ms 的小片，每片之间检查停止事件。
+    """
+    deadline = time.perf_counter() + limit
+    while True:
+        if _stop_requested(stop):
+            return "cancelled"
+        remaining = deadline - time.perf_counter()
+        if remaining <= 0:
+            return "timeout"
+        try:
+            proc.wait(timeout=min(0.05, remaining))
+            return "exited"
+        except subprocess.TimeoutExpired:
+            continue
+
+
 def run_plugin(
     plugin: Plugin,
     payload: dict[str, Any] | None = None,
     *,
     timeout: float | None = None,
+    stop: Any = None,
 ) -> PluginResult:
     payload = payload if isinstance(payload, dict) else {}
     limit = min(float(timeout if timeout is not None else plugin.timeout), MAX_TIMEOUT)
@@ -245,9 +279,22 @@ def run_plugin(
     for reader in readers:
         reader.start()
     threading.Thread(target=_feed, daemon=True).start()
-    try:
-        proc.wait(timeout=limit)
-    except subprocess.TimeoutExpired:
+    outcome = _wait_with_stop(proc, limit, stop)
+    if outcome == "cancelled":
+        # 收到停止指令：不等子进程自然结束（审查 login-protocols-4）。插件会拿
+        # 当前账号/密码干活，stop() 的等待不能被它的执行时间顶穿。
+        proc.kill()
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
+        for reader in readers:
+            reader.join(timeout=1)
+        return PluginResult(
+            plugin.name, plugin.kind, False, {}, "已取消（收到停止指令）",
+            time.perf_counter() - started,
+        )
+    if outcome == "timeout":
         proc.kill()
         try:
             proc.wait(timeout=2)
@@ -293,11 +340,16 @@ def run_kind(
     payload: dict[str, Any] | None = None,
     *,
     directory: Path | str | None = None,
+    stop: Any = None,
 ) -> list[PluginResult]:
     results = []
     for plugin in discover(directory):
-        if plugin.enabled and plugin.kind == kind:
-            results.append(run_plugin(plugin, payload))
+        if not (plugin.enabled and plugin.kind == kind):
+            continue
+        if _stop_requested(stop):
+            # 停止指令已下达：剩下的插件一个都不再启动（审查 login-protocols-4）
+            break
+        results.append(run_plugin(plugin, payload, stop=stop))
     return results
 
 

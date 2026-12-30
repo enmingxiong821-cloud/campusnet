@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import argparse
+import sqlite3
 import sys
 
 from .. import __version__
@@ -42,7 +43,14 @@ from .net import (
 )
 from .plugin import cmd_plugin
 from .power import cmd_power
-from .service import cmd_console, cmd_logs, cmd_openapi, cmd_serve
+from .service import (
+    cmd_console,
+    cmd_db_backup,
+    cmd_db_restore,
+    cmd_logs,
+    cmd_openapi,
+    cmd_serve,
+)
 from .system import (
     cmd_access,
     cmd_bootstart,
@@ -51,6 +59,22 @@ from .system import (
     cmd_notify,
     cmd_shortcut,
 )
+
+
+def _port_arg(text: str) -> int:
+    """--port 的 argparse 类型：只接受 1–65535 的整数（审查 cli-api-10）。
+
+    裸 type=int 会把 -1 / 70000 放进去：ports.is_port_free 对越界值直接返回
+    False，serve 于是报「端口 -1 已被占用」并建议 --port 19；console 则拼出
+    http://host:-1。参数错误按 argparse 惯例打印用法并退出 2。
+    """
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"端口必须是 1–65535 的整数：{text!r}") from None
+    if not 1 <= value <= 65535:
+        raise argparse.ArgumentTypeError(f"--port 必须在 1–65535 之间：{value}")
+    return value
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -62,7 +86,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_serve = sub.add_parser("serve", help="启动 Web 控制台与自动监控")
     p_serve.add_argument("--host", default=API_HOST)
-    p_serve.add_argument("--port", type=int, default=API_PORT)
+    p_serve.add_argument("--port", type=_port_arg, default=API_PORT)
     p_serve.add_argument(
         "--no-autostart", action="store_true", help="启动服务但不开启后台监控"
     )
@@ -440,7 +464,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_console = sub.add_parser("console", help="在默认浏览器里打开控制台")
     p_console.add_argument("--host", default="127.0.0.1")
-    p_console.add_argument("--port", type=int, default=API_PORT)
+    p_console.add_argument("--port", type=_port_arg, default=API_PORT)
     p_console.add_argument(
         "--tls", action="store_true", help="服务以 https 启动时用，打开 https:// 地址"
     )
@@ -457,7 +481,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="服务启动时用的 --host；只在明确绑回环时提示手机访问不了",
     )
-    p_access.add_argument("--port", type=int, default=API_PORT)
+    p_access.add_argument("--port", type=_port_arg, default=API_PORT)
     p_access.add_argument(
         "--guide",
         action="store_true",
@@ -517,7 +541,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_quality.add_argument("--json", action="store_true", help="输出 JSON")
     p_quality.add_argument("--history", type=int, default=0, help="只看最近 N 条历史，不重新采样")
-    p_quality.add_argument("--watch", type=int, default=0, help="每 N 秒持续采样，Ctrl+C 结束")
+    p_quality.add_argument(
+        "--watch",
+        type=int,
+        default=0,
+        help="每 N 秒持续采样，Ctrl+C 结束；配合 --json 时每行输出一条 JSON（NDJSON）",
+    )
     p_quality.set_defaults(func=cmd_quality)
 
     p_speedtest = sub.add_parser("speedtest", help="多线程并发测速（下行吞吐 Mbps）")
@@ -628,6 +657,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_bundle.add_argument("--json", action="store_true", help="输出 JSON")
     p_bundle.set_defaults(func=cmd_bundle)
 
+    p_db_backup = sub.add_parser("db-backup", help="把数据库完整备份到指定文件（审查 storage-config-11）")
+    p_db_backup.add_argument("--out", required=True, help="备份文件路径（如 campusnet-backup.db）")
+    p_db_backup.add_argument("--source", default="", help="要备份的数据库（默认当前库）")
+    p_db_backup.set_defaults(func=cmd_db_backup)
+
+    p_db_restore = sub.add_parser("db-restore", help="用备份文件恢复数据库（先停服务）")
+    p_db_restore.add_argument("file", help="备份文件路径")
+    p_db_restore.add_argument("--target", default="", help="恢复到哪个库（默认当前库）")
+    p_db_restore.set_defaults(func=cmd_db_restore)
+
     p_plugin = sub.add_parser("plugin", help="插件扩展点：列出与手动执行")
     plugin_sub = p_plugin.add_subparsers(dest="plugin_action", required=True)
     p_plugin_list = plugin_sub.add_parser("list", help="列出插件与清单错误")
@@ -681,8 +720,19 @@ def main(argv: list[str] | None = None) -> int:
     raw = list(sys.argv[1:] if argv is None else argv)
     _ACTIVE_ARGV[:] = raw
     try:
-        args = parser.parse_args(raw)
-        return int(args.func(args))
+        try:
+            args = parser.parse_args(raw)
+            return int(args.func(args))
+        except sqlite3.DatabaseError as exc:
+            # 审查 storage-config-11：库文件损坏时 Store() 抛裸的 DatabaseError，
+            # 以前 CLI 直接甩 traceback。给一句话结论 + 恢复入口，退出码 1。
+            print(
+                f"数据库文件损坏或无法打开：{exc}\n"
+                "        若同目录下有 -wal / -shm 文件请一并保留（可能还能恢复）；"
+                "可先跑 doctor 看完整性结论，或用 `python utils/run.py db-restore <备份文件>` 从备份恢复。",
+                file=sys.stderr,
+            )
+            return 1
     finally:
         _ACTIVE_ARGV[:] = []
 

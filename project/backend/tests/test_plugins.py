@@ -304,3 +304,79 @@ def test_cli_plugin_run_disabled_reports_reason(
 
     out = capsys.readouterr().out
     assert "[FAIL] off" in out and "禁用" in out
+
+
+# ------ review5 storage-config-10 ------
+
+
+def test_gbk_manifest_does_not_escape_plugin_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """storage-config-10：ANSI/GBK 保存的 plugin.json 不能让 scan()/load_manifest 崩溃。"""
+    root = tmp_path / "plugins"
+    directory = root / "gbk"
+    directory.mkdir(parents=True)
+    payload = '{"name": "gbk", "kind": "probe", "entry": "main.py", "description": "中文描述"}'
+    (directory / "plugin.json").write_bytes(payload.encode("gbk"))
+    (directory / "main.py").write_text(ECHO, encoding="utf-8")
+    _use_dir(monkeypatch, root)
+
+    found, errors = plugins_mod.scan()
+    assert [p.name for p in found] == ["gbk"]
+    assert errors == []
+    assert "\ufffd" in found[0].description  # 非 UTF-8 字节按替换字符解码，不抛 UnicodeDecodeError
+
+    # 连 JSON 结构都被 GBK 字节破坏的清单：报成 PluginError 并进 errors，不裸抛
+    broken = root / "broken" / "plugin.json"
+    broken.parent.mkdir(parents=True)
+    broken.write_bytes(b'{"name": "broken", "kind": "probe", "entry": "main.py", \xff}')
+    found, errors = plugins_mod.scan()
+    assert [p.name for p in found] == ["gbk"]
+    assert any("读取失败" in e for e in errors)
+
+
+def test_huge_timeout_manifest_falls_back_to_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """storage-config-10：timeout 为 10**400 时 float() 抛 OverflowError，退回默认超时。"""
+    root = tmp_path / "plugins"
+    directory = root / "huge"
+    directory.mkdir(parents=True)
+    (directory / "plugin.json").write_text(
+        '{"name": "huge", "kind": "probe", "entry": "main.py", "timeout": 1'
+        + "0" * 400
+        + "}",
+        encoding="utf-8",
+    )
+    (directory / "main.py").write_text(ECHO, encoding="utf-8")
+    _use_dir(monkeypatch, root)
+
+    found, errors = plugins_mod.scan()
+    assert [p.name for p in found] == ["huge"]
+    assert errors == [] and found[0].timeout == 10.0
+    assert plugins_mod.load_manifest(directory / "plugin.json").timeout == 10.0
+
+
+def test_scan_contains_unexpected_manifest_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """storage-config-10：scan 对单个清单的意外异常兜底，记进 errors，不中断扫描。"""
+    root = tmp_path / "plugins"
+    _make_plugin(root, "good", "probe", ECHO)
+    _use_dir(monkeypatch, root)
+    real = plugins_mod.load_manifest
+
+    def flaky(path):  # noqa: ANN001, ANN202
+        if "boom" in str(path):
+            raise RuntimeError("unexpected")
+        return real(path)
+
+    boom = root / "boom" / "plugin.json"
+    boom.parent.mkdir(parents=True)
+    boom.write_text(json.dumps({"name": "boom", "kind": "probe", "entry": "main.py"}), encoding="utf-8")
+    (boom.parent / "main.py").write_text(ECHO, encoding="utf-8")
+    monkeypatch.setattr(plugins_mod, "load_manifest", flaky)
+
+    found, errors = plugins_mod.scan()
+    assert [p.name for p in found] == ["good"]
+    assert any("RuntimeError" in e and "boom" in e for e in errors)

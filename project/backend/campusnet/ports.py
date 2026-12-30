@@ -20,16 +20,22 @@ def _family_for_host(host: str) -> int:
     """按监听地址选地址族：IPv6 字面量（含冒号）用 AF_INET6。
 
     审查 monitor-concurrency-4：旧实现固定 AF_INET，`::1` / `::` 这类 IPv6
-    监听地址 bind 必抛 OSError 被当成「已被占用」，IPv6 监听实际不可用。
+    监听地址 bind 必抛 OSError 被当成「已被占用」。
+    审查 monitor-concurrency-3：probe 的地址族判断是准确的，但服务端
+    `server._QuietServer`（ThreadingHTTPServer）默认只绑 AF_INET，`serve --host ::1`
+    过了预检仍会在 bind 阶段以 gaierror 失败——因此 resolve_ports（serve 的
+    预检入口）明确拒绝 IPv6 监听地址并给出清晰错误（见 resolve_ports）。
     """
     return socket.AF_INET6 if ":" in str(host or "") else socket.AF_INET
 
 
 def is_port_free(port: int, host: str = "127.0.0.1") -> bool:
-    """端口当前是否可用。
+    """端口当前是否可用（按 host 的地址族做 bind 试探）。
 
     用 bind 试探而不是 connect —— connect 只能说明「有人在听」，
     区分不出 TIME_WAIT 与真实占用。
+    审查 monitor-concurrency-3：这里只回答「该地址族上这个端口能不能 bind」，
+    不代表本服务能监听该地址——serve 监听只支持 IPv4，见 resolve_ports。
     """
     if port in _RESERVED or not (0 < port < 65536):
         return False
@@ -132,7 +138,22 @@ def resolve_ports(
 
     auto_shift 为 True 时自动往后找空闲端口；为 False 时冲突直接抛错。
     抛 OSError 而不是返回 None，调用方一眼能看出是异常路径。
+
+    审查 monitor-concurrency-3：服务端 _QuietServer 是 IPv4 专用（默认 AF_INET），
+    `::1` / `::` 这类 IPv6 监听地址在预检能过、bind 阶段却以不透明的
+    getaddrinfo failed 退出。resolve_ports 是 serve 的预检入口：遇到 IPv6 监听
+    地址直接抛清晰的 OSError（serve 打印 [错误] 后退出 1），明确只支持 IPv4。
     """
+    if _family_for_host(host) == socket.AF_INET6:
+        raise OSError(
+            f"不支持 IPv6 监听地址 {host}：服务目前只支持 IPv4 监听"
+            "（本机用 127.0.0.1，局域网用 0.0.0.0）"
+        )
+    # 审查 cli-api-10：越界端口在此之前会被 is_port_free 判成「已被占用」，
+    # 报出「端口 -1 已被占用，建议 --port 19」这种误导信息；入口先按范围拦住。
+    for port in requested:
+        if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+            raise OSError(f"端口必须在 1–65535 之间：{port!r}")
     resolved: dict[int, int] = {}
     conflicts: dict[int, str] = {}
 

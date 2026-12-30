@@ -11,8 +11,10 @@ setlocal
 cd /d "%~dp0.."
 
 chcp 65001 >nul
-set PYTHONIOENCODING=utf-8
-set PYTHONPATH=%CD%\project\backend
+REM Review ops-platform-7: quoted set - an install path containing & (or spaces)
+REM would otherwise split the value at the & and start.bat fails to launch.
+set "PYTHONIOENCODING=utf-8"
+set "PYTHONPATH=%CD%\project\backend"
 
 if not exist "%CD%\database\campusnet.db" (
   echo [init] first run, creating database...
@@ -36,7 +38,10 @@ if not defined PYCMD (
 )
 
 %PYCMD% -m campusnet serve --port 2268
-if errorlevel 1 (
+REM Review ops-platform-7: save the exit code before pause (pause clears
+REM errorlevel to 0) and return it - a failed start must not exit 0.
+set "RC=%ERRORLEVEL%"
+if not "%RC%"=="0" (
   echo.
   echo [FAILED] CampusNet did not start. Likely causes, most likely first:
   echo   1. Port 2268 is already in use - usually CampusNet is already running.
@@ -51,5 +56,6 @@ if errorlevel 1 (
   echo      The core program needs no third-party packages at all.
   echo   Diagnostics: %PYCMD% utils\run.py doctor
   pause
+  exit /b %RC%
 )
-endlocal
+exit /b %RC%

@@ -419,15 +419,19 @@ def chkstr(
     type_: str = DEFAULT_TYPE,
     info: str = "",
 ) -> str:
-    """chksum 的输入拼接串。顺序固定，错一位就是 sign_error。"""
+    """chksum 的输入拼接串。顺序固定，错一位就是 sign_error。
+
+    审查 login-protocols-11：各段一律先 str()——附加字段来自 JSON，n / type
+    可能是数字，直接拼接会抛 TypeError 穿出登录入口。
+    """
     return (
-        token + username
-        + token + hmd5_value
-        + token + ac_id
-        + token + ip
-        + token + n
-        + token + type_
-        + token + info
+        str(token) + str(username)
+        + str(token) + str(hmd5_value)
+        + str(token) + str(ac_id)
+        + str(token) + str(ip)
+        + str(token) + str(n)
+        + str(token) + str(type_)
+        + str(token) + str(info)
     )
 
 
@@ -451,9 +455,12 @@ def parse_jsonp(text: str) -> dict[str, Any]:
     try:
         data = json.loads(raw)
     except json.JSONDecodeError as exc:
-        raise SrunError(f"门户返回的不是合法 JSON：{raw[:120]}") from exc
+        # 跨组（security-surface-2）：截断前先按敏感键名脱敏，门户回显的
+        # 口令键值片段不会随错误消息进日志与事件库。
+        snippet = stealth.scrub_kv(raw)[0][:120]
+        raise SrunError(f"门户返回的不是合法 JSON：{snippet}") from exc
     if not isinstance(data, dict):
-        raise SrunError(f"门户返回格式异常：{str(data)[:120]}")
+        raise SrunError(f"门户返回格式异常：{stealth.scrub_kv(str(data))[0][:120]}")
     return data
 
 
@@ -721,19 +728,21 @@ _SQLITE_INT_MAX = 2**63 - 1
 
 
 def _positive_int(value: object) -> int:
-    """把门户回的设备数解析成正整数；解析不了或非正数一律 0。
+    """把门户回的设备数解析成正整数；解析不了、非正数或越界一律 0。
 
     门户这个字段有时是 int，有时是字符串 "0"。空串、None、
     "0"、0 都要归成 0，否则真值判断会把「无会话」当成「有会话」。
-    超出 SQLite INTEGER 上界的值夹到上界（审查 storage-config-2）。
+    超出 SQLite INTEGER 上界的值按未知归成 0（审查 fix-regressions-4）：
+    不再夹到 2**63-1——那样会把一个越界脏值变成恰好合法的「约 92 亿亿台
+    设备」落库，也让 usage._sqlite_safe 的越界清洗永远看不到它。
     """
     try:
         parsed = int(str(value).strip() or "0")
     except (TypeError, ValueError):
         return 0
-    if parsed < 0:
+    if parsed < 0 or parsed > _SQLITE_INT_MAX:
         return 0
-    return min(parsed, _SQLITE_INT_MAX)
+    return parsed
 
 
 def auth_state(config: SrunConfig) -> tuple[bool | None, str]:

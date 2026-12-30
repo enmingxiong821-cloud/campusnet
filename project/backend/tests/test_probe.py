@@ -407,3 +407,62 @@ def test_probe_configured_https_probe_url_skips_cert_verify_by_default(monkeypat
     # 显式传 False 时仍以调用方为准
     probe_mod.probe_configured("https://a.example/x", insecure=False)
     assert seen == [True, False, True, False]
+
+
+# ---------- 审查 review5 security-surface-3：_build_follow_opener 只认 http(s) ----------
+
+
+def test_build_follow_opener_has_no_file_or_ftp_handlers() -> None:
+    op = probe_mod._build_follow_opener(False)
+    names = [type(h).__name__ for h in op.handlers]
+    assert not any("File" in n or "FTP" in n or "Data" in n for n in names)
+    # 默认的 HTTPRedirectHandler 放行 ftp://，这里必须已被只认 http(s) 的替换
+    assert not any(n == "HTTPRedirectHandler" for n in names)
+    assert "_HttpOnlyRedirect" in names
+
+
+def test_build_follow_opener_rejects_file_url() -> None:
+    import urllib.error
+
+    with pytest.raises(urllib.error.URLError):
+        probe_mod._build_follow_opener(False).open("file:///C:/Windows/win.ini", timeout=1)
+
+
+def test_build_follow_opener_rejects_ftp_redirect() -> None:
+    """302 到 ftp:// 必须被拒，且不能对目标主机发起 FTP 连接。"""
+    import socket
+    import urllib.error
+
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    listener.settimeout(0.5)
+    ftp_port = listener.getsockname()[1]
+
+    class _H(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            self.send_response(302)
+            self.send_header("Location", f"ftp://127.0.0.1:{ftp_port}/evil.txt")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *args) -> None:  # noqa: ANN002
+            return
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), _H)
+    thread = threading.Thread(
+        target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    )
+    thread.start()
+    try:
+        with pytest.raises(urllib.error.HTTPError):
+            probe_mod._build_follow_opener(False).open(
+                f"http://127.0.0.1:{httpd.server_address[1]}/x", timeout=3
+            )
+        with pytest.raises(socket.timeout):
+            listener.accept()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=5)
+        listener.close()

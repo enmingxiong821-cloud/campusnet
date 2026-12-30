@@ -621,16 +621,29 @@ class _PosixOsProxy:
         self.calls.append((str(path), mode))
 
 
-@pytest.mark.parametrize("mode", [0o100444, 0o100400])
+@pytest.mark.parametrize(
+    "mode,expected",
+    [
+        # storage-config-9：只读但组/其他可读（0444/0440）不再整个跳过，
+        # 只摘组/其他位（0444→0400、0440→0400）；本来就没有组/其他位的
+        # 0400 原样保留，且任何情况下都不会冒出 0600 的写位。
+        (0o100444, 0o400),
+        (0o100440, 0o400),
+        (0o100400, None),
+    ],
+)
 def test_restrict_permissions_keeps_readonly_file_readonly(
-    tmp_db, monkeypatch, mode: int
+    tmp_db, monkeypatch, mode: int, expected: int | None
 ) -> None:  # noqa: ANN001
     store = Store(tmp_db)
     proxy = _PosixOsProxy({str(tmp_db): mode})
     monkeypatch.setattr(storage_mod, "os", proxy)
     store._restrict_permissions()
     assert (str(tmp_db), 0o600) not in proxy.calls
-    assert proxy.calls == []
+    if expected is None:
+        assert proxy.calls == []
+    else:
+        assert proxy.calls == [(str(tmp_db), expected)]
 
 
 def test_restrict_permissions_tightens_writable_file(tmp_db, monkeypatch) -> None:  # noqa: ANN001

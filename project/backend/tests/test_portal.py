@@ -599,17 +599,30 @@ def test_drcom_and_ruijie_login_convert_http_exception(monkeypatch: pytest.Monke
     assert ruijie_result.state == "error"
 
 
-# ---------- 审查 review4 login-protocols-6：script/style 文案不参与判定 ----------
+# ---------- 审查 review5 login-protocols-1：失败/成功标记统一口径（都查可见文本与原文） ----------
 
 
-def test_classify_ignores_failure_marker_inside_script() -> None:
-    """成功页内联脚本里的「密码错误」不能把登录判成终态失败。"""
+def test_classify_script_only_failure_text_is_terminal_failure() -> None:
+    """SPA 失败页的提示只在 <script> i18n 文案里：必须判 failed 且终态。
+
+    review4 把失败标记改成只匹配可见文本后，可见 DOM 还是空壳的失败响应会掉进
+    raw 成功标记被判 success——不落 terminal、不进凭据冷却，monitor 拿着错密码
+    一轮轮重登（与 P2-19 同型）。成功/失败标记统一为都查可见文本与原文、失败优先。
+    """
     body = (
-        '<html><script>var msgMap={1:"密码错误",2:"登录成功"};</script>'
-        "<div>登录成功</div></html>"
+        '<html><script>var i18n={ok:"登录成功",err:"密码错误"};</script>'
+        '<body><div id="app"></div></body></html>'
     )
-    r = classify_response(body, 200, "http://10.0.0.1/srun_portal_success?ac_id=1")
-    assert r.state == "success" and r.ok
+    r = classify_response(body, 200, "http://10.0.0.1/drcom/")
+    assert r.state == "failed" and r.ok is False
+    assert r.terminal is True
+
+
+def test_classify_script_only_generic_failure_word_is_failed() -> None:
+    """通用失败词（登录失败）只在脚本里时同样算失败，不再退到末尾兜底判成功。"""
+    body = '<html><script>var i18n={err:"登录失败"};</script><body></body></html>'
+    r = classify_response(body, 200, "http://10.0.0.1/eportal/")
+    assert r.state == "failed" and r.ok is False
 
 
 @pytest.mark.parametrize(
@@ -624,3 +637,131 @@ def test_classify_online_device_count_is_not_already_online(body: str) -> None:
     """「已在线」必须按短语匹配，不能命中「已在线设备数 / 已在线时长」。"""
     r = classify_response(body, 200, "http://10.0.0.1/eportal/portal/login")
     assert r.state == "failed"
+
+
+# ---------- 审查 review5 login-protocols-2：账号显式字段名算登录表单 ----------
+
+
+def test_http_login_accepts_account_configured_field_names(monkeypatch) -> None:
+    """账号手动配 username_field / password_field 时，启发式猜不到的表单也要提交。"""
+    from campusnet import portal as portal_mod
+    from campusnet.probe import ProbeResult
+    from campusnet.storage import Account
+
+    page = (
+        '<form action="/do" method="post">'
+        '<input type="text" name="user">'
+        '<input type="text" name="pw">'
+        "</form>"
+    )
+    acc = Account(
+        name="custom-fields",
+        portal_url="http://10.0.0.1/login",
+        probe_url="http://probe.invalid/ok",
+        username="u",
+        password="pw1",
+        username_field="user",
+        password_field="pw",
+        login_mode="http",
+    )
+    monkeypatch.setattr(portal_mod, "_fetch_follow", lambda *a, **k: (200, page, acc.portal_url, {}))
+    posted: dict[str, str] = {}
+
+    def fake_fetch(opener, url, data=None, referer="", timeout=10.0, extra_headers=None):  # noqa: ANN001
+        body = (data or b"").decode("utf-8")
+        posted.update(
+            {k: v[0] for k, v in urllib.parse.parse_qs(body, keep_blank_values=True).items()}
+        )
+        return 200, '{"result":1}', "http://10.0.0.1/ok", {}
+
+    monkeypatch.setattr(portal_mod, "_fetch", fake_fetch)
+    monkeypatch.setattr(
+        portal_mod.probe_mod,
+        "probe_configured",
+        lambda *a, **k: ProbeResult(True, "online", "ok", ""),
+    )
+    result = portal_mod.http_login(acc, timeout=2.0)
+    assert result.ok, result
+    assert posted.get("user") == "u" and posted.get("pw") == "pw1"
+
+
+def test_nested_login_page_accepts_account_configured_fields(monkeypatch) -> None:
+    """iframe 嵌套页里的自定义字段表单，账号配了字段名也算登录表单。"""
+    from campusnet import portal as portal_mod
+    from campusnet.storage import Account
+
+    shell = '<html><body><iframe src="/frame"></iframe></body></html>'
+    frame = (
+        '<form action="/do">'
+        '<input type="text" name="user"><input type="text" name="pw">'
+        "</form>"
+    )
+    acc = Account(
+        name="nested-custom",
+        portal_url="http://10.0.0.1/login",
+        probe_url="",
+        username="u",
+        password="p",
+        username_field="user",
+        password_field="pw",
+    )
+    seen: list[str] = []
+
+    def fake_fetch(opener, url, **kw):  # noqa: ANN001
+        seen.append(url)
+        body = frame if url.endswith("/frame") else shell
+        return 200, body, url, {}
+
+    monkeypatch.setattr(portal_mod, "_fetch", fake_fetch)
+    found = portal_mod._nested_login_page(
+        object(), shell, "http://10.0.0.1/login", timeout=1.0, account=acc
+    )
+    assert found is not None
+    assert seen == ["http://10.0.0.1/frame"]
+
+
+# ---------- 审查 review5 login-protocols-8：密码框优先级与账号框一致 ----------
+
+
+def test_http_login_profile_field_beats_earlier_hint_field(monkeypatch) -> None:
+    """表单靠前的干扰域（oldpwd，命中 pwd 提示）不能抢走密码：规则写明的 upass 优先。"""
+    from campusnet import portal as portal_mod
+    from campusnet.probe import ProbeResult
+    from campusnet.storage import Account
+
+    page = (
+        '<form action="/eportal/portal/login" method="post">'
+        '<input type="text" name="DDDDD">'
+        '<input type="hidden" name="oldpwd" value="x">'
+        '<input type="text" name="upass">'
+        "</form>"
+    )
+    acc = Account(
+        name="drcom-hint",
+        portal_url="http://10.0.0.1/eportal/portal/login",
+        probe_url="http://probe.invalid/ok",
+        username="u",
+        password="pw1",
+        login_mode="http",
+    )
+    monkeypatch.setattr(portal_mod, "_fetch_follow", lambda *a, **k: (200, page, acc.portal_url, {}))
+    posted: dict[str, str] = {}
+
+    def fake_fetch(opener, url, data=None, referer="", timeout=10.0, extra_headers=None):  # noqa: ANN001
+        body = (data or b"").decode("utf-8")
+        posted.update(
+            {k: v[0] for k, v in urllib.parse.parse_qs(body, keep_blank_values=True).items()}
+        )
+        return 200, '{"result":1}', "http://10.0.0.1/ok", {}
+
+    monkeypatch.setattr(portal_mod, "_fetch", fake_fetch)
+    monkeypatch.setattr(
+        portal_mod.probe_mod,
+        "probe_configured",
+        lambda *a, **k: ProbeResult(True, "online", "ok", ""),
+    )
+    result = portal_mod.http_login(acc, timeout=2.0)
+    assert result.ok, result
+    assert posted.get("DDDDD") == "u"
+    assert posted.get("upass") == acc.password_encoded
+    assert posted.get("oldpwd") == "x"

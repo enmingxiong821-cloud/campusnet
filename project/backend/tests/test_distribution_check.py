@@ -132,6 +132,24 @@ def test_distribution_scan_rejects_sensitive_filename(tmp_path):
     ]
 
 
+@pytest.mark.parametrize(
+    "name",
+    [
+        # round5 dev-process-6：与 release.yml「校验包内无凭据」及 CONTRIBUTING 红线同口径
+        "project/mobile/android/key.properties",
+        "ci-release.jks",
+        "release.keystore",
+        ".coverage",
+        "debug.log",
+        "app-release.apk",
+        "app-release.aab",
+    ],
+)
+def test_distribution_scan_rejects_signing_material_and_build_outputs(tmp_path, name):
+    """签名口令、密钥库、覆盖率/日志与移动端构建产物都按敏感文件名拦下。"""
+    assert scanner.scan_file(tmp_path, Path(name)) == ["敏感文件名"]
+
+
 def test_dependency_lockfiles_escape_only_the_name_rule(tmp_path):
     """pubspec.lock 这类依赖锁文件必须入库，不该被 `.lock` 后缀误伤。
 
@@ -178,6 +196,11 @@ def test_distribution_source_covers_every_shipped_file():
         "CONTRIBUTING.md",
         "SECURITY.md",
         "database/schema.sql",
+        # round5 dev-process-4：plugins/ 随源码 zip 发（README 指向 plugins/README.md），
+        # 进包就必须进扫描面，否则插件脚本会绕过凭据与敏感内容检查。
+        "plugins/README.md",
+        "plugins/notify_echo/plugin.json",
+        "plugins/notify_echo/main.py",
     ]
     for relative in kept:
         assert scanner.is_distribution_source(Path(relative)), relative
@@ -239,6 +262,56 @@ def test_private_list_skipped_for_changelog_but_other_rules_still_apply(tmp_path
     (tmp_path / readme).write_text(body, encoding="utf-8")
     rules = [rule for _, rule in scanner.scan(tmp_path, [readme])]
     assert rules == ["本地敏感标识 #1", "疑似明文凭据"]
+
+
+def test_repo_scan_skips_tracked_file_deleted_from_worktree(tmp_path, monkeypatch, capsys):
+    """round5 ops-platform-6：工作区已删（还没 git rm）的受控文件不该被 --repo 当成错误。
+
+    `git ls-files --cached` 仍列着索引里的条目，scan_file 对缺文件返回
+    「文件无法读取」，pre-commit 接着把正常提交误报成「疑似敏感内容」。
+    """
+    import subprocess
+    import sys
+
+    def git(*args: str) -> None:
+        proc = subprocess.run(
+            [
+                "git",
+                "-c", "user.name=test",
+                "-c", "user.email=test@example.com",
+                "-c", "commit.gpgsign=false",
+                "-c", "core.autocrlf=false",
+                *args,
+            ],
+            cwd=str(tmp_path),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        assert proc.returncode == 0, f"git {' '.join(args)} 失败: {proc.stderr}"
+
+    git("init", "-q")
+    tracked = Path("project/backend/campusnet/probe.py")
+    (tmp_path / tracked).parent.mkdir(parents=True)
+    (tmp_path / tracked).write_text("clean = 1\n", encoding="utf-8")
+    git("add", ".")
+    git("commit", "-q", "-m", "base")
+    (tmp_path / tracked).unlink()
+
+    files = scanner.repository_files(tmp_path)
+    assert tracked not in files, "工作区已删的受控文件不应留在 --repo 扫描清单里"
+
+    monkeypatch.setattr(sys, "argv", ["check_distribution.py", "--repo", str(tmp_path)])
+    assert scanner.main() == 0
+    out = capsys.readouterr().out
+    assert "文件无法读取" not in out
+
+    # --root 模式里缺文件仍按错处理：目录扫描没有 git 索引可参考。
+    root = tmp_path / "dist"
+    root.mkdir()
+    (root / "README.md").write_text("干净的发布说明\n", encoding="utf-8")
+    assert scanner.scan_file(root, Path("gone.py")) == ["文件无法读取"]
 
 
 def test_root_scan_rejects_missing_or_empty_directory(tmp_path, monkeypatch, capsys):

@@ -1002,7 +1002,12 @@ def test_optional_int_rejects_out_of_range() -> None:
     assert srun._optional_int({"sum_bytes": -1}, "sum_bytes") == 0
     assert srun._optional_int({"sum_bytes": "bad"}, "sum_bytes") is None
     assert srun._optional_int({}, "sum_bytes") is None
-    assert srun._positive_int(10**20) == 2**63 - 1
+    # 审查 fix-regressions-4：越界设备数按未知归 0，不再夹到 2**63-1
+    # 变成「合法」的巨大设备数落库。
+    assert srun._positive_int(10**20) == 0
+    assert srun._positive_int(2**63) == 0
+    assert srun._positive_int(2**63 - 1) == 2**63 - 1
+    assert srun._positive_int(str(10**20)) == 0
 
 
 def test_session_info_ignores_out_of_range_integers(monkeypatch) -> None:  # noqa: ANN001
@@ -1024,7 +1029,8 @@ def test_session_info_ignores_out_of_range_integers(monkeypatch) -> None:  # noq
     assert info["sum_seconds"] == 2**63 - 1
     assert "user_balance" not in info
     assert info["wallet_balance"] == 0
-    assert info["devices"] == 2**63 - 1
+    # 审查 fix-regressions-4：越界设备数按未知归 0，不再落 2**63-1 的假设备数。
+    assert info["devices"] == 0
 
 
 def test_local_ip_helper_handles_no_host() -> None:
@@ -1251,3 +1257,61 @@ def test_logout_rejects_fail_res_even_with_empty_error(monkeypatch) -> None:  # 
     monkeypatch.setattr("campusnet.srun._get", lambda *a, **k: {"res": "fail", "error": ""})
     ok, reason = srun.srun_logout(cfg)
     assert ok is False and "拒绝" in reason
+
+
+# ---------- 审查 review5 login-protocols-11：n/type 等附加字段归一成字符串 ----------
+
+
+def test_chkstr_coerces_non_string_segments() -> None:
+    """n / type 是数字时 chkstr 不再抛 TypeError。"""
+    got = chkstr("tok", "user", "h", "8", "1.2.3.4", 200, 1, "info")
+    assert got == (
+        "tok" + "user" + "tok" + "h" + "tok" + "8" + "tok" + "1.2.3.4"
+        + "tok" + "200" + "tok" + "1" + "tok" + "info"
+    )
+
+
+def test_srun_config_for_normalizes_numeric_extra_fields() -> None:
+    from campusnet import portal as portal_mod
+    from campusnet.storage import Account
+
+    acc = Account(
+        name="srun-num",
+        portal_url="http://10.0.0.1/srun_portal_pc?ac_id=8",
+        username="u",
+        password="p",
+        extra_fields={"ip": "10.0.0.9", "n": 200, "type": 1, "os": 5, "name": None},
+    )
+    cfg = portal_mod.srun_config_for(acc, guess_ip=False)
+    assert cfg.n == "200" and cfg.type == "1"
+    assert cfg.os == "5" and cfg.name == srun.DEFAULT_NAME
+    assert chkstr("tok", cfg.username, "h", cfg.ac_id, cfg.ip, cfg.n, cfg.type, "i").startswith("tok")
+
+
+def test_srun_login_folds_type_error_to_login_result(monkeypatch) -> None:
+    from campusnet import portal as portal_mod
+    from campusnet.storage import Account
+
+    acc = Account(
+        name="srun-bad",
+        portal_url="http://10.0.0.1/srun_portal_pc?ac_id=8",
+        username="u",
+        password="p",
+        extra_fields={"ip": "10.0.0.9"},
+    )
+
+    def boom(*a, **k):
+        raise TypeError('can only concatenate str (not "int") to str')
+
+    monkeypatch.setattr(srun, "srun_login", boom)
+    result = portal_mod.srun_login(acc)
+    assert result.state == "error" and "TypeError" in result.message
+
+
+def test_parse_jsonp_error_scrubs_secret_before_truncating() -> None:
+    """跨组 security-surface-2：截断前先脱敏，错误消息里不带口令值。"""
+    secret = "".join(chr(c) for c in (83, 51, 99, 114, 51, 116))
+    raw = '{"user":"u","pass":"' + secret + '" broken'
+    with pytest.raises(SrunError) as excinfo:
+        parse_jsonp(raw)
+    assert secret not in str(excinfo.value)

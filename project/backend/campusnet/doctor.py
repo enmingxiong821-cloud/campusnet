@@ -102,13 +102,27 @@ def _read_schema_version(path: Path) -> int | None:
 
 
 def _storage_check() -> tuple[Check, Any | None]:
-    from .storage import SCHEMA_VERSION, Store
+    from .storage import SCHEMA_VERSION, Store, integrity_check
 
     path = db_path()
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         return Check("数据库", FAIL, f"无法创建目录 {path.parent}：{exc}"), None
+    # 审查 storage-config-11：先只读跑 PRAGMA quick_check。库文件损坏（断电、WAL
+    # 未落、磁盘故障）时给出可读结论，并提示保留 -wal/-shm，不再只靠 Store() 抛
+    # 裸的 DatabaseError；文件不存在时视为通过（首次启动才创建）。
+    healthy, detail = integrity_check(path)
+    if not healthy:
+        return (
+            Check(
+                "数据库",
+                FAIL,
+                f"{path} 完整性检查失败：{detail}；"
+                "若同目录下有 -wal / -shm 文件请一并保留，可用 db-restore 从备份恢复",
+            ),
+            None,
+        )
     # 审查 P3-89：先只读看结构版本。旧库只提示待迁移、不在这里迁移；
     # 否则 doctor / setup 的「检查」会顺手改库，提示分支也永远走不到。
     before = _read_schema_version(path)
@@ -236,8 +250,11 @@ def compare_versions(local: str, latest: str) -> str:
     def parts(text: str) -> tuple[int, ...]:
         items: list[int] = []
         for chunk in str(text).lstrip("v").split("."):
-            digits = "".join(ch for ch in chunk if ch.isdigit())
-            items.append(int(digits) if digits else 0)
+            # 审查 cli-api-8：只认 ASCII 十进制数字——str.isdigit() 对上标数字
+            # （"²"）也返回 True，int("²") 直接 ValueError；超长数字串还会撞上
+            # int() 的 4300 位上限。截到 18 位足够比较，也不会抛。
+            digits = "".join(ch for ch in chunk if ch.isascii() and ch.isdigit())
+            items.append(int(digits[:18]) if digits else 0)
         return tuple(items)
 
     left, right = parts(local), parts(latest)

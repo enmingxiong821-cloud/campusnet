@@ -68,6 +68,11 @@ AUX_PRUNE_INTERVAL = 3600.0
 # 裁剪统计存这张 settings 表的行键：单行覆盖，不增长、不参与 events 裁剪
 PRUNE_STATS_KEY = "prune_stats"
 
+# 审查 monitor-concurrency-2：质量采样（后台定时 + 手动 HTTP/CLI）共用一把
+# 进程内互斥锁，与 usage._SAMPLE_LOCK 同形；被占用时后到者返回 skipped=busy，
+# 不再并发采同一低质量窗口、把 _quality_low_streak 双计与 quality_samples 双写。
+_QUALITY_SAMPLE_LOCK = threading.Lock()
+
 # 门户会话查询的超时。比登录短：它只是给「探活失败」补一个判据，
 # 卡太久会拖住整轮检测。
 AUTH_STATE_TIMEOUT = 5.0
@@ -190,6 +195,10 @@ def _all_unknown(results: list[dict[str, Any]]) -> bool:
     )
 
 
+_SQLITE_INT_MAX = 2**63 - 1
+_SQLITE_INT_MIN = -(2**63)
+
+
 def _int_setting(store: Any, key: str, default: int) -> int:
     """读一个整数设置，库里是脏值时退回默认值。
 
@@ -199,6 +208,9 @@ def _int_setting(store: Any, key: str, default: int) -> int:
 
     审查 P3-29：不再用 `or default` 吞掉 0——0 在 daily_login_limit（不限制）
     这类键上是合法语义，旧写法把 0 悄悄换成默认值。
+    审查 storage-config-1：1e19 这类有限但超出 SQLite INTEGER 上界的值 int()
+    不会抛异常，绑参给 prune_* 时才抛 OverflowError（_prune_events 每轮写一条
+    「事件裁剪失败」、events 反而永不裁剪）。越界按脏值处理，退回默认值。
     """
     try:
         raw = store.get_setting(key, default)
@@ -206,7 +218,12 @@ def _int_setting(store: Any, key: str, default: int) -> int:
             return default
         # 审查 storage-config-3：存量 Infinity/NaN 这类脏值 int() 会抛
         # OverflowError/ValueError，与类型错误一样退回默认值。
-        return int(float(raw))
+        # 整数原样用（不经过 float 的 2^53 精度截断），字符串/浮点照旧换算。
+        if isinstance(raw, int) and not isinstance(raw, bool):
+            value = raw
+        else:
+            value = int(float(raw))
+        return value if _SQLITE_INT_MIN <= value <= _SQLITE_INT_MAX else default
     except (TypeError, ValueError, OverflowError):
         return default
 
@@ -216,6 +233,8 @@ def _keep_setting(store: Any, key: str, default: int) -> int:
 
     storage 的 prune_* 都是 keep=max(1, int(keep))，直接传 0/负数会把整张表
     清到只剩 1 条——API 边界已用范围拦截，这里兜旧库里已有的脏值。
+    审查 storage-config-1：超出 SQLite INTEGER 的存量值（如 1e19）在
+    _int_setting 里已退回 default，不会把 OverflowError 带进 prune_*。
     """
     value = _int_setting(store, key, default)
     return default if value <= 0 else value
@@ -595,34 +614,43 @@ class Monitor:
 
         手动调用（POST /api/quality/sample、campusnet quality）不受节流与
         quality_enabled 限制；后台循环走 _maybe_sample_quality。
+        审查 monitor-concurrency-2：与后台定时采样共用一把进程内互斥锁
+        （_QUALITY_SAMPLE_LOCK，与 usage._SAMPLE_LOCK 同形）；并发触发时后到者
+        直接返回 skipped=busy，不再并行采同一低质量窗口、把 streak 双计与
+        quality_samples 双写（quality_alert_after=2 时一次并发即误报）。
         """
+        if not _QUALITY_SAMPLE_LOCK.acquire(blocking=False):
+            return {"ok": True, "skipped": "busy"}
         try:
-            from . import quality as quality_mod
+            try:
+                from . import quality as quality_mod
 
-            accounts = self.store.list_accounts(enabled_only=True)
-            portal_url = accounts[0].portal_url if accounts else ""
-            probe_url = accounts[0].probe_url if accounts else ""
-            sample = quality_mod.sample(
-                portal_url=portal_url,
-                canary_url=probe_url or quality_mod.DEFAULT_CANARY,
-                stop=stop,
-            )
-            if stop is not None and stop.is_set():
-                # 采样被 stop() 打断：半截样本（score 0 / online=False）不入库，
-                # 否则 history 与连续低分告警计数都被假数据推进（审查 P2）。
+                accounts = self.store.list_accounts(enabled_only=True)
+                portal_url = accounts[0].portal_url if accounts else ""
+                probe_url = accounts[0].probe_url if accounts else ""
+                sample = quality_mod.sample(
+                    portal_url=portal_url,
+                    canary_url=probe_url or quality_mod.DEFAULT_CANARY,
+                    stop=stop,
+                )
+                if stop is not None and stop.is_set():
+                    # 采样被 stop() 打断：半截样本（score 0 / online=False）不入库，
+                    # 否则 history 与连续低分告警计数都被假数据推进（审查 P2）。
+                    return None
+                data = sample.as_dict()
+                self.store.add_quality_sample(data)
+                self.last_quality = data
+                self._handle_quality_alert(data)
+                return data
+            except Exception as exc:  # noqa: BLE001 - 质量采样失败不能拖垮监控
+                self._safe_add_event(
+                    f"网络质量采样失败: {type(exc).__name__}: {exc}",
+                    level="error",
+                    stage="quality",
+                )
                 return None
-            data = sample.as_dict()
-            self.store.add_quality_sample(data)
-            self.last_quality = data
-            self._handle_quality_alert(data)
-            return data
-        except Exception as exc:  # noqa: BLE001 - 质量采样失败不能拖垮监控
-            self._safe_add_event(
-                f"网络质量采样失败: {type(exc).__name__}: {exc}",
-                level="error",
-                stage="quality",
-            )
-            return None
+        finally:
+            _QUALITY_SAMPLE_LOCK.release()
 
     def _handle_quality_alert(self, sample: dict[str, Any]) -> None:
         """连续 quality_alert_after 次低于 quality_alert_score 时写告警事件。"""
@@ -866,7 +894,9 @@ class Monitor:
         if not (account.login_mode == "srun" or srun_mod.is_srun_portal(base)):
             # 非 SRUN：带持久化 Cookie 打开门户页看是否仍返回登录表单。
             try:
-                return portal.session_state(account, store=self.store, timeout=1.5)
+                return portal.session_state(
+                    account, store=self.store, timeout=1.5, stop=self._loop_stop_event()
+                )
             except Exception as exc:  # noqa: BLE001 - 判据查询失败绝不能打断检测
                 return None, f"{type(exc).__name__}: {exc}"
 

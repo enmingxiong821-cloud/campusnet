@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 
+import pytest
 from campusnet import cli as cli_mod
 from campusnet import fixtures as fixtures_mod
 
@@ -181,3 +182,23 @@ def test_fetch_page_decompresses_gzip_body() -> None:
     assert seen_encoding and "gzip" in seen_encoding[0].lower()
     assert "<form" in html and 'name="DDDDD"' in html, html[:80]
     assert "\x1f\x8b" not in html
+
+
+# ---------- 审查 review5 login-protocols-5：fetch_page 只接受 http/https ----------
+
+
+@pytest.mark.parametrize(
+    "bad",
+    ["file:///C:/Windows/win.ini", "ftp://127.0.0.1/x", "javascript:alert(1)", ""],
+)
+def test_fetch_page_rejects_non_http_scheme(bad: str) -> None:
+    """portal-report --url 是外部输入：file:// 等非 http(s) 地址直接拒绝。"""
+    with pytest.raises(ValueError):
+        fixtures_mod.fetch_page(bad, timeout=1.0)
+
+
+def test_fetch_page_file_scheme_does_not_read_local_file(tmp_path) -> None:  # noqa: ANN001
+    secret = tmp_path / "secret.txt"
+    secret.write_text("LOCALSECRET", encoding="utf-8")
+    with pytest.raises(ValueError):
+        fixtures_mod.fetch_page(secret.as_uri(), timeout=1.0)

@@ -3,8 +3,9 @@
 人在外面排查不了时，运行 ``campusnet bundle`` 得到一个小 zip：doctor JSON、
 最近事件、最近日志尾部、账号与设置的脱敏副本，直接发给帮忙看的人即可。
 凭据一律不进包：账号名与备注名打码；门户/探活 URL 去掉查询串与 userinfo；
-事件正文里的账号名打码、URL 去查询串、敏感键值打码；notify / ddns 的
-key、url、token 打码；附加字段里名字带 token/key/secret/capture/header 的整项打码。
+事件正文与日志尾部里的账号名打码、URL 去查询串、敏感键值打码；notify / ddns 的
+key、url、token 打码；附加字段里键名命中 stealth 敏感词表（token/key/secret/pass/
+auth/session/credential 等）或带 capture/header 的整项打码。
 """
 
 from __future__ import annotations
@@ -24,16 +25,11 @@ from .logging_setup import log_dir
 from .urlsafe import safe_urlsplit
 
 _SETTINGS_SECRET_HINTS = ("key", "url", "token", "secret", "password")
-_EXTRA_SECRET_HINTS = (
-    "token",
-    "key",
-    "secret",
-    "capture",
-    "cookie",
-    "header",
-    "password",
-    "upass",
-    "pwd",
+# 审查 security-surface-6：附加字段的键名词表与 stealth 落盘/事件正文同口径（pass /
+# auth / session / credential / chksum / user_account 等），再补上排查包里特指的两项
+# ——抓包模板 capture 与请求头 header。
+_EXTRA_SECRET_HINTS = tuple(
+    dict.fromkeys((*stealth.SENSITIVE_KEY_HINTS, "capture", "header"))
 )
 
 
@@ -122,14 +118,16 @@ _EVENT_PREFIX_RE = re.compile(r"^\s*([^\n:：]{1,60}?)\s*[:：]\s")
 _NOT_NAME_PREFIXES = frozenset({"http", "https", "ftp", "file"})
 
 
-def _orphan_event_mask_map(events: Any, accounts: Any) -> dict[str, str]:
-    """security-surface-4：按 account_id 收集已删除账号事件里的「账号名: 」前缀并打码。
+def _orphan_event_mask_map(events: Any, accounts: Any) -> dict[Any, dict[str, str]]:
+    """security-surface-4 / fix-regressions-3：按 account_id 收集孤儿事件的前缀打码表。
 
-    delete_account 时已把该账号的事件正文匿名化；这里兜住历史库/外部写入的
-    孤儿事件（account_id 在 events 里存在、accounts 里已没有对应账号）。
+    返回 ``{account_id: {前缀: 打码形态}}``。以前返回一张全局表并并进 name_map，
+    任意「前缀: 」都会被当账号名在**所有**账号的事件与日志里全局替换（通用短语
+    「登录失败: 」「网络质量持续偏低: 」会污染其它账号的正常文案）。现在每张表
+    只作用于该 account_id 自己的事件，不再外溢。
     """
     known = {getattr(item, "id", None) for item in accounts or []}
-    mapping: dict[str, str] = {}
+    mapping: dict[Any, dict[str, str]] = {}
     for event in events or []:
         if not isinstance(event, dict):
             continue
@@ -149,7 +147,7 @@ def _orphan_event_mask_map(events: Any, accounts: Any) -> dict[str, str]:
             or ("." in prefix and any(ch.isdigit() for ch in prefix) and " " not in prefix)
         ):
             continue
-        mapping.setdefault(prefix, _mask_username(prefix))
+        mapping.setdefault(account_id, {}).setdefault(prefix, _mask_username(prefix))
     return mapping
 
 
@@ -160,22 +158,37 @@ def _redact_event_text(text: str, name_map: dict[str, str]) -> str:
     探活失败还会带上带完整查询串的 Location，原样打进排查包等于把学号/姓名与
     令牌发给了外部帮排查的人。
     security-surface-2：与 storage.add_event / logging_setup 同口径调用
-    stealth.scrub（同一份词表 + JSON 引号键 + {MD5}/{SRBX1} 密文），再走
+    stealth.redact（同一份词表 + JSON 引号键 + {MD5}/{SRBX1} 密文），再走
     capture._scrub_kv 把遮罩统一成 ***。
+    security-surface-7：排查包是要发给外部帮排查的，脱敏不能受 stealth_redact
+    （日志落盘开关）影响，所以这里用 redact 而不是 scrub。
     """
-    out = str(text or "")
-    for raw in sorted(name_map, key=len, reverse=True):
-        if raw and raw in out:
-            out = out.replace(raw, name_map[raw])
+    out = _mask_account_names(str(text or ""), name_map)
     out = _URL_RE.sub(lambda match: str(_strip_url_secrets(match.group(0))), out)
-    out = stealth.scrub(out)
+    out = stealth.redact(out)
     out, _hit = capture_mod._scrub_kv(out)
     return out
 
 
-def _redact_log_text(text: str) -> str:
-    """security-surface-2：日志尾部落包前再脱敏一遍（兜住直写/旧日志的明文）。"""
-    out = stealth.scrub(text)
+def _mask_account_names(text: str, name_map: dict[str, str] | None) -> str:
+    """把正文里的账号名/用户名换成打码形态（长的先换，避免短串先吃掉长串）。"""
+    out = text
+    for raw in sorted(name_map or {}, key=len, reverse=True):
+        if raw and raw in out:
+            out = out.replace(raw, name_map[raw])
+    return out
+
+
+def _redact_log_text(text: str, name_map: dict[str, str] | None = None) -> str:
+    """日志尾部落包前再脱敏一遍（兜住直写/旧日志的明文）。
+
+    与事件正文同一条链：账号名打码（审查 security-surface-9，doctor/CLI 的
+    「探活 学号」会经 print 落进日志）→ URL 去查询串（审查 security-surface-10）
+    → stealth.redact（审查 security-surface-7，不随 stealth_redact 开关关闭）。
+    """
+    out = _mask_account_names(str(text or ""), name_map)
+    out = _URL_RE.sub(lambda match: str(_strip_url_secrets(match.group(0))), out)
+    out = stealth.redact(out)
     out, _hit = capture_mod._scrub_kv(out)
     return out
 
@@ -198,13 +211,24 @@ def _redact_extra_value(key: str, value: Any) -> Any:
     return text_value
 
 
-def _redact_event(event: Any, name_map: dict[str, str]) -> Any:
+def _redact_event(
+    event: Any,
+    name_map: dict[str, str],
+    orphan_maps: dict[Any, dict[str, str]] | None = None,
+) -> Any:
     if not isinstance(event, dict):
         return event
     out = dict(event)
+    # 审查 fix-regressions-3：孤儿事件前缀只对同一 account_id 的事件生效。
+    own_map = name_map
+    if orphan_maps:
+        extra = orphan_maps.get(event.get("account_id"))
+        if extra:
+            own_map = dict(name_map)
+            own_map.update(extra)
     for key in ("message", "detail"):
         if isinstance(out.get(key), str):
-            out[key] = _redact_event_text(out[key], name_map)
+            out[key] = _redact_event_text(out[key], own_map)
     return out
 
 
@@ -290,6 +314,8 @@ def build_bundle(
             [{"error": stealth.redact(f"{type(exc).__name__}: {exc}")}],
             ensure_ascii=False,
         )
+    # 账号名/用户名 → 打码形态；没有 store（或没读成账号）时是空表，日志尾部照常脱敏。
+    name_map: dict[str, str] = {}
     if store is not None:
         accounts: list[Any] = []
         try:
@@ -304,10 +330,11 @@ def build_bundle(
         try:
             events = list(store.list_events(limit=max(1, int(events_limit))))
             name_map = _account_mask_map(accounts)
-            # security-surface-4：已删除账号的孤儿事件按正文前缀补打码。
-            name_map.update(_orphan_event_mask_map(events, accounts))
+            # security-surface-4 / fix-regressions-3：已删除账号的孤儿事件按正文前缀
+            # 补打码，但每张表只作用于该 account_id 自己的事件（不再并进全局 name_map）。
+            orphan_maps = _orphan_event_mask_map(events, accounts)
             entries["events.json"] = json.dumps(
-                [_redact_event(item, name_map) for item in events],
+                [_redact_event(item, name_map, orphan_maps) for item in events],
                 ensure_ascii=False,
                 indent=2,
             )
@@ -319,8 +346,10 @@ def build_bundle(
             )
         except Exception as exc:  # noqa: BLE001
             entries["settings.json"] = json.dumps({"error": str(exc)})
+    # security-surface-9：日志尾部与事件正文同一份账号名映射（doctor 的「探活 学号」
+    # 经 print 落进日志，只脱敏事件不管日志等于把学号原样打进排查包）。
     for path in _latest_logs(max(0, int(log_files))):
-        entries[f"logs/{path.name}"] = _redact_log_text(_tail(path, lines))
+        entries[f"logs/{path.name}"] = _redact_log_text(_tail(path, lines), name_map)
     with zipfile.ZipFile(target, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         for name, text in entries.items():
             archive.writestr(name, text.encode("utf-8"))

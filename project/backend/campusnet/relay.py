@@ -497,6 +497,31 @@ def make_server(
             self.end_headers()
             self.wfile.write(body)
 
+        def _parse_content_length(self) -> tuple[int | None, str]:
+            """按 server._read_raw_body 的口径解析请求体长度（审查 security-core-4）。
+
+            返回 (长度, 错误文案)：合法时错误为空串。任意 Transfer-Encoding、
+            重复 Content-Length、非法或负数长度都与 server 一样按 400 拒绝并
+            标记关连接——两边对 CL/TE 的解释不一致时，经共享 HTTP 代理可用冲突
+            CL / TE+CL 夹带第二条请求（请求走私）。
+            """
+            if self.headers.get("Transfer-Encoding"):
+                self.close_connection = True
+                return None, "不支持 Transfer-Encoding"
+            lengths = self.headers.get_all("Content-Length", [])
+            if len(lengths) > 1:
+                self.close_connection = True
+                return None, "Content-Length 无效"
+            try:
+                length = int(lengths[0]) if lengths else 0
+            except ValueError:
+                self.close_connection = True
+                return None, "Content-Length 非法"
+            if length < 0:
+                self.close_connection = True
+                return None, "Content-Length 非法"
+            return length, ""
+
         def _drain_body(self) -> None:
             """错误路径上把未读的请求体排空（审查 P2-47）。
 
@@ -504,14 +529,14 @@ def make_server(
             urllib）读到的是 ConnectionAbortedError 而不是 401/429 响应。
             审查 security-core-2：排空同样有总截止时间（DRAIN_TIMEOUT），客户端
             声明了长度却不发 body 时到点放弃并关连接，不会永久卡住线程。
+            审查 security-core-4：CL/TE 口径与 do_POST 一致，畸形 framing 不排空
+            直接关连接。
             """
             if getattr(self, "_body_read", False):
                 return
             self._body_read = True
-            try:
-                length = int(self.headers.get("Content-Length") or 0)
-            except ValueError:
-                self.close_connection = True
+            length, _error = self._parse_content_length()
+            if length is None:
                 return
             if 0 < length <= DRAIN_LIMIT:
                 reader = self.rfile
@@ -581,10 +606,11 @@ def make_server(
             if not self._authorized():
                 self._reject(HTTPStatus.UNAUTHORIZED, "令牌不正确")
                 return
-            try:
-                length = int(self.headers.get("Content-Length") or 0)
-            except ValueError:
-                self._reject(HTTPStatus.BAD_REQUEST, "Content-Length 非法")
+            # 审查 security-core-4：与 server._read_raw_body 同口径拒绝任意
+            # Transfer-Encoding 与重复 / 非法 Content-Length。
+            length, length_error = self._parse_content_length()
+            if length is None:
+                self._reject(HTTPStatus.BAD_REQUEST, length_error)
                 return
             if length <= 0 or length > MAX_BODY:
                 self._reject(HTTPStatus.BAD_REQUEST, "请求体为空或过大")

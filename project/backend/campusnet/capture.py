@@ -520,7 +520,13 @@ def _templated_userinfo(
 
 
 def _landing_from(parsed: ParsedCurl) -> str:
-    """回放前先 GET 一次的门户页：优先 Referer，其次提交地址的上一级目录。"""
+    """回放前先 GET 一次的门户页：优先 Referer，其次提交地址的上一级目录。
+
+    审查 security-surface-4：Referer 的查询串常带 user=...&pass=... 之类明文凭据，
+    landing_url 会进 CLI 回显/--json 并被 curl --apply 写进 accounts.portal_url，
+    所以这里和 url_template 一样只保留 scheme://netloc/path（去 query/fragment，
+    顺带去掉 userinfo），不把查询串带出去。
+    """
     referer = _header_lookup(parsed.headers, "Referer").strip()
     if referer.lower().startswith(("http://", "https://")):
         try:
@@ -530,19 +536,25 @@ def _landing_from(parsed: ParsedCurl) -> str:
         # 审查 cli-api-7：Referer 可能是 `http:///x` 这类空主机地址，不能原样当门户页。
         if not parts.netloc:
             return ""
-        return urlunsplit((parts.scheme, parts.netloc, parts.path or "/", parts.query, ""))
+        netloc = parts.netloc
+        if "@" in netloc:
+            netloc = netloc.rsplit("@", 1)[1]
+        return urlunsplit((parts.scheme, netloc, parts.path or "/", "", ""))
     try:
         parts = safe_urlsplit(parsed.url)
     except ValueError:
         return ""
     if parts.scheme not in ("http", "https") or not parts.netloc:
         return ""
+    netloc = parts.netloc
+    if "@" in netloc:
+        netloc = netloc.rsplit("@", 1)[1]
     path = parts.path or "/"
     if "/" in path.rstrip("/"):
         path = path.rsplit("/", 1)[0] + "/"
     else:
         path = "/"
-    return urlunsplit((parts.scheme, parts.netloc, path, "", ""))
+    return urlunsplit((parts.scheme, netloc, path, "", ""))
 
 
 @dataclass
@@ -770,6 +782,14 @@ def build_capture(
     if parsed.cookies:
         capture["cookies_hint"] = True  # 只记「抓包时带过 cookie」，不存其值
 
+    # 审查 security-surface-4：landing_url 会随 as_dict/--json/--apply 落进库里，
+    # 和 url_template 一样过一遍已知凭据形态替换与敏感键值打码，绝不带明文出去。
+    landing_url = _landing_from(parsed)
+    landing_url = _scrub_text(landing_url, secret_forms)
+    landing_url, landing_hit = _scrub_kv(landing_url)
+    if landing_hit:
+        masked.append("落地页")
+
     return CaptureDraft(
         capture=capture,
         # 审查 P3-8：回显 / --json 的 url 用模板化并打码后的地址，明文密码不外泄
@@ -778,7 +798,7 @@ def build_capture(
         username_field=user_field,
         password_field=pass_field,
         field_names=list(views.keys()),
-        landing_url=_landing_from(parsed),
+        landing_url=landing_url,
         notes=notes,
     )
 

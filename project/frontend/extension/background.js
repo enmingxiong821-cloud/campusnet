@@ -529,7 +529,12 @@ async function checkOnce(opts) {
       state.online = true;
       state.lastMessage = '网络已放行';
       setBadge('online');
-      await logEvent('info', 'probe', `网络已放行（${probe.status}）`);
+      // 审查 extension-mobile-7：每轮探活成功都写一条「网络已放行」info，默认 1 分钟
+      // 间隔约 1440 条/天，maxEvents=200 的环形缓冲几小时就被刷空，掉线前的现场被挤出。
+      // 只在状态从非在线转为在线时记一条（prevOnline !== true），持续在线时段只更新 state。
+      if (prevOnline !== true) {
+        await logEvent('info', 'probe', `网络已放行（${probe.status}）`);
+      }
       await saveState();
       return { online: true, probe };
     }

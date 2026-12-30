@@ -355,11 +355,13 @@ class Notifier:
         if not self.enabled:
             return False
         # 审查 security-surface-3：通知正文可能来自门户响应原文（last.message），
-        # 外发前与 events 落盘同口径脱敏（stealth.scrub + 公共敏感键词表），
+        # 外发前与 events 落盘同口径脱敏（stealth.redact + 公共敏感键词表），
         # 不把门户/中间人可控的令牌、口令发给 webhook 或系统 Toast。
-        text = stealth.scrub(str(text or ""))
-        account = stealth.scrub(str(account or ""))
-        state = stealth.scrub(str(state or ""))
+        # 审查 security-surface-7：外发路径不受 stealth_redact 开关影响——那个开关
+        # 说的是「日志落盘脱敏」，用户关掉它不能等于把令牌发给第三方 webhook。
+        text = stealth.redact(str(text or ""))
+        account = stealth.redact(str(account or ""))
+        state = stealth.redact(str(state or ""))
         if self.channel == "generic":
             return _post(self.url, build_payload(text, kind, account, state))
         if self.channel == "toast":

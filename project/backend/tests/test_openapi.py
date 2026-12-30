@@ -138,7 +138,11 @@ def test_responses_reflect_real_status_codes(store) -> None:  # noqa: ANN001
 
 
 def test_template_paths_declare_required_path_parameters(store) -> None:  # noqa: ANN001
-    """审查 cli-api-18：模板路径的 {id} / {action} 必须有 in=path、required=true 的参数。"""
+    """审查 cli-api-18：模板路径的 {id} / {action} 必须有 in=path、required=true 的参数。
+
+    审查 cli-api-4：parameters 里现在还会带 in=query 的参数（如 /api/v1/diagnose
+    的 mtu / mtu_target），这里只挑 in=path 的比。
+    """
     import re
 
     spec = openapi.build(_routes(store))
@@ -149,12 +153,13 @@ def test_template_paths_declare_required_path_parameters(store) -> None:  # noqa
             template_count += 1
         for method, operation in methods.items():
             params = operation.get("parameters", [])
-            assert [p["name"] for p in params] == names, f"{method} {path}"
+            path_params = [p for p in params if p.get("in") == "path"]
+            assert [p["name"] for p in path_params] == names, f"{method} {path}"
             assert all(
                 p["in"] == "path"
                 and p["required"] is True
                 and p["schema"] == {"type": "string"}
-                for p in params
+                for p in path_params
             ), f"{method} {path}"
     assert template_count >= 2
     assert spec["paths"]["/api/v1/accounts/{id}"]["put"]["parameters"] == [

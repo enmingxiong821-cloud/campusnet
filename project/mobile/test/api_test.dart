@@ -60,12 +60,15 @@ class _TinyServer {
 
   final Future<void> Function(HttpRequest request) handler;
   final List<String> paths = [];
+  /// 每个请求带来的 X-CampusNet-Token（没有就是 null），用来断言令牌没被带到别处。
+  final List<String?> seenTokens = [];
   late final HttpServer server;
 
   Future<void> start() async {
     server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
     server.listen((request) async {
       paths.add(request.uri.path);
+      seenTokens.add(request.headers.value('X-CampusNet-Token'));
       await handler(request);
     }, onError: (_) {
       // TLS 握手字节打到明文端口时服务端解析请求可能报错，忽略即可。
@@ -285,6 +288,32 @@ void main() {
 
       final outcome = await relayWake(server.url, 'good-token', 'AA:BB:CC:DD:EE:FF');
       expect(outcome, RelayOutcome.failed);
+    });
+
+    test('302 重定向不跟随：令牌不外泄给重定向目标，结果判 unreachable', () async {
+      // 审查 extension-mobile-2：Dart HttpClient 默认跟随重定向，而 X-CampusNet-Token
+      // 不在它的敏感头清单里——校园网未认证时把请求 302 到门户，令牌会被原样转发。
+      final target = _TinyServer((request) async {
+        request.response.headers.set('content-type', 'application/json; charset=utf-8');
+        request.response.write(jsonEncode({'ok': true, 'devices': []}));
+        await request.response.close();
+      });
+      await target.start();
+      addTearDown(target.stop);
+      final origin = _TinyServer((request) async {
+        request.response.statusCode = HttpStatus.found;
+        request.response.headers.set('location', '${target.url}/api/devices');
+        await request.response.close();
+      });
+      await origin.start();
+      addTearDown(origin.stop);
+
+      final outcome = await relayWake(origin.url, 'good-token', 'AA:BB:CC:DD:EE:FF');
+
+      expect(outcome, RelayOutcome.unreachable);
+      expect(origin.seenTokens, ['good-token'], reason: '令牌只发给中转设备本身');
+      expect(target.paths, isEmpty, reason: '不能跟随重定向把请求打到门户');
+      expect(target.seenTokens, isEmpty, reason: '重定向目标不能收到 X-CampusNet-Token');
     });
   });
 

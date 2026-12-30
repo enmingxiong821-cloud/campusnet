@@ -187,6 +187,12 @@ def test_install_browser_deps_frozen_without_override_fails_clearly(monkeypatch)
 
 
 def test_install_browser_deps_frozen_uses_campusnet_python(monkeypatch) -> None:  # noqa: ANN001
+    """审查 ops-platform-5：冻结版即使设了 CAMPUSNET_PYTHON 也不能报「浏览器登录可用」。
+
+    单文件冻结版把 playwright 排除在包外（portal.py 是进程内 import），外部
+    解释器装了依赖冻结进程也 import 不到；应直接返回 (False, 说明)，不启动
+    任何 pip/chromium 子进程。
+    """
     monkeypatch.setattr(setup_flow.sys, "frozen", True, raising=False)
     monkeypatch.setenv("CAMPUSNET_PYTHON", r"C:\Py313\python.exe")
     calls: list[tuple[list[str], dict]] = []
@@ -197,13 +203,11 @@ def test_install_browser_deps_frozen_uses_campusnet_python(monkeypatch) -> None:
 
     monkeypatch.setattr(setup_flow.subprocess, "run", fake_run)
 
-    ok, _ = setup_flow.install_browser_deps()
+    ok, message = setup_flow.install_browser_deps()
 
-    assert ok is True
-    assert [args for args, _ in calls] == [
-        [r"C:\Py313\python.exe", "-m", "pip", "install", "playwright"],
-        [r"C:\Py313\python.exe", "-m", "playwright", "install", "chromium"],
-    ]
+    assert ok is False
+    assert "冻结版" in message and "不支持" in message
+    assert calls == []
 
 
 def test_install_browser_deps_avoids_pythonw(monkeypatch, tmp_path) -> None:  # noqa: ANN001

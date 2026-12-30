@@ -8,6 +8,7 @@ import math
 import mimetypes
 import os
 import socket
+import sqlite3
 import sys
 import threading
 import time
@@ -49,7 +50,7 @@ from .monitor import (
 from .monitor import _int_setting as _monitor_int_setting
 from .monitor import _keep_setting as _monitor_keep_setting
 from .paths import API_HOST, API_PORT, FRONTEND_DIR, instance_lock_path, stdout_ready
-from .storage import Account, Device, Store, WakePlan
+from .storage import Account, Device, Store, WakePlan, sqlite_row_id
 from .urlsafe import safe_urlsplit
 
 Handler = Callable[[dict[str, Any], "ApiHandler"], Any]
@@ -77,6 +78,10 @@ LOOPBACK_RESERVED_SLOTS = MAX_CONNECTIONS // 2
 # 审查 security-core-1：响应写出的总截止时间。读路径已有总时限，但响应写以前直接
 # 走 stdlib 的 wfile（socket 超时只是逐次 send），慢读客户端可以无限占住线程。
 WRITE_TIMEOUT = 10.0
+# 审查 security-core-6：写总预算随响应体大小增长。固定 10 秒对 168 KB 的首页
+# 要求约 16.5 KiB/s，慢链路（Tailscale 中继 / 拥塞 WiFi）下首页会被中途截断；
+# 预算改为 WRITE_TIMEOUT + 响应体字节数 / MIN_WRITE_RATE（64 KiB/s）。
+MIN_WRITE_RATE = 64 * 1024
 WRITE_CHUNK = 16 * 1024
 # 审查 security-core-1：keep-alive 空闲等下一请求的超时。首请求仍用 HEADER_READ_TIMEOUT，
 # 已服务过的连接空闲等下一请求时压到 2.5 秒，连接不能白占 10 秒槽位。
@@ -175,12 +180,23 @@ class _DeadlineWriter:
     都能重新等满超时，整段响应可以被无限拖住。这里给整段响应设 time.monotonic()
     总截止时间（第一次 write 起算），每次 send 前把 socket 超时收紧到剩余时间并
     分块写出；超时抛 TimeoutError（handle_one_request 会关闭连接释放线程）。
+
+    审查 security-core-6：总预算 = total_timeout + 预期响应体字节数 / min_rate
+    （start_response 给出字节数时）。固定预算不随响应大小缩放，慢链路的大响应
+    会被截断；给出字节数后预算按最低速率线性增长。
     """
 
-    def __init__(self, sock: socket.socket, total_timeout: float) -> None:
+    def __init__(
+        self,
+        sock: socket.socket,
+        total_timeout: float,
+        min_rate: float = MIN_WRITE_RATE,
+    ) -> None:
         self._sock = sock
         self._timeout = total_timeout
+        self._min_rate = min_rate
         self._deadline: float | None = None
+        self._extra_budget = 0.0
         self._closed = False
 
     @property
@@ -194,16 +210,25 @@ class _DeadlineWriter:
         """无缓冲写出，没有待刷的数据（stdlib 在请求末尾会调 wfile.flush()）。"""
         return
 
-    def start_response(self) -> None:
-        """下一个请求：在第一次 write 时重新起算整段响应的总截止时间。"""
+    def start_response(self, expected_bytes: int = 0) -> None:
+        """下一个请求：在第一次 write 时重新起算整段响应的总截止时间。
+
+        expected_bytes 是即将写出的响应体字节数：预算按最低速率
+        （MIN_WRITE_RATE）追加 expected_bytes / min_rate 秒，慢链路的大响应
+        不会被截断（审查 security-core-6）。不传时保持原有的固定预算。
+        """
         self._deadline = None
+        if self._min_rate > 0 and expected_bytes > 0:
+            self._extra_budget = expected_bytes / self._min_rate
+        else:
+            self._extra_budget = 0.0
 
     def write(self, data: bytes) -> int:
         view = memoryview(data)
         if not view:
             return 0
         if self._deadline is None:
-            self._deadline = time.monotonic() + self._timeout
+            self._deadline = time.monotonic() + self._timeout + self._extra_budget
         while view:
             remaining = self._deadline - time.monotonic()
             if remaining <= 0:
@@ -665,6 +690,37 @@ class ApiHandler(BaseHTTPRequestHandler):
         finally:
             self.rfile = reader
 
+    def handle_expect_100(self) -> bool:
+        """写完临时 100 Continue 后重置写总预算（审查 security-core-1）。
+
+        stdlib 在 parse_request 里调用本方法写 100 Continue，这次 write 会落到
+        _DeadlineWriter 上成为「第一次 write」并起算整段响应写时限；随后读请求体
+        + 处理器耗时只要超过 WRITE_TIMEOUT，最终响应写就必抛 TimeoutError、
+        连接被关，客户端只拿到 100 Continue 后再读到 EOF。写完 100 立即重置，
+        最终响应的预算由 _send 按响应体大小重新起算。
+        """
+        ok = super().handle_expect_100()
+        writer = self.wfile
+        if isinstance(writer, _DeadlineWriter):
+            writer.start_response()
+        return ok
+
+    def _limit_unauthenticated_keepalive(self) -> None:
+        """非回环来源的未认证连接只服务一个请求就关闭（审查 security-core-2）。
+
+        keep-alive 允许每条连接每 2.5 秒打一次公开的 GET /api/health 无限续命：
+        32 个非回环槽位（64 总槽位预留一半给回环）只要 2 个来源地址（或同一台
+        带 IPv4 + IPv6 的机器）各开 16 条连接就能长期占满，局域网合法客户端
+        全被挡在门外。这里对未带有效凭据的非回环连接不再保持 keep-alive——响应
+        写完即关连接；已认证的令牌/会话连接照常复用。
+        """
+        if self.auth is None or not getattr(self, "auth_required", False):
+            return
+        if _is_loopback_ip(_client_ip_of(self.client_address)):
+            return
+        if not self.auth.authenticated(self.headers):
+            self.close_connection = True
+
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002, D102
         return  # 静默，避免刷屏
 
@@ -779,12 +835,21 @@ class ApiHandler(BaseHTTPRequestHandler):
             body = (
                 payload if isinstance(payload, bytes) else str(payload).encode("utf-8")
             )
+        writer = self.wfile
+        if isinstance(writer, _DeadlineWriter):
+            # 审查 security-core-6：写总预算随响应体大小缩放；同时清掉此前临时
+            # 1xx 响应（Expect: 100-continue）留下的计时，最终响应重新起算。
+            writer.start_response(len(body))
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
+        if self.close_connection:
+            # 审查 security-core-2：连接马上要关闭（含未认证的非回环连接只服务
+            # 一个请求）时明确告知客户端，避免它尝试复用已关闭的连接。
+            self.send_header("Connection", "close")
         # 免令牌的回环模式下，跨站 iframe 里的请求算同源，Sec-Fetch-Site 拦不到：
         # 不让别的站点把控制台套进 iframe，避免点击劫持。
         self.send_header("X-Frame-Options", "SAMEORIGIN")
@@ -808,6 +873,8 @@ class ApiHandler(BaseHTTPRequestHandler):
 
     # ---------- 路由分发 ----------
     def _dispatch(self, method: str) -> None:
+        # 审查 security-core-2：未认证的非回环连接只服务这一个请求。
+        self._limit_unauthenticated_keepalive()
         # 畸形请求目标（如绝对 URI 里的非法 IPv6 字面量）会让 urlsplit 抛
         # ValueError：不接住就是连接重置/整段 traceback，按 400 降级（审查 P2-10）。
         try:
@@ -950,8 +1017,10 @@ def routes_accounts(
         raw = params.get("id")
         if raw is None:
             raise ApiError(HTTPStatus.BAD_REQUEST, "缺少账号 ID")
+        # 审查 storage-config-6：走统一的 sqlite_row_id（0..2^63-1，拒 bool/小数/
+        # 越界），10**30 这类值不再在绑参时抛 OverflowError 变成 500 + 异常事件。
         try:
-            return int(raw)
+            return sqlite_row_id(raw, field="账号")
         except ValueError as exc:
             raise ApiError(HTTPStatus.BAD_REQUEST, f"账号 ID 非法: {raw}") from exc
 
@@ -1007,10 +1076,16 @@ def _clamped_float(value: Any, default: float, low: float, high: float) -> float
     timeout 进来：ThreadingHTTPServer 来者不拒地开线程，一个长请求就占住一条。
     """
     try:
-        return max(low, min(high, float(value)))
+        number = float(value)
     except (TypeError, ValueError, OverflowError):
         # 审查 security-core-6：float(10**400) 抛 OverflowError，同样退回默认值。
         return default
+    if not math.isfinite(number):
+        # 审查 security-core-5：min/max 对 NaN 的顺序比较会把 NaN 吞成上界
+        # （min(30.0, nan) 返回 30.0），?timeout=nan / ?limit=nan 会被静默顶到
+        # 最长而不是按约定退回默认值；±inf 同样按非法值处理。
+        return default
+    return max(low, min(high, number))
 
 
 def _usage_account_id(raw: Any) -> int:
@@ -1112,7 +1187,7 @@ def routes_actions(
     def login_now(ctx: dict[str, Any], h: ApiHandler) -> None:
         params = ctx.get("params") or {}
         try:
-            account_id = int(params.get("id", ""))
+            account_id = sqlite_row_id(params.get("id", ""), field="账号")
         except ValueError as exc:
             raise ApiError(
                 HTTPStatus.BAD_REQUEST, f"账号 ID 非法: {params.get('id')}"
@@ -1170,7 +1245,7 @@ def routes_actions(
     def logout_now(ctx: dict[str, Any], h: ApiHandler) -> None:
         params = ctx.get("params") or {}
         try:
-            account_id = int(params.get("id", ""))
+            account_id = sqlite_row_id(params.get("id", ""), field="账号")
         except ValueError as exc:
             raise ApiError(
                 HTTPStatus.BAD_REQUEST, f"账号 ID 非法: {params.get('id')}"
@@ -1218,7 +1293,7 @@ def routes_actions(
     def resume_account(ctx: dict[str, Any], h: ApiHandler) -> None:
         params = ctx.get("params") or {}
         try:
-            account_id = int(params.get("id", ""))
+            account_id = sqlite_row_id(params.get("id", ""), field="账号")
         except ValueError as exc:
             raise ApiError(
                 HTTPStatus.BAD_REQUEST, f"账号 ID 非法: {params.get('id')}"
@@ -1245,7 +1320,9 @@ def routes_actions(
             raise ApiError(HTTPStatus.BAD_REQUEST, "seq 必须是整数") from None
         account_raw = (query.get("account_id") or [""])[0]
         try:
-            account_id = int(account_raw) if account_raw else None
+            account_id = (
+                sqlite_row_id(account_raw, field="account_id") if account_raw else None
+            )
         except ValueError:
             raise ApiError(
                 HTTPStatus.BAD_REQUEST, f"account_id 非法: {account_raw}"
@@ -1363,7 +1440,9 @@ def routes_events(store: Store) -> dict[tuple[str, str], Handler]:
         limit = int(_clamped_float((query.get("limit") or ["200"])[0], 200, 1, 2000))
         account_raw = (query.get("account_id") or [""])[0]
         try:
-            account_id = int(account_raw) if account_raw else None
+            account_id = (
+                sqlite_row_id(account_raw, field="account_id") if account_raw else None
+            )
         except ValueError:
             raise ApiError(
                 HTTPStatus.BAD_REQUEST, f"account_id 非法: {account_raw}"
@@ -1799,7 +1878,7 @@ def routes_wake(store: Store) -> dict[tuple[str, str], Handler]:
         if raw is None:
             raise ApiError(HTTPStatus.BAD_REQUEST, f"缺少{label} ID")
         try:
-            return int(raw)
+            return sqlite_row_id(raw, field=label)
         except ValueError as exc:
             raise ApiError(HTTPStatus.BAD_REQUEST, f"{label} ID 非法：{raw}") from exc
 
@@ -2275,6 +2354,12 @@ def routes_quality(
         sample = monitor.sample_quality()
         if sample is None:
             raise ApiError(HTTPStatus.INTERNAL_SERVER_ERROR, "网络质量采样失败")
+        if isinstance(sample, dict) and sample.get("skipped"):
+            # 审查 monitor-concurrency-2：sample_quality 与后台定时采样共用锁，
+            # 被占用时返回 {"ok": True, "skipped": "busy"}。透传给调用方，别把
+            # skipped 当样本塞进 sample 字段（前端会读 r.sample.grade 崩掉）。
+            h._send(HTTPStatus.OK, {"ok": True, "skipped": sample["skipped"]})
+            return
         h._send(HTTPStatus.OK, {"ok": True, "sample": sample})
 
     def speed_get(_: dict[str, Any], h: ApiHandler) -> None:
@@ -2422,16 +2507,20 @@ def routes_quality(
         account_id = _usage_account_id(payload.get("account", 0))
         timeout = _clamped_float(payload.get("timeout", 6.0), 6.0, 1.0, 20.0)
         result = usage_mod.sample(store, account_id=account_id, timeout=timeout)
-        h._send(
-            HTTPStatus.OK,
-            {
-                "ok": bool(result.get("ok")),
-                "usage": result.get("items") or [],
-                "alerts": result.get("alerts") or [],
-                "saved": result.get("saved", 0),
-                "error": result.get("error", ""),
-            },
-        )
+        response: dict[str, Any] = {
+            "ok": bool(result.get("ok")),
+            "usage": result.get("items") or [],
+            "alerts": result.get("alerts") or [],
+            "saved": result.get("saved", 0),
+            "error": result.get("error", ""),
+        }
+        if result.get("skipped"):
+            # 审查 monitor-concurrency-4：usage.sample 与后台采样共用锁，被占用时
+            # 返回 {"ok": True, "skipped": "busy", "items": []}。以前这里只拼
+            # ok/usage/alerts/saved/error，调用方（前端）分不清「采样在途」与
+            # 「没有账号」，会把用量表清空。把 skipped 透传给调用方。
+            response["skipped"] = result["skipped"]
+        h._send(HTTPStatus.OK, response)
 
     def usage_history(ctx: dict[str, Any], h: ApiHandler) -> None:
         query = ctx["query"]
@@ -2795,6 +2884,8 @@ def _install_dispatch(handler: type[ApiHandler]) -> None:
         route_method = "GET" if method == "HEAD" else method
         # 每个请求重置缓存，不能把 keep-alive 上一请求的正文重复使用。
         self.__dict__.pop("_request_body", None)
+        # 审查 security-core-2：未认证的非回环连接只服务这一个请求（不保持 keep-alive）。
+        self._limit_unauthenticated_keepalive()
         try:
             self._read_raw_body()
         except ApiError as exc:
@@ -2827,6 +2918,25 @@ def _install_dispatch(handler: type[ApiHandler]) -> None:
             path = "/api/" + path[len("/api/v1/") :]
         query = urllib.parse.parse_qs(parsed.query)
         fn, params = _match_route(handler, route_method, path)
+        # 审查 security-core-3：鉴权门必须在 405/Allow 之前。旧实现先对「路径存在
+        # 但方法不匹配」回 405 并带 Allow 头与「只支持 X/Y」文案，局域网未认证者
+        # 可用 405 / 401 / 404 三态逐个探测路由表与允许方法。未通过鉴权的 /api/
+        # 路径一律先回 401（不论方法是否匹配、路径是否存在），不回 Allow 头。
+        if (
+            getattr(handler, "auth_required", False)
+            and path.startswith("/api/")
+            and (route_method, path) not in public_api
+            and (self.auth is None or not self.auth.authenticated(self.headers))
+        ):
+            try:
+                self._send(
+                    HTTPStatus.UNAUTHORIZED,
+                    {"ok": False, "error": "需要先登录控制台"},
+                    extra_headers={"WWW-Authenticate": "Bearer"},
+                )
+            except (ConnectionError, TimeoutError):
+                self.close_connection = True
+            return
         if fn is None:
             # 审查 P3-35：模板路由（/api/accounts/{id} 等）也参与方法与 Allow 判断。
             allowed = _allowed_methods(handler, path)
@@ -2842,21 +2952,6 @@ def _install_dispatch(handler: type[ApiHandler]) -> None:
             except (ConnectionError, TimeoutError):
                 # 审查 security-core-1：写出有总时限后，客户端提前断开/慢读超时会在
                 # 写响应或静态文件时抛 ConnectionError/TimeoutError，不是 API 异常。
-                self.close_connection = True
-            return
-        if (
-            getattr(handler, "auth_required", False)
-            and path.startswith("/api/")
-            and (route_method, path) not in public_api
-            and (self.auth is None or not self.auth.authenticated(self.headers))
-        ):
-            try:
-                self._send(
-                    HTTPStatus.UNAUTHORIZED,
-                    {"ok": False, "error": "需要先登录控制台"},
-                    extra_headers={"WWW-Authenticate": "Bearer"},
-                )
-            except (ConnectionError, TimeoutError):
                 self.close_connection = True
             return
         try:
@@ -2926,6 +3021,9 @@ def _install_dispatch(handler: type[ApiHandler]) -> None:
         # 先丢掉上一请求缓存的正文：BaseHTTPRequestHandler 在 keep-alive 下复用
         # 同一个实例，不重置的话这里读的是上一个请求的体。
         self.__dict__.pop("_request_body", None)
+        # 审查 security-core-2：OPTIONS 也走同一条 keep-alive 策略，不能成为
+        # 未认证的非回环连接续命占槽的后门。
+        self._limit_unauthenticated_keepalive()
         try:
             self._read_raw_body()
         except ApiError as exc:
@@ -2934,6 +3032,8 @@ def _install_dispatch(handler: type[ApiHandler]) -> None:
         self.send_response(HTTPStatus.NO_CONTENT)
         self.send_header("Content-Length", "0")
         self.send_header("Cache-Control", "no-store")
+        if self.close_connection:
+            self.send_header("Connection", "close")
         self.send_header("Allow", "GET, HEAD, POST, PUT, DELETE, OPTIONS")
         self.send_header(
             "Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, DELETE, OPTIONS"
@@ -2966,6 +3066,12 @@ def serve(
     auto_shift=True 时自动往后找一个空闲端口。
     """
     stdout_ready()
+    # 审查 cli-api-10：programmatic 调用 serve(port=-1/70000) 以前会在端口预检里
+    # 被当成「已被占用」并建议一个同样越界的端口。参数校验放在实例锁/Store 之前。
+    # port=0 保留给测试/调用方让系统挑临时端口（CLI 入口 _port_arg 已拦 0）。
+    if isinstance(port, bool) or not isinstance(port, int) or not 0 <= port <= 65535:
+        print(f"[错误] --port 必须在 1–65535 之间：{port}", file=sys.stderr)
+        raise SystemExit(2)
     # TLS 证书与私钥必须成对给：只给一半时以前会把缺的那半走自签，结果把用户
     # 指定的那个文件（证书或私钥）直接覆盖成自签内容。参数错误用退出码 2。
     if bool(tls_cert) != bool(tls_key):
@@ -2982,7 +3088,18 @@ def serve(
         raise SystemExit(1)
 
     try:
-        store = store or Store()
+        try:
+            store = store or Store()
+        except sqlite3.DatabaseError as exc:
+            # 审查 storage-config-11：库文件损坏时 Store() 抛裸的 DatabaseError，
+            # 以前 serve 直接甩 traceback。给一句话结论 + 恢复入口，退出码 1。
+            print(
+                f"[错误] 数据库文件损坏或无法打开：{exc}\n"
+                "        若同目录下有 -wal / -shm 文件请一并保留（可能还能恢复）；"
+                "可先跑 doctor 看完整性结论，或用 `python utils/run.py db-restore <备份文件>` 从备份恢复。",
+                file=sys.stderr,
+            )
+            raise SystemExit(1) from exc
         manager = MonitorManager()
         if auth_required is None:
             auth_required = host not in ("127.0.0.1", "localhost", "::1")
@@ -3002,8 +3119,9 @@ def serve(
             )[port]
         except OSError as exc:
             print(f"[错误] {exc}", file=sys.stderr)
+            hint_port = port + 20 if 0 < port <= 65515 else 2268
             print(
-                f"        换个端口启动：python utils/run.py serve --port {port + 20}\n"
+                f"        换个端口启动：python utils/run.py serve --port {hint_port}\n"
                 "        或先关掉占用它的那个程序。",
                 file=sys.stderr,
             )
@@ -3084,7 +3202,14 @@ def serve(
 
             httpd.shutdown = shutdown  # type: ignore[method-assign]
             httpd.server_close = server_close  # type: ignore[method-assign]
-            thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            # 审查 tests-quality-8：测试与关闭路径的 shutdown() 要等 serve_forever
+            # 轮询一次（默认 0.5 秒）；把生产路径上的轮询间隔也压到 0.01 秒，
+            # 行为不变，停止响应更快。
+            thread = threading.Thread(
+                target=httpd.serve_forever,
+                kwargs={"poll_interval": 0.01},
+                daemon=True,
+            )
             thread.start()
             return httpd
 

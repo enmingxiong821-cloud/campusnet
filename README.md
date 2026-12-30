@@ -60,7 +60,7 @@ python utils/run.py power wake --mac AA:BB:CC:DD:EE:FF ^
   --relay http://<中继地址>:8787 --relay-token <TOKEN>
 ```
 
-中继只接受带 `Authorization: Bearer <TOKEN>` 的 `POST /wake`，只允许全局广播或本机网段的定向广播，
+中继接受带 `Authorization: Bearer <TOKEN>`（或 `X-WOL-Token: <TOKEN>`）的 `POST /wake`，只允许全局广播或本机网段的定向广播，
 可选用 `--allow-mac` 锁死允许唤醒的机器；`GET /healthz` 不需要令牌。手机上也可以用任何 HTTP 客户端调
 `POST /wake`（JSON：`{"mac":"AA:BB:CC:DD:EE:FF"}`），不必装本项目的 App。
 
@@ -587,7 +587,10 @@ python utils/run.py bootstart install --mode task
 Web 控制台的「设置」页也有对应开关：「开启 / 关闭」注册的就是下表这几种用户级载体。
 Windows 上还会多出一行「免登录启动」——在浏览器里填一次当前账户密码即可注册计划任务，
 等价于命令行那条 `--mode task`；这扇输入框只在 Windows 上出现，其他系统请按后面
-`packaging/` 那张表装系统级单元。三种系统的落地载体：
+`packaging/` 那张表装系统级单元。**这扇密码框只在 HTTPS 或本机回环（`127.0.0.1` /
+`localhost`）这类安全上下文里可见、可提交**：明文 HTTP 的局域网访问（例如
+`serve --host 0.0.0.0` 未加 `--tls`）时输入框会隐藏并禁用，只能留空用 S4U，或先给
+控制台加上 `--tls`；后端对非 HTTPS 非回环携带密码的注册请求返回 400。三种系统的落地载体：
 
 | 系统 | 载体 | 说明 |
 |---|---|---|
@@ -723,7 +726,7 @@ python utils/run.py portal-report --url http://<门户地址>/eportal/portal/log
 > iframe / meta refresh / JS 跳转 / 302 重定向）会自动钻一层找真正的登录页。
 
 > `srun`、`eportal`、`drcom`、`ruijie`、`auto` 与 `http` 都是纯 HTTP 实现，只有 `browser` 才需要 Playwright。
-> `browser` 模式在表单未渲染 / 填写失败 / 点击失败时会把页面截图存到 `database/logs/browser-fail-*.png`，路径写进返回的 `detail`。
+> `browser` 模式在表单未渲染 / 填写失败 / 点击失败时会把页面截图存到 `database/logs/browser-fail-*.png`，路径写进返回的 `detail`。已经填过表的分支先清空页面输入框再截（清不掉就不截），文件权限收紧到 0600，并随日志按保留天数覆写清理——截图仍可能带页面上的其它信息，不要当公开材料传。
 > 门户 URL 里含 `srun_portal_pc` 的会自动识别成 `srun`。
 >
 > `auto` 登录：先打开门户页按适配规则与页面特征识别厂商，再按候选顺序逐个尝试
@@ -860,6 +863,8 @@ Windows 上密码原本走 DPAPI（绑当前用户 + 这台机器），所以**�
 「关」这半由程序负责：控制台「设置」页有**远程关机 / 远程重启**两个按钮，
 手机浏览器打开控制台就能点（需先把控制台暴露给手机——同一 Wi-Fi 下用
 `python utils/run.py serve --host 0.0.0.0` 并带上令牌，或两台设备都装 Tailscale）。
+要在手机 / 另一台电脑上用「免登录启动」那个密码框注册计划任务，得给控制台加 `--tls`
+（或回到本机 `127.0.0.1` / `localhost` 操作），明文 HTTP 的局域网访问只能留空用 S4U。
 命令行等价操作：`python utils/run.py power off` / `power reboot`。
 
 「开」这半任何软件都做不到（机器断电后没有程序在运行），三条路各有取舍：

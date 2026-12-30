@@ -288,7 +288,7 @@ def test_lock_reports_live_foreign_holder(tmp_path: Path) -> None:
     backend = Path(__file__).resolve().parents[1]
     lock_path = tmp_path / "cn.lock"
     proc = subprocess.Popen(
-        [sys.executable, "-c", _HELPER, str(lock_path), str(backend)],
+        _helper_cmd(lock_path, backend, hold=True),
         stdout=subprocess.PIPE,
         text=True,
     )
@@ -355,19 +355,40 @@ sys.path.insert(0, sys.argv[2])
 from campusnet.lockfile import SingleInstance
 lock = SingleInstance(sys.argv[1])
 print('ACQUIRED' if lock.acquire() else 'BLOCKED', flush=True)
-time.sleep(3)
+if len(sys.argv) > 3 and sys.argv[3] == 'hold':
+    time.sleep(3)
 lock.release()
 """
 
 
+def _helper_cmd(lock_path: Path, backend: Path, hold: bool = False) -> list[str]:
+    """拼子进程命令行；只有需要在父进程操作期间持续持锁时才加 hold。"""
+    cmd = [sys.executable, "-c", _HELPER, str(lock_path), str(backend)]
+    if hold:
+        cmd.append("hold")
+    return cmd
+
+
 def _run_helper(lock_path: Path, backend: Path) -> str:
-    proc = subprocess.run(
-        [sys.executable, "-c", _HELPER, str(lock_path), str(backend)],
-        capture_output=True,
+    """起子进程跑 helper，读到第一行（ACQUIRED/BLOCKED）就收工。
+
+    用例只关心它能不能拿到锁；读完整段会白白等 helper 的保锁 sleep 睡满 3 秒。
+    """
+    proc = subprocess.Popen(
+        _helper_cmd(lock_path, backend),
+        stdout=subprocess.PIPE,
         text=True,
-        timeout=30,
     )
-    return proc.stdout.strip()
+    try:
+        return proc.stdout.readline().strip()
+    finally:
+        if proc.poll() is None:
+            proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=10)
 
 
 def test_second_process_is_blocked_while_first_holds_lock(tmp_path: Path) -> None:
@@ -382,7 +403,7 @@ def test_second_process_is_blocked_while_first_holds_lock(tmp_path: Path) -> Non
 
     # 另一个进程看到本进程 PID 的锁，应当被挡
     proc = subprocess.Popen(
-        [sys.executable, "-c", _HELPER, str(lock_path), str(backend)],
+        _helper_cmd(lock_path, backend, hold=True),
         stdout=subprocess.PIPE,
         text=True,
     )
@@ -395,7 +416,7 @@ def test_second_process_is_blocked_while_first_holds_lock(tmp_path: Path) -> Non
 
     mine.release()
 
-    # 释放后子进程就能拿到
+    # 释放后子进程就能拿到；读到 ACQUIRED 就收工，不等它的保锁 sleep
     assert _run_helper(lock_path, backend).startswith("ACQUIRED")
 
 
@@ -405,7 +426,7 @@ def test_lock_survives_holder_process_exit(tmp_path: Path) -> None:
     lock_path = tmp_path / "cn.lock"
 
     proc = subprocess.Popen(
-        [sys.executable, "-c", _HELPER, str(lock_path), str(backend)],
+        _helper_cmd(lock_path, backend, hold=True),
         stdout=subprocess.PIPE,
         text=True,
     )

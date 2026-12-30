@@ -412,3 +412,60 @@ def test_nat_mapping_ignores_previous_server_late_reply(
     assert [item["server"] for item in result["mapped"]] == ["b:3478"]
     assert result["behavior"] == "single-server-only"
     assert len(result["errors"]) == 1 and "超时" in result["errors"][0]
+
+
+# ---------- review5 G3_monitor：HTTP 段超时纳入 timeout 预算 ----------
+
+
+def test_status_http_timeout_follows_timeout(monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: ANN001
+    """审查 monitor-concurrency-7：status(timeout=0.5) 的 HTTP 预算也应是 0.5 秒。"""
+    seen: dict[str, float] = {}
+    monkeypatch.setattr(egress, "_local_ipv4", lambda: "10.0.0.9")
+    monkeypatch.setattr(
+        egress,
+        "nat_mapping",
+        lambda *a, **k: {"behavior": "blocked", "mapped": [], "errors": []},
+    )
+
+    def fake_http(timeout: float = 5.0) -> dict[str, str]:
+        seen["http"] = timeout
+        return {"ip": "203.0.113.1", "source": "cf"}
+
+    monkeypatch.setattr(egress, "public_ip_http", fake_http)
+    egress.status(timeout=0.5)
+    assert seen["http"] == 0.5
+    egress.status(timeout=0.5, http_timeout=2.5)
+    assert seen["http"] == 2.5
+
+
+def test_public_ip_http_budget_is_shared_across_urls(
+    monkeypatch: pytest.MonkeyPatch
+) -> None:  # noqa: ANN001
+    """审查 monitor-concurrency-7：3 个 URL 共用总预算，不再各给一整份 5 秒。"""
+    clock = {"now": 100.0}
+    monkeypatch.setattr(egress.time, "monotonic", lambda: clock["now"])
+    seen: list[float] = []
+
+    def fake_get(url: str, timeout: float = 5.0) -> str:
+        seen.append(timeout)
+        clock["now"] += 0.25
+        raise egress.EgressError("down")
+
+    monkeypatch.setattr(egress, "_http_get", fake_get)
+    with pytest.raises(egress.EgressError):
+        egress.public_ip_http(timeout=0.6)
+    assert seen == pytest.approx([0.6, 0.35, 0.1])
+
+    # 预算在第一个 URL 就耗尽时不再尝试后续 URL。
+    seen.clear()
+    clock["now"] = 100.0
+
+    def fast_fail(url: str, timeout: float = 5.0) -> str:
+        seen.append(timeout)
+        clock["now"] += 1.0
+        raise egress.EgressError("down")
+
+    monkeypatch.setattr(egress, "_http_get", fast_fail)
+    with pytest.raises(egress.EgressError):
+        egress.public_ip_http(timeout=0.6)
+    assert len(seen) == 1

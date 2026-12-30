@@ -831,3 +831,105 @@ def test_browser_login_falls_back_to_edge_channel(
     assert result.state == "success"
     assert seen[0] == "chrome"
     assert seen[1] == "msedge"
+
+
+# ---------- 审查 review5 login-protocols-4：stop 感知（插件与浏览器操作间隙） ----------
+
+
+def test_login_with_stop_preset_skips_plugin(monkeypatch) -> None:
+    """stop 已置位时 portal.login 不能先执行 login 插件子进程。"""
+    import threading
+
+    from campusnet import plugins as plugins_mod
+
+    stop = threading.Event()
+    stop.set()
+    monkeypatch.setattr(
+        plugins_mod, "run_kind", lambda *a, **k: pytest.fail("stop 已置位不该跑插件")
+    )
+    account = Account(
+        name="plugin-stop",
+        portal_url="http://10.0.0.1/login",
+        probe_url="http://probe.invalid/ok",
+        username="u",
+        password="p",
+        login_mode="http",
+    )
+    result = portal.login(account, stop=stop)
+    assert result.state == "error" and "中断" in result.message
+
+
+def test_plugin_login_passes_stop_when_run_kind_accepts_it(monkeypatch) -> None:
+    """run_kind 支持 stop 形参时 _plugin_login 要把 stop 传进去。"""
+    import threading
+
+    from campusnet import plugins as plugins_mod
+
+    seen: dict = {}
+
+    def fake_run_kind(kind, payload, stop=None):
+        seen.update(kind=kind, stop=stop)
+        return []
+
+    monkeypatch.setattr(plugins_mod, "run_kind", fake_run_kind)
+    acc = Account(
+        name="plugin-stop2",
+        portal_url="http://10.0.0.1/login",
+        probe_url="",
+        username="u",
+        password="p",
+    )
+    stop = threading.Event()
+    assert portal._plugin_login(acc, stop=stop) is None
+    assert seen == {"kind": "login", "stop": stop}
+
+
+def test_plugin_login_skips_run_kind_when_stop_preset(monkeypatch) -> None:
+    import threading
+
+    from campusnet import plugins as plugins_mod
+
+    stop = threading.Event()
+    stop.set()
+    monkeypatch.setattr(plugins_mod, "run_kind", lambda *a, **k: pytest.fail("不该跑插件"))
+    acc = Account(
+        name="plugin-stop3",
+        portal_url="http://10.0.0.1/login",
+        probe_url="",
+        username="u",
+        password="p",
+    )
+    assert portal._plugin_login(acc, stop=stop) is None
+
+
+def test_browser_login_stops_between_fills(monkeypatch, account: Account) -> None:
+    """page.fill 期间置位 stop：下一个字段不再填、不点提交，直接返回「登录已中断」。"""
+    import threading
+
+    page = _Page(content='{"result":1}', url="http://10.0.0.1/ok")
+    _install_fake_playwright(monkeypatch, page, {})
+    _patch_probe(monkeypatch, online=True)
+    stop = threading.Event()
+    real_fill = page.fill
+
+    def fake_fill(selector, value, timeout=None):
+        real_fill(selector, value, timeout=timeout)
+        stop.set()
+
+    page.fill = fake_fill  # type: ignore[method-assign]
+    result = browser_login(account, stop=stop)
+    assert result.state == "error" and "中断" in result.message
+    assert len([c for c in page.calls if c[0] == "fill"]) == 1
+    assert not [c for c in page.calls if c[0] == "click"]
+
+
+def test_click_submit_stops_between_selectors() -> None:
+    """stop 已置位时 _click_submit 不再尝试剩余选择器。"""
+    import threading
+
+    page = _Page(content='{"result":1}', url="http://10.0.0.1/ok")
+    stop = threading.Event()
+    stop.set()
+    target, error = portal._click_submit(page, portal.SUBMIT_SELECTORS, stop=stop)
+    assert target == "" and "停止" in error
+    assert not [c for c in page.calls if c[0] == "click"]

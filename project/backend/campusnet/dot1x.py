@@ -18,11 +18,13 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 from ctypes import wintypes
 from pathlib import Path
 from typing import Any
 from xml.sax.saxutils import escape
 
+from . import stealth
 from .charset import decode_bytes
 
 CREATE_NO_WINDOW = 0x08000000
@@ -41,21 +43,73 @@ _NS_MSCHAPV2 = "http://www.microsoft.com/provisioning/MsChapV2ConnectionProperti
 _NS_ONE_X = "http://www.microsoft.com/networking/OneX/v1"
 
 
-def _run_netsh(args: list[str], timeout: float = NETSH_TIMEOUT) -> tuple[bool, str]:
-    """跑 netsh 并返回 (成功, 合并输出)。本机系统调用，不走代理。"""
+def _stop_set(stop: Any) -> bool:
+    """stop（threading.Event 或 None）是否已请求停止（审查 login-protocols-3）。"""
+    return stop is not None and bool(stop.is_set())
+
+
+def _call_with_stop(fn: Any, *args: Any, stop: Any = None, **kwargs: Any) -> tuple[bool, str]:
+    """把 stop 传给下层；没传 stop 时保持旧调用形态（兼容只有固定形参的打桩）。"""
+    if stop is not None:
+        kwargs["stop"] = stop
+    return fn(*args, **kwargs)
+
+
+def _run_netsh(
+    args: list[str], timeout: float = NETSH_TIMEOUT, stop: Any = None
+) -> tuple[bool, str]:
+    """跑 netsh 并返回 (成功, 合并输出)。本机系统调用，不走代理。
+
+    stop 置位时立刻结束子进程并返回中断（审查 login-protocols-3）：有线 802.1X
+    三次 netsh 各 15 秒，stop() 的等待会被顶穿。传了 stop 时改用 Popen 轮询，
+    没传 stop 时仍走 subprocess.run（兼容 (args, timeout) 打桩）。
+    """
     kwargs: dict[str, Any] = {}
     if os.name == "nt":
         kwargs["creationflags"] = CREATE_NO_WINDOW
-    try:
-        proc = subprocess.run(args, capture_output=True, timeout=timeout, **kwargs)
-    except (OSError, ValueError, subprocess.SubprocessError) as exc:
-        return False, f"{type(exc).__name__}: {exc}"
-    out = decode_bytes(proc.stdout or b"")
-    err = decode_bytes(proc.stderr or b"")
+    if stop is not None:
+        try:
+            proc = subprocess.Popen(
+                args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **kwargs
+            )
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            return False, f"{type(exc).__name__}: {exc}"
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            try:
+                out_b, err_b = proc.communicate(timeout=0.2)
+                break
+            except subprocess.TimeoutExpired:
+                if _stop_set(stop):
+                    proc.kill()
+                    try:
+                        proc.communicate(timeout=1.0)
+                    except Exception:  # noqa: BLE001 - 子进程已 kill，收尾失败不再管
+                        pass
+                    return False, "收到停止指令，已结束子进程"
+                if time.monotonic() >= deadline:
+                    proc.kill()
+                    try:
+                        proc.communicate(timeout=1.0)
+                    except Exception:  # noqa: BLE001
+                        pass
+                    return False, f"TimeoutExpired: 命令超过 {timeout:g} 秒未返回"
+            except (OSError, ValueError) as exc:
+                return False, f"{type(exc).__name__}: {exc}"
+        returncode = proc.returncode
+    else:
+        try:
+            completed = subprocess.run(args, capture_output=True, timeout=timeout, **kwargs)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            return False, f"{type(exc).__name__}: {exc}"
+        returncode = completed.returncode
+        out_b, err_b = completed.stdout, completed.stderr
+    out = decode_bytes(out_b or b"")
+    err = decode_bytes(err_b or b"")
     text = (out + err).strip()
-    if proc.returncode != 0 and any(k in text for k in ("dot3svc", "Wired AutoConfig", "有线自动配置服务")):
+    if returncode != 0 and any(k in text for k in ("dot3svc", "Wired AutoConfig", "有线自动配置服务")):
         text += "（提示：先以管理员运行 net start dot3svc 启动有线自动配置服务）"
-    return proc.returncode == 0, text
+    return returncode == 0, text
 
 
 def _eap_config_xml(trust_any: bool = True) -> str:
@@ -243,20 +297,31 @@ def _run_with_temp_xml(
     filename: str,
     build_args: Any,
     timeout: float = NETSH_TIMEOUT,
+    stop: Any = None,
 ) -> tuple[bool, str]:
-    """把 XML 写进独立临时目录 → 让 build_args(路径) 给出命令 → 跑完删目录。"""
+    """把 XML 写进独立临时目录 → 让 build_args(路径) 给出命令 → 跑完删目录。
+
+    stop 透传给 _run_netsh，置位即结束 netsh 子进程（审查 login-protocols-3）。
+    """
     tmpdir = tempfile.mkdtemp(prefix="campusnet_dot1x_")
     path = Path(tmpdir) / filename
     try:
-        path.write_text(xml_text, encoding="utf-8")
-        return _run_netsh(build_args(str(path)), timeout=timeout)
+        # 审查 security-surface-12：XML 里带明文密码（PEAP/MSCHAPv2），文件用
+        # 0600 建；删前先 stealth.wipe_file 零覆盖，再删临时目录，不留可恢复副本。
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(xml_text)
+        return _call_with_stop(_run_netsh, build_args(str(path)), timeout=timeout, stop=stop)
     except OSError as exc:
         return False, f"{type(exc).__name__}: {exc}"
     finally:
+        stealth.wipe_file(path)
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
-def add_lan_profile(interface: str, profile_name: str = "campusnet") -> tuple[bool, str]:
+def add_lan_profile(
+    interface: str, profile_name: str = "campusnet", stop: Any = None
+) -> tuple[bool, str]:
     """给指定有线接口装一份 802.1X 配置（PEAP/MSCHAPv2）。"""
     ok, err = _windows_only()
     if not ok:
@@ -265,10 +330,12 @@ def add_lan_profile(interface: str, profile_name: str = "campusnet") -> tuple[bo
         return False, "缺少有线接口名（netsh lan show interfaces 可查）"
     name = (profile_name or "campusnet").strip() or "campusnet"
     xml_text = lan_profile_xml()
-    return _run_with_temp_xml(
+    return _call_with_stop(
+        _run_with_temp_xml,
         xml_text,
         f"{_safe_profile_filename(name)}.xml",
         lambda path: ["netsh", "lan", "add", "profile", f"filename={path}", f"interface={interface}"],
+        stop=stop,
     )
 
 
@@ -278,6 +345,7 @@ def set_lan_userdata(
     password: str,
     domain: str = "",
     all_users: bool = False,
+    stop: Any = None,
 ) -> tuple[bool, str]:
     """把 MSCHAPv2 凭据写进有线接口的 EAP 用户数据。"""
     ok, err = _windows_only()
@@ -287,7 +355,8 @@ def set_lan_userdata(
         return False, "缺少 802.1X 账号"
     xml_text = eap_userdata_xml(username, password, domain)
     flag = "yes" if all_users else "no"
-    return _run_with_temp_xml(
+    return _call_with_stop(
+        _run_with_temp_xml,
         xml_text,
         "eapuserdata.xml",
         lambda path: [
@@ -299,10 +368,11 @@ def set_lan_userdata(
             f"allusers={flag}",
             f"interface={interface}",
         ],
+        stop=stop,
     )
 
 
-def reconnect_lan(interface: str = "") -> tuple[bool, str]:
+def reconnect_lan(interface: str = "", stop: Any = None) -> tuple[bool, str]:
     """让有线接口重新走一遍 802.1X（不指定接口则全部重连）。"""
     ok, err = _windows_only()
     if not ok:
@@ -310,7 +380,7 @@ def reconnect_lan(interface: str = "") -> tuple[bool, str]:
     args = ["netsh", "lan", "reconnect"]
     if interface.strip():
         args.append(f"interface={interface}")
-    return _run_netsh(args)
+    return _call_with_stop(_run_netsh, args, stop=stop)
 
 
 def connect_lan(
@@ -320,22 +390,32 @@ def connect_lan(
     password: str = "",
     domain: str = "",
     all_users: bool = False,
+    stop: Any = None,
 ) -> tuple[bool, str]:
     """有线 802.1X 一条龙：装配置 →（给了账号就）写凭据 → 重连。
 
     任何一步失败立刻停：后面的步骤依赖前一步装好的配置。
+    stop 置位后不再走下一步（审查 login-protocols-3）。
     """
     steps: list[str] = []
-    ok, out = add_lan_profile(interface, profile_name)
+    if _stop_set(stop):
+        return False, "收到停止指令，已中断 802.1X"
+    ok, out = _call_with_stop(add_lan_profile, interface, profile_name, stop=stop)
     steps.append(f"添加配置: {out}")
+    if _stop_set(stop):
+        return False, " | ".join(steps) + " | 收到停止指令，已中断 802.1X"
     if not ok:
         return False, " | ".join(steps)
     if username:
-        ok, out = set_lan_userdata(interface, username, password, domain, all_users)
+        ok, out = _call_with_stop(
+            set_lan_userdata, interface, username, password, domain, all_users, stop=stop
+        )
         steps.append(f"写入凭据: {out}")
+        if _stop_set(stop):
+            return False, " | ".join(steps) + " | 收到停止指令，已中断 802.1X"
         if not ok:
             return False, " | ".join(steps)
-    ok, out = reconnect_lan(interface)
+    ok, out = _call_with_stop(reconnect_lan, interface, stop=stop)
     steps.append(f"重连: {out or '已触发'}")
     return ok, " | ".join(steps)
 
@@ -475,15 +555,18 @@ def set_wlan_userdata(
     password: str,
     domain: str = "",
     all_users: bool = False,
+    stop: Any = None,
 ) -> tuple[bool, str]:
     """把 PEAP-MSCHAPv2 凭据写进无线配置（WlanSetProfileEapXmlUserData）。
 
     配置必须先存在（connect_wlan 先 add profile 再调这个）；写完 Windows
-    连接该 SSID 时就不再弹账号密码框。
+    连接该 SSID 时就不再弹账号密码框。stop 置位时不再写（审查 login-protocols-3）。
     """
     ok, err = _windows_only()
     if not ok:
         return False, err
+    if _stop_set(stop):
+        return False, "收到停止指令，已中断 802.1X"
     name = (profile_name or "").strip()
     if not name:
         return False, "缺少无线配置名"
@@ -502,11 +585,13 @@ def connect_wlan(
     password: str = "",
     domain: str = "",
     all_users: bool = False,
+    stop: Any = None,
 ) -> tuple[bool, str]:
     """无线 WPA2-Enterprise：装配置（配置名取 profile_name，缺省 SSID）→（给了账号就）写凭据 → 发起连接。
 
     无线 EAP 凭据 netsh 没有入口，走 wlanapi 的 WlanSetProfileEapXmlUserData；
     不写的话 Windows 会在首次连接时弹窗要账号密码。
+    stop 置位后不再走下一步（审查 login-protocols-3）。
     """
     ok, err = _windows_only()
     if not ok:
@@ -514,6 +599,8 @@ def connect_wlan(
     clean = (ssid or "").strip()
     if not clean:
         return False, "缺少无线 SSID"
+    if _stop_set(stop):
+        return False, "收到停止指令，已中断 802.1X"
     name = (profile_name or "").strip() or clean
     try:
         xml_text = wlan_profile_xml(
@@ -526,20 +613,30 @@ def connect_wlan(
     except ValueError as exc:
         return False, str(exc)
     # 审查 login-protocols-11：临时文件用固定安全名，配置名只写进 XML <name>
-    ok, out = _run_with_temp_xml(
+    ok, out = _call_with_stop(
+        _run_with_temp_xml,
         xml_text,
         "wlanprofile.xml",
         lambda path: ["netsh", "wlan", "add", "profile", f"filename={path}", "user=current"],
+        stop=stop,
     )
+    if _stop_set(stop):
+        return False, f"添加配置: {out} | 收到停止指令，已中断 802.1X"
     if not ok:
         return False, f"添加配置失败: {out}"
     steps = ["配置已添加"]
     if username:
-        ok, out = set_wlan_userdata(name, username, password, domain, all_users)
+        ok, out = _call_with_stop(
+            set_wlan_userdata, name, username, password, domain, all_users, stop=stop
+        )
         steps.append(f"写入凭据: {out}")
+        if _stop_set(stop):
+            return False, " | ".join(steps) + " | 收到停止指令，已中断 802.1X"
         if not ok:
             return False, " | ".join(steps)
-    ok, out = _run_netsh(["netsh", "wlan", "connect", f"name={name}", f"ssid={clean}"])
+    ok, out = _call_with_stop(
+        _run_netsh, ["netsh", "wlan", "connect", f"name={name}", f"ssid={clean}"], stop=stop
+    )
     steps.append(f"连接: {out or '已发起'}")
     return ok, " | ".join(steps)
 

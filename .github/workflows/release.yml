@@ -14,10 +14,16 @@ permissions:
   contents: read
 
 # 审查 P2（复核员补充）：同一个 tag 的两次触发（重跑 / 补推）不能同时往同一个
-# Release 传资产，否则后一轮会把前一轮传了一半的状态当成已完成。排队等前一轮
-# 结束，不 cancel：发到一半被砍掉既白跑构建，也会留下残缺的 draft。
+# Release 传资产，否则后一轮会把前一轮传了一半的状态当成已完成。不 cancel：发到
+# 一半被砍掉既白跑构建，也会留下残缺的 draft。
+# dev-process-2：group 必须让 rerun（run_attempt > 1）落进自己的 run_id 分组——
+# GitHub 的并发语义里同一 group 只保留一个 pending，新进入者会把上一 attempt 仍在
+# 排队的 job 直接取消（v2.18.0 的 macos-arm64 两次排满 15 分钟被取消、取消后
+# 约 19 秒就起了下一 attempt，只能靠 watcher 反复 rerun）。与 ci.yml / mobile.yml
+# 同款写法；真正的资产互斥由 release 作业自身的 draft 重建逻辑（见「上一轮失败
+# 遗留的 draft」）保证。
 concurrency:
-  group: release-${{ github.ref }}
+  group: release-${{ github.ref }}-${{ github.run_attempt > 1 && github.run_id || 'live' }}
   cancel-in-progress: false
 
 jobs:
@@ -53,15 +59,24 @@ jobs:
         with:
           node-version: "20"
 
+      # dev-process-8：pip install 与 pytest 原来合在一个 run 块——Windows 格走默认
+      # pwsh，只按最后一条原生命令的 LASTEXITCODE 判步骤成败，pip install 失败会被
+      # 随后 pytest 的退出码盖掉。拆成两个独立 step（与 ci.yml 同款），各自判退出码。
+      - name: 安装测试依赖（与 ci.yml 的 python 作业同款）
+        env:
+          PYTHONIOENCODING: utf-8
+        # 依赖版本钉在 utils/requirements-dev.txt（审查 P2-44），不在 workflow 里内联。
+        run: python -m pip install --upgrade pip -r utils/requirements-dev.txt
+
       - name: Python 测试
         env:
           PYTHONIOENCODING: utf-8
         # 与 ci.yml 同款门禁：tag 不一定打在 main 的绿色提交上（补发旧版本、
         # 直接往 tag 推提交都会绕过 CI），发布前这一遍是最后一道网。
-        run: |
-          # 依赖版本钉在 utils/requirements-dev.txt（审查 P2-44），不在 workflow 里内联。
-          python -m pip install --upgrade pip -r utils/requirements-dev.txt
-          python -m pytest project/backend/tests detection audit -q --cov=campusnet --cov-report=term-missing --cov-fail-under=90 --junitxml=pytest-report.xml
+        run: >
+          python -m pytest project/backend/tests detection audit -q
+          --cov=campusnet --cov-report=term-missing --cov-fail-under=90
+          --junitxml=pytest-report.xml
 
       - name: 失败用例名写成注解
         # 与 ci.yml 同款（审查 dev-process-8）：tag 上 verify 红时日志要登录才读得到，
@@ -125,11 +140,17 @@ jobs:
           python -m playwright install --with-deps chromium
           python -m pytest project/backend/tests/test_console_browser.py -q
 
-      - name: 扩展测试
-        run: |
-          node --check project/frontend/extension/background.js
-          node -e "JSON.parse(require('fs').readFileSync('project/frontend/extension/manifest.json','utf8'))"
-          node project/frontend/extension/test-background.js
+      # dev-process-8：这三条原来合成一个 run 块，Windows 格默认 pwsh 只按最后一条
+      # 原生命令的退出码判成败——manifest.json 写成非法 JSON 时前两条的失败会被
+      # test-background.js 的 0 盖掉。拆成独立 step（与 ci.yml extension 作业同款）。
+      - name: 扩展：后台脚本语法检查
+        run: node --check project/frontend/extension/background.js
+
+      - name: 扩展：manifest JSON 合法性
+        run: node -e "JSON.parse(require('fs').readFileSync('project/frontend/extension/manifest.json','utf8'))"
+
+      - name: 扩展：逻辑测试
+        run: node project/frontend/extension/test-background.js
 
       # dev-process-2：ci.yml 的 secrets 作业只在 push main 时跑，推 tag 不触发——
       # 发布前把同一组凭据/审计产物/主机标识/分发包扫描补在 ubuntu 3.12 单格上。
@@ -140,7 +161,10 @@ jobs:
           fail=0
           # dev-process-3：审计运行产物（evidence.json/workpaper.md）含主机路径/输出尾部，
           # 与凭据同级：当前树与历史里都不许出现。
-          for pattern in '*.db' '*.db-wal' '*.db-shm' '.env' '*.key' 'config.json' 'audit/evidence.json' 'audit/workpaper.md'; do
+          # dev-process-6：模式与「校验包内无凭据」及 CONTRIBUTING 入库红线对齐——
+          # 签名材料（*.jks / *.keystore / key.properties）、移动端构建产物
+          # （*.apk / *.aab）与本地运行产物（*.log / .coverage）同样不许入库。
+          for pattern in '*.db' '*.db-wal' '*.db-shm' '.env' '*.key' 'config.json' 'audit/evidence.json' 'audit/workpaper.md' '*.log' '.coverage' 'key.properties' '*.jks' '*.keystore' '*.apk' '*.aab'; do
             if git ls-files --error-unmatch "$pattern" >/dev/null 2>&1; then
               echo "::error::敏感文件被提交: $pattern"
               fail=1
@@ -174,7 +198,8 @@ jobs:
           fi
           history=$(git log --all --name-only --pretty=format:)
           leaked=""
-          for pattern in '(^|/)\.env$' '(^|/)config\.json$' '\.key$' '\.api-token$' '\.db$' '\.db-wal$' '\.db-shm$' '(^|/)database/backup/'; do
+          # dev-process-6：与当前树检查同一组口径，补上日志/覆盖率/签名材料/移动端产物。
+          for pattern in '(^|/)\.env$' '(^|/)config\.json$' '\.key$' '\.api-token$' '\.db$' '\.db-wal$' '\.db-shm$' '(^|/)database/backup/' '\.log$' '(^|/)\.coverage$' '(^|/)key\.properties$' '\.jks$' '\.keystore$' '\.apk$' '\.aab$'; do
             if printf '%s\n' "$history" | grep -Eq "$pattern"; then
               echo "::error::历史中存在匹配 $pattern 的敏感文件"
               leaked="$leaked $pattern"
@@ -263,7 +288,11 @@ jobs:
           echo "NAME=${NAME}" >> "$GITHUB_ENV"
           mkdir -p "dist/${NAME}"
           # 注意：cp -r 不受 .gitignore 约束，本地 *.log 会被一起带进来
-          cp -r project utils README.md CHANGELOG.md CONTRIBUTING.md SECURITY.md LICENSE install.bat install.sh install.ps1 "dist/${NAME}/"
+          # dev-process-4：plugins/ 也要随包发——README 让用户看 plugins/README.md、
+          # 把 notify_echo/plugin.json 的 enabled 改成 true 再 plugin run；不带它，
+          # 解压后 plugin list 是空的、文档指向的文件也不存在。这里当场断言。
+          cp -r project utils plugins README.md CHANGELOG.md CONTRIBUTING.md SECURITY.md LICENSE install.bat install.sh install.ps1 "dist/${NAME}/"
+          test -f "dist/${NAME}/plugins/README.md"
           # 审查 ops-platform-1：database/ 目录层级不能丢。多源 cp 只取 basename，
           # 以前把 schema.sql / config.example.yml 平铺到包根，paths.SCHEMA_PATH
           # （RESOURCE_ROOT/database/schema.sql）找不到建表脚本，首次 doctor/serve
@@ -518,9 +547,17 @@ jobs:
         working-directory: project/mobile
         run: |
           set -e
-          # 版本号取自代码里那一个，不另存一份：tag 与 __version__ 的一致性
-          # verify 已经查过，workflow_dispatch 干跑时没有 tag 可用，这样也编得出来。
-          VERSION="$(python3 -c 'import sys; sys.path.insert(0, "../backend"); import campusnet; print(campusnet.__version__)')"
+          # dev-process-1：APK 文件名必须与 release job 期望的 dist/apk/campusnet-${VERSION}.apk
+          # 同源——release 的 VERSION 是 ${GITHUB_REF_NAME#v}（带 rc/beta 后缀）。
+          # 原来这里始终用 __version__（verify 只接受纯 x.y.z），预发布 tag 必然在
+          # release job 的「缺少安卓安装包 campusnet-X.Y.Z-rc1.apk」处失败，工作流
+          # 自己推荐的 rc 演练链路走不通。tag 触发用 tag 版本；workflow_dispatch
+          # 干跑没有 tag 可用时才回退到代码里的版本号。
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="$(python3 -c 'import sys; sys.path.insert(0, "../backend"); import campusnet; print(campusnet.__version__)')"
+          fi
           echo "按版本 ${VERSION} 构建"
           # --build-name 覆盖 pubspec 里的占位版本，APK 里看到的版本号才跟发版对齐。
           # build-number 用运行序号：它必须是递增的整数，Android 靠它判断升级。

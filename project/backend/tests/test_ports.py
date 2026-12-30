@@ -295,6 +295,7 @@ def test_mock_portal_auto_shift_survives_conflict() -> None:
     import socket
     import subprocess
     import sys
+    import threading
     import time
     from pathlib import Path
 
@@ -324,24 +325,54 @@ def test_mock_portal_auto_shift_survives_conflict() -> None:
             encoding="utf-8",
             env=env,
         )
+        # 等到它打印「自动改用」就收工，不再固定睡 4 秒：慢机上 python 冷启动
+        # 4 秒内没打印会被 terminate 后断言假红，快的时候又白等。两个 pipe 一直
+        # 有人读，失败时把已读到的输出带进断言信息，便于看出卡在哪个阶段。
+        chunks: list[str] = []
+        found = threading.Event()
+
+        def _pump(stream) -> None:  # noqa: ANN001
+            for line in iter(stream.readline, ""):
+                chunks.append(line)
+                if "自动改用" in line:
+                    found.set()
+
+        readers = [
+            threading.Thread(target=_pump, args=(proc.stdout,), daemon=True),
+            threading.Thread(target=_pump, args=(proc.stderr,), daemon=True),
+        ]
+        for reader in readers:
+            reader.start()
         try:
-            time.sleep(4)
-            assert proc.poll() is None, "auto_shift 后应持续运行而不是退出"
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                if found.wait(0.05):
+                    break
+                if proc.poll() is not None:
+                    break
+            seen = "".join(chunks)
+            assert found.is_set(), "等 10 秒仍未打印「自动改用」；已读到：" + seen[-500:]
+            assert proc.poll() is None, "auto_shift 后应持续运行而不是退出；已读到：" + seen[-500:]
         finally:
-            proc.terminate()
+            if proc.poll() is None:
+                proc.terminate()
             try:
-                out, err = proc.communicate(timeout=10)
+                proc.wait(timeout=10)
             except subprocess.TimeoutExpired:
                 proc.kill()
-                out, err = proc.communicate(timeout=10)
-    assert "自动改用" in out or "自动改用" in err
+                proc.wait(timeout=10)
+            for reader in readers:
+                reader.join(timeout=5)
+    assert "自动改用" in "".join(chunks)
 
 
 # ---------- review4 G3_monitor：IPv6 监听地址 ----------
 
 
 def test_ipv6_loopback_free_port_detected_as_free() -> None:
-    """审查 monitor-concurrency-4：IPv6 回环的空闲端口不能被误判为占用。"""
+    """审查 monitor-concurrency-4/5：is_port_free 对 IPv6 地址的 bind 试探是准确的；
+    但审查 monitor-concurrency-3：serve 的 _QuietServer 只支持 IPv4，resolve_ports
+    要明确拒绝 IPv6 监听地址并给出清晰错误，而不是放行后 bind 抛 gaierror。"""
     try:
         with socket.socket(socket.AF_INET6, socket.SOCK_STREAM) as probe:
             probe.bind(("::1", 0))
@@ -349,11 +380,14 @@ def test_ipv6_loopback_free_port_detected_as_free() -> None:
     except OSError:
         pytest.skip("本机不支持 IPv6 回环")
     assert ports.is_port_free(port, "::1") is True
-    assert ports.resolve_ports({port: "服务"}, host="::1") == {port: port}
+    with pytest.raises(OSError, match="IPv6"):
+        ports.resolve_ports({port: "服务"}, host="::1")
+    with pytest.raises(OSError, match="IPv4"):
+        ports.resolve_ports({port: "服务"}, host="::")
 
 
 def test_ipv6_listening_port_detected_as_busy() -> None:
-    """审查 monitor-concurrency-4：IPv6 地址上真的被占用时要判占用并报冲突。"""
+    """审查 monitor-concurrency-4：IPv6 地址上真的被占用时 is_port_free 判占用。"""
     try:
         sock = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
         sock.bind(("::1", 0))
@@ -363,8 +397,6 @@ def test_ipv6_listening_port_detected_as_busy() -> None:
     try:
         port = sock.getsockname()[1]
         assert ports.is_port_free(port, "::1") is False
-        with pytest.raises(OSError, match="已被占用"):
-            ports.resolve_ports({port: "门户"}, host="::1")
     finally:
         sock.close()
 
@@ -391,3 +423,15 @@ def test_who_holds_queries_matching_address_family(monkeypatch) -> None:  # noqa
     assert "TCPv6" in calls[0]
     assert ports._who_holds(2268, "127.0.0.1") == "PID 1111（多半是上一个没关掉的实例）"  # noqa: SLF001
     assert "TCP" in calls[1] and "TCPv6" not in calls[1]
+
+
+def test_serve_rejects_ipv6_host_with_clear_error(api_port: int, capsys) -> None:  # noqa: ANN001
+    """审查 monitor-concurrency-3：serve --host ::1 在预检阶段就给出清晰的
+    IPv4-only 错误并退出 1，不再放行后在 bind 阶段抛不透明的 getaddrinfo failed。"""
+    from campusnet import server
+
+    with pytest.raises(SystemExit) as exc:
+        server.serve(host="::1", port=api_port, autostart=False, blocking=False)
+    assert exc.value.code == 1
+    captured = capsys.readouterr()
+    assert "IPv6" in captured.err and "IPv4" in captured.err

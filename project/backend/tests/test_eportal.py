@@ -390,3 +390,36 @@ def test_request_http_exception_returns_zero() -> None:
 
     status, text = eportal._request(_BoomOpener(), "http://10.0.0.1/eportal/", timeout=1)
     assert status == 0 and text == ""
+
+
+# ---------- 审查 review5 login-protocols-3：stop 传进 origin 循环 ----------
+
+
+def test_login_stops_between_origins(monkeypatch) -> None:
+    """第一个 origin 请求期间置位 stop：不再试 801/803 剩下的两个 origin。"""
+    stop = threading.Event()
+    calls: list[str] = []
+
+    def fake_request(opener, url, data=None, referer="", timeout=15.0):  # noqa: ANN001
+        calls.append(url)
+        stop.set()
+        return 200, "Msg=01;msga='x'"
+
+    monkeypatch.setattr(eportal, "_request", fake_request)
+    state, message, _detail = eportal.login(
+        "http://10.0.0.1/eportal/", "u", "p", timeout=2.0, stop=stop
+    )
+    assert state == "error" and "停止指令" in message
+    assert len(calls) == 1
+
+
+def test_login_preset_stop_skips_all_requests(monkeypatch) -> None:
+    stop = threading.Event()
+    stop.set()
+    monkeypatch.setattr(
+        eportal, "_request", lambda *a, **k: pytest.fail("stop 已置位不该发请求")
+    )
+    state, message, _detail = eportal.login(
+        "http://10.0.0.1/eportal/", "u", "p", timeout=2.0, stop=stop
+    )
+    assert state == "error" and "停止指令" in message

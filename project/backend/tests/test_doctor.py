@@ -406,3 +406,34 @@ def test_keyfile_check_warns_on_loose_permissions(monkeypatch, tmp_path) -> None
     assert chk.status == doctor_mod.WARN and "0o600" in chk.detail
     key.chmod(0o600)
     assert doctor_mod._keyfile_check().status == doctor_mod.OK
+
+
+# ------ review5 storage-config-11 ------
+
+
+def test_doctor_storage_check_reports_corrupt_db_with_wal_hint(
+    tmp_path, monkeypatch  # noqa: ANN001
+) -> None:
+    """storage-config-11：坏库由 PRAGMA quick_check 报 FAIL，并提示保留 -wal/-shm。"""
+    from campusnet import storage as storage_mod
+
+    db = tmp_path / "bad.db"
+    db.write_bytes(b"this is not a sqlite database at all")
+    monkeypatch.setenv("CAMPUSNET_DB", str(db))
+
+    check, store = doctor_mod._storage_check()
+
+    assert check.status == doctor_mod.FAIL and store is None
+    assert "完整性检查失败" in check.detail
+    assert "-wal" in check.detail and "-shm" in check.detail
+    ok, _detail = storage_mod.integrity_check(db)
+    assert ok is False
+
+
+def test_integrity_check_accepts_missing_and_good_db(tmp_path) -> None:  # noqa: ANN001
+    from campusnet import storage as storage_mod
+
+    assert storage_mod.integrity_check(tmp_path / "missing.db")[0] is True
+    db = tmp_path / "ok.db"
+    storage_mod.Store(db)
+    assert storage_mod.integrity_check(db)[0] is True

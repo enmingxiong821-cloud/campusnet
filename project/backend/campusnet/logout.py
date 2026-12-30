@@ -84,7 +84,7 @@ def _read_pauses(store: Any) -> dict[str, float]:
     for key, value in raw.items():
         try:
             until = float(value)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             continue
         if until > 0:
             out[str(key)] = until

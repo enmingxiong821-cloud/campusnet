@@ -153,19 +153,26 @@ def query_string_from_portal(portal_url: str) -> str:
     return parts.query if parts.query else ""
 
 
-def probe_query_string(portal_url: str, timeout: float = 6.0) -> str:
-    """请求会被门户劫持的 HTTP 地址，从返回页 / Location 里取 queryString。"""
+def probe_query_string(portal_url: str, timeout: float = 6.0, stop: Any = None) -> str:
+    """请求会被门户劫持的 HTTP 地址，从返回页 / Location 里取 queryString。
+
+    stop（threading.Event 或 None）置位后不再试剩下的探针（审查 login-protocols-3）。
+    """
     insecure = portal_url.lower().startswith("https")
     # 探针地址一般是 http；若将来换成 https 探针，按门户 scheme 决定是否校验证书
     opener = _opener(insecure=insecure, follow=False)
     targets = list(_INTERCEPT_PROBES)
     for url in targets:
+        if stop is not None and stop.is_set():
+            return ""
         try:
             status, text, hdrs = _request(
                 opener, url, referer="", xhr=False, timeout=min(timeout, 5.0),
             )
         except RuijieError:
             continue
+        if stop is not None and stop.is_set():
+            return ""
         if status == 204:
             return ""
         query = extract_query_string(text, hdrs.get("location", ""))
@@ -226,8 +233,13 @@ def login(
     timeout: float = _TIMEOUT,
     on_progress: ProgressCallback | None = None,
     cookies: CookieJar | None = None,
+    stop: Any = None,
 ) -> tuple[str, str, str]:
-    """执行锐捷 ePortal 登录，返回 (state, message, detail)。"""
+    """执行锐捷 ePortal 登录，返回 (state, message, detail)。
+
+    stop（threading.Event 或 None）置位后不再发下一步请求（审查 login-protocols-3）：
+    探针 → pageInfo → login 各阶段之间都会检查。
+    """
     emit = on_progress or (lambda _s, _m: None)
     base = (portal_url or "").strip()
     root = eportal_root(base)
@@ -238,7 +250,17 @@ def login(
         insecure = base.lower().startswith("https")
     opener = _opener(insecure, follow=True, cookies=cookies)
 
-    qs = query_string or query_string_from_portal(base) or probe_query_string(base, timeout=timeout)
+    if stop is not None and stop.is_set():
+        return "error", "收到停止指令，已中断锐捷登录", ""
+    qs = query_string or query_string_from_portal(base)
+    if not qs:
+        qs = (
+            probe_query_string(base, timeout=timeout, stop=stop)
+            if stop is not None
+            else probe_query_string(base, timeout=timeout)
+        )
+    if stop is not None and stop.is_set():
+        return "error", "收到停止指令，已中断锐捷登录", ""
     if not qs:
         return "error", "未能从拦截页取到锐捷 queryString（可能已在线，或门户地址不是拦截页）", ""
 
@@ -254,6 +276,8 @@ def login(
         opener, f"{root}/InterFace.do?method=pageInfo",
         method="POST", form={"queryString": qs}, referer=referer, xhr=True, timeout=timeout,
     )
+    if stop is not None and stop.is_set():
+        return "error", "收到停止指令，已中断锐捷登录", ""
     info = parse_json(text)
     if not info and status >= 400:
         return "error", f"pageInfo 失败（HTTP {status}）", f"root={root}"
@@ -272,6 +296,8 @@ def login(
         password_field = password
         encrypt_flag = "false"
 
+    if stop is not None and stop.is_set():
+        return "error", "收到停止指令，已中断锐捷登录", ""
     emit("submit", f"提交锐捷登录（账号 {username}）")
     form = {
         "userId": username,
@@ -288,6 +314,8 @@ def login(
         opener, f"{root}/InterFace.do?method=login",
         method="POST", form=form, referer=referer, xhr=True, timeout=timeout,
     )
+    if stop is not None and stop.is_set():
+        return "error", "收到停止指令，已中断锐捷登录", ""
     data = parse_json(text)
     state, message = interpret(data, status, text)
     emit("done" if state in ("success", "already_online") else "fail", message)

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import time
 from typing import Any
 
 from .charset import decode_bytes
@@ -37,18 +38,58 @@ _ENTRY_MISSING_MARKERS = (
 )
 
 
-def _run(args: list[str], timeout: float) -> tuple[bool, str]:
-    """跑 rasdial 并返回 (成功, 合并输出)。本机系统调用，不走代理。"""
+def _stop_set(stop: Any) -> bool:
+    """stop（threading.Event 或 None）是否已请求停止（审查 login-protocols-3）。"""
+    return stop is not None and bool(stop.is_set())
+
+
+def _run(args: list[str], timeout: float, stop: Any = None) -> tuple[bool, str]:
+    """跑 rasdial 并返回 (成功, 合并输出)。本机系统调用，不走代理。
+
+    stop 置位时立刻结束子进程并返回中断（审查 login-protocols-3）：subprocess.run
+    要等满 25 秒，stop() 的 15 秒 join 会被顶穿。传了 stop 时改用 Popen 轮询，
+    stop 置位即 kill；没传 stop 时仍走 subprocess.run。
+    """
     kwargs: dict[str, Any] = {}
     if os.name == "nt":
         kwargs["creationflags"] = CREATE_NO_WINDOW
+    if stop is None:
+        try:
+            proc = subprocess.run(args, capture_output=True, timeout=timeout, **kwargs)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            return False, f"{type(exc).__name__}: {exc}"
+        out = decode_bytes(proc.stdout or b"")
+        err = decode_bytes(proc.stderr or b"")
+        return proc.returncode == 0, (out + err).strip()
     try:
-        proc = subprocess.run(args, capture_output=True, timeout=timeout, **kwargs)
+        proc = subprocess.Popen(
+            args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **kwargs
+        )
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         return False, f"{type(exc).__name__}: {exc}"
-    out = decode_bytes(proc.stdout or b"")
-    err = decode_bytes(proc.stderr or b"")
-    return proc.returncode == 0, (out + err).strip()
+    deadline = time.monotonic() + max(0.0, timeout)
+    while True:
+        try:
+            out, err = proc.communicate(timeout=0.2)
+            text = (decode_bytes(out or b"") + decode_bytes(err or b"")).strip()
+            return proc.returncode == 0, text
+        except subprocess.TimeoutExpired:
+            if _stop_set(stop):
+                proc.kill()
+                try:
+                    proc.communicate(timeout=1.0)
+                except Exception:  # noqa: BLE001 - 子进程已 kill，收尾失败不再管
+                    pass
+                return False, "收到停止指令，已结束子进程"
+            if time.monotonic() >= deadline:
+                proc.kill()
+                try:
+                    proc.communicate(timeout=1.0)
+                except Exception:  # noqa: BLE001
+                    pass
+                return False, f"TimeoutExpired: 命令超过 {timeout:g} 秒未返回"
+        except (OSError, ValueError) as exc:
+            return False, f"{type(exc).__name__}: {exc}"
 
 
 def _windows_only() -> tuple[bool, str]:
@@ -57,13 +98,27 @@ def _windows_only() -> tuple[bool, str]:
     return True, ""
 
 
-def dial(name: str, username: str, password: str, timeout: float = DIAL_TIMEOUT) -> tuple[bool, str]:
+def _run_with_stop(args: list[str], timeout: float, stop: Any = None) -> tuple[bool, str]:
+    """带 stop 调 _run；没传 stop 时保持旧调用形态（兼容 (args, timeout) 打桩）。"""
+    if stop is None:
+        return _run(args, timeout=timeout)
+    return _run(args, timeout=timeout, stop=stop)
+
+
+def dial(
+    name: str,
+    username: str,
+    password: str,
+    timeout: float = DIAL_TIMEOUT,
+    stop: Any = None,
+) -> tuple[bool, str]:
     """用已建好的宽带连接条目拨号。
 
     审查 P3-12：优先把凭据写进条目（RasSetCredentialsW）后用不带口令的
     `rasdial <条目>` 拨号，明文密码不出现在子进程命令行（同机其他进程可见）；
     条目还不存在（凭据写不进去）时才退回带口令的 rasdial 参数形式，交给
     dial_or_create 的 623 自动建条目流程。
+    审查 login-protocols-3：stop 传进子进程等待，置位即结束 rasdial。
     """
     ok, err = _windows_only()
     if not ok:
@@ -76,8 +131,8 @@ def dial(name: str, username: str, password: str, timeout: float = DIAL_TIMEOUT)
     if password:
         saved, _msg = _ras_set_credentials(clean, username, password)
         if saved:
-            return _run(["rasdial", clean], timeout=timeout)
-    return _run(["rasdial", clean, username, password], timeout=timeout)
+            return _run_with_stop(["rasdial", clean], timeout, stop)
+    return _run_with_stop(["rasdial", clean, username, password], timeout, stop)
 
 
 def _entry_missing(output: str) -> bool:
@@ -85,8 +140,17 @@ def _entry_missing(output: str) -> bool:
     return any(marker in low for marker in _ENTRY_MISSING_MARKERS)
 
 
-def dial_or_create(name: str, username: str, password: str, timeout: float = DIAL_TIMEOUT) -> tuple[bool, str]:
-    """拨号；电话簿里没有该条目（rasdial 623）时先建条目再拨一次。"""
+def dial_or_create(
+    name: str,
+    username: str,
+    password: str,
+    timeout: float = DIAL_TIMEOUT,
+    stop: Any = None,
+) -> tuple[bool, str]:
+    """拨号；电话簿里没有该条目（rasdial 623）时先建条目再拨一次。
+
+    stop 置位后不再拨第二次、也不再自动建条目（审查 login-protocols-3）。
+    """
     ok, err = _windows_only()
     if not ok:
         return False, err
@@ -95,13 +159,27 @@ def dial_or_create(name: str, username: str, password: str, timeout: float = DIA
         return False, "缺少宽带连接名"
     if not username:
         return False, "缺少宽带账号"
-    ok, out = dial(clean, username, password)
+    if _stop_set(stop):
+        return False, "收到停止指令，已中断 PPPoE 拨号"
+    ok, out = (
+        dial(clean, username, password, stop=stop)
+        if stop is not None
+        else dial(clean, username, password)
+    )
+    if _stop_set(stop):
+        return False, "收到停止指令，已中断 PPPoE 拨号"
     if ok or not _entry_missing(out):
         return ok, out
     created, msg = create_entry(clean, username, password)
     if not created:
         return False, f"宽带条目不存在，自动创建失败: {msg}"
-    return dial(clean, username, password)
+    if _stop_set(stop):
+        return False, "收到停止指令，已中断 PPPoE 拨号"
+    return (
+        dial(clean, username, password, stop=stop)
+        if stop is not None
+        else dial(clean, username, password)
+    )
 
 
 def disconnect(name: str, timeout: float = DISCONNECT_TIMEOUT) -> tuple[bool, str]:

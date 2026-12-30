@@ -203,8 +203,15 @@ String normalizeBaseUrl(String input, {int defaultPort = 2268}) {
   }
   final authority = host.contains(':') ? '[$host]' : host;
   final buffer = StringBuffer('${uri.scheme}://$authority:$port');
-  if (uri.path.isNotEmpty && uri.path != '/') {
-    buffer.write(uri.path);
+  // 审查 extension-mobile-6：注释一直说「去掉末尾斜杠」，但原先只特判了根路径 '/'，
+  // 子路径的尾斜杠（/campusnet/）原样写回，加上 #pair= 时拼出 /campusnet//#pair=
+  // 双斜杠路径。这里把末尾斜杠统一截掉。
+  var path = uri.path;
+  while (path.endsWith('/')) {
+    path = path.substring(0, path.length - 1);
+  }
+  if (path.isNotEmpty) {
+    buffer.write(path);
   }
   return buffer.toString();
 }

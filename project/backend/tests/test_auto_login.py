@@ -272,3 +272,24 @@ def test_auto_login_capture_template_keeps_plain_password_mode(monkeypatch: pyte
     result = portal.auto_login(acc)
     assert result.ok
     assert captured == {"mode": "http", "password_mode": "plain"}
+
+
+# ---------- 审查 review5 login-protocols-7：enc 只取 enc/enc_ver 字段上下文 ----------
+
+
+def test_parse_portal_page_hints_ignores_earlier_quoted_srun_string() -> None:
+    """页面里先出现的 "srun_portal_pc" 不能抢走 enc；enc:"srun_bx1" 才是真值。"""
+    body = (
+        '<script>var p="srun_portal_pc";'
+        ' var CONFIG={ip:"10.1.1.1", enc:"srun_bx1"};</script>'
+    )
+    hints = portal._parse_portal_page_hints(body)
+    assert hints.get("ip") == "10.1.1.1"
+    assert hints.get("enc") == "srun_bx1"
+
+
+def test_parse_portal_page_hints_without_enc_context_leaves_enc_empty() -> None:
+    """只有带引号的 srun_* 串、没有 enc / enc_ver 字段时不该写 hints['enc']。"""
+    body = '<script>var route="srun_portal_pc"; var ok="srun_portal_success";</script>'
+    hints = portal._parse_portal_page_hints(body)
+    assert "enc" not in hints

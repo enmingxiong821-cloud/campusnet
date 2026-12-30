@@ -271,35 +271,67 @@ def task_registered() -> bool:
     return ok
 
 
+def _task_enabled_from_xml(text: str) -> bool | None:
+    """从 schtasks /Query /TN ... /XML 的 <Settings> 节点读任务级 Enabled。
+
+    审查 ops-platform-9：XML 标签名不随系统语言变（不像 /V /FO LIST 的
+    「计划任务状态 / Scheduled Task State」本地化文本）。启用的任务 <Enabled>
+    被省略（Task Scheduler 的默认是 true），被禁用的任务在 <Settings> 里会有
+    <Enabled>false</Enabled>。只认 <Settings> 块内的：<Triggers> 里每个触发器
+    各自也有 <Enabled>，不能拿全文搜。找不到 <Settings> 返回 None。
+    """
+    start = text.find("<Settings>")
+    end = text.find("</Settings>", start + 1)
+    if start < 0 or end < 0:
+        return None
+    settings = "".join(text[start:end].split()).lower()
+    return "<enabled>false</enabled>" not in settings
+
+
+def _task_state_via_powershell() -> bool | None:
+    """用 PowerShell 的 Get-ScheduledTask.State 判定启用状态（查不到返回 None）。
+
+    审查 ops-platform-9 的兜底：TaskState 枚举名固定是英文（Ready / Running /
+    Queued / Disabled），不受系统语言影响；与 verify() 读 $t.State 是同一口径。
+    """
+    if not powershell_exe():
+        return None
+    script = (
+        "$ErrorActionPreference = 'Stop';"
+        f"$t = Get-ScheduledTask -TaskName {_ps_quote(TASK_NAME)} -ErrorAction Stop;"
+        "Write-Output ('STATE=' + $t.State)"
+    )
+    ok, output = _run_powershell_script(script)
+    if not ok:
+        return None
+    state = _parse_task_facts(output).get("STATE", "").strip().lower()
+    if state == "disabled":
+        return False
+    if state in ("ready", "running", "queued"):
+        return True
+    return None
+
+
 def task_enabled() -> bool | None:
     """计划任务是否处于启用状态；查不到返回 None（非 Windows / 无 schtasks / 解析失败）。
 
     审查 ops-platform-8：schtasks /Query 对被禁用（schtasks /Change /DISABLE）的任务
-    同样返回 0，只看「存在」会把被禁用的任务报成已生效。这里读 /V /FO LIST 输出里的
-    「计划任务状态 / Scheduled Task State」一行——中文机的标签和取值、英文机的标签和
-    取值都认，不跟着系统语言走；解析不到就返回 None，交给调用方按原口径处理。
+    同样返回 0，只看「存在」会把被禁用的任务报成已生效。
+    审查 ops-platform-9：上一版只认 /V /FO LIST 里的「计划任务状态 / Scheduled
+    Task State」两个本地化标签——德语/法语/日语 Windows 上解析不到就返回 None，
+    而 status() 又把 None 当启用，被禁用的任务仍报 effective=True。
+    现在优先读 schtasks /Query /TN ... /XML 的 <Settings>：XML 标签名不随语言变，
+    也不像 PowerShell 那样起一个 2 秒多的进程（status 会被控制台频繁调用）；
+    XML 读不到时再退到 PowerShell 的 Get-ScheduledTask State（同样是固定英文枚举）。
     """
     if platform_name() != "windows" or not shutil.which("schtasks"):
         return None
-    ok, text = _run_quiet(["schtasks", "/Query", "/TN", TASK_NAME, "/V", "/FO", "LIST"])
-    if not ok:
-        return None
-    for line in text.splitlines():
-        stripped = line.strip()
-        if "计划任务状态" not in stripped and "Scheduled Task State" not in stripped:
-            continue
-        # 标签与取值之间可能是半角冒号，也可能是全角冒号
-        value = ""
-        for sep in (":", "："):
-            if sep in stripped:
-                value = stripped.split(sep, 1)[1].strip().lower()
-                break
-        if not value:
-            continue
-        if "禁" in value or "disabl" in value:
-            return False
-        return True
-    return None
+    ok, text = _run_quiet(["schtasks", "/Query", "/TN", TASK_NAME, "/XML"])
+    if ok:
+        parsed = _task_enabled_from_xml(text)
+        if parsed is not None:
+            return parsed
+    return _task_state_via_powershell()
 
 
 def _looks_like_permission_denied(message: str) -> bool:
@@ -777,6 +809,36 @@ def install(
             True,
             effective=True,
         )
+    if name == "windows" and task_registered():
+        # 审查 ops-platform-8：auto 模式在已有「无需登录」计划任务时不能再写启动文件夹
+        # .cmd——那正是旧代码自己随后会警告的「两种载体并存、登录时各拉一份」；
+        # 而且旧提示让人「先 bootstart uninstall 再重装」，uninstall 会把计划任务
+        # 一起删掉，等于把无需登录的载体换成登录后载体。这里沿用计划任务，顺手清理旧 .cmd。
+        detail = (
+            f"已注册计划任务「{TASK_NAME}」（开机触发，无需登录即运行），"
+            "沿用现有计划任务，不再写启动文件夹载体"
+        )
+        launcher = _windows_launcher_path()
+        if launcher.exists():
+            try:
+                launcher.unlink()
+                detail += "；已清理启动文件夹里的旧脚本"
+            except OSError:
+                detail += f"；启动文件夹里还有旧脚本删不掉：{launcher}，请手动删除"
+        effective = True
+        state = task_enabled()
+        if state is False:
+            # 计划任务被禁用时沿用不等于生效：如实报，别再把「已注册」说成会运行。
+            effective = False
+            detail += (
+                "；但该计划任务已被禁用——开机时不会运行，"
+                f"用 schtasks /Change /TN {TASK_NAME} /ENABLE 启用，"
+                "或重新执行 bootstart install --mode task"
+            )
+        elif state is None:
+            effective = False
+            detail += "；但无法确认该计划任务是否已启用，请在任务计划程序里确认"
+        return BootStatus(True, True, None, detail, True, effective=effective)
     systemctl = shutil.which("systemctl") if name == "linux" else None
     desktop_note = ""
     try:
@@ -841,13 +903,6 @@ def install(
     except OSError as exc:
         return BootStatus(True, False, path, f"写入失败：{type(exc).__name__}: {exc}", False)
     effective, note = True, ""
-    if name == "windows" and task_registered():
-        # 审查 P3-90：自动模式写启动文件夹时若已有「无需登录」计划任务，
-        # 两种载体并存会重复拉起服务；别静默接受，明确提示只留一种。
-        note = (
-            f"（检测到已注册计划任务「{TASK_NAME}」：两种载体并存会重复拉起，"
-            "建议只保留一种；可先 bootstart uninstall 再重装）"
-        )
     if name == "linux":
         if systemctl:
             if is_wsl():
@@ -1046,19 +1101,29 @@ def status() -> BootStatus:
         effective = True
         # 审查 ops-platform-8：被禁用的计划任务 schtasks /Query 同样返回 0，
         # 不能只看存在性——禁用后开机不会运行，installed 仍是 True 但 effective 为 False。
-        if task_enabled() is False:
+        # 审查 ops-platform-9：查不到启用状态（None）时按「未知」处理，不能默认已生效。
+        enabled_state = task_enabled()
+        if enabled_state is False:
             effective = False
             detail = (
                 f"已注册计划任务「{TASK_NAME}」，但已被禁用——开机时不会运行；"
                 f"用 schtasks /Change /TN {TASK_NAME} /ENABLE 启用，"
                 "或重新执行 bootstart install --mode task"
             )
+        elif enabled_state is None:
+            effective = False
+            detail = (
+                f"已注册计划任务「{TASK_NAME}」（开机触发，无需登录），"
+                "但无法确认启用状态（schtasks / PowerShell 都没给出可识别结果）——"
+                "请在任务计划程序里确认它没有被禁用"
+            )
         # 审查 P3-90：两种载体并存时不能只报任务，启动文件夹里的旧脚本也要点出来。
         launcher = _windows_launcher_path()
         if launcher.exists():
             detail += (
                 f"；启动文件夹里还有旧的登录脚本（{launcher}），"
-                "登录后会重复拉起，建议删除或重装"
+                "登录后会重复拉起，建议删除它，或重跑 bootstart install"
+                "（会保留计划任务并清理旧脚本）"
             )
         return BootStatus(
             True,
@@ -1216,7 +1281,9 @@ def verify() -> tuple[bool, str]:
       0x8007052E 凭据保存错误）同样会刷新 LastRunTime。所以还要求 LastTaskResult
       正常、开机触发器存在且启用，并且能归因到开机触发而不是登录触发。
     - Linux systemd：linger 打开后 user 管理器才会在开机时启动并常驻，
-      这是「未登录也运行」的前提；否则只是登录时启动。系统级单元本身就是
+      这是「未登录也运行」的前提；否则只是登录时启动。用户单元本身还必须
+      已启用并在运行（systemctl --user is-enabled / is-active，审查 ops-platform-1），
+      只看 linger 会把被 disable 的单元错报成已生效。系统级单元本身就是
       开机启动，看 is-enabled / is-active 即可（审查 P2-54）。
     - macOS：LaunchDaemon（system 域）才不依赖图形会话，LaunchAgent 做不到。
 
@@ -1340,15 +1407,42 @@ def verify() -> tuple[bool, str]:
         unit = _linux_unit_path()
         if not unit.exists():
             return False, "未安装 systemd 单元（先跑 bootstart install）"
+        # 审查 ops-platform-1：以前只看 linger=yes 就报「已验证生效」，可 unit 被
+        # disable（或根本没跑起来）时开机根本不会拉起；同一状态下 status() 会先查
+        # systemctl --user is-enabled 报「单元未确认启用」，verify 却说已生效。这里与
+        # status 同口径：先 is-enabled，再 is-active，最后才看 linger。
+        systemctl = shutil.which("systemctl")
+        if not systemctl:
+            return False, "单元已装，但未找到 systemctl，无法确认是否已启用"
+        ok_enabled, enabled_out = _run_quiet(
+            [systemctl, "--user", "is-enabled", SYSTEMD_UNIT]
+        )
+        enabled = ok_enabled and enabled_out.strip() == "enabled"
+        if not enabled:
+            tail = enabled_out.strip() or "未确认"
+            return False, (
+                f"systemd 用户单元未启用：{tail}——执行 "
+                f"systemctl --user enable {SYSTEMD_UNIT}（或重跑 bootstart install）"
+            )
+        ok_active, active_out = _run_quiet(
+            [systemctl, "--user", "is-active", SYSTEMD_UNIT]
+        )
+        active = ok_active and active_out.strip() == "active"
         loginctl = shutil.which("loginctl")
         if not loginctl:
             return False, "未找到 loginctl，无法确认 linger 状态"
         user = os.environ.get("USER", "") or os.environ.get("USERNAME", "")
         ok, out = _run_quiet([loginctl, "show-user", user, "-p", "Linger"])
         linger_on = ok and "Linger=yes" in out
-        if linger_on:
-            return True, "systemd user 已启用 linger——未登录时也会在开机后启动"
-        return False, "systemd 单元已装，但 linger 未开启（登录后才启动）——用 loginctl enable-linger 开启"
+        if not linger_on:
+            return False, "systemd 单元已启用，但 linger 未开启（登录后才启动）——用 loginctl enable-linger 开启"
+        if not active:
+            return False, (
+                "systemd 用户单元已启用且 linger 已开，但当前未在运行"
+                f"（{active_out.strip() or 'inactive'}）——"
+                f"systemctl --user status {SYSTEMD_UNIT} 查看"
+            )
+        return True, "systemd user 单元已启用、linger 已开且正在运行——未登录时也会在开机后启动"
 
     if name == "darwin":
         # 审查 P2-54：README 装的是系统级 LaunchDaemon，先认它。

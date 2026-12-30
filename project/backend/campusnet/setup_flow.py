@@ -31,16 +31,11 @@ def _no_window_flags() -> int:
 def _browser_interpreter() -> str:
     """安装浏览器依赖用的 Python 解释器。
 
-    审查 ops-platform-5：单文件冻结版里 sys.executable 是打包出来的 campusnet.exe，
-    拿它跑 `-m pip` 会被主 CLI 的 argparse 拒掉；即使把 playwright 装进别的 Python，
-    冻结进程里的 importlib.util.find_spec 也找不到。冻结版只认 CAMPUSNET_PYTHON
-    指定的外部解释器（与 plugins._plugin_interpreter 同口径）；非冻结时优先
-    CAMPUSNET_PYTHON，否则用当前解释器，并避开 pythonw.exe（同目录 python.exe
-    才是配套的控制台解释器）。
+    非冻结运行时优先 CAMPUSNET_PYTHON，否则用当前解释器，并避开 pythonw.exe
+    （同目录 python.exe 才是配套的控制台解释器）。单文件冻结版在
+    install_browser_deps 里已直接拒绝（审查 ops-platform-5）。
     """
     override = os.environ.get("CAMPUSNET_PYTHON", "").strip()
-    if getattr(sys, "frozen", False):
-        return override
     exe = override or sys.executable
     path = Path(exe)
     if path.name.lower() == "pythonw.exe":
@@ -94,6 +89,19 @@ def browser_ready() -> bool:
 
 def install_browser_deps() -> tuple[bool, str]:
     """安装 Playwright 与 Chromium（只在用户显式要求时装）。"""
+    if getattr(sys, "frozen", False):
+        # 审查 ops-platform-5：单文件冻结版把 playwright 排除在包外
+        # （packaging/campusnet.spec 的 excludes），portal.py 又是进程内
+        # `from playwright.sync_api import sync_playwright`。即使设了
+        # CAMPUSNET_PYTHON 把依赖装进外部解释器，冻结进程也 import 不到，
+        # 浏览器登录照样报「未安装 playwright」——不能先把几百 MB Chromium 下完
+        # 再给一句「浏览器登录模式可用」的假成功。
+        return (
+            False,
+            "单文件冻结版不支持浏览器登录模式（playwright 未打进包、进程内无法 import，"
+            "设 CAMPUSNET_PYTHON 也不行）；浏览器登录请改用源码运行："
+            "python utils/run.py setup --with-browser",
+        )
     interpreter = _browser_interpreter()
     if not interpreter:
         return (

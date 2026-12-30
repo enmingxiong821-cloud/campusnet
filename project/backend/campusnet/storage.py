@@ -6,6 +6,7 @@ import json
 import logging
 import math
 import os
+import shutil
 import sqlite3
 import threading
 from contextlib import contextmanager
@@ -69,6 +70,35 @@ def _sqlite_int(value: Any) -> Any:
             return None
         return int(value) if value.is_integer() else value
     return value
+
+
+# SQLite INTEGER 的上界：行号（账号/计划/设备/事件）超过它绑参就抛 OverflowError。
+SQLITE_INT_MAX = _SQLITE_INT_MAX
+
+
+def sqlite_row_id(value: Any, *, field: str = "id") -> int:
+    """把入参收成一个合法的 SQLite 行号（0..2^63-1）；非法/越界抛 ValueError。
+
+    审查 storage-config-6：账号、唤醒计划、设备 ID 与事件的 account_id 直接绑进
+    `WHERE id = ?`，10**30 这类越界整数会让 sqlite3 抛 OverflowError，API 层变成
+    500 并每次写一条异常事件。统一在这里拦成 ValueError，入口（server 的
+    _account_id / _path_id 与 CLI）可以把 ValueError 映射成 400/参数错；bool 与
+    小数按非法处理。
+    """
+    if isinstance(value, bool):
+        raise ValueError(f"{field} 必须是整数")
+    if isinstance(value, int):
+        number = value
+    elif isinstance(value, str) and value.strip():
+        try:
+            number = int(value.strip())
+        except ValueError as exc:
+            raise ValueError(f"{field} 必须是整数") from exc
+    else:
+        raise ValueError(f"{field} 必须是整数")
+    if not 0 <= number <= _SQLITE_INT_MAX:
+        raise ValueError(f"{field} 超出范围（0..{_SQLITE_INT_MAX}）")
+    return number
 
 
 @dataclass
@@ -248,13 +278,14 @@ class Store:
                 if not target.exists():
                     continue
                 mode = os.stat(target).st_mode & 0o777
-                # 审查 storage-config-1：只收紧、不放大。用户把库设为只读
-                # （0444/0400）后 0600 会给属主补回写位，只读保持失效并被
-                # _switch_to_wal 改写库头。无任何写位的只读文件、以及已经没有
-                # 组/其他位的文件都原样保留。
-                if mode & 0o222 == 0 or mode & 0o077 == 0:
-                    continue
-                os.chmod(target, 0o600)
+                # 审查 storage-config-1 / storage-config-9：只收紧、不放大。
+                # 用户把库设为只读（0444/0400）后 0600 会给属主补回写位，只读
+                # 保持失效并被 _switch_to_wal 改写库头。这里不再跳过只读文件，
+                # 而是只摘掉组/其他位（0444→0400、0440→0400）；有写位的常规
+                # 文件同样变成 0600；本来就没有组/其他位的文件保持原样。
+                new_mode = mode & ~0o077
+                if new_mode != mode:
+                    os.chmod(target, new_mode)
             except OSError:  # 只读挂载、权限不足等：收紧失败不该让服务起不来
                 pass
 
@@ -409,6 +440,7 @@ class Store:
             return [Account.from_row(r) for r in conn.execute(sql)]
 
     def get_account(self, account_id: int) -> Account | None:
+        account_id = sqlite_row_id(account_id, field="账号 ID")
         with self._connection() as conn:
             row = conn.execute(
                 "SELECT * FROM accounts WHERE id = ?", (account_id,)
@@ -445,6 +477,7 @@ class Store:
             return int(rowid) if rowid is not None else 0
 
     def update_account(self, account_id: int, account: Account) -> bool:
+        account_id = sqlite_row_id(account_id, field="账号 ID")
         with _WRITE_LOCK, self._connection() as conn:
             old = conn.execute(
                 "SELECT portal_url, username FROM accounts WHERE id = ?", (account_id,)
@@ -490,6 +523,7 @@ class Store:
             return cur.rowcount > 0
 
     def delete_account(self, account_id: int) -> bool:
+        account_id = sqlite_row_id(account_id, field="账号 ID")
         with _WRITE_LOCK, self._connection() as conn:
             old = conn.execute(
                 "SELECT name, portal_url, username FROM accounts WHERE id = ?", (account_id,)
@@ -532,6 +566,7 @@ class Store:
                 )
 
     def set_state(self, account_id: int, state: str) -> None:
+        account_id = sqlite_row_id(account_id, field="账号 ID")
         with _WRITE_LOCK, self._connection() as conn:
             conn.execute(
                 """
@@ -553,6 +588,8 @@ class Store:
         account_id: int | None = None,
     ) -> int:
         message = stealth.scrub(message)
+        if account_id is not None:
+            account_id = sqlite_row_id(account_id, field="account_id")
         with _WRITE_LOCK, self._connection() as conn:
             cur = conn.execute(
                 """
@@ -571,7 +608,7 @@ class Store:
         params: list[Any] = []
         if account_id is not None:
             sql += " WHERE account_id = ?"
-            params.append(account_id)
+            params.append(sqlite_row_id(account_id, field="account_id"))
         sql += " ORDER BY id DESC LIMIT ?"
         params.append(max(1, min(limit, 2000)))
         with self._connection() as conn:
@@ -587,7 +624,10 @@ class Store:
 
         监控默认 15 秒一轮，每轮至少写一条事件，一年下来就是上百万行。
         """
-        keep = max(1, int(keep))
+        # 审查 storage-config-1：SQLite INTEGER 上界之外的 LIMIT 绑参抛
+        # OverflowError；调用方（monitor._keep_setting）已夹取，这里再兜一层
+        # 直接调用方，避免一次裁剪把整轮监控打断。
+        keep = max(1, min(int(keep), _SQLITE_INT_MAX))
         with _WRITE_LOCK, self._connection() as conn:
             cur = conn.execute(
                 "DELETE FROM events WHERE id NOT IN "
@@ -607,6 +647,7 @@ class Store:
         裁剪限频要用它兜底：记过一次公告后，后续轮次的裁剪会把那条
         公告本身删掉，若只看时间戳就永远不会补记。
         """
+        event_id = sqlite_row_id(event_id, field="事件 ID")
         with self._connection() as conn:
             row = conn.execute(
                 "SELECT 1 FROM events WHERE id = ? LIMIT 1", (event_id,)
@@ -676,18 +717,20 @@ class Store:
     # ---------- login attempts ----------
 
     def record_login_attempt(self, account_id: int) -> int:
+        account_id = sqlite_row_id(account_id, field="账号 ID")
         with _WRITE_LOCK, self._connection() as conn:
             cur = conn.execute(
-                "INSERT INTO login_attempts (account_id) VALUES (?)", (int(account_id),)
+                "INSERT INTO login_attempts (account_id) VALUES (?)", (account_id,)
             )
             return int(cur.lastrowid or 0)
 
     def count_login_attempts_today(self, account_id: int) -> int:
+        account_id = sqlite_row_id(account_id, field="账号 ID")
         with self._connection() as conn:
             row = conn.execute(
                 "SELECT COUNT(*) AS n FROM login_attempts "
                 "WHERE account_id = ? AND date(ts) = date('now','localtime')",
-                (int(account_id),),
+                (account_id,),
             ).fetchone()
         return int(row["n"]) if row else 0
 
@@ -762,11 +805,13 @@ class Store:
             return int(rowid) if rowid is not None else 0
 
     def delete_wake_plan(self, plan_id: int) -> bool:
+        plan_id = sqlite_row_id(plan_id, field="计划 ID")
         with _WRITE_LOCK, self._connection() as conn:
             cur = conn.execute("DELETE FROM wake_plans WHERE id = ?", (plan_id,))
             return cur.rowcount > 0
 
     def mark_wake_plan_run(self, plan_id: int, when: datetime) -> None:
+        plan_id = sqlite_row_id(plan_id, field="计划 ID")
         with _WRITE_LOCK, self._connection() as conn:
             conn.execute(
                 "UPDATE wake_plans SET last_run_at = ? WHERE id = ?",
@@ -789,6 +834,7 @@ class Store:
             return int(rowid) if rowid is not None else 0
 
     def delete_device(self, device_id: int) -> bool:
+        device_id = sqlite_row_id(device_id, field="设备 ID")
         with _WRITE_LOCK, self._connection() as conn:
             cur = conn.execute("DELETE FROM devices WHERE id = ?", (device_id,))
             return cur.rowcount > 0
@@ -897,7 +943,10 @@ class Store:
         return summarize(self.list_quality_samples(limit=2000, minutes=minutes))
 
     def prune_quality_samples(self, keep: int = 2000) -> int:
-        keep = max(1, int(keep))
+        # 审查 storage-config-1：SQLite INTEGER 上界之外的 LIMIT 绑参抛
+        # OverflowError；调用方（monitor._keep_setting）已夹取，这里再兜一层
+        # 直接调用方，避免一次裁剪把整轮监控打断。
+        keep = max(1, min(int(keep), _SQLITE_INT_MAX))
         with _WRITE_LOCK, self._connection() as conn:
             cur = conn.execute(
                 "DELETE FROM quality_samples WHERE id NOT IN "
@@ -944,7 +993,10 @@ class Store:
             return max(0, cur.rowcount or 0)
 
     def prune_speed_tests(self, keep: int = 2000) -> int:
-        keep = max(1, int(keep))
+        # 审查 storage-config-1：SQLite INTEGER 上界之外的 LIMIT 绑参抛
+        # OverflowError；调用方（monitor._keep_setting）已夹取，这里再兜一层
+        # 直接调用方，避免一次裁剪把整轮监控打断。
+        keep = max(1, min(int(keep), _SQLITE_INT_MAX))
         with _WRITE_LOCK, self._connection() as conn:
             cur = conn.execute(
                 "DELETE FROM speed_tests WHERE id NOT IN "
@@ -956,6 +1008,7 @@ class Store:
     # ---------- usage samples ----------
     def add_usage_sample(self, account_id: int, sample: dict[str, Any]) -> int:
         """存一条会话用量采样；缺失字段保留 NULL，不伪造 0。"""
+        account_id = sqlite_row_id(account_id, field="账号 ID")
         devices_raw = sample.get("devices")
         devices: int | None = None
         if devices_raw is not None:
@@ -972,7 +1025,7 @@ class Store:
                 VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    int(account_id),
+                    account_id,
                     1 if sample.get("online") else 0,
                     # 审查 storage-config-2：入口处把越界整数清成 NULL，避免 sqlite3
                     # 绑定抛 OverflowError 把整批采样（或接口/CLI）带崩。
@@ -993,7 +1046,7 @@ class Store:
         args: list[Any] = []
         if account_id:
             sql += " WHERE account_id = ?"
-            args.append(int(account_id))
+            args.append(sqlite_row_id(account_id, field="账号 ID"))
         sql += " ORDER BY id DESC LIMIT ?"
         args.append(limit)
         with self._connection() as conn:
@@ -1011,7 +1064,10 @@ class Store:
         的样本删掉，daily_usage 的「今日增量」基线就丢了（用量被静默低估）。改成
         按账号分区保留：单账号 1440 条/天 < 2000，当天的基线至少留得住。
         """
-        keep = max(1, int(keep))
+        # 审查 storage-config-1：SQLite INTEGER 上界之外的 LIMIT 绑参抛
+        # OverflowError；调用方（monitor._keep_setting）已夹取，这里再兜一层
+        # 直接调用方，避免一次裁剪把整轮监控打断。
+        keep = max(1, min(int(keep), _SQLITE_INT_MAX))
         with _WRITE_LOCK, self._connection() as conn:
             account_ids = [
                 int(row[0])
@@ -1048,7 +1104,7 @@ class Store:
             args.append(str(since))
         if account_id:
             clauses.append("account_id = ?")
-            args.append(int(account_id))
+            args.append(sqlite_row_id(account_id, field="账号 ID"))
         sql = "SELECT * FROM usage_samples"
         if clauses:
             sql += " WHERE " + " AND ".join(clauses)
@@ -1060,3 +1116,144 @@ class Store:
 
 def accounts_to_rows(accounts: Iterable[Account]) -> list[dict[str, Any]]:
     return [a.public() for a in accounts]
+
+
+# ---------- 数据库完整性检查 / 备份 / 还原（审查 storage-config-11）
+
+
+def integrity_check(path: Path | str | None = None) -> tuple[bool, str]:
+    """只读打开数据库跑 PRAGMA quick_check，返回 (是否完整, 说明)。
+
+    库文件损坏（断电、WAL 未落、磁盘故障）时 Store() 会抛裸的
+    sqlite3.DatabaseError；doctor、db-backup、db-restore 先用这里给出可读结论，
+    不直接甩 traceback。文件不存在视为通过（首次启动时才创建）。
+    """
+    target = Path(path) if path is not None else db_path_default()
+    if not target.exists():
+        return True, "数据库尚未创建"
+    try:
+        uri = target.resolve().as_uri() + "?mode=ro"
+    except ValueError:
+        return False, "数据库路径无法解析"
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=5)
+    except sqlite3.Error as exc:
+        return False, f"{type(exc).__name__}: {exc}"
+    try:
+        row = conn.execute("PRAGMA quick_check").fetchone()
+        result = str(row[0]) if row and row[0] is not None else ""
+    except sqlite3.Error as exc:
+        return False, f"{type(exc).__name__}: {exc}"
+    finally:
+        conn.close()
+    if result.lower() == "ok":
+        return True, "ok"
+    return False, result or "PRAGMA quick_check 未返回 ok"
+
+
+def _read_user_version(path: Path) -> int | None:
+    """只读连接读 PRAGMA user_version；打不开/读不出返回 None。"""
+    try:
+        uri = path.resolve().as_uri() + "?mode=ro"
+    except ValueError:
+        return None
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=5)
+    except sqlite3.Error:
+        return None
+    try:
+        row = conn.execute("PRAGMA user_version").fetchone()
+        return int(row[0]) if row and row[0] is not None else None
+    except (sqlite3.Error, TypeError, ValueError):
+        return None
+    finally:
+        conn.close()
+
+
+def _restrict_db_file(path: Path) -> None:
+    """POSIX 上把数据库/备份文件收紧到 0600（Windows 不看 POSIX 权限位，跳过）。"""
+    if os.name != "posix":
+        return
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def backup_database(target: Path | str, *, source: Path | str | None = None) -> Path:
+    """把数据库完整备份到 target，返回备份文件路径（审查 storage-config-11）。
+
+    用 sqlite3 的 backup API 而不是直接复制文件：WAL 里还没 checkpoint 的改动
+    也会一起带进备份，备份出来的库自洽可打开。备份里同样有加密凭据与设置，
+    POSIX 上以 0600 落盘；目标与源是同一个文件时拒绝。
+    """
+    src_path = Path(source) if source is not None else db_path_default()
+    dst_path = Path(target).expanduser()
+    if not src_path.is_file():
+        raise FileNotFoundError(f"数据库不存在：{src_path}")
+    if dst_path.exists() and dst_path.resolve() == src_path.resolve():
+        raise ValueError("备份目标不能是数据库本身")
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    # 旧备份/损坏的同名文件先删掉：已有的非 SQLite 文件会让 backup 写不进去。
+    if dst_path.exists():
+        dst_path.unlink()
+    if os.name == "posix":
+        fd = os.open(dst_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        os.close(fd)
+    src_conn = sqlite3.connect(src_path, timeout=10)
+    try:
+        dst_conn = sqlite3.connect(dst_path, timeout=10)
+        try:
+            src_conn.backup(dst_conn)
+        finally:
+            dst_conn.close()
+    finally:
+        src_conn.close()
+    _restrict_db_file(dst_path)
+    return dst_path
+
+
+def restore_database(source: Path | str, *, target: Path | str | None = None) -> Path:
+    """用备份文件替换数据库（默认替换当前库），返回还原后的库路径。
+
+    审查 storage-config-11：先对备份做 quick_check 并拒绝还原比当前程序更新的
+    结构版本；再写同目录临时文件、原子替换，最后清掉旧库遗留的 -wal / -shm /
+    -journal——不回删的话旧 WAL 会被 SQLite 回放到新库上，库就又被带坏了。
+    """
+    src_path = Path(source).expanduser()
+    dst_path = Path(target) if target is not None else db_path_default()
+    if not src_path.is_file():
+        raise FileNotFoundError(f"备份文件不存在：{src_path}")
+    if dst_path.exists() and src_path.resolve() == dst_path.resolve():
+        raise ValueError("备份文件不能是数据库本身")
+    ok, detail = integrity_check(src_path)
+    if not ok:
+        raise ValueError(f"备份文件不是可用的 SQLite 数据库：{detail}")
+    version = _read_user_version(src_path)
+    if version is not None and version > SCHEMA_VERSION:
+        raise ValueError(
+            f"备份的数据库结构版本 {version} 高于当前支持的 {SCHEMA_VERSION}，拒绝还原"
+        )
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = dst_path.with_name(dst_path.name + ".restore.tmp")
+    try:
+        if os.name == "posix":
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            os.close(fd)
+        shutil.copyfile(src_path, tmp)
+        os.replace(tmp, dst_path)
+    finally:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+    for suffix in ("-wal", "-shm", "-journal"):
+        side = Path(f"{dst_path}{suffix}")
+        try:
+            if side.exists():
+                side.unlink()
+        except OSError:
+            pass
+    _restrict_db_file(dst_path)
+    return dst_path

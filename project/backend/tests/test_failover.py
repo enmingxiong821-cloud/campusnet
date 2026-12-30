@@ -318,3 +318,10 @@ def test_failover_waits_for_cross_process_lock(
         holder.release()
     # 锁释放后恢复正常
     assert failover.restore(store, dry_run=True)["ok"] is True
+
+
+def test_load_saved_tolerates_overflow_values(store: Store) -> None:
+    """审查 storage-config-7：存量 Infinity/超大整数原度量不能让 restore 崩掉。"""
+    store.set_setting(failover.METRICS_KEY, {"1": float("inf"), "2": 10**400, "3": 30})
+    saved = failover._load_saved(store)  # noqa: SLF001
+    assert saved == {"3": 30}

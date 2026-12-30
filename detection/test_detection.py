@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import subprocess
 import sys
 import urllib.parse
 from pathlib import Path
@@ -1093,7 +1095,11 @@ def test_empty_python_baseline_stays_coverage_failure(tmp_path, monkeypatch, cap
 
 
 def test_det_linux_and_macos_autostart_rules_hit_carriers() -> None:
-    """detection-audit-8：Linux systemd/XDG 与 macOS LaunchAgent/Daemon 自启载体有规则。"""
+    """detection-audit-8/1：Linux systemd/XDG 与 macOS LaunchAgent/Daemon 自启载体有规则。
+
+    detection-audit-1：Image 覆盖发行版单文件二进制带版本号的文件名
+    （campusnet-2.18.0-linux-x64 / -linux-arm64 / -macos-arm64），近似名 notcampusnet 不得误命中。
+    """
     rules = {r["id"]: r for r in sigma_lite.load_rules(sig.DEFAULT_RULES)}
     assert "DET-S1-05" in rules and "DET-S1-06" in rules
     linux = {"logsource": {"product": "linux", "category": "file_event"}}
@@ -1107,9 +1113,20 @@ def test_det_linux_and_macos_autostart_rules_hit_carriers() -> None:
     assert sigma_lite.evaluate_rule(rules["DET-S1-05"], [
         ev(linux, "/usr/local/bin/python3.12", "/home/bob/.config/autostart/campusnet.desktop"),
     ]) == {0}
+    for frozen in (
+        "/home/bob/campusnet-2.18.0-linux-x64",
+        "/home/bob/campusnet-2.18.0-linux-arm64",
+    ):
+        assert sigma_lite.evaluate_rule(rules["DET-S1-05"], [
+            ev(linux, frozen, "/home/bob/.config/systemd/user/campusnet.service"),
+        ]) == {0}, frozen
     assert sigma_lite.evaluate_rule(rules["DET-S1-05"], [
         ev(linux, "/usr/bin/vim", "/home/bob/.config/systemd/user/campusnet.service"),
     ]) == set()
+    for similar in ("/home/bob/notcampusnet", "/home/bob/notcampusnet-2.18.0-linux-x64"):
+        assert sigma_lite.evaluate_rule(rules["DET-S1-05"], [
+            ev(linux, similar, "/home/bob/.config/systemd/user/campusnet.service"),
+        ]) == set(), similar
     mac = {"logsource": {"product": "macos", "category": "file_event"}}
     assert sigma_lite.evaluate_rule(rules["DET-S1-06"], [
         ev(mac, "/usr/bin/python3", "/Users/bob/Library/LaunchAgents/com.campusnet.autostart.plist"),
@@ -1118,7 +1135,14 @@ def test_det_linux_and_macos_autostart_rules_hit_carriers() -> None:
         ev(mac, "/Applications/campusnet", "/Library/LaunchDaemons/com.campusnet.daemon.plist"),
     ]) == {0}
     assert sigma_lite.evaluate_rule(rules["DET-S1-06"], [
+        ev(mac, "/Applications/campusnet-2.18.0-macos-arm64",
+           "/Users/bob/Library/LaunchAgents/com.campusnet.autostart.plist"),
+    ]) == {0}
+    assert sigma_lite.evaluate_rule(rules["DET-S1-06"], [
         ev(mac, "/usr/bin/plutil", "/Users/bob/Library/LaunchAgents/com.campusnet.autostart.plist"),
+    ]) == set()
+    assert sigma_lite.evaluate_rule(rules["DET-S1-06"], [
+        ev(mac, "/Applications/notcampusnet", "/Users/bob/Library/LaunchAgents/com.campusnet.autostart.plist"),
     ]) == set()
 
 
@@ -1129,3 +1153,127 @@ def test_det_s2_01_description_matches_default_probes() -> None:
     assert "DEFAULT_PROBES" in desc and "只有两条" in desc
     assert "msftconnecttest" in desc and "generate_204" in desc
     assert "额外覆盖" in desc and "captive.apple.com" in desc
+
+
+def test_validate_rule_rejects_numeric_and_malformed_conditions() -> None:
+    """detection-audit-2：condition 类型与布尔语法在校验阶段拦下，与求值器一致。"""
+    for bad in (1, 0, ["selection"], None, {"a": 1}):
+        rule = _base_rule(detection={"selection": {"method": "GET"}, "condition": bad})
+        issues = sigma_lite.validate_rule(rule)
+        assert any("condition 必须是字符串" in m for m in issues), bad
+    # 常量 1 曾被当恒真 catch-all；坏语法过校验、回放才抛 RuleError
+    for condition in (
+        "1", "0", "selection and", "selection or", "(selection", "selection )",
+        "not", "selection and and selection", "and selection", "()",
+    ):
+        rule = _base_rule(detection={
+            "selection": {"method": "GET"}, "filter": {"host": "blocked"},
+            "condition": condition,
+        })
+        issues = sigma_lite.validate_rule(rule)
+        assert issues, condition
+        assert any("condition" in m for m in issues), condition
+    # 合法布尔表达式与量词仍通过校验
+    assert sigma_lite.validate_rule(_base_rule()) == []
+    complex_rule = _base_rule(detection={
+        "selection_a": {"method": "GET"},
+        "selection_b": {"method": "POST"},
+        "filter": {"host": "ok.example"},
+        "condition": "(selection_a or selection_b) and not filter",
+    })
+    assert sigma_lite.validate_rule(complex_rule) == []
+    quantifier = _base_rule(detection=dict(
+        selection_a={"method": "GET"}, filter={"host": "ok.example"},
+        condition="1 of selection_* and not filter",
+    ))
+    assert sigma_lite.validate_rule(quantifier) == []
+
+
+def test_browser_baseline_strict_types_and_fixture_only(tmp_path, monkeypatch, capsys) -> None:
+    """detection-audit-3：chrome/edge/firefox 必须是 list[str]，_fixture_only 必须是布尔。"""
+    def write(name: str, payload: object) -> Path:
+        p = tmp_path / name
+        p.write_text(json.dumps(payload), encoding="utf-8")
+        return p
+
+    with pytest.raises(ValueError, match="chrome 必须是字符串数组"):
+        ja3_mod.load_baseline(write("b1.json", {"chrome": "deadbeef"}))
+    with pytest.raises(ValueError, match="firefox 必须是字符串数组"):
+        ja3_mod.load_baseline(write("b2.json", {"chrome": [], "edge": [], "firefox": {}}))
+    with pytest.raises(ValueError, match="edge 必须是字符串数组"):
+        ja3_mod.load_baseline(write("b3.json", {"chrome": [], "edge": ["ok", 5]}))
+    with pytest.raises(ValueError, match="_fixture_only 必须是布尔值"):
+        ja3_mod.load_baseline(write("b4.json", {
+            "chrome": [], "edge": [], "firefox": [], "_fixture_only": "true",
+        }))
+    with pytest.raises(ValueError, match="_fixture_only"):
+        ja3_mod.load_baseline(write("b5.json", {"chrome": ["a"], "_fixture_only": True}))
+    good = write("b6.json", {
+        "chrome": ["abc"], "edge": ["def"], "firefox": ["ghi"], "_fixture_only": False,
+    })
+    assert ja3_mod.load_baseline(good) == {
+        "chrome": ["abc"], "edge": ["def"], "firefox": ["ghi"],
+    }
+    # 坏 browser_baseline 经 verify_network 入口按输入错误退出 2
+    bad = write("b_bad.json", {"chrome": "deadbeef", "edge": [], "firefox": []})
+    orig = ja3_mod.load_baseline
+    monkeypatch.setattr(ja3_mod, "load_baseline", lambda path=None: orig(path or bad))
+    assert net.main([]) == 2
+    assert "输入错误" in capsys.readouterr().err
+
+
+def test_path_suffix_is_case_sensitive_host_suffix_is_not() -> None:
+    """detection-audit-7：path_suffix 大小写敏感（与 portal.rules 一致），host_suffix 不敏感。"""
+    login = {
+        "method": ["POST"],
+        "path_suffix": ["/eportal/portal/login"],
+        "query_contains_all": ["callback=dr1003", "login_method=1", "rcn="],
+    }
+    good = {
+        "method": "POST",
+        "path": "/eportal/portal/login",
+        "query": "callback=dr1003&login_method=1&rcn=x",
+    }
+    assert net.match_request(login, good)
+    for variant in ("/Eportal/Portal/Login", "/eportal/Portal/login"):
+        assert not net.match_request(login, dict(good, path=variant)), variant
+    srun = {"path_suffix": ["/cgi-bin/srun_portal"]}
+    assert net.match_request(srun, {"path": "/cgi-bin/srun_portal"})
+    assert not net.match_request(srun, {"path": "/cgi-bin/SRUN_PORTAL"})
+    assert net.match_request(
+        {"host_suffix": ["example.com"]},
+        {"host": "Portal.EXAMPLE.com", "path": "/"},
+    )
+
+
+def test_validate_match_rejects_empty_match(tmp_path, monkeypatch, capsys) -> None:
+    """detection-audit-11：空 match 所有条件都被跳过会变恒真签名，输入阶段拒绝。"""
+    with pytest.raises(ValueError, match="不能为空"):
+        net.validate_match({})
+    with pytest.raises(ValueError, match="不能为空"):
+        net.match_request({}, {"method": "DELETE", "path": "/x"})
+    payload = {"signatures": [
+        {"id": "X-1", "title": "x", "level": "low", "match": {}},
+    ]}
+    p = tmp_path / "sig_empty_match.json"
+    p.write_text(json.dumps(payload), encoding="utf-8")
+    monkeypatch.setattr(net, "SIGNATURES", p)
+    assert net.main([]) == 2
+    assert "match 不能为空" in capsys.readouterr().err
+
+
+def test_cli_entrypoints_force_utf8_stdout_under_western_codepage() -> None:
+    """detection-audit-12：PYTHONIOENCODING=cp1252 重定向输出下中文 print 不再 traceback。"""
+    env = {**os.environ, "PYTHONIOENCODING": "cp1252"}
+    scripts = (
+        (HERE / "verify_signatures.py", ["--list"]),
+        (HERE / "verify_signatures.py", ["--json"]),
+        (HERE / "network" / "verify_network.py", ["--list"]),
+        (HERE / "network" / "verify_network.py", ["--json"]),
+    )
+    for script, args in scripts:
+        proc = subprocess.run(
+            [sys.executable, str(script), *args],
+            capture_output=True, env=env, timeout=120,
+        )
+        assert proc.returncode == 0, proc.stderr.decode("utf-8", "replace")

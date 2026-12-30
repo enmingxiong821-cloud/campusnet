@@ -140,23 +140,39 @@ def python_ja3(server_hostname: str = "example.com") -> str:
 PYTHON_BASELINE_FILE = Path(__file__).with_name("python_baseline.json")
 
 
+def _check_fixture_only(path: Path | str, data: dict[str, Any], hint: str) -> None:
+    """审查 detection-audit-3：_fixture_only 必须是布尔 false；true 或字符串 "true"
+    （以及任何非布尔值）都按输入错误拒绝，不能绕过夹具基线守卫。"""
+    if "_fixture_only" not in data:
+        return
+    flag = data["_fixture_only"]
+    if not isinstance(flag, bool):
+        raise ValueError(f"{path}: _fixture_only 必须是布尔值（true/false）")
+    if flag:
+        raise ValueError(
+            f"{path}: _fixture_only=true，夹具基线不能用于判定；{hint}"
+        )
+
+
 def load_baseline(path: Path | str | None = None) -> dict[str, list[str]]:
     if path is None:
         path = Path(__file__).with_name("browser_baseline.json")
-    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError(f"{path}: 读取失败：{exc}") from exc
     if not isinstance(data, dict):
         raise ValueError(f"{path}: 基线顶层必须是对象")
-    # 审查 detection-audit-13：夹具基线（_fixture_only=true）不能当真基线用于告警
-    if data.get("_fixture_only") is True:
-        raise ValueError(
-            f"{path}: _fixture_only=true，夹具基线不能用于判定；"
-            "请按 detection/README.md 重抓真实浏览器 ClientHello 并改为 false"
-        )
-    return {
-        "chrome": [str(v) for v in data.get("chrome", [])],
-        "edge": [str(v) for v in data.get("edge", [])],
-        "firefox": [str(v) for v in data.get("firefox", [])],
-    }
+    # 审查 detection-audit-13 / detection-audit-3：夹具基线不能当真基线，
+    # chrome/edge/firefox 与 python_baseline 一样必须是字符串数组（旧实现逐字符拆字符串）。
+    _check_fixture_only(path, data, "请按 detection/README.md 重抓真实浏览器 ClientHello 并改为 false")
+    baseline: dict[str, list[str]] = {}
+    for name in ("chrome", "edge", "firefox"):
+        values = data.get(name, [])
+        if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
+            raise ValueError(f"{path}: {name} 必须是字符串数组")
+        baseline[name] = list(values)
+    return baseline
 
 
 def load_python_baseline(path: Path | str | None = None) -> list[str]:
@@ -174,11 +190,7 @@ def load_python_baseline(path: Path | str | None = None) -> list[str]:
         raise ValueError(f"{path}: 读取失败：{exc}") from exc
     if not isinstance(data, dict):
         raise ValueError(f"{path}: 基线顶层必须是对象")
-    if data.get("_fixture_only") is True:
-        raise ValueError(
-            f"{path}: _fixture_only=true，夹具基线不能用于判定；"
-            "请按 detection/README.md 实测后改为 false"
-        )
+    _check_fixture_only(path, data, "请按 detection/README.md 实测后改为 false")
     values = data.get("python")
     if values is None:
         return []

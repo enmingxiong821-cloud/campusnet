@@ -1048,3 +1048,117 @@ def test_pppoe_run_and_non_windows_branches(monkeypatch: pytest.MonkeyPatch) -> 
     ok, err = pppoe._windows_only()
     assert ok is False and "Windows" in err
     assert pppoe.list_entries() == []
+
+
+# ---------- 审查 review5 login-protocols-3：stop 传进 PPPoE / 802.1X 子进程 ----------
+
+
+def test_pppoe_run_with_stop_kills_child_fast() -> None:
+    """stop 置位后 rasdial 子进程被 kill，_run 立刻返回而不是等满 25 秒超时。"""
+    import sys
+    import threading
+    import time as time_mod
+
+    stop = threading.Event()
+    timer = threading.Timer(0.3, stop.set)
+    timer.start()
+    started = time_mod.monotonic()
+    try:
+        ok, out = pppoe._run(
+            [sys.executable, "-c", "import time; time.sleep(30)"], timeout=10, stop=stop
+        )
+    finally:
+        timer.cancel()
+    assert ok is False and "停止指令" in out
+    assert time_mod.monotonic() - started < 5.0
+
+
+def test_pppoe_run_without_stop_keeps_subprocess_run(monkeypatch) -> None:
+    class _Done:
+        returncode = 0
+        stdout = b"ok"
+        stderr = b""
+
+    monkeypatch.setattr(pppoe.subprocess, "run", lambda *a, **k: _Done())
+    assert pppoe._run(["rasdial"], timeout=1.0) == (True, "ok")
+
+
+def test_pppoe_dial_or_create_stop_preset_skips_dial(monkeypatch) -> None:
+    import threading
+
+    monkeypatch.setattr(pppoe, "_windows_only", lambda: (True, ""))
+    monkeypatch.setattr(pppoe, "dial", lambda *a, **k: pytest.fail("stop 已置位不该拨号"))
+    stop = threading.Event()
+    stop.set()
+    ok, out = pppoe.dial_or_create("宽带连接", "u", "p", stop=stop)
+    assert ok is False and "停止指令" in out
+
+
+def test_dot1x_run_netsh_with_stop_ends_child_fast() -> None:
+    import sys
+    import threading
+    import time as time_mod
+
+    stop = threading.Event()
+    timer = threading.Timer(0.3, stop.set)
+    timer.start()
+    started = time_mod.monotonic()
+    try:
+        ok, out = dot1x._run_netsh(
+            [sys.executable, "-c", "import time; time.sleep(30)"], timeout=10, stop=stop
+        )
+    finally:
+        timer.cancel()
+    assert ok is False and "停止指令" in out
+    assert time_mod.monotonic() - started < 5.0
+
+
+def test_dot1x_run_netsh_without_stop_uses_subprocess_run(monkeypatch) -> None:
+    class _Done:
+        returncode = 0
+        stdout = b"ok"
+        stderr = b""
+
+    monkeypatch.setattr(dot1x.subprocess, "run", lambda *a, **k: _Done())
+    assert dot1x._run_netsh(["netsh", "lan", "show", "interfaces"], timeout=1.0) == (True, "ok")
+
+
+def test_connect_lan_stop_preset_skips_netsh(monkeypatch) -> None:
+    import threading
+
+    monkeypatch.setattr(dot1x, "_windows_only", lambda: (True, ""))
+    monkeypatch.setattr(dot1x, "_run_netsh", lambda *a, **k: pytest.fail("stop 已置位不该跑 netsh"))
+    stop = threading.Event()
+    stop.set()
+    ok, out = dot1x.connect_lan("以太网", stop=stop)
+    assert ok is False and "停止指令" in out
+
+
+def test_connect_wlan_stop_preset_skips_netsh(monkeypatch) -> None:
+    import threading
+
+    monkeypatch.setattr(dot1x, "_windows_only", lambda: (True, ""))
+    monkeypatch.setattr(dot1x, "_run_netsh", lambda *a, **k: pytest.fail("stop 已置位不该跑 netsh"))
+    stop = threading.Event()
+    stop.set()
+    ok, out = dot1x.connect_wlan("campus", stop=stop)
+    assert ok is False and "停止指令" in out
+
+
+def test_login_dot1x_passes_stop_to_connect_lan(monkeypatch) -> None:
+    import threading
+
+    monkeypatch.setattr(portal, "_plugin_login", lambda *a, **k: None)
+    monkeypatch.setattr(portal.probe_mod, "probe", lambda url, **_k: _online(url))
+    seen: dict = {}
+
+    def fake_lan(interface, **kw):  # noqa: ANN001
+        seen.update(kw)
+        return True, "ok"
+
+    monkeypatch.setattr(dot1x, "connect_lan", fake_lan)
+    monkeypatch.setattr(portal.probe_mod, "probe", lambda url, **_k: _online(url))
+    acc = _acc(login_mode="dot1x", extra_fields={"dot1x_interface": "以太网"})
+    stop = threading.Event()
+    portal.dot1x_login(acc, stop=stop)
+    assert seen.get("stop") is stop

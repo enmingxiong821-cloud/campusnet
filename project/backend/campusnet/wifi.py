@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import shutil
@@ -24,6 +25,25 @@ from dataclasses import dataclass
 from typing import Any
 
 from .charset import decode_bytes
+
+#: 连接后等待秒数的上限（审查 cli-api-3）。inf 会让 deadline 也变成 inf、
+#: 轮询循环永不退出；nan 会被 max(0, nan) 折成 0 静默不等。入口校验之外再兜一层。
+MAX_CONNECT_WAIT = 600.0
+
+
+def _safe_connect_wait(value: float) -> float:
+    """把 connect_wait 规整到 [0, MAX_CONNECT_WAIT] 的有限值（审查 cli-api-3）。"""
+    try:
+        wait = float(value)
+    except (TypeError, ValueError):
+        return 30.0
+    if math.isnan(wait):
+        return 30.0
+    if wait == math.inf:
+        return MAX_CONNECT_WAIT
+    if wait == -math.inf:
+        return 0.0
+    return max(0.0, min(wait, MAX_CONNECT_WAIT))
 
 CREATE_NO_WINDOW = 0x08000000
 NETSH_TIMEOUT = 8.0
@@ -418,7 +438,8 @@ def connect_campus_wifi(
     if not ok:
         return WifiCheck(False, f"连接无线网「{target}」失败：{output[:80]}", current)
 
-    deadline = time.monotonic() + max(0.0, connect_wait)
+    wait_seconds = _safe_connect_wait(connect_wait)
+    deadline = time.monotonic() + wait_seconds
     ssid = current
     while True:
         if stop is not None and stop.is_set():
@@ -434,7 +455,7 @@ def connect_campus_wifi(
                 return WifiCheck(False, "收到停止指令，放弃等待无线连回", ssid)
         else:
             time.sleep(1.0)
-    return WifiCheck(False, f"已发起连接「{target}」，{connect_wait:.0f} 秒内未连上", ssid)
+    return WifiCheck(False, f"已发起连接「{target}」，{wait_seconds:.0f} 秒内未连上", ssid)
 
 
 # ---------------------------------------------------------------- 扫描与 AP 优选
@@ -618,7 +639,8 @@ def connect_best(
     ok, output = connect_to(profile)
     if not ok:
         return WifiCheck(False, f"连接无线网「{target}」失败：{output[:80]}", current)
-    deadline = time.monotonic() + max(0.0, connect_wait)
+    wait_seconds = _safe_connect_wait(connect_wait)
+    deadline = time.monotonic() + wait_seconds
     ssid = current
     while True:
         ssid = current_ssid()
@@ -627,4 +649,4 @@ def connect_best(
         if time.monotonic() >= deadline:
             break
         time.sleep(1.0)
-    return WifiCheck(False, f"已发起连接「{target}」，{connect_wait:.0f} 秒内未连上", ssid)
+    return WifiCheck(False, f"已发起连接「{target}」，{wait_seconds:.0f} 秒内未连上", ssid)

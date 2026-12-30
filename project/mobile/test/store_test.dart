@@ -124,11 +124,21 @@ void main() {
       expect(normalizeBaseUrl('192.168.1.5:3000'), 'http://192.168.1.5:3000');
     });
 
-    test('末尾斜杠与路径都保留得住', () {
+    test('末尾斜杠去掉、子路径保留', () {
       expect(normalizeBaseUrl('http://a.example.com/'), 'http://a.example.com:2268');
       expect(
         normalizeBaseUrl('https://a.example.com:8443/x'),
         'https://a.example.com:8443/x',
+      );
+      // 审查 extension-mobile-6：注释一直说「去掉末尾斜杠」，子路径的尾斜杠（/campusnet/）
+      // 原先原样保留，和配对码拼出 /campusnet//#pair= 双斜杠路径。
+      expect(
+        normalizeBaseUrl('http://a.example.com/campusnet/'),
+        'http://a.example.com:2268/campusnet',
+      );
+      expect(
+        normalizeBaseUrl('https://a.example.com:8443/campusnet///'),
+        'https://a.example.com:8443/campusnet',
       );
     });
 

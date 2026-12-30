@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 
 import pytest
@@ -90,6 +89,8 @@ def test_parser_exposes_all_commands() -> None:
         "curl",
         "update",
         "bundle",
+        "db-backup",
+        "db-restore",
         "plugin",
         "dot1x",
         "pppoe",
@@ -603,14 +604,18 @@ def test_discover_prints_candidate_and_command(
 
 def test_shell_line_quotes_placeholders_and_ampersand() -> None:
     """生成的命令要能直接粘贴：占位符 `<学号>` 不加引号会被当成输入重定向，
-    URL 里的 `&` 在 cmd 下会把命令截断。"""
+    URL 里的 `&` 在 cmd 下会把命令截断。
+
+    审查 security-surface-1：Windows 分支改为 PowerShell 单引号字面量（单行命令
+    只保证 PowerShell 安全；cmd 粘贴走 discover 生成的 .ps1 + powershell -File）。
+    """
     from campusnet.cli.net import _shell_line
 
     line = _shell_line(
         ["add", "--portal", "http://h/p?a=1&b=2", "--username", "<学号>"]
     )
 
-    quote = '"' if os.name == "nt" else "'"
+    quote = "'"
     assert f"{quote}http://h/p?a=1&b=2{quote}" in line
     assert f"{quote}<学号>{quote}" in line
 

@@ -51,8 +51,18 @@ def load_jsonl(path: Path) -> list[dict[str, Any]]:
     return rows
 
 
-def _any_endswith(value: str, suffixes: list[str]) -> bool:
+def _any_endswith_host(value: str, suffixes: list[str]) -> bool:
+    """DNS 主机名大小写不敏感（RFC 4343）。"""
     return any(value.casefold().endswith(s.casefold()) for s in suffixes)
+
+
+def _any_endswith_path(path: str, suffixes: list[str]) -> bool:
+    """HTTP 路径大小写敏感（RFC 3986），与 portal.rules 的 content/pcre 一致。
+
+    审查 detection-audit-7：旧实现与 host_suffix 共用 casefold 比较，
+    /Eportal/Portal/Login 这类大小写变体会被 Python 签名命中而 Suricata 规则不命中。
+    """
+    return any(path.endswith(s) for s in suffixes)
 
 
 # 审查 P2（复核 9）：match 只认这些键；拼错的键（如 path_sufix）静默忽略会
@@ -95,6 +105,9 @@ def _is_str_list(value: Any) -> bool:
 def validate_match(match: dict[str, Any]) -> None:
     if not isinstance(match, dict):
         raise ValueError("match 必须是对象")
+    # 审查 detection-audit-11：空 match 所有条件都跳过，match_request 恒返回 True
+    if not match:
+        raise ValueError("match 不能为空对象（会变成恒真签名）")
     unknown = sorted(str(k) for k in match if k not in MATCH_KEYS)
     if unknown:
         raise ValueError(
@@ -138,9 +151,9 @@ def match_request(match: dict[str, Any], request: dict[str, Any]) -> bool:
         return False
     if "host" in match and host not in [h.casefold() for h in match["host"]]:
         return False
-    if "host_suffix" in match and not _any_endswith(host, match["host_suffix"]):
+    if "host_suffix" in match and not _any_endswith_host(host, match["host_suffix"]):
         return False
-    if "path_suffix" in match and not _any_endswith(path, match["path_suffix"]):
+    if "path_suffix" in match and not _any_endswith_path(path, match["path_suffix"]):
         return False
     if "path_re" in match:
         if not re.search(match["path_re"], path):
@@ -307,6 +320,12 @@ def evaluate_tls(fixtures: list[dict[str, Any]], baseline: dict[str, list[str]])
 
 
 def main(argv: list[str] | None = None) -> int:
+    # 审查 detection-audit-12：西文代码页/重定向输出下中文 print 不能 UnicodeEncodeError
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError, OSError):
+            pass
     parser = argparse.ArgumentParser(description="网络侧检测特征回放")
     parser.add_argument("--list", action="store_true")
     parser.add_argument("--json", action="store_true")

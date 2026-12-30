@@ -310,14 +310,60 @@ def cmd_token(_: argparse.Namespace) -> int:
     return 0
 
 
+def _plausible_passphrase_text(text: str) -> bool:
+    """这段文本像不像人口令？（审查 cli-api-11）
+
+    只用来给「无 BOM 的 UTF-16」当验证条件：GBK 或 UTF-8 的中文误按 UTF-16
+    解码时，会落到韩文音节 / 私用区 / 彝文这类几乎不可能出现在口令里的区段。
+    允许：ASCII 可打印、常见空白、Latin-1 可打印、CJK 基本区、中文标点、
+    全角字符与常用标点；其余一律算不像。
+    """
+    if not text:
+        return False
+    for ch in text:
+        code = ord(ch)
+        if 0x20 <= code <= 0x7E or ch in "\r\n\t":
+            continue
+        if 0xA0 <= code <= 0xFF:
+            continue
+        if 0x4E00 <= code <= 0x9FFF:  # CJK 基本区
+            continue
+        if 0x3000 <= code <= 0x303F or 0x2000 <= code <= 0x206F:  # 中英文标点
+            continue
+        if 0xFF00 <= code <= 0xFFEF:  # 全角 / 半角形式
+            continue
+        return False
+    return True
+
+
+def _utf16_candidates(raw: bytes) -> list[str]:
+    """无 BOM 时按 NUL 的奇偶分布猜 UTF-16 字节序（审查 cli-api-11）。
+
+    UTF-16LE 里 ASCII 字符的 0x00 在奇数位，BE 在偶数位；没有 NUL（整段都是
+    中文）时两侧都试，交给可打印性校验挑。嗅探只给候选顺序，不再固定先 LE：
+    以前 `'pw'.encode('utf-16-be')` 会被按 LE 解成「瀀眀」。
+    """
+    if len(raw) < 2 or len(raw) % 2 != 0:
+        return []
+    odd_nuls = raw[1::2].count(0)
+    even_nuls = raw[0::2].count(0)
+    if odd_nuls > even_nuls:
+        return ["utf-16-le"]
+    if even_nuls > odd_nuls:
+        return ["utf-16-be"]
+    return ["utf-16-le", "utf-16-be"]
+
+
 def _decode_passphrase_bytes(raw: bytes) -> str:
-    """口令文件字节 → 文本（审查 cli-api-1）。
+    """口令文件字节 → 文本（审查 cli-api-1 / cli-api-11）。
 
     Windows 记事本/PowerShell 写出的口令文件编码很杂：UTF-8 可能带 BOM，
-    PowerShell 5.1 的 Out-File / 重定向默认写 UTF-16LE(BOM)，中文记事本常见 GBK。
-    以前只按 utf-8-sig 读，GBK 与 UTF-16 文件会抛 UnicodeDecodeError traceback。
-    顺序：带 BOM 的 UTF-16 → UTF-8 BOM → 无 BOM UTF-16（NUL 字节嗅探）
+    PowerShell 5.1 的 Out-File / 重定向默认写 UTF-16LE(BOM)，中文记事本常见 GBK，
+    也有无 BOM 的 UTF-16（部分编辑器/工具写出）。
+    顺序：带 BOM 的 UTF-16 → UTF-8 BOM → 无 NUL 时先试严格 UTF-8
+    → 无 BOM UTF-16（NUL 奇偶分布定字节序 + 可打印性校验）
     → UTF-8 / GB18030 / latin-1（charset.decode_bytes）。
+    有 NUL 但两侧都不像 UTF-16 时明确报编码错误，不再静默落到 GB18030 乱码。
     """
     if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
         try:
@@ -329,12 +375,30 @@ def _decode_passphrase_bytes(raw: bytes) -> str:
             return raw.decode("utf-8-sig")
         except UnicodeDecodeError:
             pass
-    if len(raw) >= 2 and len(raw) % 2 == 0 and raw.count(b"\x00") >= len(raw) // 4:
-        for name in ("utf-16-le", "utf-16-be"):
-            try:
-                return raw.decode(name)
-            except UnicodeDecodeError:
-                continue
+    has_nul = b"\x00" in raw
+    if not has_nul:
+        # 纯 UTF-8（含中文）先认领：真 UTF-16 的中文很少恰好是合法 UTF-8。
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            text = ""
+        if text and _plausible_passphrase_text(text):
+            return text
+    for name in _utf16_candidates(raw):
+        try:
+            text = raw.decode(name)
+        except UnicodeDecodeError:
+            continue
+        if _plausible_passphrase_text(text):
+            return text
+    if has_nul:
+        raise UnicodeDecodeError(
+            "utf-16",
+            raw,
+            0,
+            len(raw),
+            "无 BOM 的 UTF-16 口令文件无法确定字节序，请另存为 UTF-8 或带 BOM 的 UTF-16",
+        )
     from ..charset import decode_bytes
 
     return decode_bytes(raw)
@@ -363,13 +427,26 @@ def _read_passphrase(path: str, prompt: str, *, confirm: bool = False) -> str:
 
     from getpass import getpass
 
-    first = getpass(prompt)
+    # 审查 cli-api-1：计划任务、重定向 stdin、无控制台宿主下 getpass 抛
+    # EOFError，Ctrl+C 抛 KeyboardInterrupt——与 menu.py / cli/system.py
+    # 同口径：读不到口令按取消算，打印一行说明并退出 2，不甩 traceback。
+    try:
+        first = getpass(prompt)
+    except (EOFError, KeyboardInterrupt):
+        print("\n未读到口令，已取消。", file=sys.stderr)
+        raise SystemExit(2) from None
     if not first:
         print("口令不能为空，已取消。", file=sys.stderr)
         raise SystemExit(2)
-    if confirm and getpass("再输一次确认：") != first:
-        print("两次输入不一致，已取消。", file=sys.stderr)
-        raise SystemExit(2)
+    if confirm:
+        try:
+            second = getpass("再输一次确认：")
+        except (EOFError, KeyboardInterrupt):
+            print("\n未读到确认口令，已取消。", file=sys.stderr)
+            raise SystemExit(2) from None
+        if second != first:
+            print("两次输入不一致，已取消。", file=sys.stderr)
+            raise SystemExit(2)
     return first
 
 

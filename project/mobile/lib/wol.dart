@@ -107,18 +107,26 @@ String formatMac(String mac) {
   return parts.join(':');
 }
 
-/// 往一个广播地址发一次魔术包，返回实际发出的字节数。
+/// 发包器：把已校验的广播地址交给 UDP 发包实现，返回实际发出的字节数。
+///
+/// 抽出这个注入点是为了让单测能跑完整的 wake() 路径而不真开 UDP socket
+/// ——单测往 255.255.255.255:9 真发广播，在没默认路由或被沙箱拦广播的
+/// 机器上会假红，也不该往局域网里丢包。
+typedef WolPacketSender = Future<int> Function(
+  Uint8List packet,
+  InternetAddress address,
+  int port,
+);
+
+/// 默认发包实现：每次用新 socket 发一次魔术包。
 ///
 /// 每次都用新 socket：绑定时会占用一个随机端口，随用随关最省心，也避免
 /// 上一次的 socket 还在收包时把这次的状态搅乱。
-Future<int> _sendOnce(Uint8List packet, String broadcast, int port) async {
-  // 审查 extension-mobile-8：InternetAddress(broadcast) 对非法/带前导零的 IPv4 会抛
-  // ArgumentError，穿出 wake() 会让离线页卡在「等它开机」。先用 tryParse 校验并转成
-  // WolError，由 wake() 按目标单独记为失败、继续发下一个（含全局广播兜底）。
-  final address = InternetAddress.tryParse(broadcast);
-  if (address == null || address.type != InternetAddressType.IPv4) {
-    throw WolError('广播地址不合法：$broadcast');
-  }
+Future<int> _sendViaSocket(
+  Uint8List packet,
+  InternetAddress address,
+  int port,
+) async {
   final RawDatagramSocket socket;
   try {
     socket = await RawDatagramSocket.bind(InternetAddress.anyIPv4, 0);
@@ -133,10 +141,30 @@ Future<int> _sendOnce(Uint8List packet, String broadcast, int port) async {
     socket.broadcastEnabled = true;
     return socket.send(packet, address, port);
   } on SocketException catch (error) {
-    throw WolError('往 $broadcast 发包失败：${error.message}');
+    throw WolError('往 ${address.address} 发包失败：${error.message}');
   } finally {
     socket.close();
   }
+}
+
+/// 往一个广播地址发一次魔术包，返回实际发出的字节数。
+///
+/// 先校验地址、再交给 [sender]（不传则走真 socket）。这样非法地址在碰
+/// 网络之前就转成 WolError，测试也能注入假 sender 核对调用顺序。
+Future<int> _sendOnce(
+  Uint8List packet,
+  String broadcast,
+  int port, {
+  WolPacketSender? sender,
+}) async {
+  // 审查 extension-mobile-8：InternetAddress(broadcast) 对非法/带前导零的 IPv4 会抛
+  // ArgumentError，穿出 wake() 会让离线页卡在「等它开机」。先用 tryParse 校验并转成
+  // WolError，由 wake() 按目标单独记为失败、继续发下一个（含全局广播兜底）。
+  final address = InternetAddress.tryParse(broadcast);
+  if (address == null || address.type != InternetAddressType.IPv4) {
+    throw WolError('广播地址不合法：$broadcast');
+  }
+  return (sender ?? _sendViaSocket)(packet, address, port);
 }
 
 /// 唤醒一台设备：把魔术包同时打向定向广播与全局广播。
@@ -145,10 +173,15 @@ Future<int> _sendOnce(Uint8List packet, String broadcast, int port) async {
 /// 被丢，全局广播在部分 Android 上被拦，同时打才有兜底；重复发包对网卡无害。
 ///
 /// [broadcast] 传空或省略时只用全局广播。地址重复不会发两遍。
+/// [sender] 是测试用的发包注入点，省略时走真 UDP socket。
+/// [failures] 若传入列表，会按目标追加失败原因（成功的目标不记），供调用方
+/// 核对「哪个地址为什么没发出去」。
 Future<List<String>> wake(
   String mac, {
   String broadcast = '',
   int port = wolPort,
+  WolPacketSender? sender,
+  List<String>? failures,
 }) async {
   final packet = magicPacket(mac);
   final targets = <String>{
@@ -156,25 +189,25 @@ Future<List<String>> wake(
     globalBroadcast,
   };
   final succeeded = <String>[];
-  final failures = <String>[];
+  final failed = failures ?? <String>[];
   for (final target in targets) {
     try {
-      final sent = await _sendOnce(packet, target, port);
+      final sent = await _sendOnce(packet, target, port, sender: sender);
       if (sent == packet.length) {
         succeeded.add(target);
       } else {
-        failures.add('$target（只发出 $sent/${packet.length} 字节）');
+        failed.add('$target（只发出 $sent/${packet.length} 字节）');
       }
     } on WolError catch (error) {
-      failures.add(error.message);
+      failed.add(error.message);
     } catch (error) {
       // 审查 extension-mobile-8：任何非 WolError 异常也只记这一个目标的失败，
       // 不能中断整轮——排在前面的定向广播非法时，后面的全局广播仍要发出去。
-      failures.add('$target：$error');
+      failed.add('$target：$error');
     }
   }
   if (succeeded.isEmpty) {
-    throw WolError('魔术包没能发出去：${failures.join('；')}');
+    throw WolError('魔术包没能发出去：${failed.join('；')}');
   }
   return succeeded;
 }

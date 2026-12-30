@@ -1286,6 +1286,21 @@ def _opener(source_ip: str = "", ipv6: bool = False):
     return opener
 
 
+def _wait_speedtest_seconds(
+    seconds: float,
+    threads: list[threading.Thread],
+    counts: list[int] | None = None,
+) -> None:
+    """测速计时等待的注入点：默认睡满 seconds，测试可 monkeypatch 本函数。
+
+    审查 tests-quality-6：旧测试用 sys._getframe(1) 读生产函数的局部变量名
+    threads/counts 来决定何时提前收工，改个局部变量名就静默退回固定 0.2 秒
+    sleep（Windows 偶发红复发且无告警）。现在把「等哪些线程、看哪份计数」显式
+    传给这个函数，测试只 monkeypatch 它，不碰全进程 time.sleep，也不依赖帧内省。
+    """
+    time.sleep(seconds)
+
+
 def _speedtest_targets(
     targets: list[str],
     streams: int = DEFAULT_STREAMS,
@@ -1322,7 +1337,7 @@ def _speedtest_targets(
     t0 = time.perf_counter()
     for t in threads:
         t.start()
-    time.sleep(seconds)
+    _wait_speedtest_seconds(seconds, threads)
     stop.set()
     # 计时到「停止」为止：join 等待卡住的流可能多出十几秒，算进去会低估吞吐
     elapsed = max(0.001, time.perf_counter() - t0)
@@ -1508,7 +1523,7 @@ def speedtest_upload(
     t0 = time.perf_counter()
     for t in threads:
         t.start()
-    time.sleep(seconds)
+    _wait_speedtest_seconds(seconds, threads, counts)
     stop.set()
     elapsed = max(0.001, time.perf_counter() - t0)
     for t in threads:

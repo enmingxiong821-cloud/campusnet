@@ -235,7 +235,8 @@ def test_p3_45_long_actions_use_once_lock() -> None:
 def test_p3_46_interval_fallback_matches_backend_default() -> None:
     src = _read(INDEX)
     assert "settings.interval ?? 15" in src
-    assert "interval: +$('setInterval').value || 15" in src
+    # 审查 frontend-web-6：整数字段改走 intVal（取整 + 后端 10–3600 范围钳位），默认仍是 15
+    assert "interval: intVal($('setInterval').value, '检测间隔', 15, 10, 3600)" in src
     assert "monitor: { alive:false, interval:15, checking:false }" in src
     assert re.search(r"^DEFAULT_INTERVAL = 15$", _read(MONITOR_PY), re.M), "后端默认间隔应为 15"
 

@@ -26,6 +26,8 @@ def test_hook_invokes_distribution_scanner() -> None:
     assert "--repo" in text
     # 钩子必须拦下命中（非零退出），而不是扫完就放行。
     assert "exit 1" in text
+    # round5 ops-platform-4：候选必须真的可运行且是 Python 3.10+ 才收下。
+    assert "sys.version_info" in text
 
 
 def test_hook_actually_runs_clean() -> None:
@@ -61,6 +63,71 @@ def test_hook_actually_runs_clean() -> None:
         f"钩子在干净仓库上退出码 {proc.returncode}\n"
         f"stdout:\n{proc.stdout[-1500:]}\nstderr:\n{proc.stderr[-1500:]}"
     )
+
+
+def test_hook_skips_unusable_python3_candidate(tmp_path: Path) -> None:
+    """round5 ops-platform-4：只有 command -v 存在不够——占位 python3 一跑就退出 9009。
+
+    Windows 上 WindowsApps 里的 Microsoft Store 占位 python3 也过得了 command -v，
+    旧钩子会选它当扫描器，每次提交都误报「疑似敏感内容」；修复后候选必须真的跑得
+    起来（Python 3.10+）才收下，否则继续试下一个候选。
+    """
+    sh = shutil.which("sh")
+    if sh is None:
+        pytest.skip("没有 sh，无法执行钩子（Windows 上装了 Git Bash 才有）")
+
+    repo = tmp_path / "repo"
+    (repo / "utils").mkdir(parents=True)
+    shutil.copy2(SCANNER, repo / "utils" / "check_distribution.py")
+    shutil.copy2(HOOK, repo / "utils" / "pre-commit")
+    (repo / "README.md").write_text("干净的说明\n", encoding="utf-8")
+    for args in (["init", "-q"], ["add", "README.md"]):
+        init = subprocess.run(
+            ["git", *args], cwd=repo, capture_output=True, text=True, timeout=30
+        )
+        assert init.returncode == 0, init.stderr
+
+    fake = tmp_path / "fakebin"
+    fake.mkdir()
+    # 模拟 Microsoft Store 占位 python3：command -v 找得到，一跑就退出非 0。
+    fake_python3 = fake / "python3"
+    fake_python3.write_text(
+        "#!/bin/sh\n"
+        'echo "Python was not found; run without arguments to install from the Microsoft Store" >&2\n'
+        "exit 49\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    fake_python3.chmod(0o755)
+
+    real = tmp_path / "realbin"
+    real.mkdir()
+    real_python = real / "python"
+    real_python.write_text(
+        '#!/bin/sh\nexec "{}" "$@"\n'.format(Path(sys.executable).as_posix()),
+        encoding="utf-8",
+        newline="\n",
+    )
+    real_python.chmod(0o755)
+
+    env = os.environ.copy()
+    env["PATH"] = os.pathsep.join([str(fake), str(real), env.get("PATH", "")])
+    env["PYTHONIOENCODING"] = "utf-8"
+    proc = subprocess.run(
+        [sh, "utils/pre-commit"],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=120,
+        env=env,
+    )
+    assert proc.returncode == 0, (
+        f"占位 python3 排在 PATH 前面时钩子应跳过它并继续试 python，退出码 {proc.returncode}\n"
+        f"stdout:\n{proc.stdout[-1500:]}\nstderr:\n{proc.stderr[-1500:]}"
+    )
+    assert "提交被拦截" not in proc.stderr
 
 
 def test_repo_is_clean_under_distribution_scan() -> None:

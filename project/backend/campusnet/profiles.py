@@ -110,7 +110,12 @@ def _read_dir(directory: Path) -> list[Profile]:
     for path in sorted(directory.glob("*.json")):
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, ValueError, RecursionError) as exc:
+            # 审查 storage-config-3：UnicodeDecodeError（记事本/ANSI 存成 GBK 的
+            # 中文规则）与 json.JSONDecodeError 都是 ValueError；超深嵌套 JSON 抛
+            # RecursionError。以前只接 (OSError, JSONDecodeError)，解码错误会逃出
+            # load_profiles 的 except ProfileError，discovery 在 import 阶段就崩，
+            # CLI 连 --help 都起不来。统一转 ProfileError，让用户目录按既有逻辑跳过。
             raise ProfileError(f"{path.name} 读取失败：{exc}") from exc
         loaded.append(Profile.from_dict(raw, source=path.name))
     return loaded

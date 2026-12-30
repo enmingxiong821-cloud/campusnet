@@ -94,13 +94,54 @@ def _build_opener(insecure: bool) -> urllib.request.OpenerDirector:
     return opener
 
 
+class _HttpOnlyRedirect(urllib.request.HTTPRedirectHandler):
+    """只跟随 http/https 重定向（审查 security-surface-3）。
+
+    CPython 的 HTTPRedirectHandler 在 http_error_302 里显式放行 ftp://
+    （scheme 白名单是 ('http', 'https', 'ftp', '')），redirect_request 不再
+    二次校验；capport.fetch 收到网关应答的 302 Location: ftp://host/ 时会
+    让本机对任意主机发起 FTP 连接。这里把非 http(s) 目标直接拒掉。
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D102, ANN001
+        try:
+            scheme = safe_urlsplit(str(newurl or "")).scheme.lower()
+        except ValueError:
+            scheme = ""
+        if scheme not in ("http", "https"):
+            raise urllib.error.HTTPError(
+                req.full_url,
+                code,
+                f"拒绝重定向到非 http/https 地址：{newurl}",
+                headers,
+                fp,
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def _build_follow_opener(insecure: bool = False) -> urllib.request.OpenerDirector:
     """跟随跳转的直连 opener：给 Captive Portal API（RFC 8908）这类会 302 的地址用。
 
     与 _build_opener 的唯一区别是不挂 _NoRedirect；同样直连、不读系统代理、
-    带网卡绑定。"""
+    带网卡绑定。
+
+    审查 security-surface-3：不用 build_opener——它会补上默认的 FileHandler /
+    FTPHandler / DataHandler（file:// 会被读成本地文件），且默认重定向处理器放行
+    ftp://；这里只装 HTTP/HTTPS 处理器与只认 http(s) 的重定向处理器。
+    """
     ctx = tls_mod.portal_context(insecure)
-    opener = urllib.request.build_opener(_NoProxy(), *bind_mod.handlers(ctx))
+    opener = urllib.request.OpenerDirector()
+    for handler in (
+        _NoProxy(),
+        _HttpOnlyRedirect(),
+        *bind_mod.handlers(ctx),
+        urllib.request.HTTPDefaultErrorHandler(),
+        urllib.request.HTTPErrorProcessor(),
+        # 没有处理器认得的 scheme（file://、ftp:// 等）由它抛 URLError，
+        # 而不是让 open() 返回 None 在调用方炸成 AttributeError
+        urllib.request.UnknownHandler(),
+    ):
+        opener.add_handler(handler)
     opener.addheaders = stealth.opener_headers()
     return opener
 

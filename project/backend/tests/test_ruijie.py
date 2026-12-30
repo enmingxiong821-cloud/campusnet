@@ -313,3 +313,45 @@ def test_request_wraps_http_exceptions_as_ruijie_error(error: Exception) -> None
         ruijie._request(
             _Opener(), "http://10.0.0.1/eportal/InterFace.do?method=pageInfo", timeout=1.0
         )
+
+
+# ---------- 审查 review5 login-protocols-3：stop 传进探针 / pageInfo / login 之间 ----------
+
+
+def test_probe_query_string_stops_between_probes(monkeypatch) -> None:
+    stop = threading.Event()
+    calls: list[str] = []
+
+    def fake_request(opener, url, **kw):  # noqa: ANN001
+        calls.append(url)
+        stop.set()
+        return 200, "<html>nothing</html>", {}
+
+    monkeypatch.setattr(ruijie, "_request", fake_request)
+    assert ruijie.probe_query_string("http://10.0.0.1/", timeout=1.0, stop=stop) == ""
+    assert len(calls) == 1
+
+
+def test_login_stops_after_page_info(monkeypatch) -> None:
+    """pageInfo 请求期间置位 stop：不再提交 login。"""
+    stop = threading.Event()
+    calls: list[str] = []
+
+    def fake_request(opener, url, **kw):  # noqa: ANN001
+        calls.append(url)
+        if "pageInfo" in url:
+            stop.set()
+            return 200, '{"publicKeyExponent":"1","publicKeyModulus":"2"}', {}
+        return 200, '{"result":"success"}', {}
+
+    monkeypatch.setattr(ruijie, "_request", fake_request)
+    state, message, _detail = ruijie.login(
+        "http://10.0.0.1/eportal/index.jsp?wlanuserip=1.2.3.4",
+        "u",
+        "p",
+        query_string="wlanuserip=1.2.3.4",
+        timeout=1.0,
+        stop=stop,
+    )
+    assert state == "error" and "停止指令" in message
+    assert len(calls) == 1

@@ -84,10 +84,10 @@ class _PortalDefaults:
     def __getattr__(self, name: str):  # noqa: ANN204
         return getattr(self._real, name)
 
-    def session_state(self, account, store=None, timeout: float = 1.5):  # noqa: ANN001, ANN201
+    def session_state(self, account, store=None, timeout: float = 1.5, stop=None):  # noqa: ANN001, ANN201
         current = self._real.session_state
         if current is not self._original_session_state:
-            return current(account, store=store, timeout=timeout)
+            return current(account, store=store, timeout=timeout, stop=stop)
         return False, "无会话"
 
 
@@ -100,3 +100,93 @@ def _default_portal_session_stub(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         monitor_mod, "portal", _PortalDefaults(real, real.session_state)
     )
+
+
+@pytest.fixture(scope="session")
+def install_ps1_dryruns(tmp_path_factory: pytest.TempPathFactory) -> dict | None:
+    """一次 PowerShell 进程跑完 install.ps1 -DryRun 的三组候选探测预演。
+
+    ops-platform-7（旧版/9009 候选跳过后选中 python3、全不行时 Die）与
+    ops-platform-2（写 stderr 的候选不触发 NativeCommandError、预演不报完成）
+    原来各起一个 powershell.exe 跑近乎相同的 run_two.ps1（两例合计约 4.5 秒）。
+    两边需要的输入只差「候选往 stdout 还是 stderr 写」，合并成一个进程三次调用：
+      good  ：py 3.9.7（stdout, 0）→ python 写 stderr 且 9009 → python3 3.12.4
+      old   ：只有 py 3.8.1（stdout, 0），所有候选都低于 3.10
+      broken：只有 py 写 stderr 且退出 103（模拟没装解释器的 py 启动器）
+
+    返回 {"codes": {name: rc}, "outputs": {name: text}}；没装 PowerShell 或非
+    Windows 时返回 None，由用例 skip。
+    """
+    import os
+    import shutil
+    import subprocess
+
+    exe = shutil.which("powershell") or shutil.which("pwsh")
+    if not exe or os.name != "nt":
+        return None
+
+    root = Path(__file__).resolve().parents[3]
+    script = root / "install.ps1"
+    tmp = tmp_path_factory.mktemp("install_ps1_dryrun")
+
+    good = tmp / "good"
+    good.mkdir()
+    (good / "py.cmd").write_text("@echo off\r\necho Python 3.9.7\r\nexit /b 0\r\n", encoding="ascii")
+    # 模拟 Store 占位的 python：往 stderr 写「Python was not found」并返回 9009
+    (good / "python.cmd").write_text(
+        "@echo off\r\necho Python was not found 1>&2\r\nexit /b 9009\r\n", encoding="ascii"
+    )
+    (good / "python3.cmd").write_text(
+        "@echo off\r\necho Python 3.12.4\r\nexit /b 0\r\n", encoding="ascii"
+    )
+    old = tmp / "old"
+    old.mkdir()
+    (old / "py.cmd").write_text(
+        "@echo off\r\necho Python 3.8.1\r\nexit /b 0\r\n", encoding="ascii"
+    )
+    broken = tmp / "broken"
+    broken.mkdir()
+    # 模拟没装解释器的 py 启动器：写 stderr、退出码 103
+    (broken / "py.cmd").write_text(
+        "@echo off\r\necho No Python installed 1>&2\r\nexit /b 103\r\n", encoding="ascii"
+    )
+
+    def ps_sq(value: Path | str) -> str:
+        return str(value).replace("'", "''")
+
+    cases = [("good", good), ("old", old), ("broken", broken)]
+    lines = ["$ErrorActionPreference = 'Continue'"]
+    for name, bindir in cases:
+        out = tmp / f"{name}.txt"
+        lines.extend(
+            [
+                f"$env:PATH = '{ps_sq(bindir)}'",
+                (
+                    f"$out = & '{ps_sq(script)}' -DryRun "
+                    f"-InstallDir '{ps_sq(tmp / ('inst-' + name))}' *>&1 | Out-String"
+                ),
+                "$code = $LASTEXITCODE",
+                f"[IO.File]::WriteAllText('{ps_sq(out)}', $out, [Text.Encoding]::UTF8)",
+                f"Write-Output ('CODE|{name}|' + $code)",
+            ]
+        )
+    wrapper = tmp / "run_three.ps1"
+    wrapper.write_text("\n".join(lines) + "\n", encoding="utf-8-sig")
+
+    proc = subprocess.run(
+        [exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(wrapper)],
+        capture_output=True,
+        timeout=120,
+    )
+    assert proc.returncode == 0, (proc.stdout or b"") + (proc.stderr or b"")
+    codes: dict[str, int] = {}
+    for raw in (proc.stdout or b"").decode("utf-8", errors="replace").splitlines():
+        line = raw.strip()
+        if line.startswith("CODE|"):
+            _, name, code = line.split("|", 2)
+            codes[name] = int(code)
+    outputs = {
+        name: (tmp / f"{name}.txt").read_text(encoding="utf-8-sig", errors="replace")
+        for name, _ in cases
+    }
+    return {"codes": codes, "outputs": outputs}

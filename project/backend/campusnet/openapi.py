@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import copy
 import re
 from typing import Any, Iterable
 
@@ -99,13 +100,98 @@ _SUMMARIES: dict[tuple[str, str], str] = {
 
 #: 通用错误响应（审查 cli-api-11：响应状态码不能再是一套手写的 200/400/401/403/500）。
 #: 413 来自分发层对所有请求的 1 MiB 请求体上限，任何操作都可能遇到。
+#: 405 来自分发层对「路径存在但方法不支持」的拒绝（审查 cli-api-4）。
 _BASE_RESPONSES: dict[str, str] = {
     "400": "参数错误",
     "401": "需要控制台令牌",
     "403": "跨来源请求被拒绝",
+    "405": "该路径不支持此 HTTP 方法",
     "413": "请求体超过 1 MiB 上限",
     "500": "服务端错误",
 }
+
+
+def _q(
+    name: str,
+    schema_type: str,
+    description: str,
+    *,
+    default: Any = None,
+    minimum: float | None = None,
+    maximum: float | None = None,
+) -> dict[str, Any]:
+    """构造一个 in=query 的参数声明（审查 cli-api-4）。"""
+    schema: dict[str, Any] = {"type": schema_type}
+    if default is not None:
+        schema["default"] = default
+    if minimum is not None:
+        schema["minimum"] = minimum
+    if maximum is not None:
+        schema["maximum"] = maximum
+    return {"name": name, "in": "query", "required": False, "schema": schema, "description": description}
+
+
+#: 各路由实际从 URL query 读取的参数（与 server.py 的处理函数一一对应；审查 cli-api-4）。
+#: 以前契约里只有 path 参数，按契约生成的客户端/校验器拿不到任何 query 定义。
+_QUERY_PARAMETERS: dict[tuple[str, str], list[dict[str, Any]]] = {
+    ("GET", "/api/probe"): [
+        _q("url", "string", "探活地址，留空用默认探活源"),
+        _q("timeout", "number", "超时秒数（0.5–30，默认 5）", default=5, minimum=0.5, maximum=30),
+    ],
+    ("GET", "/api/detect-portal"): [
+        _q("url", "string", "用于识别门户跳转的探活地址"),
+    ],
+    ("GET", "/api/discover"): [
+        _q("seed", "string", "探测种子地址，留空用默认探活地址"),
+        _q("timeout", "number", "超时秒数（0.5–30，默认 4）", default=4, minimum=0.5, maximum=30),
+        _q("scan", "boolean", "是否顺便扫描网关（默认 true）", default=True),
+    ],
+    ("GET", "/api/progress"): [
+        _q("seq", "integer", "上次收到的进度序号，只返回新增部分（默认 0）", default=0),
+        _q("account_id", "integer", "只取某个账号的进度"),
+        _q("latest", "boolean", "改为取最近若干条，而不是按 seq 增量"),
+        _q("limit", "integer", "配合 latest 的条数（1–1000，默认 30）", default=30, minimum=1, maximum=1000),
+    ],
+    ("GET", "/api/events"): [
+        _q("limit", "integer", "最多返回条数（1–2000，默认 200）", default=200, minimum=1, maximum=2000),
+        _q("account_id", "integer", "只取某个账号的事件"),
+    ],
+    ("GET", "/api/failover"): [
+        _q("target", "string", "探测目标 host:port（默认 www.baidu.com:443）"),
+        _q("probe", "boolean", "逐个绑定出口做 TCP 探测（默认 false）", default=False),
+        _q("all", "boolean", "包含虚拟网卡（VPN/TUN）（默认 false）", default=False),
+    ],
+    ("GET", "/api/quality"): [
+        _q("limit", "integer", "最多返回采样条数（1–2000，默认 60）", default=60, minimum=1, maximum=2000),
+        _q("minutes", "integer", "回看窗口分钟数（1–10080，默认 60）", default=60, minimum=1, maximum=10080),
+    ],
+    ("GET", "/api/speed/history"): [
+        _q("limit", "integer", "最多返回条数（1–2000，默认 50）", default=50, minimum=1, maximum=2000),
+    ],
+    ("GET", "/api/egress"): [
+        _q("timeout", "number", "每个 STUN 服务器超时秒数（0.5–5，默认 1.5）", default=1.5, minimum=0.5, maximum=5),
+    ],
+    ("GET", "/api/usage"): [
+        _q("account", "integer", "只查某个账号（省略查全部）"),
+        _q("timeout", "number", "门户查询超时秒数（1–20，默认 6）", default=6, minimum=1, maximum=20),
+    ],
+    ("GET", "/api/usage/history"): [
+        _q("account", "integer", "只查某个账号的采样历史"),
+        _q("limit", "integer", "最多返回条数（1–2000，默认 20）", default=20, minimum=1, maximum=2000),
+    ],
+    ("GET", "/api/usage/summary"): [
+        _q("account", "integer", "只汇总某个账号的今日用量"),
+    ],
+    ("GET", "/api/diagnose"): [
+        _q("mtu", "boolean", "是否追加 RFC 1191 路径 MTU 探测（1/true 开启）", default=False),
+        _q("mtu_target", "string", "MTU 探测目标，留空用默认网关"),
+    ],
+}
+
+
+def _query_parameters(method: str, path: str) -> list[dict[str, Any]]:
+    """该路由声明的 query 参数（深拷贝，避免调用方改到共享定义）。"""
+    return copy.deepcopy(_QUERY_PARAMETERS.get((method, path), []))
 
 #: 返回 201 的创建类路由；其余成功均为 200。
 _CREATED_ROUTES = frozenset(
@@ -132,7 +218,13 @@ _EXTRA_RESPONSES: dict[tuple[str, str], dict[str, str]] = {
     ("DELETE", "/api/devices/{id}"): {"404": "设备不存在"},
     ("POST", "/api/devices/{id}/wake"): {"404": "设备不存在"},
     ("POST", "/api/pair/claim"): {"429": "尝试次数过多，请稍后再试"},
-    ("POST", "/api/failover/switch"): {"404": "没有匹配的出口网卡"},
+    # 审查 cli-api-4：failover 的 403 不只表示跨来源被拒，也含「需要管理员权限」
+    # （server 把 FailoverError.needs_admin 映射成 403）。
+    ("POST", "/api/failover/switch"): {
+        "403": "需要管理员权限，或跨来源请求被拒绝",
+        "404": "没有匹配的出口网卡",
+    },
+    ("POST", "/api/failover/restore"): {"403": "需要管理员权限，或跨来源请求被拒绝"},
     ("POST", "/api/plugins/run"): {"404": "插件不存在"},
 }
 
@@ -149,7 +241,8 @@ def _responses(method: str, path: str) -> dict[str, Any]:
     for code, description in _BASE_RESPONSES.items():
         responses[code] = {"description": description}
     for code, description in _EXTRA_RESPONSES.get((method, path), {}).items():
-        responses.setdefault(code, {"description": description})
+        # 专属说明覆盖通用说明（如 failover 的 403 同时含「需要管理员权限」）。
+        responses[code] = {"description": description}
     return responses
 
 
@@ -200,7 +293,7 @@ def build(routes: Iterable[tuple[str, str]]) -> dict[str, Any]:
             "tags": [_tag(path)],
             "responses": _responses(method, path),
         }
-        parameters = _path_parameters(target)
+        parameters = _path_parameters(target) + _query_parameters(method, path)
         if parameters:
             operation["parameters"] = parameters
         if method.lower() in _BODY_METHODS:

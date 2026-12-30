@@ -363,11 +363,30 @@ $('btnProbe').onclick = async () => {
     toast(`探测地址要以 http:// 或 https:// 开头：${badProbe}`, 'err');
     return;
   }
+  // 审查 extension-mobile-5：只对已保存配置里的源申请主机权限。对文本框里尚未保存
+  // 的地址直接 request，用户放弃保存或改掉地址后这些源永远留在扩展上——saveSettings
+  // 的 stale 回收与 btnReset 都只按存储里的 oldOrigins 回收，覆盖不到探测授权。
+  const origins = originPatterns(urls);
+  let savedOrigins = [];
+  try {
+    const saved = await chrome.storage.local.get(['portalUrl', 'probeUrls']);
+    savedOrigins = originPatterns([
+      saved.portalUrl || '',
+      ...(Array.isArray(saved.probeUrls) ? saved.probeUrls : []),
+    ]);
+  } catch {
+    savedOrigins = [];
+  }
+  const unsaved = origins.filter(o => !savedOrigins.includes(o));
+  if (unsaved.length) {
+    $('probeResult').textContent =
+      `这些地址尚未保存授权：${unsaved.join('、')}——请先点「保存设置」并允许授权，再测试探测`;
+    return;
+  }
   // 审查 extension-mobile-6：新装时 host_permissions 只有本地服务回环，跨源
   // fetch 在用户点「保存设置」授权这些地址之前必被 CORS 拦成 Failed to fetch。
   // 点击手势内先按当前输入申请一次权限；拿不到就明确提示「先保存授权」，
   // 别让人误以为探测地址或网络有问题。
-  const origins = originPatterns(urls);
   if (origins.length && chrome.permissions && chrome.permissions.request) {
     try {
       const granted = await chrome.permissions.request({ origins });

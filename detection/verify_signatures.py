@@ -99,6 +99,12 @@ def _scoped(rule: dict, event: dict) -> bool:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # 审查 detection-audit-12：西文代码页/重定向输出下中文 print 不能 UnicodeEncodeError
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError, OSError):
+            pass
     parser = argparse.ArgumentParser(description="Sigma 规则离线回放")
     parser.add_argument("--rules", default=str(DEFAULT_RULES))
     parser.add_argument("--fixtures", default=str(DEFAULT_FIXTURES))

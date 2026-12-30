@@ -309,18 +309,45 @@ SENSITIVE_KEY_HINTS: tuple[str, ...] = (
     "cookie",
     "user_account",
 )
-# 键名两侧允许成对引号（JSON 的 "passwd":"x" 或 {'token': 'x'}），打码时保留原来的引号
-# 形态；前缀限定在分隔符上，避免从长标识符中间起匹配。值可以是占位符 [[...]]、带引号
-# 字符串（允许转义）或不含空白的裸值。
-SENSITIVE_KV_RE = re.compile(
-    r"(?i)(?P<prefix>^|[?&\s;,\{\}\[\]])"
-    r"(?P<q>[\"']?)"
-    r"(?P<key>[A-Za-z0-9_.-]*(?:"
+# 键名两侧允许成对引号（JSON 的 "passwd":"x" 或 {'token': 'x'}，以及 JSON 转义后的
+# \"token\": \"x\"），打码时保留原来的引号形态；前缀放宽成「前一字符不是
+# [A-Za-z0-9_]」：( ) # / 引号等分隔符都算键边界。值可以是占位符 [[...]]、成对引号
+# 串（允许转义）、未闭合引号（截断的门户响应/错误消息，比如 {"token":"AAAA 或
+# {'token': 'AAAA，一直遮到行尾）或不含空白/右括号的裸值；分隔符补了全角冒号/等号与
+# URL 编码的 %3D，PHP 风格参数（user[passwd]=x）在键名后允许补一个 ]。
+_SENSITIVE_KEY_TAIL = r"[A-Za-z0-9_.-]*"
+_SENSITIVE_KEY_PATTERN = (
+    _SENSITIVE_KEY_TAIL
+    + r"(?:"
     + "|".join(re.escape(hint) for hint in SENSITIVE_KEY_HINTS)
-    + r")[A-Za-z0-9_.-]*)"
-    r"(?P=q)"
-    r"(?P<sep>\s*[=:]\s*)"
-    r"(?P<val>\[\[[A-Za-z0-9_]+\]\]|(?P<vq>[\"'])(?:\\.|(?!(?P=vq)).)*(?P=vq)|[^\s&;,#\"']+)"
+    + r")"
+    + _SENSITIVE_KEY_TAIL
+)
+# 引号可以是裸引号，也可以是 JSON 转义后的 \" / \'；未闭合分支的 . 不匹配换行，
+# 所以最多遮到行尾，不会把后面的正常日志一起吃掉。
+_SENSITIVE_VALUE_PATTERN = (
+    r"\[\[[A-Za-z0-9_]+\]\]"
+    r"|(?P<vq>(?:\\?[\"']))(?:(?!(?P=vq))(?:\\\\.|.))*(?P=vq)"
+    r"|(?P<vq_open>(?:\\?[\"']))(?:(?!(?P=vq_open))(?:\\\\.|.))*"
+    r"|[^\s&;,#\"')]+"
+)
+SENSITIVE_KV_RE = re.compile(
+    # 键边界用零宽负向后行断言：不消耗边界字符，上一处匹配（如 passwd: {）结束在
+    # 引号前时，后面的 'token': '... 仍能单独起匹配。
+    r"(?i)(?<![A-Za-z0-9_])"
+    r"(?P<q>(?:\\?[\"'])?)"
+    r"(?P<key>" + _SENSITIVE_KEY_PATTERN + r")"
+    r"(?P=q)(?P<rb>\])?"
+    r"(?P<sep>\s*(?:[=:：＝]|%3[Dd])\s*)"
+    r"(?P<val>" + _SENSITIVE_VALUE_PATTERN + r")"
+)
+# 命令行回显的 `--passwd <值>`：只有带 -- 前缀、用空白分隔时才按敏感键处理，
+# 避免把普通英文（"session expired"）当成键值对；`--passwd=<值>` 仍由上面那条匹配。
+SENSITIVE_FLAG_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_-])"
+    r"(?P<key>--" + _SENSITIVE_KEY_PATTERN + r")"
+    r"(?P<sep>\s+)"
+    r"(?P<val>" + _SENSITIVE_VALUE_PATTERN + r")"
 )
 
 
@@ -337,38 +364,51 @@ def mask_name(name: str) -> str:
 def scrub_kv(text: str, *, mask: str = _MASK) -> tuple[str, bool]:
     """把文本里敏感键名对应的值换成 mask，返回 (新文本, 是否改动)。
 
-    审查 security-surface-2：这是「敏感键值脱敏」的唯一实现——stealth.redact、
-    capture._scrub_kv（mask="***"）、storage.add_event、logging_setup 与 bundle
-    都走这里，不再各维护半份词表。已是占位符（[[...]]）或已打码（*** / mask）
-    的值原样保留，避免二次处理。
+    审查 security-surface-2 / security-surface-8：这是「敏感键值脱敏」的唯一实现——
+    stealth.redact、capture._scrub_kv（mask="***"）、storage.add_event、
+    logging_setup 与 bundle 都走这里，不再各维护半份词表。已是占位符（[[...]]）或
+    已打码（*** / mask）的值原样保留，避免二次处理。未闭合的引号值（截断的 JSON
+    或 dict repr）只保留开引号，一直遮到行尾。
     """
-    changed = False
+    state = [False]
 
     def repl(match: re.Match[str]) -> str:
-        nonlocal changed
-        quote = match.group("q") or ""
-        val_quote = match.group("vq") or ""
-        value = match.group("val")
-        inner = value[1:-1] if val_quote else value
+        groups = match.groupdict()
+        quote = groups.get("q") or ""
+        val_quote = groups.get("vq") or groups.get("vq_open") or ""
+        value = groups.get("val") or ""
+        unclosed = groups.get("vq_open") is not None
+        if unclosed:
+            inner = value[len(val_quote) :]
+        elif val_quote:
+            inner = value[len(val_quote) : -len(val_quote)]
+        else:
+            inner = value
         if inner.startswith("[[") or inner == "***" or inner == mask:
             return match.group(0)
-        changed = True
+        state[0] = True
+        closing = "" if unclosed else val_quote
         return (
-            match.group("prefix")
+            groups.get("prefix", "")
             + quote
-            + match.group("key")
+            + groups.get("key", "")
             + quote
-            + match.group("sep")
+            + (groups.get("rb") or "")
+            + groups.get("sep", "")
             + val_quote
             + mask
-            + val_quote
+            + closing
         )
 
     out = SENSITIVE_KV_RE.sub(repl, text)
-    return out, changed
+    out = SENSITIVE_FLAG_RE.sub(repl, out)
+    return out, state[0]
 _SENSITIVE_QUERY_RE = re.compile(
     r"(?i)([?&](?:passwd|upass|user_pass|user_password|password|pwd|token|api[_-]?key|rcn|chksum|info|challenge|"
-    r"user_account|user_pass|userId|user_name)=)[^&#\s]+"
+    r"user_account|user_pass|userId|user_name|"
+    # 审查 security-surface-10：门户回跳票据/签名/会话与内网地址参数同样按敏感处理，
+    # 否则日志尾部与普通 URL 里的这些查询串会原样落进排查包。
+    r"ticket|sign|signature|code|sid|wlanuserip|wlanacip|wlanusermac)=)[^&#\s]+"
 )
 _PORTAL_QUERY_RE = re.compile(
     r"(?i)(https?://[^\s?]+(?:/eportal/[^\s?]*|/cgi-bin/[a-z_]+))\?[^\s)]+"

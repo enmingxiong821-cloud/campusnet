@@ -590,3 +590,191 @@ def test_lp16_capture_login_rejects_unknown_method(
         acc, {"url": "http://10.0.0.1/api/login", "method": "TRACE"}, timeout=1.0
     )
     assert result.state == "error" and "方法" in result.message
+
+
+# ---------- 审查 review5 login-protocols-10：http→https 自签重定向 / action 为 https ----------
+
+
+class _HttpsPortalHandler:
+    pass
+
+
+def _https_portal_handler():
+    from http.server import BaseHTTPRequestHandler
+
+    class _Handler(BaseHTTPRequestHandler):
+        form_action = "/do"
+        seen_post: list = []
+
+        def _send(self, status: int, body: str, location: str = "") -> None:
+            raw = body.encode("utf-8")
+            self.send_response(status)
+            if location:
+                self.send_header("Location", location)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self) -> None:  # noqa: N802
+            form = (
+                f'<form action="{type(self).form_action}" method="post">'
+                '<input name="DDDDD" type="text">'
+                '<input type="password" name="upass"></form>'
+            )
+            self._send(200, form)
+
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length") or 0)
+            self.rfile.read(length)
+            type(self).seen_post.append(self.path)
+            self._send(200, '{"result":1}')
+
+        def log_message(self, *args) -> None:  # noqa: ANN002
+            return
+
+    return _Handler
+
+
+def _start_https_server(handler_cls):
+    import shutil
+    import ssl
+    import tempfile
+    import threading
+    from http.server import ThreadingHTTPServer
+    from pathlib import Path
+
+    from campusnet import selfcert
+
+    cert_pem, key_pem = selfcert.generate_self_signed(bits=2048)
+    tmp = tempfile.mkdtemp(prefix="campusnet_tls_")
+    cert = Path(tmp) / "cert.pem"
+    key = Path(tmp) / "key.pem"
+    cert.write_text(cert_pem, encoding="ascii")
+    key.write_text(key_pem, encoding="ascii")
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.load_cert_chain(str(cert), str(key))
+    httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+    thread = threading.Thread(
+        target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    )
+    thread.start()
+    return httpd, thread, tmp, shutil
+
+
+def test_http_login_follows_https_self_signed_redirect(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """http 门户 302 到 https 自签：登录不能卡在 CERTIFICATE_VERIFY_FAILED。"""
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    https_cls = _https_portal_handler()
+    httpsd, thread, tmp, shutil = _start_https_server(https_cls)
+    httpd = None
+    rthread = None
+    try:
+        target = f"https://127.0.0.1:{httpsd.server_address[1]}/login"
+
+        class _Redirect(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                self.send_response(302)
+                self.send_header("Location", target)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *args) -> None:  # noqa: ANN002
+                return
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Redirect)
+        rthread = threading.Thread(
+            target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        )
+        rthread.start()
+        acc = _acc(
+            portal_url=f"http://127.0.0.1:{httpd.server_address[1]}/",
+            probe_url="http://probe.invalid/ok",
+            login_mode="http",
+        )
+        monkeypatch.setattr(
+            portal.probe_mod,
+            "probe_configured",
+            lambda *a, **k: ProbeResult(True, "online", "ok", ""),
+        )
+        result = portal.http_login(acc, timeout=5.0)
+    finally:
+        if httpd is not None:
+            httpd.shutdown()
+            httpd.server_close()
+        if rthread is not None:
+            rthread.join(timeout=5)
+        httpsd.shutdown()
+        httpsd.server_close()
+        thread.join(timeout=5)
+        shutil.rmtree(tmp, ignore_errors=True)
+    assert result.ok, result
+    assert https_cls.seen_post == ["/do"]
+
+
+def test_http_login_submits_to_https_action_without_cert_check(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """http 门户页里的表单 action 是 https 自签：提交同样要跳过证书校验。"""
+    https_cls = _https_portal_handler()
+    httpsd, thread, tmp, shutil = _start_https_server(https_cls)
+    try:
+        port = httpsd.server_address[1]
+        page = (
+            f'<form action="https://127.0.0.1:{port}/do" method="post">'
+            '<input name="DDDDD" type="text">'
+            '<input name="password" name="upass"></form>'
+        )
+        acc = _acc(
+            portal_url="http://10.0.0.1/login",
+            probe_url="http://probe.invalid/ok",
+            login_mode="http",
+        )
+        monkeypatch.setattr(portal, "_fetch_follow", lambda *a, **k: (200, page, acc.portal_url, {}))
+        monkeypatch.setattr(
+            portal.probe_mod,
+            "probe_configured",
+            lambda *a, **k: ProbeResult(True, "online", "ok", ""),
+        )
+        result = portal.http_login(acc, timeout=5.0)
+    finally:
+        httpsd.shutdown()
+        httpsd.server_close()
+        thread.join(timeout=5)
+        shutil.rmtree(tmp, ignore_errors=True)
+    assert result.ok, result
+    assert https_cls.seen_post == ["/do"]
+
+
+# ---------- 审查 review5 login-protocols-3：包装函数把 stop 传进协议实现 ----------
+
+
+@pytest.mark.parametrize("mode", ["drcom", "eportal", "ruijie"])
+def test_protocol_wrappers_forward_stop(monkeypatch, mode: str) -> None:
+    import threading
+
+    from campusnet import drcom as drcom_mod
+    from campusnet import eportal as eportal_mod
+    from campusnet import ruijie as ruijie_mod
+
+    seen: dict = {}
+
+    def fake(*a, **k):  # noqa: ANN002, ANN003
+        seen.update(k)
+        return "failed", "密码错误", ""
+
+    module = {"drcom": drcom_mod, "eportal": eportal_mod, "ruijie": ruijie_mod}[mode]
+    monkeypatch.setattr(module, "login", fake)
+    stop = threading.Event()
+    acc = _acc(login_mode=mode, portal_url="http://10.0.0.1/eportal/portal/login")
+    try:
+        getattr(portal, f"{mode}_login")(acc, stop=stop)
+    finally:
+        portal._PAGE_HINTS.clear()
+    assert seen.get("stop") is stop

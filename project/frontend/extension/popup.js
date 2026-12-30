@@ -88,6 +88,7 @@ async function refresh() {
     const { events = [] } = await chrome.storage.local.get(['events']);
 
     const dot = $('dot');
+    const on = !!settings.enabled;
     if (state.checking) {
       dot.className = 'dot busy';
       say('检测中…');
@@ -98,11 +99,15 @@ async function refresh() {
       dot.className = 'dot off';
       say(state.lastMessage || '网络已断', 'err');
     } else {
+      // 审查 extension-mobile-4：监控已开（settings.enabled）但首轮还没有定论时
+      // state.online 仍是 null——本地服务 busy、结果全是 skipped/paused/unknown、
+      // 缺主机权限或探测地址无效都会沿用上一轮值并在 state.lastMessage 里说明原因。
+      // 这时正文不能写「监控未开启」（按钮已是「停止监控」，说法自相矛盾），
+      // 要把 lastMessage 里的权限/地址提示显示出来。
       dot.className = 'dot';
-      say('监控未开启');
+      say(on ? (state.lastMessage || '等待首轮检测…') : '监控未开启');
     }
 
-    const on = !!settings.enabled;
     const btn = $('btnToggle');
     btn.textContent = on ? '停止监控' : '开启监控';
     btn.className = on ? 'danger grow' : 'on grow';

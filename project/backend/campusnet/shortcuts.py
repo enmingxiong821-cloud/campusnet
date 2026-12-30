@@ -163,6 +163,36 @@ def elevated_powershell_arguments(script: str) -> str:
     return "-NoProfile -EncodedCommand " + _encoded_command(script)
 
 
+def _escape_cmd_command_line(command: str) -> str:
+    """转义一条 cmd.exe 命令行里的 %（以及引号外会被吃掉的 ^）。
+
+    审查 ops-platform-3：上一版（security-surface-6）按批处理文件的规则把 % 写成
+    %%——那是 .bat 的转义，而 .lnk 的 cmd /k、elevate_command_line 的 cmd /c 接的是
+    **命令行**，%% 不会被还原成 %：含单个 % 的路径（100%）被改成 100%%，含 %TEMP%
+    的路径照旧被展开。命令行的转义符是脱字符 ^：
+    - 引号外：% 写成 ^%，^ 本身双写；
+    - 引号内：cmd 的 ^ 是字面量（实测 `echo "a^%X^%b"` 原样把 ^ 打出来），
+      必须先闭合引号、写 ^%，再重新打开引号。
+    实测 cmd.exe：`"C:\\100"^%"TEMP"^%` 到达子进程的正是字面量 `C:\\100%TEMP%`；
+    配合 _cmd_command 外层再包的一对引号（cmd /? 规则 2 会先剥掉它们）成立。
+    引号外的 & | > < 不在这里转义：调用方（cli/net.py 的提权）本来就靠这些
+    重定向符把输出写入日志文件。
+    """
+    escaped: list[str] = []
+    in_quotes = False
+    for char in str(command):
+        if char == '"':
+            in_quotes = not in_quotes
+            escaped.append(char)
+        elif char == "%":
+            escaped.append('"^%"' if in_quotes else "^%")
+        elif char == "^" and not in_quotes:
+            escaped.append("^^")
+        else:
+            escaped.append(char)
+    return "".join(escaped)
+
+
 def _cmd_command(switch: str, command: str) -> str:
     """把一条命令拼成 cmd.exe 的 /c 或 /k 参数，并再包一层双引号。
 
@@ -172,12 +202,11 @@ def _cmd_command(switch: str, command: str) -> str:
     "C:\\Program Files\\..." 就被截成 C:\\Program，命令根本起不来。外层再包
     一对引号后，cmd 剥掉的正好是这层壳，里面的命令行原样保留。
 
-    审查 security-surface-6：cmd.exe 在双引号内照样展开 %NAME%（实测
-    `cmd /c "echo 100%TEMP%X"` 会把 %TEMP% 展开成当前用户临时目录），所以和
-    bootstart.windows_launcher_text 一样把 % 写成 %%——安装路径/解释器路径
-    里含 % 时，快捷方式实际执行的命令行才不会被 cmd 改写。
+    审查 ops-platform-3（security-surface-6 / security-surface-13 的回归）：
+    命令行里的 % 不能用 %% 转义（那是批处理规则，命令行里 %% 原样留存），
+    改用 _escape_cmd_command_line 的脱字符写法，实测 cmd.exe 还原出原始参数。
     """
-    return switch + ' "' + str(command).replace("%", "%%") + '"'
+    return switch + ' "' + _escape_cmd_command_line(command) + '"'
 
 
 def _wrap_cmd_switch(arguments: str) -> str:

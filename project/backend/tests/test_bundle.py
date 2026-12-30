@@ -347,3 +347,117 @@ def test_build_bundle_masks_orphan_event_account_prefixes(store, tmp_path, monke
     assert "李四" not in events_text and "20231234567" not in events_text
     assert "20239999999" not in events_text
     assert bundle._mask_username("20239999999") in events_text
+
+
+# ------ review5 security-surface-6 / security-surface-7 / security-surface-9 / security-surface-10 ------
+
+
+def test_redact_extra_fields_uses_shared_sensitive_hints() -> None:
+    """security-surface-6：extra_fields 的键名词表与 stealth 落盘/事件正文同口径。"""
+    account = bundle._redact_account(
+        {
+            "username": "u1",
+            "extra_fields": {
+                "pass": "PW12345",
+                "wlan_user_pass": "PW12345",
+                "auth_ticket": "ST-999",
+                "session_id": "SESS-999",
+                "credential": "C-1",
+                "user_account": "20231234567",
+                "Authorization": "Bearer TOK",
+                "chksum": "abc",
+                "capture": "{}",
+                "match_ssid": "CAMPUS",
+            },
+        }
+    )
+    extra = account["extra_fields"]
+    for key in (
+        "pass",
+        "wlan_user_pass",
+        "auth_ticket",
+        "session_id",
+        "credential",
+        "user_account",
+        "Authorization",
+        "chksum",
+        "capture",
+    ):
+        assert extra[key] == "***", key
+    assert extra["match_ssid"] == "CAMPUS"
+    blob = json.dumps(account, ensure_ascii=False)
+    for leaked in ("PW12345", "ST-999", "SESS-999", "C-1", "20231234567", "Bearer TOK"):
+        assert leaked not in blob, leaked
+
+
+def test_bundle_redacts_even_when_stealth_redact_off(tmp_path, monkeypatch) -> None:  # noqa: ANN001
+    """security-surface-7：stealth_redact=false 时排查包/日志尾部仍然脱敏。"""
+    from pathlib import Path
+
+    from campusnet import stealth
+
+    stealth.configure(redact=False)
+    home = str(Path.home())
+    text = (
+        "门户返回 {MD5}deadbeef1234 来自 "
+        f"{home}\\Desktop\\x\\campusnet.log token=TK99 http://1.2.3.4/login?ticket=ST-1"
+    )
+    for out in (bundle._redact_event_text(text, {}), bundle._redact_log_text(text)):
+        assert "deadbeef1234" not in out and "TK99" not in out and "ST-1" not in out
+        assert home not in out and "~" in out
+
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    monkeypatch.setenv("CAMPUSNET_LOG_DIR", str(logs))
+    (logs / "campusnet-2026-12-27.log").write_text(text + "\n", encoding="utf-8")
+    result = bundle.build_bundle(tmp_path / "off.zip", lines=10)
+    tail = _read_zip(result["path"])["logs/campusnet-2026-12-27.log"]
+    assert "deadbeef1234" not in tail and "TK99" not in tail and home not in tail
+
+
+def test_redact_log_text_masks_account_names_and_url_queries() -> None:
+    """security-surface-9 / 10：日志尾部同样打码账号名、去掉 URL 查询串。"""
+    name_map = {"20231234567": bundle._mask_username("20231234567")}
+    out = bundle._redact_log_text(
+        "[ OK ] 探活 20231234567: online - Microsoft Connect Test", name_map
+    )
+    assert "20231234567" not in out
+    assert bundle._mask_username("20231234567") in out
+    assert "探活" in out and "online" in out
+
+    cases = (
+        "[ OK ] 探活 x: redirected - HTTP 302 -> http://10.0.0.1/login?ticket=ST-12345&sign=abc",
+        "门户 URL：http://10.0.0.1/portal?sessionid=SESS-123&code=CODE-9",
+        "http://10.0.0.1/srun_portal_pc?ac_id=1&theme=pro",
+    )
+    for text in cases:
+        out = bundle._redact_log_text(text)
+        assert "?" not in out, out
+        for leaked in ("ST-12345", "sign=abc", "CODE-9", "ac_id=1", "theme=pro"):
+            assert leaked not in out, leaked
+
+
+def test_bundle_logs_tail_masks_account_name_from_doctor_output(
+    store, tmp_path, monkeypatch  # noqa: ANN001
+) -> None:
+    """security-surface-9：doctor 的「探活 学号」经 print 落进日志，bundle 日志尾部也要遮。"""
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    monkeypatch.setenv("CAMPUSNET_LOG_DIR", str(logs))
+    account = Account(
+        name="宿舍",
+        portal_url="http://10.0.0.1/",
+        username="20231234567",
+        password="pw",
+    )
+    store.add_account(account)
+    (logs / "campusnet-2026-12-27.log").write_text(
+        "[ OK ] 探活 20231234567: online - Microsoft Connect Test\n"
+        "print token=LOGFILE-TOKEN\n",
+        encoding="utf-8",
+    )
+    result = bundle.build_bundle(tmp_path / "doc-logs.zip", store=store, lines=10)
+    tail = _read_zip(result["path"])["logs/campusnet-2026-12-27.log"]
+    assert "20231234567" not in tail
+    assert bundle._mask_username("20231234567") in tail
+    assert "LOGFILE-TOKEN" not in tail

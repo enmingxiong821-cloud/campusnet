@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -134,6 +136,172 @@ def test_release_accepts_prerelease_tag_and_marks_prerelease() -> None:
         assert re.sub(r"[-.](alpha|beta|rc)[-.0-9]*$", "", tag) == base
 
 
+def test_apk_artifact_name_matches_release_expectation_for_prerelease_tags() -> None:
+    """round5 dev-process-1：build-apk 的 APK 命名必须与 release job 的期望同源。
+
+    原来 build-apk 用 campusnet.__version__（verify 只接受纯 x.y.z）命名 APK，
+    release job 却按带 rc/beta 后缀的 GITHUB_REF_NAME#v 去找 campusnet-${VERSION}.apk：
+    任何预发布 tag 都必卡在「缺少安卓安装包」，工作流自己推荐的 rc 演练链路走不通。
+    """
+    release = _load_workflow("release.yml")["jobs"]
+    apk_step = next(
+        step for step in release["build-apk"]["steps"] if step.get("name") == "构建 APK"
+    )
+    run = str(apk_step["run"])
+    lines = [line.strip() for line in run.splitlines()]
+    # tag 触发用 ${GITHUB_REF_NAME#v}（含 rc/beta 后缀）；只有 workflow_dispatch
+    # 干跑（GITHUB_REF_TYPE 不是 tag）才回退到代码里的 __version__。
+    tag_branch = lines.index('if [ "$GITHUB_REF_TYPE" = "tag" ]; then')
+    assert lines[tag_branch + 1] == 'VERSION="${GITHUB_REF_NAME#v}"', (
+        "build-apk 在 tag 触发时必须用 tag 版本（含预发布后缀）命名 APK"
+    )
+    else_index = lines.index("else", tag_branch)
+    assert "campusnet.__version__" in lines[else_index + 1], (
+        "只有非 tag（workflow_dispatch 干跑）才回退到 __version__"
+    )
+    assert lines[else_index + 2] == "fi"
+    assert '"../../out/campusnet-${VERSION}.apk"' in run
+
+    publish_step = next(
+        step for step in release["release"]["steps"] if step.get("name") == "发布"
+    )
+    publish_run = str(publish_step["run"])
+    assert 'VERSION="${GITHUB_REF_NAME#v}"' in publish_run
+    assert "dist/apk/campusnet-${VERSION}.apk" in publish_run
+    assert '"campusnet-${VERSION}.apk"' in publish_run
+
+    # 在真实 sh 里跑一遍 build-apk 的版本解析分支：预发布 tag 下产出名必须与
+    # release job 的期望名一致（旧实现产出 2.19.0，期望 2.19.0-rc1，必挂）。
+    sh = shutil.which("sh")
+    if sh is not None:
+        block = "\n".join(lines[tag_branch : else_index + 3])
+        for tag in ("v2.19.0", "v2.19.0-rc1", "v2.19.0-beta.2"):
+            env = dict(os.environ)
+            env.update({"GITHUB_REF_TYPE": "tag", "GITHUB_REF_NAME": tag})
+            proc = subprocess.run(
+                [sh, "-c", block + '\nprintf "%s" "$VERSION"'],
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+            )
+            assert proc.returncode == 0, proc.stderr
+            version = proc.stdout.strip()
+            assert version == tag[1:], f"{tag} 应直接剥掉 v 前缀作为 APK 版本"
+            assert f"campusnet-{version}.apk" == f"campusnet-{tag[1:]}.apk"
+
+
+def test_release_jobs_wait_for_verify_and_only_publish_on_tags() -> None:
+    """round5 dev-process-5：verify 不过不放行下游；镜像只在 tag 时推送。
+
+    原来只有 build-binary 的 needs 与 release 的 needs 集合被断言：build-apk /
+    build-image 的 needs: verify 与 release 的 if 条件删掉时守卫仍全绿。
+    """
+    jobs = _load_workflow("release.yml")["jobs"]
+    for name in ("build-binary", "build-apk", "build-image"):
+        assert jobs[name]["needs"] == "verify", f"{name} 必须 needs: verify，verify 红时不能跑"
+        cond = str(jobs[name].get("if", ""))
+        assert "startsWith(github.ref, 'refs/tags/v')" in cond, f"{name} 缺 tag 条件"
+        assert "workflow_dispatch" in cond, f"{name} 应保留 workflow_dispatch 干跑入口"
+    assert set(jobs["release"]["needs"]) == {
+        "verify",
+        "build-binary",
+        "build-image",
+        "build-apk",
+    }
+    release_if = str(jobs["release"].get("if", ""))
+    assert release_if.strip() == "startsWith(github.ref, 'refs/tags/v')", (
+        "release job 只能在 tag 上跑：删掉条件后 workflow_dispatch 干跑会拿分支名去 gh release create"
+    )
+    image_steps = jobs["build-image"]["steps"]
+    push_steps = [
+        step
+        for step in image_steps
+        if str(step.get("uses", "")).startswith("docker/build-push-action@")
+    ]
+    assert push_steps, "build-image 缺 docker/build-push-action 步骤"
+    push = str(push_steps[0].get("with", {}).get("push", "")).strip()
+    assert push == "${{ startsWith(github.ref, 'refs/tags/v') }}", (
+        "镜像 push 开关必须绑 tag：写死 true 会在 workflow_dispatch 干跑时把镜像推到 GHCR"
+    )
+    login_steps = [step for step in image_steps if step.get("name") == "登录 GHCR"]
+    assert login_steps, "build-image 缺登录 GHCR 步骤"
+    assert str(login_steps[0].get("if", "")).strip() == "startsWith(github.ref, 'refs/tags/v')", (
+        "登录 GHCR 只能在 tag 上进行"
+    )
+
+
+def test_release_source_zip_ships_plugins_referenced_by_readme() -> None:
+    """round5 dev-process-4：README 指向的 plugins/ 必须随源码 zip 发。"""
+    verify_steps = _load_workflow("release.yml")["jobs"]["verify"]["steps"]
+    collect = next(step for step in verify_steps if step.get("name") == "收集分发文件")
+    run = str(collect["run"])
+    cp_lines = [line for line in run.splitlines() if line.strip().startswith("cp -r ")]
+    assert any(" plugins " in f" {line} " for line in cp_lines), (
+        "收集分发文件的 cp -r 清单里缺 plugins（README 让用户看 plugins/README.md）"
+    )
+    assert 'test -f "dist/${NAME}/plugins/README.md"' in run, (
+        "收集后应断言 plugins/README.md 真的在包里"
+    )
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert "plugins/README.md" in readme
+    assert (ROOT / "plugins" / "README.md").is_file()
+
+
+def test_pr_template_relative_links_resolve_from_repo_root() -> None:
+    """round5 dev-process-7：PR 正文里的相对链接以仓库根解析，不能写 ../。"""
+    template = (ROOT / ".github" / "pull_request_template.md").read_text(encoding="utf-8")
+    assert "](../" not in template, "PR 正文里的 ../ 相对链接会指向仓库外（404）"
+    assert "[CONTRIBUTING.md](CONTRIBUTING.md)" in template
+    assert (ROOT / "CONTRIBUTING.md").is_file()
+
+
+def _top_level_commands(script: str) -> list[str]:
+    lines = [
+        line
+        for line in script.splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    if not lines:
+        return []
+    indent = min(len(line) - len(line.lstrip()) for line in lines)
+    return [line for line in lines if len(line) - len(line.lstrip()) == indent]
+
+
+def test_release_verify_multi_command_steps_do_not_swallow_failures() -> None:
+    """round5 dev-process-8：verify 的多命令 run 块不能依赖 Windows pwsh 的末命令退出码。
+
+    GitHub 在 pwsh 上只在脚本末尾附加 `exit $LASTEXITCODE`——只按最后一条原生
+    命令判定成败，前面失败会被后面成功的命令盖掉（manifest.json 非法 JSON、
+    pip install 失败在 Windows 三格曾因此被吞）。口径：全矩阵都跑的步骤要么只有
+    一条命令，要么显式 shell: bash（bash 模板带 -eo pipefail）；只在 ubuntu 3.12
+    单格跑的门禁走默认 bash，不受 pwsh 语义影响。
+    """
+    steps = _load_workflow("release.yml")["jobs"]["verify"]["steps"]
+    offenders = []
+    for step in steps:
+        run = step.get("run")
+        if not run:
+            continue
+        if "matrix.os ==" in str(step.get("if", "")):
+            continue
+        if str(step.get("shell", "")).strip() == "bash":
+            continue
+        commands = _top_level_commands(str(run))
+        if len(commands) > 1:
+            offenders.append(f"{step.get('name')}: {len(commands)} 条命令无 shell: bash")
+    assert not offenders, (
+        "以下 verify 步骤在 Windows 格走默认 pwsh，多命令 run 块只认最后一条的退出码：\n"
+        + "\n".join(offenders)
+    )
+    # 扩展三条命令必须各占独立 step（与 ci.yml 的 extension 作业同款）
+    names = [step.get("name") for step in steps]
+    for expected in ("扩展：后台脚本语法检查", "扩展：manifest JSON 合法性", "扩展：逻辑测试"):
+        assert expected in names, f"release verify 缺独立步骤：{expected}"
+
+
 def test_download_artifact_comment_matches_pinned_v8() -> None:
     """审查 P3-57：注释不能再说「故意留在 v4」——三处 pin 实际都是 v8。"""
     text = (WORKFLOWS / "release.yml").read_text(encoding="utf-8")
@@ -142,7 +310,12 @@ def test_download_artifact_comment_matches_pinned_v8() -> None:
 
 
 def test_secrets_history_scan_covers_same_patterns_as_current_check() -> None:
-    """审查 P3-61：历史扫描要覆盖当前文件检查的同一组敏感模式。"""
+    """审查 P3-61 + round5 dev-process-6：历史扫描要覆盖当前文件检查的同一组敏感模式。
+
+    签名材料（*.jks / *.keystore / key.properties）、移动端构建产物（*.apk /
+    *.aab）与本地运行产物（*.log / .coverage）与 release 的包内检查同口径：
+    只有把它们放进 PR/main 门禁，才能避免被 git add -f 的凭据先进入公开历史。
+    """
     text = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
     for pattern in [
         r"(^|/)\.env$",
@@ -153,8 +326,17 @@ def test_secrets_history_scan_covers_same_patterns_as_current_check() -> None:
         r"\.db-wal$",
         r"\.db-shm$",
         r"(^|/)database/backup/",
+        r"\.log$",
+        r"(^|/)\.coverage$",
+        r"(^|/)key\.properties$",
+        r"\.jks$",
+        r"\.keystore$",
+        r"\.apk$",
+        r"\.aab$",
     ]:
         assert pattern in text, f"历史扫描缺少模式 {pattern}"
+    for pattern in ["*.log", ".coverage", "key.properties", "*.jks", "*.keystore", "*.apk", "*.aab"]:
+        assert f"'{pattern}'" in text, f"当前树检查缺少模式 {pattern}"
 
 
 def test_secrets_workflow_blocks_audit_artifacts_and_host_identifiers() -> None:
@@ -470,18 +652,50 @@ def test_concurrency_does_not_cancel_latest_run_on_rerun() -> None:
     v2.17.0 发布当天实测：rerun-failed-jobs 沿用同一 concurrency group，把同分支
     eef46c6 的 CI run 取消掉。修复口径：只有 pull_request 的新推送才取消；rerun
     （run_attempt > 1）的 group 带上 run_id，不参与取消/排队。
+    round5 dev-process-2：release.yml 同样缺 run_attempt/run_id 分支，v2.18.0 的
+    macos-arm64 被 watcher 的 rerun 反复顶掉（attempt 1/2 各排队整 15 分钟被取消）。
     """
     for name in ("ci.yml", "mobile.yml"):
         conc = _load_workflow(name)["concurrency"]
         group = str(conc["group"])
-        cancel = str(conc["cancel-in-progress"])
+        cancel = str(conc["cancel-in-progress"]).strip()
         assert "github.ref" in group, name
         assert "run_attempt" in group and "run_id" in group, (
             f"{name} 的 group 没让 rerun（run_attempt > 1）用独立 run_id"
         )
-        assert cancel not in {"true", "True"}, f"{name} 仍恒 cancel-in-progress: true"
-        assert "github.event_name" in cancel and "pull_request" in cancel, (
-            f"{name} 的 cancel-in-progress 应收窄为只在 pull_request 新推送时取消"
+        assert cancel == "${{ github.event_name == 'pull_request' }}", (
+            f"{name} 的 cancel-in-progress 应收窄为只在 pull_request 新推送时取消，当前 {cancel!r}"
+        )
+    release = _load_workflow("release.yml")["concurrency"]
+    group = str(release["group"])
+    assert "github.ref" in group
+    assert "run_attempt" in group and "run_id" in group, (
+        "release.yml 的 group 没让 rerun（run_attempt > 1）用独立 run_id"
+    )
+    assert str(release["cancel-in-progress"]).strip() in {"False", "false"}, (
+        "release.yml 不能 cancel-in-progress：发到一半被砍会留下残缺的 draft"
+    )
+
+
+def test_push_main_runs_never_share_a_pending_queue_group() -> None:
+    """round5 dev-process-3：push main 不能靠「排队」承诺每个提交都拿到完整 CI。
+
+    GitHub 的并发语义里同一 group 只保留一个 running 与一个 pending，
+    新进入者（第三次 push 或 workflow_dispatch）会取消前一个 pending run。
+    所以 ci.yml / mobile.yml 只有 pull_request 的首次触发才共用 ...-live 组；
+    push main / workflow_dispatch / rerun(attempt>1) 一律按 run_id 独立成组。
+    """
+    suffix = (
+        "${{ github.event_name == 'pull_request' && github.run_attempt == 1 "
+        "&& 'live' || github.run_id }}"
+    )
+    for name in ("ci.yml", "mobile.yml"):
+        group = str(_load_workflow(name)["concurrency"]["group"])
+        prefix = name.split(".")[0] + "-${{ github.ref }}-"
+        assert group.startswith(prefix), f"{name} 的 group 前缀变了：{group!r}"
+        assert group[len(prefix) :] == suffix, (
+            f"{name} 只有 pull_request 的首次触发才能共用 ...-live；"
+            f"push main / workflow_dispatch 必须按 run_id 独立成组，当前 {group!r}"
         )
 
 

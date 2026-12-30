@@ -495,3 +495,45 @@ def test_monitor_capport_same_host_user_portal_url_is_adopted(
     monitor_mod.Monitor(store, interval=10).check_account(store.get_account(acc_id))
     assert seen["portal_url"] == target
 
+
+
+# ---------- 审查 review5 security-surface-3：capport 不能跟随到 ftp:// ----------
+
+
+def test_capport_fetch_rejects_ftp_redirect_without_connecting() -> None:
+    import socket
+
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    listener.settimeout(0.5)
+    ftp_port = listener.getsockname()[1]
+
+    class _Redirect(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            self.send_response(302)
+            self.send_header("Location", f"ftp://127.0.0.1:{ftp_port}/evil.txt")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *args) -> None:  # noqa: ANN002
+            return
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Redirect)
+    thread = threading.Thread(
+        target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    )
+    thread.start()
+    try:
+        result = capport.fetch(
+            f"http://127.0.0.1:{httpd.server_address[1]}/api", timeout=3
+        )
+        assert result.ok is False
+        assert "302" in result.detail
+        with pytest.raises(socket.timeout):
+            listener.accept()
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=5)
+        listener.close()

@@ -216,10 +216,14 @@ def test_ext5_setup_connect_guards_reentry() -> None:
 
 
 def test_ext6_options_popup_behavior_coverage() -> None:
-    """扩展 options/popup 行为用例文件存在且关键辅助存在；有 node 就跑真行为测试。
+    """扩展 options/popup 行为用例文件存在且关键辅助存在。
 
     原来逐条 grep test-background.js 里的 15 条中文用例标题：既不执行 node、也不
     验证行为，只是跨测试文件的文本耦合（改个标题名就红，行为坏了却可能照样绿）。
+    真正的行为测试由 CI 的 extension 作业跑 `node project/frontend/extension/test-background.js`
+    （见 .github/workflows/ci.yml，test_workflows 钉着这条）；Python 套件不再另起
+    node——重复跑一遍整份 node 用例既拖慢每个 Python 矩阵格，没装 node 时又只能
+    静默降级成静态 grep 还按 passed 计。
     """
     assert TEST_BG.is_file(), f"缺少扩展行为测试文件：{TEST_BG}"
     t = _read(TEST_BG)
@@ -227,24 +231,3 @@ def test_ext6_options_popup_behavior_coverage() -> None:
     assert "async request(opts)" in t and "async contains(opts)" in t and "async remove(opts)" in t
     assert "function loadUiScript(file, storage, opts = {})" in t
     assert "function makeDom()" in t
-
-    import shutil
-    import subprocess
-
-    node = shutil.which("node")
-    if not node:
-        return  # CI 的 extension 作业单独跑 node；这里没有 node 时只做静态检查
-    proc = subprocess.run(
-        [node, str(TEST_BG)],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=120,
-    )
-    assert proc.returncode == 0, (
-        "node test-background.js 失败：\n"
-        + (proc.stdout or "")[-1000:]
-        + "\n"
-        + (proc.stderr or "")[-1000:]
-    )

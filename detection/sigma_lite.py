@@ -99,28 +99,35 @@ def validate_rule(rule: dict[str, Any]) -> list[str]:
         # 审查 detection-audit-15：字段修饰符与聚合子句在校验阶段就拦下，
         # 不能等到求值（甚至日志里没有同 logsource 事件时静默跳过）才炸。
         _validate_selection(name, body, issues)
-    condition_text = str(detection["condition"])
-    base_condition, has_agg, agg_clause = condition_text.partition("|")
-    # 审查 detection-audit-3：只要含 "|" 就必须有合法聚合子句，悬空竖线不能过校验
-    if has_agg:
-        if not agg_clause.strip():
-            issues.append("不支持的聚合条件：(空)")
-        elif not AGG_RE.match(agg_clause):
-            issues.append(f"不支持的聚合条件：{agg_clause.strip()}")
-    # 审查 detection-audit-3：空 condition 求值时静默不命中，校验阶段必须拦下
-    base_text = base_condition.strip()
-    if not base_text:
-        issues.append("condition 条件不能为空")
+    # 审查 detection-audit-2：condition 必须是字符串（数字/列表会被 str 化后
+    # 当恒真常量或怪 token 解析），与求值器/校验器语义保持一致。
+    raw_condition = detection["condition"]
+    if not isinstance(raw_condition, str):
+        issues.append("condition 必须是字符串")
     else:
-        try:
-            tokens = _tokenize(base_text)
-        except RuleError as exc:
-            issues.append(str(exc))
+        condition_text = raw_condition
+        base_condition, has_agg, agg_clause = condition_text.partition("|")
+        # 审查 detection-audit-3：只要含 "|" 就必须有合法聚合子句，悬空竖线不能过校验
+        if has_agg:
+            if not agg_clause.strip():
+                issues.append("不支持的聚合条件：(空)")
+            elif not AGG_RE.match(agg_clause):
+                issues.append(f"不支持的聚合条件：{agg_clause.strip()}")
+        # 审查 detection-audit-3：空 condition 求值时静默不命中，校验阶段必须拦下
+        base_text = base_condition.strip()
+        if not base_text:
+            issues.append("condition 条件不能为空")
         else:
-            if not tokens:
-                issues.append("condition 条件不能为空")
+            try:
+                tokens = _tokenize(base_text)
+            except RuleError as exc:
+                issues.append(str(exc))
             else:
-                _validate_condition_tokens(tokens, names, issues)
+                if not tokens:
+                    issues.append("condition 条件不能为空")
+                else:
+                    _validate_condition_tokens(tokens, names, issues)
+                    _validate_condition_syntax(base_text, selections, issues)
     if rule.get("falsepositives") in (None, []):
         issues.append("缺少 falsepositives")
     return issues
@@ -170,6 +177,86 @@ def _validate_condition_tokens(
             )
         else:
             issues.append(f"condition 引用了不存在的 selection：{token}")
+
+
+def _validate_condition_syntax(
+    base_text: str, selections: dict[str, Any], issues: list[str]
+) -> None:
+    """审查 detection-audit-2：按求值器同一套语法校验布尔 condition。
+
+    旧校验只核对 selection 名引用，`selection and` / `(selection` / `not` 等
+    坏表达式能过校验、回放到 evaluate_rule 才抛 RuleError；`condition: 1` 更会
+    被求值器当恒真常量（命中该 logsource 下全部事件）。这里先展开量词，再用
+    与 _ConditionParser 同构的纯语法分析器检查括号配对、运算符两侧与常量数字，
+    不依赖具体事件与 selection 内容。
+    """
+    try:
+        expanded = _expand_quantifiers(base_text, selections)
+        tokens = _tokenize(expanded)
+    except RuleError as exc:
+        issues.append(f"condition 语法错误：{exc}")
+        return
+    checker = _ConditionSyntax(tokens)
+    try:
+        checker.parse()
+    except RuleError as exc:
+        issues.append(f"condition 语法错误：{exc}")
+
+
+class _ConditionSyntax:
+    """_ConditionParser 的纯语法骨架：只查结构，不求值。"""
+
+    def __init__(self, tokens: list[str]):
+        self.tokens = tokens
+        self.pos = 0
+
+    def _peek(self) -> str | None:
+        return self.tokens[self.pos] if self.pos < len(self.tokens) else None
+
+    def _take(self) -> str:
+        token = self._peek()
+        if token is None:
+            raise RuleError("condition 提前结束")
+        self.pos += 1
+        return token
+
+    def parse(self) -> None:
+        self._or()
+        if self._peek() is not None:
+            raise RuleError(f"condition 多余 token：{self._peek()}")
+
+    def _or(self) -> None:
+        self._and()
+        while self._peek() and self._peek().lower() == "or":
+            self._take()
+            self._and()
+
+    def _and(self) -> None:
+        self._not()
+        while self._peek() and self._peek().lower() == "and":
+            self._take()
+            self._not()
+
+    def _not(self) -> None:
+        token = self._peek()
+        if token and token.lower() == "not":
+            self._take()
+            self._not()
+            return
+        self._atom()
+
+    def _atom(self) -> None:
+        token = self._take()
+        if token == "(":
+            self._or()
+            if self._take() != ")":
+                raise RuleError("condition 括号不匹配")
+            return
+        if token.isdigit():
+            # Sigma 不接受常量条件（旧实现把 1 当恒真 catch-all）
+            raise RuleError(f"condition 不接受常量数字：{token}")
+        if token == ")" or token.casefold() in CONDITION_KEYWORDS:
+            raise RuleError(f"condition 运算符位置不合法：{token}")
 
 
 def _validate_selection(name: str, body: Any, issues: list[str]) -> None:

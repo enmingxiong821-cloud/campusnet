@@ -184,7 +184,7 @@ function makeChrome(storage) {
   return chrome;
 }
 
-function loadBackground(storage, fetchImpl) {
+function loadBackground(storage, fetchImpl, opts = {}) {
   const chrome = makeChrome(storage);
   const sandbox = {
     chrome,
@@ -192,8 +192,8 @@ function loadBackground(storage, fetchImpl) {
     btoa: s => Buffer.from(s, 'binary').toString('base64'),
     fetch: fetchImpl,
     AbortController,
-    setTimeout,
-    clearTimeout,
+    setTimeout: opts.setTimeout || setTimeout,
+    clearTimeout: opts.clearTimeout || clearTimeout,
     Date,
     Math,
     URL,
@@ -284,6 +284,44 @@ function loadUiScript(file, storage, opts = {}) {
 }
 
 const flushUi = () => new Promise(resolve => setImmediate(resolve));
+
+// 假时钟：替换后台脚本里的 setTimeout/clearTimeout，让单测能「快进」时间而不真睡。
+// 返回的 advance(ms) 把到期的定时器按时间顺序同步触发；pending() 列出尚未触发的
+// 定时器到期时刻，用来核对代码排的是 60 秒而不是旧的 2 秒超时。
+function makeFakeClock() {
+  let now = 0;
+  let seq = 0;
+  const timers = new Map();
+  return {
+    setTimeout(fn, ms = 0) {
+      const id = ++seq;
+      timers.set(id, { at: now + Math.max(0, ms), seq: id, fn });
+      return id;
+    },
+    clearTimeout(id) {
+      timers.delete(id);
+    },
+    pending() {
+      return [...timers.values()].map(t => t.at).sort((a, b) => a - b);
+    },
+    advance(ms) {
+      const target = now + ms;
+      for (;;) {
+        let next = null;
+        for (const [id, t] of timers) {
+          if (t.at <= target && (!next || t.at < next[1].at || (t.at === next[1].at && t.seq < next[1].seq))) {
+            next = [id, t];
+          }
+        }
+        if (!next) break;
+        timers.delete(next[0]);
+        now = next[1].at;
+        next[1].fn();
+      }
+      now = target;
+    },
+  };
+}
 
 /* ---------------- 纯逻辑测试（不依赖 chrome 调用） ---------------- */
 
@@ -1303,6 +1341,8 @@ function probeWith(fetchImpl) {
     {
       // 完整检测常超过 2 秒：mock 让 /api/check 2.1 秒后才返回。
       // 旧代码 2 秒超时会中止并回落扩展登录；新代码 60 秒超时下应正常拿到结果。
+      // 用假时钟快进这 2.1 秒——真 setTimeout 只会让单测白睡 2.1 秒。
+      const clock = makeFakeClock();
       const storage = {
         data: {
           enabled: true,
@@ -1318,7 +1358,7 @@ function probeWith(fetchImpl) {
           return { ok: true, status: 200, json: async () => ({ ok: true }) };
         }
         if (url.endsWith('/api/check')) {
-          await new Promise(r => setTimeout(r, 2100));
+          await new Promise(r => clock.setTimeout(r, 2100));
           return {
             ok: true,
             status: 200,
@@ -1333,8 +1373,17 @@ function probeWith(fetchImpl) {
           return { ok: true, status: 200, text: async () => '{"result":1}' };
         }
         return { status: 302, headers: { get: () => 'http://portal/login' } };
-      }));
-      const result = await api.checkOnce();
+      }), { setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout });
+      const pending = api.checkOnce();
+      // 让探活、/api/health 这些立即返回的请求跑完，停在 /api/check 的 2.1 秒上。
+      await flushUi();
+      check('/api/check 超时放宽到 60 秒，不再排旧的 2 秒超时', () => {
+        const at = clock.pending();
+        eq(at.includes(60000), true, `定时器：${at.join(',')}`);
+        eq(at.includes(2000), false, `不应再排 2 秒超时：${at.join(',')}`);
+      });
+      clock.advance(2100);
+      const result = await pending;
       check('超过 2 秒的本地服务检测不被中止、不回落扩展登录', () => {
         eq(result.via, 'local-service', 'via');
         eq(result.online, true, 'online');
@@ -1611,7 +1660,8 @@ function probeWith(fetchImpl) {
 
     console.log('\n[options.js：btnProbe 权限与探测结果]');
     {
-      const storage = { data: {} };
+      // 审查 extension-mobile-5：探测框里的地址必须先保存过，才允许对它的源申请权限。
+      const storage = { data: { probeUrls: ['http://probe.test/x'] } };
       let fetches = 0;
       const ui = loadUiScript('options.js', storage, {
         fetch: async () => { fetches += 1; return { ok: true, status: 200 }; },
@@ -1628,6 +1678,24 @@ function probeWith(fetchImpl) {
     }
     {
       const storage = { data: {} };
+      let fetches = 0;
+      const ui = loadUiScript('options.js', storage, {
+        fetch: async () => { fetches += 1; return { ok: true, status: 200 }; },
+      });
+      await flushUi();
+      ui.dom.$('probeUrls').value = 'http://probe.test/x';
+      await ui.dom.$('btnProbe').onclick();
+      check('btnProbe 对未保存的地址不申请权限、提示先保存且不发 fetch', () => {
+        const req = ui.chrome.__permissions.find(c => c.type === 'request');
+        eq(req, undefined, '没有申请可选主机权限');
+        eq(fetches, 0, '没有发出 fetch');
+        const text = ui.dom.$('probeResult').textContent;
+        truthy(text.includes('尚未保存授权'), text);
+        truthy(text.includes('保存设置'), text);
+      });
+    }
+    {
+      const storage = { data: { probeUrls: ['http://probe.test/x'] } };
       let fetches = 0;
       const ui = loadUiScript('options.js', storage, {
         fetch: async () => {
@@ -2031,7 +2099,8 @@ function probeWith(fetchImpl) {
 
     console.log('\n[extension-mobile-4：btnProbe 未放行继续测后面的地址]');
     {
-      const storage = { data: {} };
+      // 审查 extension-mobile-5：探测前要求这些地址已在保存配置里（否则不申请权限）。
+      const storage = { data: { probeUrls: ['http://a.test/x', 'http://b.test/y'] } };
       const seen = [];
       const ui = loadUiScript('options.js', storage, {
         fetch: async (url) => {
@@ -2052,7 +2121,7 @@ function probeWith(fetchImpl) {
       });
     }
     {
-      const storage = { data: {} };
+      const storage = { data: { probeUrls: ['http://a.test/x', 'http://b.test/y'] } };
       const ui = loadUiScript('options.js', storage, {
         fetch: async (url) => {
           if (url === 'http://a.test/x') {
@@ -2179,6 +2248,95 @@ function probeWith(fetchImpl) {
         const rem = ui.chrome.__permissions.find(c => c.type === 'remove');
         truthy(rem, '调用了 permissions.remove');
         eq(rem.origins, ['http://old.example/*', 'http://oldprobe.test/*'], '回收旧源');
+      });
+    }
+
+    describe('⑭ review5 G8：popup 空状态文案与探活放行日志去重');
+
+    console.log('\n[extension-mobile-4：popup 在 enabled=true 且 state.online=null 时不显示「监控未开启」]');
+    {
+      const storage = { data: {} };
+      const ui = loadUiScript('popup.js', storage);
+      await flushUi();
+      ui.chrome.__sendHandler = () => ({
+        ok: true,
+        state: { checking: false, online: null, lastMessage: '缺少主机权限，请到设置页重新保存' },
+        settings: { enabled: true, portalUrl: 'http://portal.example/login' },
+      });
+      await ui.api.refresh();
+      check('监控已开启但尚无结论时显示 lastMessage 而不是「监控未开启」', () => {
+        eq(ui.dom.$('btnToggle').textContent, '停止监控', '按钮文案');
+        truthy(ui.dom.$('msg').textContent.includes('缺少主机权限'), ui.dom.$('msg').textContent);
+        eq(ui.dom.$('msg').textContent.includes('监控未开启'), false, '不能写监控未开启');
+        eq(ui.dom.$('dot').className, 'dot', 'dot 保持灰点');
+      });
+    }
+    {
+      const storage = { data: {} };
+      const ui = loadUiScript('popup.js', storage);
+      await flushUi();
+      ui.chrome.__sendHandler = () => ({
+        ok: true,
+        state: { checking: false, online: null, lastMessage: '' },
+        settings: { enabled: true, portalUrl: 'http://portal.example/login' },
+      });
+      await ui.api.refresh();
+      check('监控已开启但 lastMessage 为空时显示「等待首轮检测…」', () => {
+        eq(ui.dom.$('msg').textContent, '等待首轮检测…', 'msg');
+      });
+    }
+    {
+      const storage = { data: {} };
+      const ui = loadUiScript('popup.js', storage);
+      await flushUi();
+      ui.chrome.__sendHandler = () => ({
+        ok: true,
+        state: { checking: false, online: null, lastMessage: '' },
+        settings: { enabled: false, portalUrl: '' },
+      });
+      await ui.api.refresh();
+      check('监控未开启时仍显示「监控未开启」', () => {
+        eq(ui.dom.$('msg').textContent, '监控未开启', 'msg');
+      });
+    }
+
+    console.log('\n[extension-mobile-7：探活持续在线时不每轮写「网络已放行」]');
+    {
+      const storage = {
+        data: { enabled: true, probeUrls: ['http://probe.test/x'], useLocalService: false, portalUrl: '' },
+      };
+      const { api } = loadBackground(storage, async () => ({
+        ok: true, status: 200, type: 'basic', headers: { get: () => null },
+      }));
+      const r1 = await api.checkOnce();
+      const r2 = await api.checkOnce();
+      const r3 = await api.checkOnce();
+      check('首轮在线记一条「网络已放行」，之后持续在线不再重复记', () => {
+        eq(r1.online, true, '第一轮 online');
+        eq(r2.online, true, '第二轮 online');
+        eq(r3.online, true, '第三轮 online');
+        const msgs = (storage.data.events || []).map(e => e.message);
+        eq(msgs.filter(m => m.includes('网络已放行（')).length, 1, '只记一条放行事件');
+      });
+    }
+    {
+      // 掉线后再恢复要再记一条（不是永远只记首条）。
+      const storage = {
+        data: {
+          enabled: true,
+          probeUrls: ['http://probe.test/x'],
+          useLocalService: false,
+          portalUrl: '',
+          __state: { online: false, lastCheckedAt: 1, lastMessage: '未放行' },
+        },
+      };
+      const { api } = loadBackground(storage, async () => ({
+        ok: true, status: 200, type: 'basic', headers: { get: () => null },
+      }));
+      await api.checkOnce();
+      check('从非在线转为在线时仍记一条「网络已放行」', () => {
+        const msgs = (storage.data.events || []).map(e => e.message);
+        eq(msgs.filter(m => m.includes('网络已放行（')).length, 1, '记一条放行事件');
       });
     }
 

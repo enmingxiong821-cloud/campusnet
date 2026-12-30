@@ -87,23 +87,30 @@ def cmd_check(args: argparse.Namespace) -> int:
     return 0 if failed == 0 else 1
 
 
-_WIN_SAFE_ARG = re.compile(r"\A[\w@+=:,./\\-]+\Z", re.UNICODE)
+_WIN_SAFE_ARG = re.compile(r"\A[\w+=:./\\-]+\Z", re.UNICODE)
 
 
 def _quote_arg(part: str) -> str:
     """单个参数按当前 shell 的规则加引号。
 
-    Windows 上不能用 subprocess.list2cmdline：它只管 argv 拆分，不管 shell
-    元字符——`http://x/y?a=1&b=2` 里没有空格，它原样输出，cmd 会把 `&` 当成
-    命令分隔符，后半截命令就丢了。这里对含 `& | < > ^ ( ) % ! "` 或空白的
-    参数一律加双引号，内层引号按 CommandLineToArgvW 的规则反斜杠转义。
+    不能手拼空格：`<学号>`、`<密码>`、`&`、`%VAR%` 这类门户可控内容不加引号时
+    会被 shell 当成重定向 / 命令分隔符 / 变量展开。
+
+    审查 security-surface-1：Windows 上旧实现用 CommandLineToArgvW 的 `\\"` 规则
+    加双引号——那是 C 运行时的 argv 拆分规则，cmd.exe / PowerShell 里反斜杠不是
+    转义符，`"` 照样切换引号态，`& echo X &` 就能从门户的 input name / hidden
+    value 里拆出来执行。现在 Windows 分支改用 **PowerShell 单引号字面量**
+    （内部单引号翻倍）：`&`、`|`、`%VAR%`、`$VAR`、反引号在单引号内全是普通字符。
+    粘贴入口不直接给单行命令（cmd 不认单引号），而由 cmd_discover 写成 .ps1 后
+    用 `powershell -File` 执行——见 `_windows_ps_script`。
     """
     if os.name == "nt":
         # 审查 cli-api-19：旧正则用 `$` + match，Python 的 `$` 也匹配串尾换行之前，
         # `abc\n` 会通过安全检查而不加引号、把粘贴命令断成两行。改用 \A…\Z + fullmatch。
         if _WIN_SAFE_ARG.fullmatch(part):
             return part
-        return '"' + part.replace('"', '\\"') + '"'
+        # PowerShell 单引号字符串：唯一需要处理的是把 ' 写成 ''。
+        return "'" + part.replace("'", "''") + "'"
     return shlex.quote(part)
 
 
@@ -112,8 +119,64 @@ def _shell_line(parts: list[str]) -> str:
 
     不能手拼空格：`<学号>`、`<密码>` 这种占位符不加引号时，cmd / PowerShell /
     bash 都会把它当输入重定向，粘贴后报的是「找不到指定文件」。
+
+    Windows 上返回的是 PowerShell 语法（单引号字面量），只保证在 PowerShell
+    里安全；cmd 粘贴请在 cmd_discover 里用生成的 .ps1 + `powershell -File`。
     """
     return " ".join(_quote_arg(part) for part in parts)
+
+
+#: Windows 一键建号驱动脚本：固定内容、不含任何门户可控数据。
+#: 参数整体写在同目录的 campusnet-add-args.json（UTF-8），由本脚本读完再跑
+#: utils/run.py——完全绕开 cmd / PowerShell 对原生程序参数的引号规则。
+_PY_ADD_DRIVER = (
+    '"""校园网自连：discover 生成的一键建号脚本（参数在同目录 campusnet-add-args.json）。"""\n'
+    "import json\n"
+    "import runpy\n"
+    "import sys\n"
+    "from pathlib import Path\n"
+    "\n"
+    "TARGET = Path('utils/run.py')\n"
+    "if not TARGET.is_file():\n"
+    "    sys.exit('请在校园网自连目录下运行本脚本（找不到 utils/run.py）')\n"
+    "ARGS = json.loads(\n"
+    "    Path(__file__).with_name('campusnet-add-args.json').read_text(encoding='utf-8')\n"
+    ")\n"
+    "sys.argv = [str(TARGET), *[str(item) for item in ARGS]]\n"
+    "runpy.run_path(str(TARGET), run_name='__main__')\n"
+)
+
+
+def _windows_add_files(parts: list[str], directory: str | None = None) -> tuple[str, str]:
+    """把一键建号命令写成 (驱动脚本, 参数 JSON)，返回两个绝对路径（审查 security-surface-1）。
+
+    门户响应里的 username_field / hidden value / 302 地址都是攻击者可控内容。
+    Windows 的 cmd 双引号内既不能转义 `"` 又会展开 `%VAR%`；PowerShell 5.1 把
+    含 `"` 的参数交给原生程序时还会把引号吞掉——不存在一条对任意内容都安全的
+    单行命令（旧实现用 CommandLineToArgvW 的 `\\"` 规则，粘进 cmd 就能被
+    `& echo X &` 拆出执行任意命令）。这里参数整体落成 JSON，不经过任何 shell
+    解析；用户粘贴的那一行只含解释器名与我们生成的固定路径。
+    """
+    import tempfile
+    from pathlib import Path
+
+    folder = Path(directory) if directory else Path(tempfile.gettempdir())
+    args_file = folder / "campusnet-add-args.json"
+    driver_file = folder / "campusnet-add.py"
+    # parts 形如 ["python", "utils/run.py", "add", ...]；只把 add 之后的参数交给驱动。
+    args_file.write_text(
+        json.dumps(parts[2:], ensure_ascii=False), encoding="utf-8"
+    )
+    driver_file.write_text(_PY_ADD_DRIVER, encoding="utf-8")
+    return str(driver_file), str(args_file)
+
+
+def _windows_run_command(driver: str, interpreter: str = "python") -> str:
+    """用户要粘贴的执行行：只含解释器名与我们生成的固定路径，不含门户内容。"""
+    exe = interpreter
+    if any(ch in exe for ch in ' \t&|<>^%$"'):
+        exe = '"' + exe.replace('"', "") + '"'
+    return f'{exe} "{driver}"'
 
 
 def _logout_targets(args: argparse.Namespace, store: Store) -> tuple[list, int]:
@@ -273,7 +336,6 @@ def cmd_discover(args: argparse.Namespace) -> int:
 
     best = candidates[0]
     fields = discovery_mod.to_account_fields(best)
-    print("\n一键建号命令（用最佳候选）：")
     parts = [
         "python",
         "utils/run.py",
@@ -291,22 +353,47 @@ def cmd_discover(args: argparse.Namespace) -> int:
         "--login-mode",
         fields["login_mode"],
     ]
-    print("  " + _shell_line(parts))
+    append_parts: list[list[str]] = []
     if fields["username_field"]:
-        print(
-            "  追加："
-            + _shell_line(
-                [
-                    "--username-field",
-                    fields["username_field"],
-                    _PW_FLAG_FIELD,
-                    fields[_PW_FIELD_KEY],
-                ]
-            )
+        append_parts.append(
+            [
+                "--username-field",
+                fields["username_field"],
+                _PW_FLAG_FIELD,
+                fields[_PW_FIELD_KEY],
+            ]
         )
     if fields["extra_fields"]:
         extra = json.dumps(fields["extra_fields"], ensure_ascii=False)
-        print("  追加：" + _shell_line(["--extra", extra]))
+        append_parts.append(["--extra", extra])
+
+    if os.name == "nt":
+        # 审查 security-surface-1：门户可控字段名 / hidden value / 302 地址都进了
+        # 这条命令，Windows 下单行粘贴无法同时对 cmd 与 PowerShell 安全转义
+        # （cmd 双引号内不认 \" 且会展开 %VAR%，PowerShell 5.1 还会吞掉参数里的 "）。
+        # 改为写「参数 JSON + 固定驱动脚本」，用户只执行一行只含固定路径的命令。
+        full_parts = parts + [item for group in append_parts for item in group]
+        try:
+            driver, args_file = _windows_add_files(full_parts)
+        except OSError as exc:
+            print(f"\n一键建号命令：写不了一键脚本（{exc}）", file=sys.stderr)
+            print(
+                "请在 PowerShell 中执行（参数已按 PowerShell 单引号规则转义；不要粘进 cmd）：",
+                file=sys.stderr,
+            )
+            print("  " + _shell_line(full_parts), file=sys.stderr)
+            return 0
+        print(f"\n一键建号命令（用最佳候选，参数已写入 {args_file}）")
+        print("在 cmd 或 PowerShell 中粘贴这一行执行：")
+        print("  " + _windows_run_command(driver))
+        print("脚本里的参数（仅作查看；不要手动拼成命令行）：")
+        print("  " + _shell_line(full_parts[2:]))
+        return 0
+
+    print("\n一键建号命令（用最佳候选）：")
+    print("  " + _shell_line(parts))
+    for group in append_parts:
+        print("  追加：" + _shell_line(group))
     return 0
 
 
@@ -343,6 +430,13 @@ def cmd_wifi(args: argparse.Namespace) -> int:
     best = getattr(args, "best", "") or ""
     connect = getattr(args, "connect", "") or ""
     if best or connect:
+        # 审查 cli-api-3：argparse 的 float 接受 inf / nan。inf 让 wifi.py 里的
+        # deadline 也变成 inf（轮询永不退出），nan 被 max(0, nan) 折成 0 静默不等。
+        # 与 discover 同口径只接受 (0, 600]，非法值给一行参数错误退 2。
+        wait = getattr(args, "wait", 30.0)
+        if not math.isfinite(wait) or not 0 < wait <= 600:
+            print(f"--wait 必须是 0–600 秒之间的正数：{wait}", file=sys.stderr)
+            return 2
         patterns = [p for p in re.split(r"[,\s]+", best or connect) if p]
         if not patterns:
             # 审查 cli-api-6：--connect '   ' 以前切出空规则，默认参数下走
@@ -363,15 +457,13 @@ def cmd_wifi(args: argparse.Namespace) -> int:
             # 默认参数下仍走原路径，保持 --connect 的旧语义不变。
             check = wifi_mod.connect_best(
                 patterns,
-                connect_wait=getattr(args, "wait", 30.0),
+                connect_wait=wait,
                 min_signal=min_signal,
                 prefer_5g=prefer_5g,
             )
         else:
             # --connect 保留旧语义：从已保存配置里连回（内部已改为优先挑信号最好的 AP）。
-            check = wifi_mod.connect_campus_wifi(
-                patterns, connect_wait=getattr(args, "wait", 30.0)
-            )
+            check = wifi_mod.connect_campus_wifi(patterns, connect_wait=wait)
         if getattr(args, "json", False):
             # 审查 P3-30：--json 分支不再被表格文本吞掉
             print(json.dumps(
@@ -454,6 +546,14 @@ def cmd_egress(args: argparse.Namespace) -> int:
     stdout_ready()
     from .. import egress as egress_mod
 
+    # 审查 cli-api-2：--timeout 传 inf 或超大值会在 socket.settimeout 抛
+    # OverflowError（既不是 EgressError 也不是 OSError），直接带 traceback 退出。
+    # 与 discover 同口径只接受 (0, 600] 的正数。
+    timeout = args.timeout
+    if not math.isfinite(timeout) or not 0 < timeout <= 600:
+        print(f"--timeout 必须是 0–600 秒之间的正数：{timeout}", file=sys.stderr)
+        return 2
+
     servers = None
     if getattr(args, "server", None):
         servers = []
@@ -468,15 +568,24 @@ def cmd_egress(args: argparse.Namespace) -> int:
                 print(f"--server 只支持 IPv4 的 host:port，收到 {item!r}", file=sys.stderr)
                 return 2
             try:
-                servers.append((host, int(port)))
+                port_num = int(port)
             except ValueError:
                 print(f"--server 端口非法：{item!r}", file=sys.stderr)
                 return 2
+            # 审查 cli-api-2：端口越界（70000 / -1）会被 getaddrinfo 回绕成另一个
+            # 端口（70000→4464、-1→65535），命令仍向那个端口收发，必须拦住。
+            if not 1 <= port_num <= 65535:
+                print(f"--server 端口必须在 1–65535 之间：{item!r}", file=sys.stderr)
+                return 2
+            servers.append((host, port_num))
     try:
-        report = egress_mod.status(servers=servers, timeout=args.timeout)
-    except egress_mod.EgressError as exc:
-        # 审查 P2-34：兜一层 EgressError，失败给一行中文而不是整段 traceback
+        report = egress_mod.status(servers=servers, timeout=timeout)
+    except (egress_mod.EgressError, OverflowError) as exc:
+        # 审查 P2-34：兜一层 EgressError，失败给一行中文而不是整段 traceback；
+        # OverflowError 是超时数值溢出时的兜底（egress 层也会补首层转换）。
         print(f"出口体检失败：{exc}", file=sys.stderr)
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
         return 1
     if getattr(args, "json", False):
         print(json.dumps(report, ensure_ascii=False, indent=2))
@@ -592,13 +701,32 @@ def cmd_usage(args: argparse.Namespace) -> int:
     else:
         result = usage_mod.collect_all(store, account_id=account_id, timeout=timeout)
     items = result.get("items") or []
+    if result.get("skipped") == "busy":
+        # 审查 fix-regressions-5：usage.sample 抢不到采样锁时返回 skipped=busy、
+        # items 空、无 error；以前文本分支误报「没有已配置账号。」并退 0，JSON
+        # 分支也回 ok:true。这里按「跳过」处理：提示稍后重试、退出码 1。
+        busy_msg = "另一个用量采样正在进行，请稍后重试"
+        if getattr(args, "json", False):
+            payload = dict(result)
+            payload["ok"] = False
+            payload["error"] = busy_msg
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+        else:
+            print(busy_msg)
+        return 1
     if getattr(args, "json", False):
-        print(json.dumps(result, ensure_ascii=False, indent=2))
+        # 审查 cli-api-9：负载 ok 与退出码同源。usage.collect_all 的 ok 是
+        # any(item.ok)：空账号库时为 False，但这里按「没有账号不算失败」退 0——
+        # 以前 --json 空库给 {"ok": false} 却退 0。没有账号且没有 error 时补 true。
+        payload = dict(result)
+        if not items and not payload.get("error"):
+            payload["ok"] = True
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
         # 审查 P3-30：退出码只由数据状态决定，与文本分支保持一致——
         # 没有账号不算失败（return 0），有 error 才算。
         if not items:
-            return 1 if result.get("error") else 0
-        return 0 if result.get("ok") else 1
+            return 1 if payload.get("error") else 0
+        return 0 if payload.get("ok") else 1
     if not items:
         print(result.get("error") or "没有已配置账号。")
         return 1 if result.get("error") else 0
@@ -920,9 +1048,12 @@ def cmd_quality(args: argparse.Namespace) -> int:
     if args.history:
         rows = store.list_quality_samples(limit=args.history)
         if args.json:
-            print(json.dumps({"ok": True, "samples": rows}, ensure_ascii=False, indent=2))
+            # 审查 cli-api-9：负载的 ok 与退出码同源——空历史以前给 {"ok": true}
+            # 却退 1，脚本按哪个判都会有一边是错的。
+            ok = bool(rows)
+            print(json.dumps({"ok": ok, "samples": rows}, ensure_ascii=False, indent=2))
             # 审查 P3-30：空历史在文本与 JSON 分支统一退出码 1（同一状态不再相反）
-            return 0 if rows else 1
+            return 0 if ok else 1
         if not rows:
             print("还没有质量采样记录。")
             return 1
@@ -942,9 +1073,20 @@ def cmd_quality(args: argparse.Namespace) -> int:
         sample = monitor.sample_quality()
         if sample is None:
             print("采样失败，详见事件日志。", file=sys.stderr)
+            # 审查 cli-api-12/13：--json 时 stdout 也要有结构化错误体，别让管道
+            # 解析器拿到空 stdout；退出码仍是 1。
+            if args.json:
+                print(
+                    json.dumps(
+                        {"ok": False, "error": "采样失败，详见事件日志。"},
+                        ensure_ascii=False,
+                    )
+                )
             return 1
         if args.json:
-            print(json.dumps(sample, ensure_ascii=False))
+            # 审查 cli-api-12：--watch 时每行一条独立 JSON（NDJSON，逐条 flush），
+            # 解析方按行 json.loads 即可；单次模式就是一行普通 JSON。
+            print(json.dumps(sample, ensure_ascii=False), flush=bool(args.watch))
         else:
             print(
                 f"[{sample['grade']}] 评分 {sample['score']}/100  "
@@ -1374,6 +1516,13 @@ def cmd_failover(args: argparse.Namespace) -> int:
                 )
                 if chosen is None:
                     print(f"没有可切换的出口：{reason}", file=sys.stderr)
+                    if args.json:
+                        print(
+                            json.dumps(
+                                {"ok": False, "error": f"没有可切换的出口：{reason}"},
+                                ensure_ascii=False,
+                            )
+                        )
                     return 1
             else:
                 items = failover_mod.adapters(include_virtual=True)
@@ -1386,7 +1535,10 @@ def cmd_failover(args: argparse.Namespace) -> int:
                 )
                 reason = f"指定 {args.switch}"
                 if chosen is None:
-                    print(f"找不到出口 {args.switch!r}（用 failover --status 看列表）", file=sys.stderr)
+                    message = f"找不到出口 {args.switch!r}（用 failover --status 看列表）"
+                    print(message, file=sys.stderr)
+                    if args.json:
+                        print(json.dumps({"ok": False, "error": message}, ensure_ascii=False))
                     return 1
             result = failover_mod.switch_to(
                 chosen,
@@ -1408,6 +1560,13 @@ def cmd_failover(args: argparse.Namespace) -> int:
         print(("需要管理员： " if exc.needs_admin else "失败： ") + str(exc), file=sys.stderr)
         if exc.needs_admin:
             print("可用管理员终端重跑，或加 --dry-run 先看命令。", file=sys.stderr)
+        if args.json:
+            print(
+                json.dumps(
+                    {"ok": False, "error": str(exc), "needs_admin": bool(exc.needs_admin)},
+                    ensure_ascii=False,
+                )
+            )
         return 1
 
     report = failover_mod.status(
@@ -1416,9 +1575,13 @@ def cmd_failover(args: argparse.Namespace) -> int:
         include_virtual=include_virtual,
     )
     if args.json:
-        print(json.dumps(report, ensure_ascii=False, indent=2))
+        # 审查 cli-api-9：failover.status 固定 ok=True，但空出口时退出码是 1；
+        # 负载 ok 跟退出码同源，不能出现 {"ok": true, "adapters": []} + rc=1。
+        payload = dict(report)
+        payload["ok"] = bool(report.get("adapters"))
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
         # 审查 P3-30：没有可用出口时 JSON 分支与文本分支同样退 1
-        return 0 if report.get("adapters") else 1
+        return 0 if payload["ok"] else 1
     for item in report["adapters"]:
         health = item.get("health") or {}
         mark = "OK  " if health.get("ok") else ("FAIL" if health else "-   ")
@@ -1768,10 +1931,18 @@ def cmd_update(args: argparse.Namespace) -> int:
         release = updater_mod.fetch_latest(timeout=args.timeout)
     except updater_mod.UpdateError as exc:
         print(str(exc), file=sys.stderr)
+        if args.json:
+            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
         return 1
     summary = updater_mod.summarize(release)
     latest = summary["tag"].lstrip("v")
-    relation = doctor_mod.compare_versions(__version__, latest)
+    try:
+        relation = doctor_mod.compare_versions(__version__, latest)
+    except (ValueError, TypeError, OverflowError):
+        # 审查 cli-api-8：compare_versions 的健壮性在 doctor.py 侧修（G4）；这里
+        # 兜一层——GitHub Release tag 含非十进制数字/超长数字段时 update 不能带
+        # traceback 退出，按「版本号无法比较」如实报告。
+        relation = "unknown"
     assets = [item["raw"] for item in summary["assets"]]
     key = updater_mod.platform_key()
     picked = updater_mod.pick_asset(assets, key)
@@ -1795,7 +1966,10 @@ def cmd_update(args: argparse.Namespace) -> int:
         if args.asset:
             target = updater_mod.pick_by_name(assets, args.asset)
         if target is None:
-            print("找不到要下载的资产（--asset 过滤后为空，或当前平台没有对应资产）", file=sys.stderr)
+            message = "找不到要下载的资产（--asset 过滤后为空，或当前平台没有对应资产）"
+            print(message, file=sys.stderr)
+            if args.json:
+                print(json.dumps({"ok": False, "error": message}, ensure_ascii=False))
             return 1
         try:
             result = updater_mod.download_asset(
@@ -1808,6 +1982,8 @@ def cmd_update(args: argparse.Namespace) -> int:
             # 审查 cli-api-15：download_asset 已把目录/写盘错误包成 UpdateError，
             # 这里再兜一层 OSError，保证 --download 写错位置只有一行错误。
             print(str(exc), file=sys.stderr)
+            if args.json:
+                print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
             return 1
         if args.json:
             print(json.dumps({**payload, "downloaded": result}, ensure_ascii=False))
@@ -1827,6 +2003,8 @@ def cmd_update(args: argparse.Namespace) -> int:
         print(f"有更新：{__version__} → {latest}")
     elif relation == "same":
         print("已是最新版本")
+    elif relation == "unknown":
+        print("版本号无法比较（最新发布的 tag 不是普通数字版本），请到 Releases 页面确认")
     else:
         print("当前版本比最新发布还新")
     if picked:
@@ -1842,7 +2020,17 @@ def cmd_bundle(args: argparse.Namespace) -> int:
     stdout_ready()
     from .. import bundle as bundle_mod
 
-    store = Store()
+    # 审查 cli-api-6：故障排查包正是给系统异常（包括数据库损坏）时用的。
+    # 以前 Store() 在 try 之外，数据库一坏 bundle 自己先崩；build_bundle 本就
+    # 支持 store=None（accounts/events/settings 段可缺），失败时继续出包即可。
+    try:
+        store = Store()
+    except Exception as exc:  # noqa: BLE001 - 数据库不可用不该挡住排查包
+        print(
+            f"数据库不可用（{type(exc).__name__}: {exc}），排查包将跳过账号/事件/设置段。",
+            file=sys.stderr,
+        )
+        store = None
     try:
         result = bundle_mod.build_bundle(
             args.out,

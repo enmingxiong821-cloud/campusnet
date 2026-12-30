@@ -636,3 +636,175 @@ def test_collect_sanitizes_overflow_int_from_portal(
     assert item["sum_bytes"] is None and item["devices"] is None
     assert "used_human" not in item
     assert item["sum_seconds"] == 1 and item["user_balance"] == 5
+
+
+# ---------- review5 G3_monitor：落库失败可见性、跨进程锁、脏值与越界 devices ----------
+
+
+def test_finish_sample_marks_failed_items_in_result(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:  # noqa: ANN001
+    """审查 storage-config-4：落库失败要反映到 result['items'] 与 result['ok']。"""
+    aid = store.add_account(_account(name="A"))
+
+    def boom(account_id: int, sample: dict) -> int:
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(store, "add_usage_sample", boom)
+    result = usage._finish_sample(  # noqa: SLF001
+        store,
+        [
+            {
+                "account_id": aid,
+                "account_name": "A",
+                "ok": True,
+                "supported": True,
+                "online": True,
+                "sum_bytes": 1,
+            }
+        ],
+    )
+    assert result["saved"] == 0
+    assert result["ok"] is False
+    item = result["items"][0]
+    assert item["ok"] is False and item.get("save_error") is True
+    assert "落库失败" in item["error"] and "disk full" in item["error"]
+    assert "落库失败" in result["error"] and "disk full" in result["error"]
+    assert "账号查询失败" not in result["error"]
+
+
+def test_finish_sample_query_failure_message_not_mixed_with_save_failure(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:  # noqa: ANN001
+    """审查 storage-config-4：查询失败仍给出原查询错误文案。"""
+    aid = store.add_account(_account(name="A"))
+    result = usage._finish_sample(  # noqa: SLF001
+        store,
+        [
+            {
+                "account_id": aid,
+                "account_name": "A",
+                "ok": False,
+                "supported": True,
+                "error": "门户超时",
+            }
+        ],
+    )
+    assert result["ok"] is False
+    assert result["error"] == "门户超时"
+    assert result["items"][0]["error"] == "门户超时"
+
+
+def test_finish_sample_sanitized_values_are_returned(store: Store) -> None:
+    """审查 storage-config-4：result['items'] 指向清洗后的样本，与落库一致。"""
+    aid = store.add_account(_account(name="A"))
+    result = usage._finish_sample(  # noqa: SLF001
+        store,
+        [
+            {
+                "account_id": aid,
+                "account_name": "A",
+                "ok": True,
+                "supported": True,
+                "online": True,
+                "sum_bytes": 10**20,
+                "sum_seconds": 5,
+            }
+        ],
+    )
+    assert result["saved"] == 1 and result["ok"] is True
+    assert result["items"][0]["sum_bytes"] is None
+    assert result["items"][0]["sum_seconds"] == 5
+
+
+def test_sample_uses_cross_process_lock(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:  # noqa: ANN001
+    """审查 fix-regressions-1：CLI 独立进程与服务端采样共用跨进程文件锁。"""
+    from campusnet.lockfile import SingleInstance
+
+    aid = store.add_account(_account(name="A"))
+    path = usage._sample_lock_path(store)  # noqa: SLF001
+    assert path is not None and path.name.endswith(".usage.lock")
+    holder = SingleInstance(path)
+    assert holder.acquire()
+    try:
+        monkeypatch.setattr(usage, "CROSS_PROCESS_LOCK_TIMEOUT", 0.15)
+        calls: list[int] = []
+
+        def fake_collect(account: Account, timeout: float = 6.0) -> dict:
+            calls.append(account.id)
+            return {
+                "account_id": account.id,
+                "account_name": account.name,
+                "ok": True,
+                "supported": True,
+                "online": True,
+                "sum_bytes": 100,
+                "sum_seconds": 10,
+            }
+
+        monkeypatch.setattr(usage, "collect", fake_collect)
+        store.set_setting("usage_sample_interval", 900)
+        assert usage.sample(store).get("skipped") == "busy"
+        assert usage.sample_enabled(store).get("skipped") == "busy"
+        assert usage.maybe_sample(store).get("skipped") == "busy"
+        assert calls == []
+        assert store.list_usage_samples(limit=10) == []
+    finally:
+        holder.release()
+
+    saved = usage.sample(store)
+    assert saved["saved"] == 1
+    assert store.latest_usage_sample(aid) is not None
+
+
+def test_maybe_sample_ignores_overflow_throttle_key_from_old_db(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:  # noqa: ANN001
+    """审查 storage-config-7：存量超大整数节流键不能抛 OverflowError、不能挡住采样。"""
+    aid = store.add_account(_account(name="A"))
+    store.set_setting(usage.SAMPLE_LAST_KEY, 10**400)
+    store.set_setting("max_usage_samples", 1e19)
+
+    def fake_collect(account: Account, timeout: float = 6.0) -> dict:
+        return {
+            "account_id": account.id,
+            "account_name": account.name,
+            "ok": True,
+            "supported": True,
+            "online": True,
+            "sum_bytes": 100,
+            "sum_seconds": 10,
+        }
+
+    monkeypatch.setattr(usage, "collect", fake_collect)
+    result = usage.maybe_sample(store)
+
+    assert result["saved"] == 1
+    assert isinstance(store.get_setting(usage.SAMPLE_LAST_KEY), float)
+    assert store.latest_usage_sample(aid) is not None
+    # 越界的 max_usage_samples 退回默认值（审查 storage-config-1）。
+    assert usage.daily_usage(store)["retention_samples"] == 2000
+
+
+def test_devices_clamped_to_sqlite_max_treated_as_unknown(store: Store) -> None:
+    """审查 fix-regressions-4：srun 夹到 2**63-1 的 devices 不能原样落库。"""
+    aid = store.add_account(_account(name="A"))
+    result = usage._finish_sample(  # noqa: SLF001
+        store,
+        [
+            {
+                "account_id": aid,
+                "account_name": "A",
+                "ok": True,
+                "supported": True,
+                "online": True,
+                "sum_bytes": 1,
+                "devices": 2**63 - 1,
+            }
+        ],
+    )
+    assert result["saved"] == 1
+    assert result["items"][0]["devices"] is None
+    assert store.latest_usage_sample(aid)["devices"] is None

@@ -294,11 +294,14 @@ def _restrict_key_permissions(key_path: Path) -> None:
 
     审查 security-core-4：os.open(..., 0o600) 对已存在的 key.pem 不改变既有权限，
     全文件以前没有任何 chmod。Windows 没有 POSIX 权限位，直接跳过。
+    审查 storage-config-9：只收紧、不放大——无写位的只读私钥（如 0400/0444）
+    只摘掉组/其他权限位（0444 → 0400），不把写位补回去。
     """
     if os.name != "posix":
         return
     try:
-        os.chmod(key_path, 0o600)
+        mode = os.stat(key_path).st_mode & 0o777
+        os.chmod(key_path, 0o600 if mode & 0o222 else mode & ~0o077)
     except OSError as exc:
         raise PermissionError(
             f"TLS 私钥文件 {key_path} 权限无法收紧到 0600：{type(exc).__name__}: {exc}。"

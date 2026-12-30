@@ -7,12 +7,12 @@
 ## 快速验证
 
 ```bash
-python detection/verify_signatures.py          # 20 条 Sigma × 118 条事件夹具
+python detection/verify_signatures.py          # 20 条 Sigma × 124 条事件夹具
 python detection/network/verify_network.py     # 9 条 HTTP 签名 × 41 条请求 + 6 条 beacon + 9 条 TLS（含 2 条黄金向量）
-python -m pytest detection -q                  # 52 条自测
+python -m pytest detection -q                  # 57 条自测
 ```
 
-预期输出：两个脚本退出码均为 0，末尾打印「全部通过 / 夹具比对：全部匹配」；pytest 52 passed。
+预期输出：两个脚本退出码均为 0，末尾打印「全部通过 / 夹具比对：全部匹配」；pytest 57 passed。
 脚本退出码：0 通过；1 夹具比对/覆盖失败；2 输入或规则有问题（规则目录/夹具缺失、坏 JSON 或非对象夹具行、规则结构校验失败）。
 
 依赖：`PyYAML`（仅规则解析用）。`tshark` 可选，用于从真实抓包提取 JA3/HTTP 字段。
@@ -21,16 +21,16 @@ python -m pytest detection -q                  # 52 条自测
 
 | 路径 | 内容 |
 |---|---|
-| `sigma_lite.py` | Sigma 子集评估器（logsource、字段修饰符、布尔条件、`count() by` 聚合；`|endswith` 支持 `*`/`?` 通配） |
+| `sigma_lite.py` | Sigma 子集评估器（logsource、字段修饰符、布尔条件、`count() by` 聚合；`|endswith` 支持 `*`/`?` 通配；`validate_rule` 校验 condition 类型/布尔语法并拒绝常量数字） |
 | `verify_signatures.py` | 规则结构校验 + 夹具逐条比对 + 覆盖检查（每条规则至少 1 正例、1 同 logsource 负例） |
 | `rules/DET-S*.yml` | 20 条 Sigma 规则（Windows 主机侧 + Linux/macOS 自启载体 S1-05/S1-06） |
-| `fixtures/events.jsonl` | 118 条事件夹具，`expect` 是期望命中的规则 ID 集合（精确相等） |
+| `fixtures/events.jsonl` | 124 条事件夹具，`expect` 是期望命中的规则 ID 集合（精确相等） |
 | `network/signatures.json` | 9 条归一化 HTTP 签名（NET-*） |
 | `network/http_fixtures.jsonl` | 41 条请求夹具（与 `fixtures/events.jsonl` 的 web 事件同源） |
 | `network/beacon_fixtures.jsonl` | 6 组时间戳，验证轮询节律 CV 判定 |
 | `network/tls_fixtures.jsonl` | 9 条 TLS 夹具：2 条黄金向量（固定 ClientHello 十六进制 → 期望 JA3 string/hash/SNI）+ 7 条分类夹具（哈希字面量，不随运行时指纹变化） |
 | `network/ja3.py` | 纯标准库 ClientHello 解析 + JA3 计算 + 来源分类（Python 基线列表 + 浏览器基线） |
-| `network/verify_network.py` | HTTP / beacon / TLS 三组回放；HTTP `match` 键白名单 + 值类型校验（未知键、非字符串数组、坏 `path_re` 直接报错）；`python_baseline.json` 与浏览器基线一起严格加载 |
+| `network/verify_network.py` | HTTP / beacon / TLS 三组回放；HTTP `match` 键白名单 + 值类型校验（未知键、空 match、非字符串数组、坏 `path_re` 直接报错）；`path_suffix` 大小写敏感（与 `portal.rules` 的 content/pcre 一致），`host_suffix` 忽略大小写；`python_baseline.json` 与浏览器基线（chrome/edge/firefox 必须为字符串数组、`_fixture_only` 必须为布尔）一起严格加载 |
 | `network/portal.rules` | 与 NET-* 对应的 Suricata 告警规则（sid 9002001–9003008） |
 | `network/browser_baseline.json` | 浏览器 JA3 基线（本机真实抓包，`_fixture_only: false`）；只用于 `browser` 标签，浏览器大版本升级后需重抓 |
 | `network/python_baseline.json` | 实测的 Python/OpenSSL JA3 列表（Python 3.13/OpenSSL 3.0 与 3.11/3.12/OpenSSL 3.5 实测）；用于 `python-ssl` 标签，换大版本后追加 |
@@ -44,8 +44,8 @@ python -m pytest detection -q                  # 52 条自测
 | S1 自启 | DET-S1-02 | medium | T1053.005, T1059.001 | PowerShell/pwsh `New-ScheduledTaskTrigger -AtStartup` + `Register-ScheduledTask`；或 `schtasks /Create /SC ONSTART` |
 | S1 自启 | DET-S1-03 | medium | T1547.001 | 启动文件夹写入 `campusnet-autostart.cmd`（python/powershell/pwsh/冻结 exe 写入） |
 | S1 自启 | DET-S1-04 | low | T1053.005 | `schtasks /Query /TN campusnet`，父进程 python/冻结 exe |
-| S1 自启 | DET-S1-05 | medium | T1543.002, T1547.013 | Linux：python/冻结程序写 `campusnet.service`（systemd 用户/系统单元）或 `campusnet.desktop`（XDG autostart） |
-| S1 自启 | DET-S1-06 | medium | T1543.001 | macOS：python/冻结程序写 `com.campusnet.autostart.plist`（LaunchAgent）或 `com.campusnet.daemon.plist`（LaunchDaemon） |
+| S1 自启 | DET-S1-05 | medium | T1543.002, T1547.013 | Linux：python/冻结程序（含 `campusnet-<版本>-linux-x64/arm64` 发行二进制）写 `campusnet.service`（systemd 用户/系统单元）或 `campusnet.desktop`（XDG autostart） |
+| S1 自启 | DET-S1-06 | medium | T1543.001 | macOS：python/冻结程序（含 `campusnet-<版本>-macos-arm64` 发行二进制）写 `com.campusnet.autostart.plist`（LaunchAgent）或 `com.campusnet.daemon.plist`（LaunchDaemon） |
 | S2 探测 | DET-S2-01 | low | T1016, T1071.004 | python/冻结 exe 查询默认探针（msftconnecttest / gstatic 204）及 captive.apple.com 等常见探测域名 |
 | S2 探测 | DET-S2-02 | medium | T1071.001 | 探测域名 + 浏览器 UA + `Accept-Encoding: gzip, deflate`（缺 `br`） |
 | S2 探测 | DET-S2-03 | low | T1071.001, T1016 | 10 分钟内同 (host, src_ip) 请求 >20 次 |
@@ -63,7 +63,7 @@ python -m pytest detection -q                  # 52 条自测
 
 > 主机侧规则的 `Image`/`ParentImage` 同时覆盖源码运行（`python.exe`/`pythonw.exe`）与 PyInstaller 单文件发行：`campusnet.exe` 与 `campusnet-<版本>-windows-x64.exe`（规则以 `\campusnet.exe` + `\campusnet-*.exe` 匹配，`sigma_lite` 的 `|endswith` 支持 `*` 通配，夹具含冻结 exe 正例与近似名负例）。
 >
-> **平台覆盖（审查 detection-audit-8）**：自启载体在 Linux（systemd 用户/系统单元 `campusnet.service`、XDG `campusnet.desktop`）与 macOS（LaunchAgent `com.campusnet.autostart.plist`、LaunchDaemon `com.campusnet.daemon.plist`）各有规则 `DET-S1-05`/`DET-S1-06` 与夹具，`Image` 覆盖 `python`/`python3`/`python3.*`/冻结程序 `campusnet`；`logsource.product` 分别为 `linux` / `macos`。其余主机侧主机日志规则（S1-01/02/04、S2-01、S4-01、S5-01/02/03、S6-02）的 `logsource.product` 仍为 `windows`（事件 ID、注册表、Sysmon 分类等字段仅 Windows 有）——非 Windows 平台的对应 Telemetry 需按各自审计框架（auditd/OpenBSM/EndpointSecurity）另做字段映射，属已知覆盖缺口。
+> **平台覆盖（审查 detection-audit-8 / detection-audit-1）**：自启载体在 Linux（systemd 用户/系统单元 `campusnet.service`、XDG `campusnet.desktop`）与 macOS（LaunchAgent `com.campusnet.autostart.plist`、LaunchDaemon `com.campusnet.daemon.plist`）各有规则 `DET-S1-05`/`DET-S1-06` 与夹具，`Image` 按目录边界覆盖 `/python`/`/python3`/`/python3.*` 与冻结程序 `/campusnet`、`/campusnet-*`（含发行版单文件二进制 `campusnet-<版本>-linux-x64` / `-linux-arm64` / `-macos-arm64`；`notcampusnet` 等近似名不命中）；`logsource.product` 分别为 `linux` / `macos`。其余主机侧主机日志规则（S1-01/02/03/04、S2-01、S4-01、S5-01/02/03、S6-02）的 `logsource.product` 仍为 `windows`（事件 ID、注册表、Sysmon 分类等字段仅 Windows 有）——非 Windows 平台的对应 Telemetry 需按各自审计框架（auditd/OpenBSM/EndpointSecurity）另做字段映射，属已知覆盖缺口。
 
 网络侧另有：
 

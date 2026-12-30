@@ -20,10 +20,11 @@ detection:
     - campusnet.service
     - campusnet.desktop
     Image|endswith:
-    - python
-    - python3
-    - python3.*
-    - campusnet
+    - /python
+    - /python3
+    - /python3.*
+    - /campusnet
+    - /campusnet-*
   condition: selection
 falsepositives:
 - 管理员手工安装 packaging/campusnet.service 系统级单元

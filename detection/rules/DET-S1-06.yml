@@ -18,10 +18,11 @@ detection:
     - com.campusnet.autostart.plist
     - com.campusnet.daemon.plist
     Image|endswith:
-    - python
-    - python3
-    - python3.*
-    - campusnet
+    - /python
+    - /python3
+    - /python3.*
+    - /campusnet
+    - /campusnet-*
   condition: selection
 falsepositives:
 - 管理员手工安装 packaging 下的 LaunchDaemon plist

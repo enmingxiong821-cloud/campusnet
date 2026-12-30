@@ -227,3 +227,82 @@ def test_configure_from_store_tolerates_huge_jitter_pct(store) -> None:  # noqa:
     assert stealth._jitter_from_percent(10**400) is None
     assert stealth._jitter_from_percent(True) is None
     assert stealth._jitter_from_percent(25) == 0.25
+
+
+# ------ review5 security-surface-2 / security-surface-8 / security-surface-10 ------
+
+
+def test_scrub_masks_unclosed_quoted_values_to_end_of_line() -> None:
+    """security-surface-2：截断的 JSON/dict repr 里未闭合引号的值也要遮到行尾。"""
+    mask = stealth._MASK
+    truncated = '{"error":"login failed","token":"' + "A" * 130
+    out = stealth.scrub(truncated)
+    assert "A" * 10 not in out
+    assert out.endswith(mask)
+    assert '"error":"login failed"' in out  # 前面的正常字段不动
+    # dict repr 的未闭合单引号同理，且只遮到行尾、不吞下一行
+    out = stealth.scrub("password: {'token': '" + "B" * 40 + "\nnext line ok")
+    assert "B" * 10 not in out and "next line ok" in out
+    # srun.parse_jsonp 截断点落在引号内时的消息形状：raw[:120] 被拼进错误消息
+    raw = '{"error":"login failed","token":"' + "C" * 130 + '"'
+    message = f"门户返回的不是合法 JSON：{raw[:120]}"
+    out = stealth.scrub(message)
+    assert "C" * 8 not in out
+    assert mask in out
+
+
+def test_redact_kv_boundaries_fullwidth_flag_and_escaped_json() -> None:
+    """security-surface-8：括号/#/PHP 参数、全角冒号、-- 参数与 JSON 转义引号都遮。"""
+    mask = stealth._MASK
+    cases = (
+        "#token=SECRETVAL",
+        "(token=SECRETVAL)",
+        "login failed (password=SECRETVAL)",
+        "user[passwd]=SECRETVAL",
+        "user[password]=SECRETVAL",
+        "token：SECRETVAL",
+        "--password SECRETVAL",
+        "--passwd SECRETVAL",
+        "token%3DSECRETVAL",
+    )
+    for text in cases:
+        out = stealth.redact(text)
+        assert "SECRETVAL" not in out, text
+        assert mask in out, text
+    # 括号形态保留右括号
+    assert stealth.redact("(token=SECRETVAL)") == f"(token={mask})"
+    # JSON 转义形态（json.dumps 把字符串里的 JSON 再转义一层），doctor --json 落盘
+    # 经 TeeStream 就会遇到这种文本；只遮值，后面的正常键保留
+    import json as _json
+
+    escaped = _json.dumps(
+        {"detail": 'online - {"token": "SECRETVAL", "res": "ok"}'}, ensure_ascii=False
+    )
+    out = stealth.redact(escaped)
+    assert "SECRETVAL" not in out
+    assert r'\"token\": \"' + mask + r'\"' in out
+    assert r'\"res\": \"ok\"' in out
+    # 普通英文里的敏感词不是键值对，不能误伤
+    assert stealth.redact("session expired, please retry") == "session expired, please retry"
+
+
+def test_redact_sensitive_url_query_params() -> None:
+    """security-surface-10：门户回跳票据/签名/会话与内网地址参数同样打码。"""
+    url = (
+        "http://10.0.0.1/login?ticket=ST-12345&sign=abc99&wlanuserip=10.0.0.9"
+        "&wlanacip=10.0.0.1&wlanusermac=AA-BB-CC-DD-EE-FF&keep=1"
+    )
+    out = stealth.redact(url)
+    for leaked in ("ST-12345", "abc99", "10.0.0.9", "AA-BB-CC-DD-EE-FF"):
+        assert leaked not in out, leaked
+    assert "keep=1" in out
+
+
+def test_storage_add_event_masks_truncated_token_prefix(store) -> None:  # noqa: ANN001
+    """security-surface-2：事件落盘前同样遮住未闭合引号的截断令牌前缀。"""
+    raw = '{"error":"login failed","token":"' + "D" * 130 + '"'
+    store.add_event(f"门户返回的不是合法 JSON：{raw[:120]}", level="error", stage="login")
+    message = store.list_events(limit=1)[0]["message"]
+    assert "D" * 8 not in message
+    assert stealth._MASK in message
+    assert "login failed" in message

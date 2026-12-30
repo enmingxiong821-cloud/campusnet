@@ -11,7 +11,7 @@ import re
 import subprocess
 from pathlib import Path
 
-SENSITIVE_NAMES = {"config.json", ".env", ".campusnet_obf.key"}
+SENSITIVE_NAMES = {"config.json", ".env", ".campusnet_obf.key", ".coverage", "key.properties"}
 SENSITIVE_SUFFIXES = (
     ".db",
     ".db-wal",
@@ -20,6 +20,13 @@ SENSITIVE_SUFFIXES = (
     ".api-token",
     ".log",
     ".lock",
+    # dev-process-6：与 release.yml「校验包内无凭据」及 CONTRIBUTING 入库红线同口径。
+    # .jks/.keystore 是签名密钥库本身，key.properties 里是它的口令（已在上面的
+    # SENSITIVE_NAMES），*.apk/*.aab 是移动端构建产物——都不该出现在仓库或分发包里。
+    ".jks",
+    ".keystore",
+    ".apk",
+    ".aab",
 )
 #: 依赖锁文件必须入库（.gitignore 那边也是这个口径，所以只忽略 database/*.lock
 #: 而不是 *.lock），可它们的名字又都落在 `.lock` 后缀上。内容是包管理器从公开
@@ -113,7 +120,10 @@ DISTRIBUTION_TOP = {
 }
 
 #: 整目录随包发的顶层目录。
-DISTRIBUTION_DIRS = frozenset({"packaging"})
+#: dev-process-4：plugins/ 自 release.yml 的收集清单起随源码 zip 发——README 让用户
+#: 看 plugins/README.md、启用 notify_echo 再 plugin run。进包就必须进扫描面，否则
+#: 插件脚本会绕过凭据与敏感内容检查。
+DISTRIBUTION_DIRS = frozenset({"packaging", "plugins"})
 
 #: doc/ 下截图、自测指南与研究底稿会随包发（release.yml 逐一 cp 进 dist）；
 #: 工作状态存档、实施方案这类内部文档留在仓库里，把它们拉进扫描范围只是白扫。
@@ -160,10 +170,21 @@ def repository_files(root: Path) -> list[Path]:
         check=True,
         capture_output=True,
     )
+    # ops-platform-6：`--cached` 列的是索引里的条目——工作区已删除但还没 git rm 的
+    # 受控文件仍在列表里，scan_file 会把它当成「文件无法读取」命中，pre-commit 接着
+    # 把正常提交误报成「疑似敏感内容」。把 `--deleted` 的条目剔掉（它们已不在工作区，
+    # 不在本次提交内容里）；--root 模式里缺文件仍按错处理。
+    deleted = subprocess.run(
+        ["git", "ls-files", "--deleted", "-z"],
+        cwd=root,
+        check=True,
+        capture_output=True,
+    )
+    gone = {raw for raw in deleted.stdout.split(b"\0") if raw}
     return [
         Path(raw.decode("utf-8", errors="surrogateescape"))
         for raw in result.stdout.split(b"\0")
-        if raw
+        if raw and raw not in gone
     ]
 
 

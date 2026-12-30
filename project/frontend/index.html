@@ -78,6 +78,10 @@
     padding:9px 11px;border-radius:var(--radius-sm);font-family:inherit;font-size:13.5px;
     transition:border-color .15s,box-shadow .15s;
   }
+  /* 审查 frontend-web-5：全局 input{width:100%} 会把复选框/单选框拉成超宽控件——
+     网络页那 6 个开关写在 inline-flex 的 label.hint 里，被撑开后标签被挤成竖排。
+     这两类控件保持原生尺寸，只换个强调色。 */
+  input[type=checkbox],input[type=radio]{width:auto;padding:0;margin:0;flex:none;accent-color:var(--accent)}
   input:focus,select:focus,textarea:focus{
     outline:none;border-color:var(--accent);box-shadow:0 0 0 3px rgba(79,140,255,.13);
   }
@@ -860,7 +864,9 @@ async function api(path, opts = {}) {
   } finally {
     clearTimeout(timer);
   }
-  if (res.status === 401 && authRequired && !authPending && !path.startsWith('/api/auth/') && !path.startsWith('/api/pair/')) {
+  // 审查 frontend-web-1：#pair= 还没兑换（配对瞬时失败保留着 hash）时 401 不能弹令牌框
+  // ——showAuth 把 authPending 置真后，轮询里的配对补试就被永久挡死了。
+  if (res.status === 401 && authRequired && !authPending && !location.hash.includes('pair=') && !path.startsWith('/api/auth/') && !path.startsWith('/api/pair/')) {
     showAuth('会话已失效，请重新输入控制台令牌');
   }
   const notOk = !!(data && data.ok === false);
@@ -1175,7 +1181,10 @@ function timeOf(ms) {
   return `${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}`;
 }
 
-const NET_TEXT = { online:'在线', offline:'掉线', unknown:'在线未确认', paused:'已下线暂停', none:'未配置账号', disabled:'账号全部停用' };
+const NET_TEXT = { online:'在线', offline:'掉线', unknown:'在线未确认', paused:'已下线暂停', none:'未配置账号', disabled:'账号全部停用',
+  // 审查 frontend-web-3：unknown 里被暂停时段 / 规则跳过 / 检测异常解释掉的那几类，
+  // 顶栏与卡片、行徽标同口径，不再一律报「在线未确认」。
+  quiet:'暂停时段', skipped:'按规则跳过', error:'检测异常' };
 
 // 审查 frontend-web-11：按网络规则跳过的结果（skipped 与 reason）只在检测结果里
 // 下发，账号行本身没有原因字段；用最近一轮结果建映射，让徽标/卡片能区分
@@ -1206,9 +1215,11 @@ function accountSkipText(a, map) {
 function accountUnknownNote(a, map) {
   const r = (map || lastResultMap())[a.id];
   if (!r) return '';
-  // check_error 不改 last_state（后端刻意不写 offline），无论上一轮是什么状态都要点名。
-  if (r.reason === 'check_error') return '检测异常';
+  // 审查 frontend-web-2：last_results 只在整轮检测结束时整体更新，手动登录成功后的
+  // last_state=logged_in/online 会与陈旧的 check_error 结果并存。只有账号还没有结论
+  // （last_state=unknown）时才算「检测异常」，不能盖住最新状态。
   if (a.last_state !== 'unknown') return '';
+  if (r.reason === 'check_error') return '检测异常';
   if (r.reason === 'quiet_hours') return '暂停时段';
   return '';
 }
@@ -1230,7 +1241,15 @@ function netState() {
   if (!active.length) return 'paused';
   if (active.some(a => ['offline', 'failed'].includes(a.last_state))) return 'offline';
   if (active.some(a => ['online', 'logged_in'].includes(a.last_state))) return 'online';
-  return 'unknown';
+  // 审查 frontend-web-3：剩下的都是 unknown。顶栏要和卡片/行徽标同口径——被暂停时段
+  // 挡下、被网络规则跳过、本轮检测异常都不是「在线未确认」：按最近一轮结果的 reason
+  // 归类，只有真没法解释的 unknown 才继续报「在线未确认」。
+  const results = lastResultMap();
+  const notes = active.map(a => accountUnknownNote(a, results) || accountSkipText(a, results));
+  if (notes.some(n => !n)) return 'unknown';
+  if (notes.includes('暂停时段')) return 'quiet';
+  if (notes.includes('按规则跳过')) return 'skipped';
+  return 'error';
 }
 
 function lastCheckedAt() {
@@ -1298,7 +1317,9 @@ function renderCards() {
   $('cOnlineSub').textContent = active.length ? Math.round(online.length / active.length * 100) + '% 可用' : '—';
   $('cOffline').textContent = offline.length;
   const unknown = active.filter(a => a.last_state === 'unknown' && a.last_checked_at && !skippedIds.has(a.id) && !noteIds.has(a.id)).length;
-  const unchecked = active.filter(a => a.last_state === 'unknown' && !a.last_checked_at && !skippedIds.has(a.id)).length;
+  // 审查 frontend-web-4：从未检测成功过又遇到 check_error 的账号（last_state 仍为
+  // unknown、last_checked_at 为空）已经计入「检测异常」，不能再重复计入「未检测」。
+  const unchecked = active.filter(a => a.last_state === 'unknown' && !a.last_checked_at && !skippedIds.has(a.id) && !noteIds.has(a.id)).length;
   const skippedN = active.filter(a => a.last_state === 'unknown' && skippedIds.has(a.id)).length;
   const quietN = active.filter(a => accountUnknownNote(a, results) === '暂停时段').length;
   const errN = active.filter(a => accountUnknownNote(a, results) === '检测异常').length;
@@ -1758,7 +1779,10 @@ async function toggleMonitor() {
 async function probeNow() {
   // 「立即检测」有两个入口（状态卡和快速开始卡），两个都点得到同一个动作：
   // 只锁 btnProbe 时，从另一个入口连点会并发跑两轮检测，进度条互相覆盖。
-  if (state.monitor.checking) return;
+  // 审查 frontend-web-9：后台轮次检测中（checking 来自 /api/monitor 轮询）时不能
+  // 静默 return——按钮没禁用、也没有任何提示，用户以为按钮坏了；给一句提示，
+  // 与 /api/check 409 分支的反馈保持一致。
+  if (state.monitor.checking) { toast('正在检测中，请稍候', ''); return; }
   const probeButtons = [$('btnProbe'), $('btnQuickProbe')];
   probeButtons.forEach(b => { if (b) b.disabled = true; });
   state.monitor.checking = true; renderStatus();
@@ -1818,6 +1842,10 @@ let settingsDirty = false;
 // 密钥/暂停时段、采样与抖动为空、通知开关默认值等）。此标志未置位时禁用保存并在
 // saveSettings 里直接拒绝，否则一次失败/在途的加载就会把整份服务端设置覆盖成默认值。
 let settingsLoaded = false;
+// 审查 frontend-web-8：编辑序号。loadSettings 在 await 之前判过一次 dirty，但
+// /api/settings 响应慢时，响应回来前用户可能刚改了表单——回填前再比一次序号，
+// 改过就放弃这次回填（也不清 dirty），否则用户的输入会被旧值静默覆盖。
+let _settingsEditSeq = 0;
 
 const SETTINGS_FIELDS = ['setInterval', 'setHeadless', 'setAutostart',
   'setNotifyChannel', 'setNotifyUrl', 'setNotifyKey', 'setNotifyAfter',
@@ -1829,8 +1857,8 @@ for (const id of SETTINGS_FIELDS) {
   const el = $(id);
   if (!el) continue;
   // 下面回填时是程序化赋值，不会触发 input/change，所以标脏不会自己踩自己
-  el.addEventListener('input', () => { settingsDirty = true; });
-  el.addEventListener('change', () => { settingsDirty = true; });
+  el.addEventListener('input', () => { settingsDirty = true; _settingsEditSeq += 1; });
+  el.addEventListener('change', () => { settingsDirty = true; _settingsEditSeq += 1; });
 }
 
 // 审查 frontend-web-5：设置页首次加载失败后，轮询按此计数节流补读（每 3 轮一次）。
@@ -1843,8 +1871,15 @@ async function loadSettings(opts = {}) {
     toast('设置页还有未保存的修改，未从服务重新读取', '', 'settings-dirty');
     return;
   }
+  // 审查 frontend-web-8：记下发出请求时的编辑序号。响应回来前用户刚改过表单的话，
+  // 这次回填就把新输入覆盖成旧值并把 dirty 清掉——响应的「新鲜度」要按序号重判。
+  const editAt = _settingsEditSeq;
   try {
     const { settings } = await api('/api/settings');
+    if (_settingsEditSeq !== editAt) {
+      if (!opts.silent) toast('设置页还有未保存的修改，未从服务重新读取', '', 'settings-dirty');
+      return;
+    }
     // 审查 P3-46：后端 DEFAULT_INTERVAL=15；回退 60 会让新库首次打开显示 60，
     // 用户不改直接保存就把实际 15 秒静默改成 60 秒。
     $('setInterval').value = settings.interval ?? 15;
@@ -1913,11 +1948,34 @@ async function saveSettings() {
   // 审查 frontend-web-9：质量告警分数线 0 是后端允许的合法值（低于 0 才告警），
   // 原来的 `+value || 50` 会把 0 当假值静默改成 50；用 Number.isFinite 显式判定，
   // 只有留空或非数字才回退默认 50。
+  // 审查 frontend-web-6：quality_alert_score 在后端是整型（12.5 会被 400），这里一并取整。
   const qualityScoreText = $('setQualityScore').value.trim();
   const qs = qualityScoreText === '' ? 50 : Number(qualityScoreText);
-  const qualityAlertScore = Number.isFinite(qs) ? Math.min(100, Math.max(0, qs)) : 50;
+  const qualityAlertScore = Number.isFinite(qs) ? Math.trunc(Math.min(100, Math.max(0, qs))) : 50;
+  // 审查 frontend-web-6：设置页的 number 框不取整也不按后端 _SETTING_RANGES 校验，
+  // 小数/越界值原样 PUT 会被 server._coerce_setting 400 拒掉整份保存（同一请求里
+  // 其它修改也一起丢了）。整数字段统一取整并按后端范围表钳位，被调整过的字段记下来
+  // 在保存成功后明确提示，别让人以为原值生效了。
+  const adjusted = [];
+  const intVal = (raw, label, fallback, lo, hi) => {
+    const n = String(raw).trim() === '' ? NaN : Number(raw);
+    const base = Number.isFinite(n) ? Math.trunc(n) : fallback;
+    const v = Math.min(hi, Math.max(lo, base));
+    if (Number.isFinite(n) && v !== n) adjusted.push(`${label} 已调整为 ${v}（需为 ${lo}–${hi} 的整数）`);
+    return v;
+  };
+  const numVal = (raw, label, fallback, lo, hi) => {
+    const n = String(raw).trim() === '' ? NaN : Number(raw);
+    const base = Number.isFinite(n) ? n : fallback;
+    const v = Math.min(hi, Math.max(lo, base));
+    if (Number.isFinite(n) && v !== n) adjusted.push(`${label} 已调整为 ${v}（需在 ${lo}–${hi} 之间）`);
+    return v;
+  };
+  if (Number.isFinite(qs) && qualityAlertScore !== qs) {
+    adjusted.push(`质量告警分数线 已调整为 ${qualityAlertScore}（需为 0–100 的整数）`);
+  }
   const body = {
-    interval: +$('setInterval').value || 15,
+    interval: intVal($('setInterval').value, '检测间隔', 15, 10, 3600),
     headless: $('setHeadless').value === '1',
     autostart: $('setAutostart').value === '1',
   };
@@ -1928,30 +1986,33 @@ async function saveSettings() {
       // 而那个请求只在「监控正在跑」时才发（下面的 else 分支根本不发），于是
       // 监控没开时改「间隔 / 无头 / 开机自启」会被静默丢弃，提示语却照样说
       // 「设置已保存」——用户改完、重启程序，看到的还是老值。
+      // 审查 frontend-web-6：各整数字段按 server._SETTING_RANGES 取整 + 钳位。
       await api('/api/settings', { method:'PUT', body: {
         ...body,
         notify_channel: $('setNotifyChannel').value,
         notify_url: $('setNotifyUrl').value.trim(),
         notify_key: $('setNotifyKey').value.trim(),
-        notify_after_failures: +$('setNotifyAfter').value || 3,
+        notify_after_failures: intVal($('setNotifyAfter').value, '失败通知次数', 3, 1, 100),
         notify_events: [...new Set([
           ...(state.notifyEvents || ['recovered', 'failing']).filter(x => x !== 'quality' && x !== 'ddns'),
           ...($('setQualityNotify').value === '1' ? ['quality'] : []),
           ...($('setDdnsNotify').value === '1' ? ['ddns'] : []),
         ])],
         quality_enabled: $('setQualityEnabled').value === '1',
-        quality_interval: Math.max(5, +$('setQualityInterval').value || 60),
+        quality_interval: intVal($('setQualityInterval').value, '质量采样间隔', 60, 5, 86400),
         quality_alert_score: qualityAlertScore,
-        quality_alert_after: Math.max(1, +$('setQualityAfter').value || 3),
-        usage_sample_interval: Math.max(0, +usageIntervalText),
-        usage_alert_balance: Math.max(0, +$('setUsageAlertBalance').value || 0),
-        usage_alert_used_gb: Math.max(0, +$('setUsageAlertGB').value || 0),
+        quality_alert_after: intVal($('setQualityAfter').value, '质量告警次数', 3, 1, 100),
+        usage_sample_interval: intVal(usageIntervalText, '用量自动采样间隔', 0, 0, 86400),
+        usage_alert_balance: intVal($('setUsageAlertBalance').value, '余额告警阈值', 0, 0, 1000000),
+        usage_alert_used_gb: numVal($('setUsageAlertGB').value, '流量告警阈值', 0, 0, 1000000),
         quiet_hours: $('setQuietHours').value.trim(),
         stealth_profile: $('setStealthProfile').value,
-        stealth_jitter_pct: Math.min(50, Math.max(0, +stealthJitterText)),
+        stealth_jitter_pct: intVal(stealthJitterText, '轮询抖动', 0, 0, 100),
         stealth_redact: $('setStealthRedact').value === '1',
         stealth_mask_network: $('setStealthMask').value === '1',
       }});
+      // 审查 frontend-web-6：有字段被取整/钳位时明确提示，不让用户以为原值生效了。
+      if (adjusted.length) toast(adjusted.join('；'), '');
       // PUT 落库成功，表单里的值就是服务端值了，脏标记随之清掉，
       // 之后再切回设置页可以正常重新读取。
       settingsDirty = false;
@@ -2010,6 +2071,17 @@ function renderBootstart(data) {
     $('bootHint').textContent = data.detail || '';
     $('btnBootInstall').disabled = true;
     $('btnBootUninstall').disabled = true;
+    return;
+  }
+  // 审查 frontend-web-7：后端 bootstart.status() 在计划任务已注册但被禁用时返回
+  // installed=true、effective=false（开机时并不会运行）。只按 installed 显示绿色
+  // 「已开启」会让人以为通电自启已生效，还把「开启」按钮锁死。这里用警示态，并保持
+  // 「开启」可点，方便在控制台重新注册。
+  if (data.installed && data.effective === false) {
+    badge.textContent = '已注册未生效';
+    badge.className = 'badge s-warn';
+    $('btnBootInstall').disabled = false;
+    $('btnBootUninstall').disabled = false;
     return;
   }
   badge.textContent = data.installed ? '已开启' : '未开启';
@@ -2137,6 +2209,12 @@ async function sampleQuality() {
   await once($('btnQualitySample'), async () => {
     try {
       const r = await api('/api/quality/sample', { method: 'POST', body: {}, timeout: 0 });
+      // 审查 monitor-concurrency-2：后台定时采样正持锁时后端回 skipped=busy
+      // （没有 sample 字段）——单独提示稍后重试，不去读 r.sample.grade。
+      if (r.skipped === 'busy') {
+        toast('另一个质量采样正在进行，请稍后重试', '', 'quality-busy');
+        return;
+      }
       toast(`采样完成：${r.sample.grade} ${r.sample.score} 分`, r.sample.score >= 70 ? 'ok' : '');
       await loadQuality();
     } catch (e) { toast('采样失败：' + e.message, 'err'); }
@@ -2550,6 +2628,14 @@ async function runUsageSample() {
     $('usageHint').textContent = '查询并写入采样…';
     try {
       const r = await api('/api/usage/sample', { method: 'POST', body: {}, timeout: 30000, allowNotOk: true });
+      // 审查 monitor-concurrency-4：后台定时采样正持锁时后端回 skipped=busy（ok:true、
+      // usage 为空、saved 为 0）——这不是「没有可查询的账号」，也不能把已有用量表清空。
+      // 单独提示稍后重试，保留上一次的用量表与提示。
+      if (r.skipped === 'busy') {
+        $('usageHint').textContent = '另一个用量采样正在进行，请稍后重试';
+        toast('另一个用量采样正在进行，请稍后重试', '', 'usage-busy');
+        return;
+      }
       renderUsage(r.usage || [], r.error || '');
       await loadUsageHistory();
       const alerts = r.alerts || [];
@@ -3094,6 +3180,15 @@ async function claimPairFromHash() {
 }
 $('btnGenPair').onclick = generatePair;
 
+// 审查 frontend-web-1：令牌框开着（authPending=true）时轮询不会再碰配对（见下面的
+// 守卫），但用户此时扫到的 #pair= 链接（hashchange）仍要能兑换——先收起与配对无关的
+// 令牌框，再立刻试一次；瞬时失败时 hash 保留，由常态轮询继续补试。
+window.addEventListener('hashchange', () => {
+  if (!location.hash.includes('pair=')) return;
+  if (authPending) hideAuth();
+  claimPairFromHash();
+});
+
 renderInstallHint();
 
 initAuth().then(async data => {
@@ -3136,8 +3231,11 @@ state.timer = setInterval(async () => {
     // 错误/5xx 保留 hash，下一轮这里再试。
     if (authPending) return;
     if (location.hash.includes('pair=') && await claimPairFromHash()) return;
-    // 还有 #pair= 待兑换（上一轮瞬时失败保留了 hash）时继续补试；码失效/限流已是
-    // 终态，hash 被清掉后会走到下面这条守卫暂停业务轮询。
+    // 审查 frontend-web-1：瞬时失败（5xx/网络错误）仍保留 hash 时这次补试返回 false，
+    // 此时不能再往下落进 refresh()/pollProgress()——未认证时它们 401 会把令牌框弹出来
+    // （authPending=true），下一轮在上一行守卫就被挡死，配对补试被永久锁死。直接等到
+    // 下一轮再试；码失效/限流已是终态，hash 已被清掉，才走下面这条守卫暂停业务轮询。
+    if (location.hash.includes('pair=')) return;
     if (authRequired && !authAuthenticated && !location.hash.includes('pair=')) return;
     const jobs = [refresh(), pollProgress()];
     // 审查 frontend-web-4：启动时服务未就绪、靠轮询补 initAuth 恢复的场景也要加载会话用量。

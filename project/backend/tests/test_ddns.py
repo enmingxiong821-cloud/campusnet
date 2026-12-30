@@ -1068,3 +1068,169 @@ def test_update_lock_busy_raises_clear_error(store: Store, monkeypatch) -> None:
         assert "另一个进程" in result["error"]
     finally:
         holder.release()
+
+
+# ---------- review5 G3_monitor：节流键时机、锁顺序/路径与存量脏值 ----------
+
+
+def _stub_cloudflare_update(store: Store, monkeypatch, on_call=None):  # noqa: ANN001, ANN201
+    monkeypatch.setattr(
+        ddns,
+        "current_ip",
+        lambda source="local", timeout=3.0, record_type="A": {
+            "ip": "10.1.2.3",
+            "source": source,
+            "detail": "x",
+            "type": record_type,
+        },
+    )
+    calls: list[str] = []
+
+    def fake_update(config, ip, timeout=10.0):  # noqa: ANN001
+        calls.append(config["domain"])
+        if on_call is not None:
+            on_call()
+        return {
+            "provider": "cloudflare",
+            "action": "updated",
+            "domain": config["domain"],
+            "ip": ip,
+        }
+
+    monkeypatch.setattr(ddns, "cloudflare_update", fake_update)
+    return calls
+
+
+def test_maybe_update_stopped_by_stop_during_update_does_not_write_attempt_key(
+    store: Store, monkeypatch
+) -> None:  # noqa: ANN001
+    """审查 monitor-concurrency-1：更新途中 stop 置位不写节流键，重启后立刻能更新。"""
+    _configure(store)
+    stop = threading.Event()
+    calls = _stub_cloudflare_update(store, monkeypatch, on_call=stop.set)
+
+    first = ddns.maybe_update(store, stop=stop)
+
+    assert first is not None and first.get("stopped") is True and first["ok"] is False
+    assert store.get_setting(ddns.ATTEMPT_KEY, None) is None
+    assert store.get_setting(ddns.LAST_KEY, None) is None
+
+    # 停止→启动后新的一轮不被残留节流键挡住，能立刻再更新一次。
+    stop.clear()
+    second = ddns.maybe_update(store)
+    assert second is not None and second["ok"] is True
+    assert len(calls) == 2
+    assert isinstance(store.get_setting(ddns.ATTEMPT_KEY), float)
+
+
+def test_maybe_update_disabled_does_not_touch_cross_process_lock(
+    store: Store, monkeypatch
+) -> None:  # noqa: ANN001
+    """审查 monitor-concurrency-5：DDNS 未启用时不再每轮建/删 <db>.ddns.lock。"""
+    from campusnet import lockfile
+
+    acquires: list[str] = []
+    real_acquire = lockfile.SingleInstance.acquire
+
+    def spy(self):  # noqa: ANN001, ANN202
+        acquires.append(self.path.name)
+        return real_acquire(self)
+
+    monkeypatch.setattr(lockfile.SingleInstance, "acquire", spy)
+    assert ddns.maybe_update(store) is None
+    assert acquires == []
+
+    # 有配置但 enabled=False 同样不取锁。
+    _configure(store, enabled=False)
+    assert ddns.maybe_update(store) is None
+    assert acquires == []
+
+    # 启用之后才会真正去拿锁。
+    _configure(store, enabled=True)
+    _stub_cloudflare_update(store, monkeypatch)
+    assert ddns.maybe_update(store)["ok"] is True
+    assert acquires == [ddns._process_lock_path(store).name]  # noqa: SLF001
+
+
+def test_maybe_update_unusable_lock_path_fails_fast_with_real_reason(
+    store: Store, monkeypatch, tmp_path
+) -> None:  # noqa: ANN001
+    """审查 monitor-concurrency-5：锁路径不可创建时快速失败并说清原因，不空等 30 秒。"""
+    _configure(store)
+    blocker = tmp_path / "blocked"
+    blocker.write_text("i am a file", encoding="utf-8")
+    monkeypatch.setattr(ddns, "CROSS_PROCESS_LOCK_TIMEOUT", 30.0)
+    monkeypatch.setattr(ddns, "_process_lock_path", lambda st: blocker / "t.db.ddns.lock")
+
+    start = time.monotonic()
+    result = ddns.maybe_update(store)
+    elapsed = time.monotonic() - start
+
+    assert result is not None and result["ok"] is False
+    assert "锁路径不可用" in result["error"]
+    assert elapsed < 2.0, f"锁路径不可用应快速失败，实际等了 {elapsed:.2f}s"
+
+
+def test_maybe_update_lock_wait_respects_stop_and_releases_process_lock(
+    store: Store, monkeypatch
+) -> None:  # noqa: ANN001
+    """审查 fix-regressions-2：等跨进程锁的循环感知 stop，且不占着进程内 _DDNS_LOCK。"""
+    from campusnet.lockfile import SingleInstance
+
+    _configure(store)
+    path = ddns._process_lock_path(store)  # noqa: SLF001
+    assert path is not None
+    holder = SingleInstance(path)
+    assert holder.acquire()
+    try:
+        monkeypatch.setattr(ddns, "CROSS_PROCESS_LOCK_TIMEOUT", 5.0)
+        stop = threading.Event()
+        results: list[dict] = []
+
+        def run() -> None:
+            results.append(ddns.maybe_update(store, stop=stop))
+
+        thread = threading.Thread(target=run)
+        thread.start()
+        time.sleep(0.2)
+        # 等文件锁期间不能占着进程内 RLock，否则其它线程/新一轮监控会被无超时拖住。
+        assert ddns._DDNS_LOCK.acquire(timeout=0.5) is True  # noqa: SLF001
+        ddns._DDNS_LOCK.release()  # noqa: SLF001
+        started = time.monotonic()
+        stop.set()
+        thread.join(timeout=2)
+        elapsed = time.monotonic() - started
+        assert not thread.is_alive()
+        assert elapsed < 1.0
+        assert results and results[0].get("stopped") is True
+        assert store.get_setting(ddns.ATTEMPT_KEY, None) is None
+    finally:
+        holder.release()
+
+
+def test_maybe_update_ignores_overflow_attempt_key_from_old_db(
+    store: Store, monkeypatch
+) -> None:  # noqa: ANN001
+    """审查 storage-config-7：存量超大整数节流键不能抛 OverflowError、不能挡住更新。"""
+    _configure(store)
+    store.set_setting(ddns.ATTEMPT_KEY, 10**400)
+    calls = _stub_cloudflare_update(store, monkeypatch)
+
+    result = ddns.maybe_update(store)
+
+    assert result is not None and result["ok"] is True
+    assert calls == ["home.example.com"]
+    assert isinstance(store.get_setting(ddns.ATTEMPT_KEY), float)
+
+
+def test_update_with_preset_stop_returns_structured_stopped(store: Store) -> None:
+    """审查 fix-regressions-2：stop 已置位时 update 仍返回结构化 stopped，不抛异常。"""
+    _configure(store)
+    stop = threading.Event()
+    stop.set()
+
+    result = ddns.update(store, stop=stop)
+
+    assert result["ok"] is False and result.get("stopped") is True
+    assert result["results"] == []
+    assert store.get_setting(ddns.LAST_KEY, None) is None

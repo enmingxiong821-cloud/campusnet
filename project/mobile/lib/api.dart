@@ -218,6 +218,10 @@ Future<RelayOutcome> relayWake(
   try {
     final listed = await _call(client, 'GET', devicesUri.toString(), token, timeout);
     if (listed == null) return RelayOutcome.unreachable;
+    // 审查 extension-mobile-2：3xx 是未跟随的重定向——未认证的校园网会把任意 http
+    // 请求 302 到门户登录页，请求根本没到中转设备。按「连不上中转设备」报，别让人
+    // 去查设备表或令牌，更不要跟着 Location 把令牌带过去。
+    if (listed.status >= 300 && listed.status < 400) return RelayOutcome.unreachable;
     if (listed.status == HttpStatus.unauthorized ||
         listed.status == HttpStatus.forbidden) {
       return RelayOutcome.unauthorized;
@@ -242,6 +246,7 @@ Future<RelayOutcome> relayWake(
     }
     final woken = await _call(client, 'POST', wakeUri.toString(), token, timeout);
     if (woken == null) return RelayOutcome.unreachable;
+    if (woken.status >= 300 && woken.status < 400) return RelayOutcome.unreachable;
     if (woken.status == HttpStatus.unauthorized ||
         woken.status == HttpStatus.forbidden) {
       return RelayOutcome.unauthorized;
@@ -296,6 +301,11 @@ Future<({int status, Object? json})?> _call(
     // 并断开连接），客户端这边只会看到一句「Connection closed while receiving
     // data」，长得像「中转设备连不上」，排查时方向全错。
     request.contentLength = 0;
+    // 审查 extension-mobile-2：不跟随重定向。未认证的校园网会把任意 http 请求 302
+    // 到门户登录页，而 Dart HttpClient 默认跟随、X-CampusNet-Token 又不在它的敏感头
+    // 清单里——令牌会被原样转发到重定向目标（门户主机）。设成 false 后 3xx 原样
+    // 返回状态码，relayWake 按 status != 200 判 failed，令牌绝不离开中转设备。
+    request.followRedirects = false;
     final response = await request.close().timeout(timeout);
     // 审查 extension-mobile-10：非 UTF-8 的错误页（如门户/反代给的 GBK HTML）
     // 不能抛 FormatException——那会被下面的 catch 当成「连不上中转设备」。

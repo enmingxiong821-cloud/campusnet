@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import math
 import re
 import secrets
 import socket
@@ -134,10 +135,11 @@ def parse_binding_response(data: bytes, txid: bytes) -> dict[str, Any]:
 def _resolve(host: str, port: int) -> tuple[int, Any]:
     try:
         infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_DGRAM)
-    except OSError as exc:
+    except (OSError, OverflowError) as exc:
         # 审查 P2-34：socket.gaierror 是 OSError 子类。原来没包，--server 给了
         # 解析不了的主机名时异常一路穿出 stun_exchange / nat_mapping（它们只接
         # EgressError），CLI 直出 traceback。这里统一转成 EgressError 交给调用方。
+        # 审查 cli-api-2：越界端口在部分平台由 getaddrinfo 抛 OverflowError，一并收。
         raise EgressError(f"解析不到 {host}：{exc}") from exc
     if not infos:
         raise EgressError(f"解析不到 {host}")
@@ -173,9 +175,20 @@ def stun_exchange(
     _, addr = _resolve(host, port)
     packet, txid = _binding_request()
     started = time.perf_counter()
-    budget = max(0.2, timeout)
+    # 审查 cli-api-2：timeout=inf/超大会在 sock.settimeout 抛 OverflowError（既不是
+    # EgressError 也不是 OSError），直接调用 stun_exchange 的代码会拿到裸异常。
+    # 这里首层校验成有限正数并转成 EgressError。
+    try:
+        budget = max(0.2, float(timeout))
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise EgressError(f"超时值非法：{timeout!r}") from exc
+    if not math.isfinite(budget):
+        raise EgressError(f"超时必须有限：{timeout!r}")
     deadline = started + budget
-    sock.settimeout(budget)
+    try:
+        sock.settimeout(budget)
+    except OverflowError as exc:
+        raise EgressError(f"超时值超出系统范围：{timeout!r}") from exc
     try:
         sock.sendto(packet, addr)
     except OSError as exc:
@@ -292,10 +305,22 @@ def _parse_public_ip(text: str, url: str) -> dict[str, str]:
 
 
 def public_ip_http(timeout: float = HTTP_TIMEOUT) -> dict[str, str]:
+    """逐个 HTTP 源查公网 IP；timeout 是整段 HTTP 查询的总预算。
+
+    审查 monitor-concurrency-7：旧实现把 timeout 原样传给 HTTP_PUBLIC_IP_URLS 的
+    3 个 URL，每个都给一份完整超时（HTTP_TIMEOUT=5 时最坏 15 秒），调用方的
+    timeout 对这一段完全无效。改为总预算分配：每个 URL 只用剩余预算，首次失败后
+    后续 URL 不再拿到一整份时长；预算耗尽立即结束并报错。
+    """
     errors: list[str] = []
+    deadline = time.monotonic() + max(0.0, float(timeout))
     for url in HTTP_PUBLIC_IP_URLS:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            errors.append("HTTP 出口查询预算耗尽")
+            break
         try:
-            return _parse_public_ip(_http_get(url, timeout=timeout), url)
+            return _parse_public_ip(_http_get(url, timeout=remaining), url)
         except EgressError as exc:
             errors.append(str(exc))
     raise EgressError("; ".join(errors[:2]) or "HTTP 出口查询失败")
@@ -304,15 +329,21 @@ def public_ip_http(timeout: float = HTTP_TIMEOUT) -> dict[str, str]:
 def status(
     servers: tuple[tuple[str, int], ...] | list[tuple[str, int]] | None = None,
     timeout: float = DEFAULT_TIMEOUT,
-    http_timeout: float = HTTP_TIMEOUT,
+    http_timeout: float | None = None,
 ) -> dict[str, Any]:
-    """出口体检：本地地址、公网 IP、STUN 映射、NAT 行为。"""
+    """出口体检：本地地址、公网 IP、STUN 映射、NAT 行为。
+
+    审查 monitor-concurrency-7：http_timeout 缺省跟随 timeout（旧默认固定
+    HTTP_TIMEOUT=5.0，server 把 ?timeout=0.5 只传给了 STUN，HTTP 段最坏仍卡
+    15 秒）。显式传 http_timeout 时以它为整段 HTTP 查询的总预算。
+    """
     targets = tuple(servers or STUN_SERVERS)
     mapping = nat_mapping(targets, timeout=timeout)
+    http_budget = float(timeout if http_timeout is None else http_timeout)
     http_info: dict[str, str] = {}
     http_error = ""
     try:
-        http_info = public_ip_http(timeout=http_timeout)
+        http_info = public_ip_http(timeout=max(0.0, http_budget))
     except EgressError as exc:
         http_error = str(exc)
     public_ip = http_info.get("ip") or ""

@@ -31,10 +31,11 @@ python audit/audit_verify.py --list                 # 列出检查项与本机�
 常用参数：`--spec <file>` 换一份技术类别模板（默认 `audit/checks.spec.json`）；`--target <file>`
 换目标档案（默认 `audit/target.json` 或 `AUDIT_TARGET`）；`--out-dir <dir>` 指定底稿/证据输出目录；
 `--skip <前缀,...>` 按检查项 ID 前缀跳过（命中的检查项在 `--run` 里显式记 `SKIPPED` 并写原因）；
-`--only <前缀,...>` 只跑前缀匹配项（任一前缀匹配不到任何检查项、或 `--only` 与 `--skip` 合并后
-没有任何可执行项时按配置错误退出 2，不写 evidence/底稿）；`--timeout <秒>` 单条命令超时（必须为
+`--only <前缀,...>` 只跑前缀匹配项（任一前缀匹配不到任何检查项、或 `--only`/`--skip` 合并后
+没有任何可执行项时按配置错误退出 2，不写 evidence/底稿；`--skip` 单独排空全部检查项同样退出 2）；
+`--timeout <秒>` 单条命令超时（必须为
 大于 0 的有限数，`inf`/`nan`/非正数按配置错误退出 2）。`--only` 与 `--skip` 均逗号分隔、可写前缀
-`C1` 或完整 ID `C1-01`。
+`C1` 或完整 ID `C1-01`；`--skip` 命中 manual 项时仍记「待人工确认」，不会降级成 SKIPPED。
 
 **安全默认**（审查 P2-66 / 复核 8）：
 
@@ -42,7 +43,8 @@ python audit/audit_verify.py --list                 # 列出检查项与本机�
   `--run` 默认记为 `SKIPPED`，`--only` 显式点名或加 `--allow-side-effects` 才执行；
 - 默认输出目录是系统临时目录下的 `audit-verify`（不写仓库），要存档用 `--out-dir <仓库外目录>`；
 - 写 `evidence.json` / `workpaper.md` 前对 SID、主机名、`Users`/`home` 路径脱敏（目标档案写
-  `"redact": false` 关闭，`"redact": {"extra": [["regex", "repl"]]}` 追加规则）；
+  `"redact": false` 关闭，`"redact": {"extra": [["regex", "repl"]]}` 追加规则）；执行失败时的
+  `note`（含 POSIX `OSError` 文本里的可执行文件路径/用户名）同样过脱敏；
 - `_meta` 记录 `generated_at` / `commit` / `version`（git describe）/ `platform` / `spec_sha256` /
   `target_sha256` / `workdir`（已脱敏，仅展示）/ `vars`（`--var` 覆盖，值已脱敏，仅展示）/
   `workdir_sha256` / `vars_sha256`（原始 workdir 与每个 `--var` 原值的 sha256，只存哈希不存明文，
@@ -52,7 +54,8 @@ python audit/audit_verify.py --list                 # 列出检查项与本机�
 局部执行才合并已有 `evidence.json`（保留未执行项的 `run_at` 时间戳），合并前校验
 `_meta.spec_sha256` / `_meta.target_sha256` / `platform` / `workdir_sha256` / `vars_sha256`
 （原始 workdir 与 `--var` 原值的哈希指纹），模板、目标档案、平台、工作目录或 `--var` 任意一项
-变了就自动丢弃旧证据，并且只保留当前模板仍存在的检查项 ID；`--fresh` 强制清空。
+变了就自动丢弃旧证据，并且只保留当前模板仍存在的检查项 ID；旧 evidence 里形状不合法的条目
+（非对象、缺字符串 `status`/`note`）也直接丢弃，后续 `--run`/`--dry-run` 不会 traceback；`--fresh` 强制清空。
 `--only C1,C2` 只跑前缀匹配项，`--skip C4` 按前缀跳过（记 `SKIPPED`），`--timeout` 调单条命令
 超时（须为大于 0 的有限数）。
 
@@ -135,7 +138,7 @@ python audit/audit_verify.py --target audit/targets/<产品>.json --dry-run
 |---|---|
 | 0 | 全部 PASS（或 `--dry-run` / `--list`） |
 | 1 | 有 FAIL / INCONCLUSIVE / ERROR |
-| 2 | 配置错误（参数、模板校验失败、缺必填字段、空判据、坏 JSON、`--target` 存在但不是文件、`--out-dir` 不可用或写入失败、`--timeout` 非正数或非有限值、`--only` 前缀未匹配任何检查项、`--only` 与 `--skip` 合并后没有可执行项） |
+| 2 | 配置错误（参数、模板校验失败、缺必填字段、空判据、坏 JSON、`--target` 存在但不是文件、`--out-dir` 不可用或写入失败、`--timeout` 非正数或非有限值、`--only` 前缀未匹配任何检查项、`--only`/`--skip` 合并后没有可执行项，包括 `--skip` 单独排空全部检查项） |
 
 ## 自测
 

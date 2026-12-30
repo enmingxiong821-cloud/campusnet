@@ -17,13 +17,15 @@
 ```
 
 - `kind`：`probe` / `login` / `notify` / `speedtest`
+  - **宿主自动调用**（钩子）：`probe`（探活路径）与 `login`（登录路径）
+  - **仅手动 `plugin run` 执行**：`notify` 与 `speedtest`（宿主目前不会在通知或测速时自动触发）
 - `entry`：必须位于插件目录内
 - `timeout`：0.1–30 秒，超时即终止子进程
 - `enabled`：`false` 时只列出不执行（手动 `plugin run` 同样拒绝）
 
 ## 调用约定
 
-宿主把 JSON 写进子进程 stdin：
+宿主在探活与登录两条路径上会把 JSON 写进子进程 stdin：
 
 ```json
 {"plugin": "my_probe", "kind": "probe", "payload": {"probe_url": "...", "timeout": 5.0}}
@@ -31,11 +33,11 @@
 
 插件从 stdout 写回一个 JSON 对象；`ok` 缺省为 `true`：
 
-- `probe`：`{"ok": true, "online": false, "status": "portal_page", "detail": "..."}`
-- `login`：`{"ok": true, "state": "success", "message": "...", "detail": "...", "terminal": false}`
-- `notify` / `speedtest`：`{"ok": true, "data": {...}}`
+- `probe`（宿主自动调用）：`{"ok": true, "online": false, "status": "portal_page", "detail": "..."}`
+- `login`（宿主自动调用）：`{"ok": true, "state": "success", "message": "...", "detail": "...", "terminal": false}`
+- `notify` / `speedtest`（仅手动 `plugin run`，宿主不自动调用）：`{"ok": true, "data": {...}}`
 
-非零退出码、stdout 不是 JSON、输出超过 64KB、超时都按失败处理并回退到内置逻辑。
+非零退出码、stdout 不是 JSON、输出超过 64KB、超时都按失败处理：`probe` / `login` 钩子失败时回退到内置逻辑；`notify` / `speedtest` 没有内置实现，手动 `plugin run`（或 `POST /api/plugins/run`）直接返回失败。
 
 ## 隔离边界
 

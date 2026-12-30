@@ -75,81 +75,29 @@ def test_install_ps1_dryrun_does_not_claim_completion() -> None:
     assert "安装流程结束" in else_branch
 
 
-def test_install_ps1_skips_stderr_writing_candidate(tmp_path: Path) -> None:
+def test_install_ps1_skips_stderr_writing_candidate(install_ps1_dryruns) -> None:  # noqa: ANN001
     """审查 ops-platform-2：Windows PowerShell 5.1 下候选往 stderr 写且退出码非 0 时
     （Store 占位 python / 没装解释器的 py）不再抛 NativeCommandError 打断循环，
-    而是跳过它继续探测 python3；全不行时走可读的中文 Die 提示。"""
-    import os
-    import shutil
-    import subprocess
+    而是跳过它继续探测 python3；全不行时走可读的中文 Die 提示。
 
-    exe = shutil.which("powershell") or shutil.which("pwsh")
-    if not exe or os.name != "nt":
+    真 PowerShell 预演与 ops-platform-7 用例共用 session 级 fixture
+    install_ps1_dryruns：一次 powershell 进程跑完三组候选场景，不再各起一份
+    几乎相同的 run_two.ps1（两例原来合计约 4.5 秒）。
+    """
+    runs = install_ps1_dryruns
+    if runs is None:
         pytest.skip("需要 Windows PowerShell 才能执行 install.ps1 预演")
-    root = Path(__file__).resolve().parents[3]
-    script = root / "install.ps1"
-
-    bindir = tmp_path / "bin"
-    bindir.mkdir()
-    (bindir / "py.cmd").write_text(
-        "@echo off\r\necho Python 3.9.7\r\nexit /b 0\r\n", encoding="ascii"
-    )
-    # 模拟 Store 占位的 python：往 stderr 写「Python was not found」并返回 9009
-    (bindir / "python.cmd").write_text(
-        "@echo off\r\necho Python was not found 1>&2\r\nexit /b 9009\r\n", encoding="ascii"
-    )
-    (bindir / "python3.cmd").write_text(
-        "@echo off\r\necho Python 3.12.4\r\nexit /b 0\r\n", encoding="ascii"
-    )
-    bad = tmp_path / "bad"
-    bad.mkdir()
-    # 模拟没装解释器的 py 启动器：写 stderr、退出码 103
-    (bad / "py.cmd").write_text(
-        "@echo off\r\necho No Python installed 1>&2\r\nexit /b 103\r\n", encoding="ascii"
-    )
-
-    def ps_sq(value: Path | str) -> str:
-        return str(value).replace("'", "''")
-
-    out1 = tmp_path / "good.txt"
-    out2 = tmp_path / "bad.txt"
-    wrapper = tmp_path / "run_two.ps1"
-    wrapper.write_text(
-        "$ErrorActionPreference = 'Continue'\n"
-        f"$env:PATH = '{ps_sq(bindir)}'\n"
-        f"$out1 = & '{ps_sq(script)}' -DryRun -InstallDir '{ps_sq(tmp_path / 'inst1')}' *>&1 | Out-String\n"
-        "$code1 = $LASTEXITCODE\n"
-        f"[IO.File]::WriteAllText('{ps_sq(out1)}', $out1, [Text.Encoding]::UTF8)\n"
-        f"$env:PATH = '{ps_sq(bad)}'\n"
-        f"$out2 = & '{ps_sq(script)}' -DryRun -InstallDir '{ps_sq(tmp_path / 'inst2')}' *>&1 | Out-String\n"
-        "$code2 = $LASTEXITCODE\n"
-        f"[IO.File]::WriteAllText('{ps_sq(out2)}', $out2, [Text.Encoding]::UTF8)\n"
-        "Write-Output ('CODES|' + $code1 + '|' + $code2)\n",
-        encoding="utf-8-sig",
-    )
-    proc = subprocess.run(
-        [exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(wrapper)],
-        capture_output=True,
-        timeout=120,
-    )
-    assert proc.returncode == 0, (proc.stdout or b"") + (proc.stderr or b"")
-    codes = [
-        line.decode("utf-8", errors="replace").strip()
-        for line in (proc.stdout or b"").splitlines()
-    ]
-    code_line = next(line for line in codes if line.startswith("CODES|"))
-    rc1, rc2 = (int(part) for part in code_line.split("|")[1:3])
-    text1 = out1.read_text(encoding="utf-8-sig", errors="replace")
-    text2 = out2.read_text(encoding="utf-8-sig", errors="replace")
-
-    # 跳过写 stderr 的 python，选到 python3；预演不报「完成」
-    assert rc1 == 0, text1
+    # good：写 stderr 的 python（9009）被跳过，选到 python3；预演不报「完成」
+    text1 = runs["outputs"]["good"]
+    # broken：只有写 stderr 的 py（103），走可读的中文 Die 提示而非原生异常
+    text2 = runs["outputs"]["broken"]
+    assert runs["codes"]["good"] == 0, text1
     assert "[OK]  Python：Python 3.12.4" in text1
     assert "NativeCommandError" not in text1
     assert "以上步骤未实际执行" in text1
     assert "安装流程结束" not in text1
     # 全部候选都写 stderr 失败：走可读的中文 Die 提示，而不是原生 PowerShell 异常
-    assert rc2 == 1, text2
+    assert runs["codes"]["broken"] == 1, text2
     assert "没找到 Python 3.10+" in text2
     assert "NativeCommandError" not in text2
 
@@ -206,3 +154,108 @@ def test_install_bat_returns_setup_exit_code(tmp_path: Path) -> None:
 
     assert run_bat(5) == 5
     assert run_bat(0) == 0
+
+
+# ------- 审查 ops-platform-7：utils/start.bat 的引号与退出码
+
+
+def test_start_bat_static_quoting_and_exit_code() -> None:
+    """审查 ops-platform-7：set 要加引号（路径含 & 不被拆成两条命令），
+    失败分支 pause 后要把 serve 的退出码带出去（pause 会把 errorlevel 归零）。"""
+    root = Path(__file__).resolve().parents[3]
+    text = (root / "utils" / "start.bat").read_bytes().decode("ascii")
+    assert 'set "PYTHONPATH=%CD%\\project\\backend"' in text
+    assert "set PYTHONPATH=%CD%" not in text
+    assert 'set "PYTHONIOENCODING=utf-8"' in text
+    assert 'set "RC=%ERRORLEVEL%"' in text
+    tail = text.split('set "RC=%ERRORLEVEL%"', 1)[1]
+    assert "pause" in tail
+    assert tail.index("pause") < tail.index("exit /b %RC%")
+    # 末尾不能再被 endlocal 把退出码归零
+    assert not tail.rstrip().endswith("endlocal")
+
+
+def test_start_bat_keeps_ampersand_path_and_propagates_failure(tmp_path: Path) -> None:
+    """审查 ops-platform-7：安装路径含 & 时仍能启动（PYTHONPATH 的引号保护），
+    且 serve 失败时 start.bat 返回 serve 的退出码而不是 0。"""
+    import os
+    import shutil
+    import subprocess
+    import sys
+
+    if os.name != "nt":
+        pytest.skip("需要 cmd.exe 才能执行 start.bat")
+    pydir = Path(sys.executable).parent
+    if not (pydir / "python.exe").exists():
+        pytest.skip("找不到 python.exe，无法构造候选解释器")
+    root = Path(__file__).resolve().parents[3]
+    work = tmp_path / "a&b" / "repo"
+    (work / "utils").mkdir(parents=True)
+    shutil.copyfile(root / "utils" / "start.bat", work / "utils" / "start.bat")
+    pkg = work / "project" / "backend" / "campusnet"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    env = dict(os.environ)
+    env["PATH"] = str(pydir) + os.pathsep + r"C:\Windows\System32"
+    env.pop("PYTHONPATH", None)
+
+    def run_bat(code: int) -> int:
+        (pkg / "__main__.py").write_text(
+            f"import sys\nsys.exit({code})\n", encoding="utf-8"
+        )
+        proc = subprocess.run(
+            ["cmd.exe", "/c", "utils\\start.bat"],
+            cwd=str(work),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=60,
+        )
+        return proc.returncode
+
+    assert run_bat(5) == 5
+    assert run_bat(0) == 0
+
+
+# ------- 审查 ops-platform-2：LaunchDaemon 的密钥文件与可写家目录
+
+
+def test_launchdaemon_pins_key_file_inside_writable_home() -> None:
+    """审查 ops-platform-2：plist 不设 CAMPUSNET_KEY_FILE、dscl 也不给可写家目录时，
+    crypto 会落回进程内临时密钥，进程一重启账号密文就解不开。"""
+    import plistlib
+
+    root = Path(__file__).resolve().parents[3]
+    plist_path = root / "packaging" / "com.campusnet.daemon.plist"
+    raw = plist_path.read_bytes()
+    data = plistlib.loads(raw)
+    env = data["EnvironmentVariables"]
+    assert env["CAMPUSNET_KEY_FILE"] == "/opt/campusnet/database/.campusnet_obf.key"
+    # 密钥文件所在目录必须落在安装步骤 chown 归 campusnet 的 /opt/campusnet 里
+    text = raw.decode("utf-8")
+    assert "NFSHomeDirectory /opt/campusnet" in text
+    assert "chown -R campusnet:campusnet /opt/campusnet" in text
+    assert b"\r" not in raw
+
+
+# ------- 审查 ops-platform-5：冻结版不能报「浏览器登录模式可用」
+
+
+def test_install_browser_deps_frozen_never_claims_success(monkeypatch) -> None:  # noqa: ANN001
+    """审查 ops-platform-5：冻结版把 playwright 排除在包外（campusnet.spec），
+    portal 又是进程内 import——设了 CAMPUSNET_PYTHON 也不能报「已安装…可用」，
+    否则先白下几百 MB Chromium，浏览器登录仍报「未安装 playwright」。"""
+    from campusnet import setup_flow
+
+    calls: list = []
+    monkeypatch.setattr(setup_flow.subprocess, "run", lambda *a, **k: calls.append(a))
+    monkeypatch.setattr(setup_flow.sys, "frozen", True, raising=False)
+    monkeypatch.setenv("CAMPUSNET_PYTHON", r"C:\Py313\python.exe")
+
+    ok, message = setup_flow.install_browser_deps()
+
+    assert ok is False
+    assert "冻结版" in message
+    assert "浏览器登录模式可用" not in message
+    assert "不支持浏览器登录" in message
+    assert calls == []

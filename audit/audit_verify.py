@@ -40,7 +40,8 @@
 
 退出码: 0 全部 PASS（或 dry-run / --list）; 1 有 FAIL/INCONCLUSIVE/ERROR;
 2 配置错误（参数、模板/目标档案校验失败、--target 非文件、输出目录不可写、
---timeout 非正数或非有限值、--only 前缀未匹配任何检查项、--only 与 --skip 合并后无可执行项）。
+--timeout 非正数或非有限值、--only/--skip 前缀未匹配任何检查项、--only/--skip 合并后无可执行项，
+含 --skip 单独排空全部检查项）。
 """
 
 from __future__ import annotations
@@ -208,6 +209,15 @@ class Redactor:
         for pattern, repl in self.patterns:
             text = pattern.sub(repl, text)
         return text
+
+
+def _valid_evidence_entry(entry) -> bool:
+    """审查 detection-audit-6：evidence 条目必须是含字符串 status/note 的对象。"""
+    return (
+        isinstance(entry, dict)
+        and isinstance(entry.get("status"), str)
+        and isinstance(entry.get("note"), str)
+    )
 
 
 def side_effects_of(ck: dict) -> list[str]:
@@ -465,6 +475,8 @@ def run_check(
     if redact is not None:
         command = redact(command)
         tail = redact(tail)
+        # 审查 detection-audit-5：POSIX 的 OSError 文本带可执行路径/用户名，note 同样要脱敏
+        note = redact(note)
     return {
         "id": ck["id"],
         "status": status,
@@ -520,10 +532,11 @@ def render(
     for cat in spec["categories"]:
         for ck in cat["checks"]:
             res = results.get(ck["id"])
-            if res:
+            if isinstance(res, dict):
                 # 审查 detection-audit-9：MANUAL 是待人工确认，不冒充 PASS/FAIL
-                st = "待人工确认" if res["status"] == "MANUAL" else res["status"]
-                note = res["note"]
+                # 审查 detection-audit-6：旧证据形状不完整时安全取值，不抛 KeyError/TypeError
+                st = "待人工确认" if res.get("status") == "MANUAL" else str(res.get("status", "?"))
+                note = str(res.get("note", ""))
             elif ck.get("manual"):
                 st, note = "待人工确认", ck["manual"]
             else:
@@ -540,9 +553,9 @@ def render(
         lines += [f"## {cat['id']}　{cat['name']}", f"- 供应商声称：{cat.get('vendor_claim', '—')}", ""]
         for ck in cat["checks"]:
             res = results.get(ck["id"])
-            if res:
-                status = "待人工确认" if res["status"] == "MANUAL" else res["status"]
-                st = f"**{status}**　{res['note']}"
+            if isinstance(res, dict):
+                status = "待人工确认" if res.get("status") == "MANUAL" else str(res.get("status", "?"))
+                st = f"**{status}**　{res.get('note', '')}"
                 if res.get("run_at"):
                     st += f"（{res['run_at']}）"
             elif ck.get("manual"):
@@ -589,6 +602,12 @@ def _parse_overrides(items: list[str]) -> dict[str, str]:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # 审查 detection-audit-12：西文代码页/重定向输出下中文 print 不能 UnicodeEncodeError
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError, OSError):
+            pass
     ap = argparse.ArgumentParser(
         description="通用防护能力审计工装：模板 + 目标档案 → 校验 → 证据 → 底稿"
     )
@@ -689,10 +708,16 @@ def main(argv: list[str] | None = None) -> int:
         ck for _cat, ck in checks
         if (not only or _matches(ck["id"], only)) and not _matches(ck["id"], skip)
     ]
-    if only and not effective:
+    # 审查 detection-audit-4：--skip 单独把全部检查项排掉时同样没有可执行项，
+    # 旧守卫只在 only 非空时触发，会输出「PASS 0/9，未通过：无」并返回 0。
+    if (only or skip) and not effective:
+        detail = []
+        if only:
+            detail.append(f"--only {','.join(only)}")
+        if skip:
+            detail.append(f"--skip {','.join(skip)}")
         _config_error(
-            f"--only 与 --skip 合并后没有可执行的检查项: --only {','.join(only)}"
-            f" --skip {','.join(skip)}"
+            f"合并后没有可执行的检查项: {' '.join(detail)}"
         )
 
     if args.list:
@@ -726,7 +751,12 @@ def main(argv: list[str] | None = None) -> int:
             same_workdir = old_meta.get("workdir_sha256") == workdir_sha256
             same_vars = old_meta.get("vars_sha256") == var_sha256
             if same_spec and same_target and same_platform and same_workdir and same_vars:
-                previous = {k: v for k, v in raw.items() if not k.startswith("_")}
+                # 审查 detection-audit-6：旧 evidence 条目形状不合法（非对象/缺 status/note）
+                # 一律丢弃，避免后续 render/结论抛 TypeError/KeyError traceback（退出 1）
+                previous = {
+                    k: v for k, v in raw.items()
+                    if not k.startswith("_") and _valid_evidence_entry(v)
+                }
     valid_ids = {ck["id"] for _cat, ck in checks}
     # 审查 P3-97：已删除/改名的检查项不进 results，避免陈旧 FAIL 卡退出码
     previous = {k: v for k, v in previous.items() if k in valid_ids}
@@ -742,16 +772,6 @@ def main(argv: list[str] | None = None) -> int:
             explicitly_selected = _matches(cid, only)
             if only and not explicitly_selected:
                 continue
-            if _matches(cid, skip):
-                # 审查 detection-audit-5：--skip 命中的检查项显式记 SKIPPED（带原因），
-                # 不再静默 continue 让该 ID 从 results 里消失
-                matched_prefix = next(p for p in skip if cid.startswith(p))
-                results[cid] = {
-                    "id": cid,
-                    "status": "SKIPPED",
-                    "note": f"按 --skip {matched_prefix} 跳过",
-                }
-                continue
             if not platform_applies(ck):
                 results[cid] = {
                     "id": cid,
@@ -760,11 +780,22 @@ def main(argv: list[str] | None = None) -> int:
                 }
                 continue
             if ck.get("manual"):
-                # 审查 detection-audit-9：人工确认项不执行命令，单列「待人工确认」
+                # 审查 detection-audit-9：人工确认项不执行命令，单列「待人工确认」；
+                # 审查 detection-audit-4：manual 判断放在 --skip 之前，人工项不被记成 SKIPPED。
                 results[cid] = {
                     "id": cid,
                     "status": "MANUAL",
                     "note": f"待人工确认：{ck['manual']}",
+                }
+                continue
+            if _matches(cid, skip):
+                # 审查 detection-audit-5：--skip 命中的检查项显式记 SKIPPED（带原因），
+                # 不再静默 continue 让该 ID 从 results 里消失
+                matched_prefix = next(p for p in skip if cid.startswith(p))
+                results[cid] = {
+                    "id": cid,
+                    "status": "SKIPPED",
+                    "note": f"按 --skip {matched_prefix} 跳过",
                 }
                 continue
             effects = side_effects_of(ck)
@@ -835,8 +866,13 @@ def main(argv: list[str] | None = None) -> int:
         if not current_ids:
             print("[结论] 无自动检查项（人工确认项见底稿「待人工确认」）")
             return 0
-        bad = [cid for cid in current_ids if results[cid].get("status") in BAD_STATUSES]
-        passed = sum(1 for cid in current_ids if results[cid].get("status") == "PASS")
+        # 审查 detection-audit-6：旧证据/异常条目形状不完整时安全取 status
+        statuses = {
+            cid: (results[cid].get("status") if isinstance(results[cid], dict) else None)
+            for cid in current_ids
+        }
+        bad = [cid for cid in current_ids if statuses[cid] in BAD_STATUSES]
+        passed = sum(1 for cid in current_ids if statuses[cid] == "PASS")
         print(f"[结论] PASS {passed}/{len(current_ids)}，未通过：{bad or '无'}")
         return 0 if not bad else 1
     return 0

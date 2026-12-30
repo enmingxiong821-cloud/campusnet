@@ -521,51 +521,77 @@ def test_restore_defaults_non_windows(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture()
 def fast_speedtest_clock(monkeypatch: pytest.MonkeyPatch):  # noqa: ANN001, ANN201
-    """把测速的「睡满整秒」换成「等 worker 线程读完」。
+    """把测速的计时等待换成「等 worker 线程读完/写入」。
 
     源码把 seconds 下限钳在 1.0（max(1.0, ...)），传 0.05 也还是睡满 1 秒；
     匹配的下载/上传字节数在回环内早就读完，等整秒纯属白等。但固定只睡 0.2s
     在慢的 Windows CI 上不够——线程还没连上/没读完就被 stop 了，测速结果
     ok=False（v2.17.0 review4 修复后 CI Windows 3.12 实测 4 条 speedtest 用例红）。
-    所以在 _speedtest_targets 的计时 sleep 里改看它的线程表：等 worker 自己
-    跑完（读到响应体 EOF）就返回；其余场景的 sleep 仍压到 0.2s 上限。
+    审查 tests-quality-6：旧实现 monkeypatch 全进程 time.sleep 并用
+    sys._getframe(1) 读生产函数的局部变量名 threads/counts；改名后静默退回
+    0.2s 固定 sleep 且无红灯。现在改为 monkeypatch speedup 的显式注入点
+    `_wait_speedtest_seconds(seconds, threads, counts)`，并在用例结束时自检
+    fast 分支确实命中（未命中直接 fail）。
     """
-    import sys
-
     real_sleep = time.sleep
+    hits = {"download": 0, "upload": 0}
 
-    def capped_sleep(seconds: float) -> None:
-        secs = float(seconds)
-        if secs >= 1.0:
-            frame = sys._getframe(1)
-            where = frame.f_code.co_name
-            if where == "_speedtest_targets" and isinstance(
-                frame.f_locals.get("threads"), list
-            ) and frame.f_locals["threads"]:
-                # 下载：worker 读完测试响应体（256KB）就自行退出，等它们跑完。
-                threads = frame.f_locals["threads"]
-                deadline = time.monotonic() + 5.0
-                while time.monotonic() < deadline and any(t.is_alive() for t in threads):
-                    real_sleep(0.01)
-                return
-            if where == "speedtest_upload" and isinstance(
-                frame.f_locals.get("counts"), list
-            ):
-                # 上传：worker 不收到 stop 不会退出，等到有字节入账就够；
-                # 全部 worker 已失败退出（如 _upload_connection 抛错）则立刻返回。
-                counts = frame.f_locals["counts"]
-                threads = frame.f_locals.get("threads") or []
-                deadline = time.monotonic() + 5.0
-                while (
-                    time.monotonic() < deadline
-                    and sum(counts) <= 0
-                    and (not threads or any(t.is_alive() for t in threads))
-                ):
-                    real_sleep(0.01)
-                return
-        real_sleep(min(secs, 0.2))
+    def fast_wait(
+        seconds: float,
+        threads: list,
+        counts: list | None = None,
+    ) -> None:
+        if counts is None:
+            hits["download"] += 1
+            # 下载：worker 读完测试响应体（256KB）就自行退出，等它们跑完。
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and any(t.is_alive() for t in threads):
+                real_sleep(0.01)
+            return
+        hits["upload"] += 1
+        # 上传：worker 不收到 stop 不会退出，等到有字节入账就够；
+        # 全部 worker 已失败退出（如 _upload_connection 抛错）则立刻返回。
+        deadline = time.monotonic() + 5.0
+        while (
+            time.monotonic() < deadline
+            and sum(counts) <= 0
+            and (not threads or any(t.is_alive() for t in threads))
+        ):
+            real_sleep(0.01)
 
-    monkeypatch.setattr(sp.time, "sleep", capped_sleep)
+    monkeypatch.setattr(sp, "_wait_speedtest_seconds", fast_wait)
+    yield hits
+    if hits["download"] + hits["upload"] == 0:
+        pytest.fail(
+            "fast_speedtest_clock 没有命中 speedup._wait_speedtest_seconds："
+            "测速等待入口可能被改名/绕过，这个 fixture 已失效（审查 tests-quality-6）"
+        )
+
+
+def test_speedtest_timing_uses_injectable_wait_helper(
+    monkeypatch: pytest.MonkeyPatch
+) -> None:  # noqa: ANN001
+    """审查 tests-quality-6：下载/上传的计时等待都走 _wait_speedtest_seconds，可注入。"""
+    seen: list[tuple[float, int, bool]] = []
+
+    def fake_wait(seconds: float, threads: list, counts: list | None = None) -> None:
+        seen.append((seconds, len(threads), counts is not None))
+
+    class _FailingOpener:
+        def open(self, target, timeout=15.0):  # noqa: ANN001, ANN201
+            raise OSError("stub refused")
+
+    monkeypatch.setattr(sp, "_wait_speedtest_seconds", fake_wait)
+    monkeypatch.setattr(sp, "_opener", lambda *a, **k: _FailingOpener())
+    down = sp._speedtest_targets(["http://127.0.0.1:1/x"], streams=2, seconds=1.0, timeout=1.0)
+    assert down["ok"] is False
+    assert seen == [(1.0, 2, False)]
+
+    seen.clear()
+    monkeypatch.setattr(sp, "_upload_stream", lambda *a, **k: None)
+    up = sp.speedtest_upload(urls=["http://127.0.0.1:1/__up"], streams=3, seconds=1.0)
+    assert up["ok"] is False and up["upload"] is True
+    assert seen == [(1.0, 3, True)]
 
 
 class _DownloadHandler(BaseHTTPRequestHandler):

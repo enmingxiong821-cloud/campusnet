@@ -460,3 +460,28 @@ def test_channel_send_scrubs_text_even_for_send_event(monkeypatch) -> None:  # n
     body = seen[0] or b""
     assert b"TK77" not in body and b"pp88" not in body
     assert "[REDACTED]" in body.decode("utf-8")
+
+
+# ------ review5 security-surface-7 ------
+
+
+def test_notify_still_redacts_when_stealth_redact_off(sent: list) -> None:
+    """security-surface-7：外发路径不受 stealth_redact（日志落盘开关）影响。"""
+    from campusnet import stealth
+
+    stealth.configure(redact=False)
+    notifier = notify.Notifier("http://hook.test/x", after_failures=1)
+
+    assert (
+        notifier.observe(
+            1, "宿舍", False, "offline", "login failed token=TK99 passwd=hunter2"
+        )
+        == "failing"
+    )
+    text = sent[0][1]["text"]["content"]
+    assert "TK99" not in text and "hunter2" not in text
+    assert stealth._MASK in text
+    # 账号名 / 状态字段同样脱敏（传进来的文本可能带键值）
+    assert notifier.send("failing", "x", account="token=ACC99", state="passwd=hunter2")
+    payload = sent[1][1]
+    assert "ACC99" not in json.dumps(payload) and "hunter2" not in json.dumps(payload)

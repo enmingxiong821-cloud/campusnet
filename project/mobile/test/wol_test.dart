@@ -3,6 +3,9 @@
 /// 这份钉住 Dart 侧——两边任何一边改动，这里必须同时改，否则测试就该红。
 library;
 
+import 'dart:io';
+import 'dart:typed_data';
+
 import 'package:campusnet_mobile/store.dart';
 import 'package:campusnet_mobile/wol.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -96,11 +99,104 @@ void main() {
   });
 
   group('wake 非法广播地址（审查 extension-mobile-8）', () {
+    // 注入假发包器：单测不再真往 255.255.255.255:9 发 UDP 广播（没默认路由
+    // 或被沙箱拦广播的宿主会假红），还能核对坏地址根本没走到发包层。
+    Future<int> recordingSender(
+      List<String> calls,
+      Uint8List packet,
+      InternetAddress address,
+      int port,
+    ) async {
+      calls.add(address.address);
+      expect(port, wolPort);
+      expect(packet.length, 102);
+      return packet.length;
+    }
+
     test('非法/前导零广播地址不会抛 ArgumentError，全局广播仍发出', () async {
       for (final bad in ['not-an-ip', '192.168.001.255', '192.168.1.999']) {
-        final sent = await wake('AA:BB:CC:DD:EE:FF', broadcast: bad);
-        expect(sent, contains(globalBroadcast), reason: bad);
+        final calls = <String>[];
+        final failures = <String>[];
+        final sent = await wake(
+          'AA:BB:CC:DD:EE:FF',
+          broadcast: bad,
+          sender: (packet, address, port) =>
+              recordingSender(calls, packet, address, port),
+          failures: failures,
+        );
+        // 坏地址停在 _sendOnce 的地址校验里：sender 只在全局广播上被调一次。
+        expect(calls, [globalBroadcast], reason: '$bad 不该交给发包层');
+        expect(sent, [globalBroadcast], reason: bad);
+        // 失败文案必须是 WolError('广播地址不合法：…')，而不是被通用 catch
+        // 吞掉的 ArgumentError——回退 tryParse 校验时这里会红。
+        expect(failures, hasLength(1), reason: bad);
+        expect(failures.single, contains('广播地址不合法'), reason: bad);
+        expect(failures.single, contains(bad), reason: bad);
+        expect(failures.single, isNot(contains('ArgumentError')), reason: bad);
       }
+    });
+
+    test('合法定向广播与全局广播都经 sender 发出，失败列表为空', () async {
+      final calls = <String>[];
+      final failures = <String>[];
+      final sent = await wake(
+        'AA:BB:CC:DD:EE:FF',
+        broadcast: '192.168.1.255',
+        sender: (packet, address, port) =>
+            recordingSender(calls, packet, address, port),
+        failures: failures,
+      );
+      expect(calls, ['192.168.1.255', globalBroadcast]);
+      expect(sent, ['192.168.1.255', globalBroadcast]);
+      expect(failures, isEmpty);
+    });
+
+    test('一个目标发包抛 WolError 不影响另一个目标', () async {
+      Future<int> sender(
+        Uint8List packet,
+        InternetAddress address,
+        int port,
+      ) async {
+        if (address.address == '192.168.1.255') {
+          throw WolError('往 192.168.1.255 发包失败：测试注入');
+        }
+        return packet.length;
+      }
+
+      final failures = <String>[];
+      final sent = await wake(
+        'AA:BB:CC:DD:EE:FF',
+        broadcast: '192.168.1.255',
+        sender: sender,
+        failures: failures,
+      );
+      expect(sent, [globalBroadcast]);
+      expect(failures, hasLength(1));
+      expect(failures.single, contains('发包失败'));
+    });
+
+    test('sender 抛非 WolError 异常也只记该目标失败并继续全局广播', () async {
+      Future<int> sender(
+        Uint8List packet,
+        InternetAddress address,
+        int port,
+      ) async {
+        if (address.address != globalBroadcast) {
+          throw StateError('意外异常');
+        }
+        return packet.length;
+      }
+
+      final failures = <String>[];
+      final sent = await wake(
+        'AA:BB:CC:DD:EE:FF',
+        broadcast: '192.168.1.255',
+        sender: sender,
+        failures: failures,
+      );
+      expect(sent, [globalBroadcast]);
+      expect(failures.single, contains('192.168.1.255'));
+      expect(failures.single, contains('意外异常'));
     });
   });
 

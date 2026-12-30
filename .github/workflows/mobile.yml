@@ -29,11 +29,13 @@ on:
 permissions:
   contents: read
 
-# 与 ci.yml 同一套 concurrency 口径（审查 dev-process-3）：只有 pull_request 的
-# 新推送才取消旧 run；push main 排队不取消，rerun 旧 run（run_attempt > 1）的
-# group 带上 run_id，不会把同分支最新提交的 run 取消。
+# 与 ci.yml 同一套 concurrency 口径（审查 dev-process-3 + round5 dev-process-3）：
+# 只有 pull_request 的首次触发共用 ...-live 的 group，由 cancel-in-progress 让位给
+# 新推送；push main / workflow_dispatch 以及 rerun（run_attempt > 1）一律用 run_id
+# 独立成组——GitHub 同一 group 只保留一个 pending，原来「push main 排队不取消」在
+# 下一次进入时仍会顶掉前一个 pending，做不到「每个提交都拿到完整 CI」。
 concurrency:
-  group: mobile-${{ github.ref }}-${{ github.run_attempt > 1 && github.run_id || 'live' }}
+  group: mobile-${{ github.ref }}-${{ github.event_name == 'pull_request' && github.run_attempt == 1 && 'live' || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:

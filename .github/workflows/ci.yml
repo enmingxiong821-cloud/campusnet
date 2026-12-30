@@ -14,13 +14,17 @@ on:
 permissions:
   contents: read
 
-# 同一分支连着推两次时，前一轮已经没意义了：让位给新的，省 runner 也省等待。
+# 只有 pull_request 的连续新推送才让位给新 run（省 runner 也省等待）。
 # 但 rerun 旧 run 会沿用同一个 group：v2.17.0 发布当天实测，重跑旧 run 把同分支最新
 # 提交的 run 取消了（审查 dev-process-3），最新提交以 cancelled 收尾而非红/绿。
-# 所以两条约束：① 只有 pull_request 的新推送才取消（push main 改为排队，每个提交
-# 都拿到完整 CI）；② rerun（run_attempt > 1）的 group 带上 run_id，不参与取消/排队。
+# GitHub 的并发语义里同一 group 只保留一个 pending：新进入者（包括第三次 push 或
+# workflow_dispatch）会取消前一个 pending run（round5 dev-process-3）——所以「push main
+# 排队」并不等于「每个提交都拿到完整 CI」。口径改为：
+#   ① 只有 pull_request 的首次触发共用 ...-live 组，cancel-in-progress 也只对它生效；
+#   ② push main / workflow_dispatch / rerun（run_attempt > 1）的 group 都带 run_id，
+#      每个 run 独立成组，不排队也不互相顶掉，每个提交都拿到完整 CI。
 concurrency:
-  group: ci-${{ github.ref }}-${{ github.run_attempt > 1 && github.run_id || 'live' }}
+  group: ci-${{ github.ref }}-${{ github.event_name == 'pull_request' && github.run_attempt == 1 && 'live' || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -193,7 +197,10 @@ jobs:
           fail=0
           # dev-process-3：审计运行产物（evidence.json/workpaper.md）含主机路径/输出尾部，
           # 与凭据同级：当前树与历史里都不许出现。
-          for pattern in '*.db' '*.db-wal' '*.db-shm' '.env' '*.key' 'config.json' 'audit/evidence.json' 'audit/workpaper.md'; do
+          # dev-process-6：模式与「校验包内无凭据」及 CONTRIBUTING 入库红线对齐——
+          # 签名材料（*.jks / *.keystore / key.properties）、移动端构建产物
+          # （*.apk / *.aab）与本地运行产物（*.log / .coverage）同样不许入库。
+          for pattern in '*.db' '*.db-wal' '*.db-shm' '.env' '*.key' 'config.json' 'audit/evidence.json' 'audit/workpaper.md' '*.log' '.coverage' 'key.properties' '*.jks' '*.keystore' '*.apk' '*.aab'; do
             if git ls-files --error-unmatch "$pattern" >/dev/null 2>&1; then
               echo "::error::敏感文件被提交: $pattern"
               fail=1
@@ -226,7 +233,8 @@ jobs:
           fi
           history=$(git log --all --name-only --pretty=format:)
           leaked=""
-          for pattern in '(^|/)\.env$' '(^|/)config\.json$' '\.key$' '\.api-token$' '\.db$' '\.db-wal$' '\.db-shm$' '(^|/)database/backup/'; do
+          # dev-process-6：与当前树检查同一组口径，补上日志/覆盖率/签名材料/移动端产物。
+          for pattern in '(^|/)\.env$' '(^|/)config\.json$' '\.key$' '\.api-token$' '\.db$' '\.db-wal$' '\.db-shm$' '(^|/)database/backup/' '\.log$' '(^|/)\.coverage$' '(^|/)key\.properties$' '\.jks$' '\.keystore$' '\.apk$' '\.aab$'; do
             if printf '%s\n' "$history" | grep -Eq "$pattern"; then
               echo "::error::历史中存在匹配 $pattern 的敏感文件"
               leaked="$leaked $pattern"

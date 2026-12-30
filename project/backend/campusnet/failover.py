@@ -357,9 +357,16 @@ def _load_saved(store: Any) -> dict[str, int]:
     out: dict[str, int] = {}
     for key, value in raw.items():
         try:
-            out[str(key)] = int(value)
-        except (TypeError, ValueError):
+            metric = int(value)
+        except (TypeError, ValueError, OverflowError):
+            # 审查 storage-config-7：存量 Infinity/超大浮点（"1e400"、float("inf")）
+            # int() 抛 OverflowError，与类型错误一样跳过，不让 restore 整段崩掉。
             continue
+        # 超大整数（10**400 这类）int() 不抛异常，但显然不是网卡度量：照脏值
+        # 跳过，避免 restore 拿一串天文数字去拼 netsh 命令。
+        if not (0 < metric <= 2**31 - 1):
+            continue
+        out[str(key)] = metric
     return out
 
 

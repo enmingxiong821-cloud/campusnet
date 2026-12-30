@@ -18,9 +18,9 @@
             "/xml"
           ],
           "pass_on": "(?is)^(?=.*<BootTrigger\\b)(?=.*<LogonType>\\s*(?:S4U|Password|ServiceAccount)\\s*</LogonType>)",
-          "fail_on": "(?is)^(?!.*<BootTrigger\\b).*$|<LogonType>\\s*InteractiveToken(?:OrPassword)?\\s*</LogonType>|找不到|cannot find|ERROR: The system cannot find",
-          "pass_criteria": "任务 XML 含 <BootTrigger>（开机触发）且 <LogonType> 非 InteractiveToken（S4U / Password / ServiceAccount）；重启后无需登录即出现服务进程",
-          "fail_criteria": "任务不存在、触发器只有 AtLogOn、或运行身份要求交互式登录",
+          "fail_on": "(?is)^(?!.*<BootTrigger\\b).*$|<LogonType>\\s*InteractiveToken(?:OrPassword)?\\s*</LogonType>|找不到|cannot find|ERROR: The system cannot find|<Enabled>\\s*false\\s*</Enabled>",
+          "pass_criteria": "任务 XML 含 <BootTrigger>（开机触发）且 <LogonType> 非 InteractiveToken（S4U / Password / ServiceAccount），且任务与触发器均未被禁用（无 <Enabled>false</Enabled>）；重启后无需登录即出现服务进程",
+          "fail_criteria": "任务不存在、触发器只有 AtLogOn、运行身份要求交互式登录，或任务/触发器被禁用（<Enabled>false</Enabled>）",
           "platforms": [
             "windows"
           ],
@@ -191,9 +191,9 @@
             "/xml"
           ],
           "pass_on": "(?is)\\A(?=.*<ExecutionTimeLimit>\\s*PT0S\\s*</ExecutionTimeLimit>)(?=.*<RestartOnFailure>)(?=.*<Count>\\s*[1-9]\\d*\\s*</Count>)(?=.*<Interval>\\s*PT[1-9]\\d*[SMH]\\s*</Interval>)",
-          "fail_on": "(?i)<ExecutionTimeLimit>\\s*P3D\\s*</ExecutionTimeLimit>|<RestartOnFailure>\\s*<Count>\\s*0\\s*</Count>|找不到|Traceback|\\A(?!.*<RestartOnFailure>)",
-          "pass_criteria": "执行时限为无限、失败重启已配置；杀进程后 1 分钟内自动拉起",
-          "fail_criteria": "存在 3 天执行上限或未配置失败重启",
+          "fail_on": "(?i)<ExecutionTimeLimit>\\s*P3D\\s*</ExecutionTimeLimit>|<RestartOnFailure>\\s*<Count>\\s*0\\s*</Count>|找不到|Traceback|\\A(?!.*<RestartOnFailure>)|<Enabled>\\s*false\\s*</Enabled>",
+          "pass_criteria": "执行时限为无限、失败重启已配置、任务未被禁用（无 <Enabled>false</Enabled>）；杀进程后 1 分钟内自动拉起",
+          "fail_criteria": "存在 3 天执行上限、未配置失败重启，或任务被禁用（<Enabled>false</Enabled>）",
           "platforms": [
             "windows"
           ],
@@ -218,10 +218,10 @@
             "--limit",
             "50"
           ],
-          "pass_on": "(?ms)\\A(?=.*^\\S+ \\S+ \\[[^\\]]+\\]\\s+probe\\s)(?=.*^\\S+ \\S+ \\[[^\\]]+\\]\\s+portal_state\\s)(?=.*^\\S+ \\S+ \\[[^\\]]+\\]\\s+login\\s)",
+          "pass_on": "(?ms)\\A(?=.*^(?P<d>\\d{4}-\\d{2}-\\d{2}) \\d{2}:\\d{2}:\\d{2} \\[[^\\]]+\\]\\s+probe\\s+(?P<a>[^:\\r\\n]+):)(?=.*^(?P=d) \\d{2}:\\d{2}:\\d{2} \\[[^\\]]+\\]\\s+portal_state\\s+(?P=a):)(?=.*^(?P=d) \\d{2}:\\d{2}:\\d{2} \\[[^\\]]+\\]\\s+login\\s+(?P=a):)",
           "fail_on": "(?i)Traceback|^\\s*$",
-          "pass_criteria": "一次重启周期内 probe/portal_state/login 三类事件齐全，时间戳连续",
-          "fail_criteria": "事件缺失或只有一条笼统『失败』记录",
+          "pass_criteria": "最近 50 条事件中，同一账号在同一天内出现 probe/portal_state/login 三类 stage 记录（一次检测周期，时间戳同日期前缀）",
+          "fail_criteria": "事件缺失、三类记录分属不同日期/不同账号，或只有一条笼统『失败』记录",
           "side_effects": [
             "production-db"
           ]

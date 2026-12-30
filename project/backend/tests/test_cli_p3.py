@@ -148,10 +148,11 @@ def test_wifi_best_respects_json(
 def test_usage_json_without_accounts_returns_zero(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
 ) -> None:
+    """审查 cli-api-9：空账号库不算失败——退出码 0 与负载 ok:true 同源。"""
     _isolated(tmp_path, monkeypatch)
     rc = cli.main(["usage", "--json"])
     payload = json.loads(capsys.readouterr().out)
-    assert rc == 0 and payload["items"] == []
+    assert rc == 0 and payload["items"] == [] and payload["ok"] is True
 
     rc = cli.main(["usage"])
     out = capsys.readouterr().out
@@ -171,21 +172,23 @@ def test_usage_rejects_negative_account(
 def test_quality_history_json_empty_returns_one(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
 ) -> None:
+    """审查 cli-api-9：空历史退 1 时负载 ok 也必须是 false（与退出码同源）。"""
     _isolated(tmp_path, monkeypatch)
     rc = cli.main(["quality", "--history", "5", "--json"])
     payload = json.loads(capsys.readouterr().out)
-    assert rc == 1 and payload["ok"] is True and payload["samples"] == []
+    assert rc == 1 and payload["ok"] is False and payload["samples"] == []
 
 
 def test_failover_json_empty_returns_one(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
 ) -> None:
+    """审查 cli-api-9：空 adapters 退 1 时负载 ok 也必须是 false。"""
     from campusnet import failover
 
     monkeypatch.setattr(failover, "status", lambda **kwargs: {"adapters": []})
     rc = cli.main(["failover", "--json"])
     payload = json.loads(capsys.readouterr().out)
-    assert rc == 1 and payload["adapters"] == []
+    assert rc == 1 and payload["adapters"] == [] and payload["ok"] is False
 
 
 # ---------- P3-30 提权提示不污染 --json 的 stdout ----------
@@ -516,16 +519,14 @@ def test_install_sh_python_candidates_and_arg_passthrough() -> None:
     assert "--with-browser" in preview and "--dry-run" not in preview
 
 
-def test_install_ps1_iterates_python_candidates(tmp_path: Path) -> None:
+def test_install_ps1_iterates_python_candidates(install_ps1_dryruns) -> None:  # noqa: ANN001
     """审查 ops-platform-7：install.ps1 像 install.sh 一样逐个候选验版本，第一个候选
-    是旧版 / Store 占位时继续找后面的可用解释器，全部不行才 Die。"""
-    import os
-    import shutil
-    import subprocess
+    是旧版 / Store 占位时继续找后面的可用解释器，全部不行才 Die。
 
-    exe = shutil.which("powershell") or shutil.which("pwsh")
-    if not exe or os.name != "nt":
-        pytest.skip("需要 Windows PowerShell 才能执行 install.ps1 预演")
+    真 PowerShell 预演与 ops-platform-2 用例共用 session 级 fixture
+    install_ps1_dryruns：一次 powershell 进程跑完三组候选场景，不再各起一份
+    几乎相同的 run_two.ps1（两例原来合计约 4.5 秒）。
+    """
     root = Path(__file__).resolve().parents[3]
     script = root / "install.ps1"
     text = script.read_text(encoding="utf-8-sig")
@@ -535,55 +536,16 @@ def test_install_ps1_iterates_python_candidates(tmp_path: Path) -> None:
     assert "& $candidate --version" in loop
     assert "-ge 10" in loop
 
-    bindir = tmp_path / "bin"
-    bindir.mkdir()
-    (bindir / "py.cmd").write_text("@echo off\r\necho Python 3.9.7\r\nexit /b 0\r\n", encoding="ascii")
-    (bindir / "python.cmd").write_text("@echo off\r\necho Python was not found\r\nexit /b 9009\r\n", encoding="ascii")
-    (bindir / "python3.cmd").write_text("@echo off\r\necho Python 3.12.4\r\nexit /b 0\r\n", encoding="ascii")
-    bad = tmp_path / "bad"
-    bad.mkdir()
-    (bad / "py.cmd").write_text("@echo off\r\necho Python 3.8.1\r\nexit /b 0\r\n", encoding="ascii")
-
-    # 两次预演塞进同一个 PowerShell 进程（原来各起一次 powershell.exe，冷启动占 4s+）。
-    # install.ps1 的 exit 1 在 & 调用下只结束该脚本并设置 $LASTEXITCODE，外层继续。
-    out1 = tmp_path / "good.txt"
-    out2 = tmp_path / "bad.txt"
-
-    def ps_sq(value: Path | str) -> str:
-        return str(value).replace("'", "''")
-
-    wrapper = tmp_path / "run_two.ps1"
-    wrapper.write_text(
-        "$ErrorActionPreference = 'Continue'\n"
-        f"$env:PATH = '{ps_sq(bindir)}'\n"
-        f"$out1 = & '{ps_sq(script)}' -DryRun -InstallDir '{ps_sq(tmp_path / 'inst1')}' *>&1 | Out-String\n"
-        "$code1 = $LASTEXITCODE\n"
-        f"[IO.File]::WriteAllText('{ps_sq(out1)}', $out1, [Text.Encoding]::UTF8)\n"
-        f"$env:PATH = '{ps_sq(bad)}'\n"
-        f"$out2 = & '{ps_sq(script)}' -DryRun -InstallDir '{ps_sq(tmp_path / 'inst2')}' *>&1 | Out-String\n"
-        "$code2 = $LASTEXITCODE\n"
-        f"[IO.File]::WriteAllText('{ps_sq(out2)}', $out2, [Text.Encoding]::UTF8)\n"
-        "Write-Output ('CODES|' + $code1 + '|' + $code2)\n",
-        encoding="utf-8-sig",
-    )
-    proc = subprocess.run(
-        [exe, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(wrapper)],
-        capture_output=True,
-        timeout=120,
-    )
-    assert proc.returncode == 0, (proc.stdout or b"") + (proc.stderr or b"")
-    codes = [
-        line.decode("utf-8", errors="replace").strip()
-        for line in (proc.stdout or b"").splitlines()
-    ]
-    code_line = next(line for line in codes if line.startswith("CODES|"))
-    rc1, rc2 = (int(part) for part in code_line.split("|")[1:3])
-    text1 = out1.read_text(encoding="utf-8-sig", errors="replace")
-    text2 = out2.read_text(encoding="utf-8-sig", errors="replace")
-
-    assert rc1 == 0, text1
+    runs = install_ps1_dryruns
+    if runs is None:
+        pytest.skip("需要 Windows PowerShell 才能执行 install.ps1 预演")
+    # good：py 3.9.7（旧版跳过）→ python 9009（Store 占位跳过）→ python3 3.12.4 选中
+    # old ：只有 py 3.8.1，全部候选都不达标 → Die
+    text1 = runs["outputs"]["good"]
+    text2 = runs["outputs"]["old"]
+    assert runs["codes"]["good"] == 0, text1
     assert "[OK]  Python：Python 3.12.4" in text1
-    assert rc2 == 1, text2
+    assert runs["codes"]["old"] == 1, text2
     assert "没找到 Python 3.10+" in text2
 
 
@@ -979,7 +941,11 @@ def test_quote_arg_quotes_trailing_newline() -> None:
     assert _WIN_SAFE_ARG.fullmatch("abc\n") is None
     assert _WIN_SAFE_ARG.fullmatch("abc\r") is None
     if os.name == "nt":
-        assert _quote_arg("abc\n") == '"abc\n"'
+        # 审查 security-surface-1：Windows 改用 PowerShell 单引号字面量（POST
+        # 里不再用 \" 转义），含换行的参数照样被整段包住、不会断成两行。
+        assert _quote_arg("abc\n") == "'abc\n'"
+        assert _quote_arg('a"b') == "'a\"b'"
+        assert _quote_arg("a'b") == "'a''b'"
     else:
         assert _quote_arg("abc\n") == "'abc\n'"
     assert "abc\ndef" in _shell_line(["--x", "abc\ndef"])

@@ -165,8 +165,9 @@ def test_http_login_reuses_and_saves_cookies(store, account, monkeypatch: pytest
 def test_portal_recheck_generic_uses_session_state(monkeypatch: pytest.MonkeyPatch, store, account) -> None:  # noqa: ANN001
     calls = {}
 
-    def fake_state(acc, store=None, timeout=1.5):  # noqa: ANN001
+    def fake_state(acc, store=None, timeout=1.5, stop=None):  # noqa: ANN001
         calls["store"] = store
+        calls["stop"] = stop
         return True, "门户页面显示已认证"
 
     monkeypatch.setattr(portal_mod, "session_state", fake_state)
@@ -211,3 +212,89 @@ def test_session_keepalive_false_only_logs(monkeypatch: pytest.MonkeyPatch, stor
 def test_load_missing_session_returns_empty(store) -> None:  # noqa: ANN001
     jar = session_mod.load(store, "http://10.0.0.1", "nobody")
     assert len(jar) == 0
+
+
+# ---------- 审查 review5 login-protocols-6：session_state 感知 stop 与总预算 ----------
+
+
+def test_session_state_stop_preset_skips_fetch(monkeypatch, account) -> None:  # noqa: ANN001
+    import threading
+
+    stop = threading.Event()
+    stop.set()
+    monkeypatch.setattr(
+        portal_mod, "_fetch", lambda *a, **k: pytest.fail("stop 已置位不该发请求")
+    )
+    ok, detail = portal_mod.session_state(account, stop=stop)
+    assert ok is None and "停止指令" in detail
+
+
+def test_session_state_stop_set_during_redirect_stops_following(
+    monkeypatch, account
+) -> None:  # noqa: ANN001
+    import threading
+
+    stop = threading.Event()
+    calls: list[str] = []
+
+    def fake_fetch(opener, url, **kw):  # noqa: ANN001
+        calls.append(url)
+        stop.set()
+        return 302, "", "http://10.0.0.1/eportal/next", {
+            "location": "http://10.0.0.1/eportal/next"
+        }
+
+    monkeypatch.setattr(portal_mod, "_fetch", fake_fetch)
+    ok, detail = portal_mod.session_state(account, stop=stop)
+    assert ok is None and "停止指令" in detail
+    assert len(calls) == 1
+
+
+def test_fetch_follow_deadline_stops_further_hops(monkeypatch) -> None:  # noqa: ANN001
+    """deadline 到了就不再发下一跳（审查 login-protocols-6）。"""
+    calls: list[str] = []
+
+    def fake_fetch(opener, url, **kw):  # noqa: ANN001
+        calls.append(url)
+        nxt = f"http://10.0.0.1/hop{len(calls)}"
+        return 302, "", nxt, {"location": nxt}
+
+    monkeypatch.setattr(portal_mod, "_fetch", fake_fetch)
+    status, _body, final_url, _hdrs = portal_mod._fetch_follow(
+        object(), "http://10.0.0.1/start", deadline=time.monotonic() - 1
+    )
+    assert status == 302 and len(calls) == 1
+    assert final_url == "http://10.0.0.1/hop1"
+
+
+def test_fetch_follow_caps_hop_timeout_by_deadline(monkeypatch) -> None:  # noqa: ANN001
+    seen: list[float] = []
+
+    def fake_fetch(opener, url, **kw):  # noqa: ANN001
+        seen.append(kw.get("timeout"))
+        return 200, "ok", url, {}
+
+    monkeypatch.setattr(portal_mod, "_fetch", fake_fetch)
+    deadline = time.monotonic() + 0.5
+    portal_mod._fetch_follow(object(), "http://10.0.0.1/start", timeout=10.0, deadline=deadline)
+    assert seen and 0.0 < seen[0] <= 0.6
+
+
+def test_session_state_retries_https_after_tls_verify_error(
+    monkeypatch, account
+) -> None:  # noqa: ANN001
+    """审查 review5 login-protocols-10：http 门户 302 到 https 自签时按 https 跳过校验重抓。"""
+    calls: list[str] = []
+
+    def fake_fetch(opener, url, **kw):  # noqa: ANN001
+        calls.append(url)
+        if len(calls) == 1:
+            return 0, "", "https://10.0.0.1/login", {
+                "error": "[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: self-signed certificate"
+            }
+        return 200, "<html>登录成功</html>", "https://10.0.0.1/login", {}
+
+    monkeypatch.setattr(portal_mod, "_fetch", fake_fetch)
+    ok, _detail = portal_mod.session_state(account)
+    assert ok is True
+    assert len(calls) == 2

@@ -809,3 +809,99 @@ def test_add_usage_sample_clamps_out_of_range_integers(store: Store, account: Ac
     latest = store.latest_usage_sample(account_id)
     assert latest is not None
     assert latest["sum_bytes"] == 2**63 - 1 and latest["devices"] == 0
+
+
+# ------ review5 storage-config-6 / storage-config-11 ------
+
+
+def test_store_rejects_out_of_range_ids_with_value_error(store: Store, account: Account) -> None:
+    """storage-config-6：越界 ID 不能抛 OverflowError（API 层会变 500），统一抛 ValueError。"""
+    huge = 10**30
+    assert storage_mod.sqlite_row_id(0) == 0
+    assert storage_mod.sqlite_row_id(2**63 - 1) == 2**63 - 1
+    assert storage_mod.sqlite_row_id("12") == 12
+    for bad in (huge, -1, 2**63, True, 1.5, "abc", None):
+        with pytest.raises(ValueError):
+            storage_mod.sqlite_row_id(bad)
+
+    account_id = store.add_account(account)
+    calls = [
+        lambda: store.get_account(huge),
+        lambda: store.update_account(huge, account),
+        lambda: store.delete_account(huge),
+        lambda: store.set_state(huge, STATE_ONLINE),
+        lambda: store.event_exists(huge),
+        lambda: store.list_events(limit=5, account_id=huge),
+        lambda: store.add_event("x", account_id=huge),
+        lambda: store.record_login_attempt(huge),
+        lambda: store.count_login_attempts_today(huge),
+        lambda: store.delete_wake_plan(huge),
+        lambda: store.delete_device(huge),
+        lambda: store.add_usage_sample(huge, {"online": True}),
+        lambda: store.list_usage_samples(account_id=huge),
+    ]
+    for call in calls:
+        with pytest.raises(ValueError):
+            call()
+    # 合法 ID 照常工作
+    assert store.get_account(account_id) is not None
+    assert store.get_account(999999) is None
+    assert store.list_events(limit=5, account_id=account_id) == []
+
+
+def test_backup_and_restore_database_roundtrip(tmp_path, account: Account) -> None:
+    """storage-config-11：backup_database 导出完整库，restore_database 原样还原。"""
+    db = tmp_path / "data.db"
+    store = Store(db)
+    acc_id = store.add_account(account)
+    store.set_setting("interval", 15)
+    store.add_event("备份前事件", level="info")
+
+    backup = storage_mod.backup_database(tmp_path / "backup.db", source=db)
+    assert backup.exists() and storage_mod.integrity_check(backup)[0] is True
+    backup_store = Store(backup)
+    assert [a.id for a in backup_store.list_accounts()] == [acc_id]
+    assert backup_store.get_setting("interval") == 15
+
+    # 改坏现状：删账号再改设置
+    assert store.delete_account(acc_id) is True
+    store.set_setting("interval", 99)
+    assert store.list_accounts() == []
+
+    # 留下旧的 -wal 残片，还原时要一并清掉（否则 SQLite 会把它回放到新库上）
+    stale_wal = Path(f"{db}-wal")
+    stale_wal.write_bytes(b"stale-wal-bytes")
+    restored = storage_mod.restore_database(backup, target=db)
+    assert restored == db
+    assert not stale_wal.exists()
+
+    store2 = Store(db)
+    assert [a.id for a in store2.list_accounts()] == [acc_id]
+    assert store2.get_setting("interval") == 15
+
+
+def test_backup_and_restore_reject_bad_inputs(tmp_path) -> None:  # noqa: ANN001
+    db = tmp_path / "data.db"
+    Store(db)
+    with pytest.raises(FileNotFoundError):
+        storage_mod.backup_database(tmp_path / "out.db", source=tmp_path / "missing.db")
+    with pytest.raises(ValueError):
+        storage_mod.backup_database(db, source=db)
+
+    broken = tmp_path / "broken.bin"
+    broken.write_bytes(b"not a sqlite file")
+    with pytest.raises(ValueError):
+        storage_mod.restore_database(broken, target=db)
+    with pytest.raises(FileNotFoundError):
+        storage_mod.restore_database(tmp_path / "nope.db", target=db)
+    with pytest.raises(ValueError):
+        storage_mod.restore_database(db, target=db)
+
+    # 结构版本比当前程序新的备份拒绝还原
+    newer = tmp_path / "newer.db"
+    conn = sqlite3.connect(newer)
+    conn.execute(f"PRAGMA user_version = {storage_mod.SCHEMA_VERSION + 1}")
+    conn.commit()
+    conn.close()
+    with pytest.raises(ValueError):
+        storage_mod.restore_database(newer, target=db)

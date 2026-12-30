@@ -393,3 +393,98 @@ def test_daily_sink_day_rollover_is_thread_safe(tmp_path, monkeypatch) -> None: 
         lines.extend(path.read_text(encoding="utf-8").splitlines())
     assert len(lines) == 4 * 15
     sink.close()
+
+
+# ------ review5 security-surface-8 / security-surface-11 / storage-config-5 ------
+
+
+def test_tee_stream_scrubs_across_split_print_writes(tmp_path) -> None:  # noqa: ANN001
+    """security-surface-8：print 分多次 write 时，落盘那份按整行脱敏，不跨块漏。"""
+    class Inner:
+        encoding = "utf-8"
+
+        def __init__(self) -> None:
+            self.chunks: list[str] = []
+
+        def write(self, text: str) -> int:
+            self.chunks.append(text)
+            return len(text)
+
+        def flush(self) -> None:
+            return None
+
+    sink = logging_setup._DailySink(tmp_path, 7)
+    inner = Inner()
+    tee = logging_setup._TeeStream(inner, sink)
+
+    print("token=", "SPLITVAL", file=tee)
+    tee.write("--passwd")
+    tee.write(" FLAGVAL\n")
+    # 终端照原样收到全部分块
+    assert "SPLITVAL" in "".join(inner.chunks)
+    logged = sink.current_path().read_text(encoding="utf-8")
+    assert "SPLITVAL" not in logged and "FLAGVAL" not in logged
+    assert "token=" in logged and "[REDACTED]" in logged
+
+    # 没有换行的尾巴在 flush 时补写，脱敏后再落盘
+    tee.write("passwd=TAILVAL")
+    assert "TAILVAL" not in sink.current_path().read_text(encoding="utf-8")
+    tee.flush()
+    logged = sink.current_path().read_text(encoding="utf-8")
+    assert "TAILVAL" not in logged
+    assert "passwd=[REDACTED]" in logged
+
+
+def test_prune_wipes_expired_login_screenshots(tmp_path, monkeypatch) -> None:  # noqa: ANN001
+    """security-surface-11：过期的登录失败截图随日志一起清掉，删前覆写，别的图不碰。"""
+    import os
+    import time
+
+    old = tmp_path / "browser-fail-20200101-000000.png"
+    fresh = tmp_path / "browser-fail-20990101-000000.png"
+    other = tmp_path / "notes-old.png"
+    for path in (old, fresh, other):
+        path.write_bytes(b"\x89PNG" + b"secret-page" * 20)
+    old_ts = time.time() - 30 * 86400
+    os.utime(old, (old_ts, old_ts))
+    os.utime(other, (old_ts, old_ts))
+
+    wiped: list[str] = []
+    real_wipe = logging_setup.stealth.wipe_file
+
+    def spy(path):  # noqa: ANN001, ANN202
+        wiped.append(str(path))
+        return real_wipe(path)
+
+    monkeypatch.setattr(logging_setup.stealth, "wipe_file", spy)
+    removed = logging_setup._DailySink(tmp_path, 7).prune()
+
+    assert str(old) in wiped and old in removed
+    assert not old.exists()
+    assert fresh.exists() and other.exists()
+    assert str(fresh) not in wiped and str(other) not in wiped
+
+
+def test_date_from_name_requires_zero_padded_stamp(tmp_path) -> None:  # noqa: ANN001
+    """storage-config-5：非严格 YYYY-MM-DD 的日期名解析不出日期，prune 不能删。"""
+    import os
+    import time
+
+    assert logging_setup._date_from_name("campusnet-2026-1-5.log") is None
+    assert logging_setup._date_from_name("campusnet-2026-01-5.log") is None
+    assert logging_setup._date_from_name("campusnet-2026-1-05.log") is None
+    assert logging_setup._date_from_name("campusnet-2026-01-05.log") == date(2026, 1, 5)
+
+    # 旧日期但月份/日没补零的名字：确实超过保留天数，但不是我们的命名，不能删
+    loose = tmp_path / "campusnet-2020-1-5.log"
+    strict = tmp_path / f"campusnet-{(datetime.now() - timedelta(days=30)).strftime('%Y-%m-%d')}.log"
+    loose.write_text("mine", encoding="utf-8")
+    strict.write_text("old", encoding="utf-8")
+    old_ts = time.time() - 40 * 86400
+    os.utime(loose, (old_ts, old_ts))
+    os.utime(strict, (old_ts, old_ts))
+
+    removed = logging_setup._DailySink(tmp_path, 7).prune()
+
+    assert loose.exists() and loose not in removed
+    assert not strict.exists() and strict in removed

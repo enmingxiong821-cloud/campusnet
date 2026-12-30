@@ -59,6 +59,10 @@ class DdnsError(Exception):
     pass
 
 
+class DdnsStopped(DdnsError):
+    """等待跨进程锁期间收到停止指令：放弃等待，不是失败，不记失败事件。"""
+
+
 def _process_lock_path(store: Any) -> Path | None:
     """跨进程锁文件路径：跟 store 的数据库放在一起；无数据库路径时不加锁。"""
     db = getattr(store, "db_path", None) if store is not None else None
@@ -69,29 +73,64 @@ def _process_lock_path(store: Any) -> Path | None:
 
 
 @contextmanager
-def _ddns_lock(store: Any):
-    """进程内 RLock + 跨进程文件锁；同线程重入（maybe_update → update）直接放行。"""
-    with _DDNS_LOCK:
-        depth = getattr(_ddns_lock_state, "depth", 0)
-        if depth:
-            _ddns_lock_state.depth = depth + 1
+def _ddns_lock(store: Any, stop: Any = None):
+    """进程内 RLock + 跨进程文件锁；同线程重入（maybe_update → update）直接放行。
+
+    审查 fix-regressions-2：等跨进程文件锁的循环感知 stop（置位即放弃等待、
+    抛 DdnsStopped），且等文件锁时不占着进程内 _DDNS_LOCK——先拿到文件锁
+    再拿 RLock（旧写法先 with _DDNS_LOCK 再轮询文件锁，另一个线程/新一轮监控
+    会被无超时地挡在 RLock 上）。拿到文件锁后、进入临界区前再复查一次 stop。
+    审查 monitor-concurrency-5：锁路径根本建不起来（父目录是普通文件/不可写）
+    时立刻报真实原因，不再把 SingleInstance 的 False 一律当成「另一个进程持锁」
+    空等 CROSS_PROCESS_LOCK_TIMEOUT（默认 30 秒）。
+    """
+    depth = getattr(_ddns_lock_state, "depth", 0)
+    if depth:
+        _ddns_lock_state.depth = depth + 1
+        try:
+            yield
+        finally:
+            _ddns_lock_state.depth = depth
+        return
+    path = _process_lock_path(store)
+    if path is None:
+        with _DDNS_LOCK:
+            _ddns_lock_state.depth = 1
             try:
                 yield
             finally:
-                _ddns_lock_state.depth = depth
-            return
-        path = _process_lock_path(store)
-        if path is None:
-            yield
-            return
-        from .lockfile import SingleInstance
+                _ddns_lock_state.depth = 0
+        return
+    from .lockfile import SingleInstance
 
-        lock = SingleInstance(path)
-        deadline = time.monotonic() + max(0.0, float(CROSS_PROCESS_LOCK_TIMEOUT))
-        while not lock.acquire():
-            if time.monotonic() >= deadline:
-                raise DdnsError("另一个进程正在执行 DDNS 更新，请稍后重试")
-            time.sleep(0.05)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise DdnsError(f"DDNS 锁路径不可用：{exc}") from exc
+    if path.is_dir():
+        raise DdnsError(f"DDNS 锁路径不可用：{path} 是一个目录")
+
+    lock = SingleInstance(path)
+    deadline = time.monotonic() + max(0.0, float(CROSS_PROCESS_LOCK_TIMEOUT))
+    missing = 0
+    while not lock.acquire():
+        if stop is not None and stop.is_set():
+            raise DdnsStopped("收到停止指令，放弃等待 DDNS 更新锁")
+        if path.exists():
+            missing = 0
+        else:
+            # 真正的持锁者一定已经把锁文件建出来了；始终看不到文件说明
+            # acquire 失败在 open 一步（目录不可写/ACL/只读盘），不是有人在用。
+            missing += 1
+            if missing >= 4:
+                raise DdnsError(f"DDNS 锁路径不可用：无法创建锁文件 {path}")
+        if time.monotonic() >= deadline:
+            raise DdnsError("另一个进程正在执行 DDNS 更新，请稍后重试")
+        time.sleep(0.05)
+    if stop is not None and stop.is_set():
+        lock.release()
+        raise DdnsStopped("收到停止指令，放弃等待 DDNS 更新锁")
+    with _DDNS_LOCK:
         _ddns_lock_state.depth = 1
         try:
             yield
@@ -965,10 +1004,39 @@ def update(
     （审查 monitor-concurrency-3）。
     审查 monitor-concurrency-7：与 maybe_update/HTTP/CLI 共用 _ddns_lock 串行执行。
     """
-    with _ddns_lock(store):
-        return _update_locked(
-            store, dry_run=dry_run, force=force, timeout=timeout, stop=stop
-        )
+    try:
+        with _ddns_lock(store, stop=stop):
+            return _update_locked(
+                store, dry_run=dry_run, force=force, timeout=timeout, stop=stop
+            )
+    except DdnsStopped:
+        # 等跨进程锁期间收到 stop：不再抛异常，返回与 _update_locked 入口一致的
+        # 结构化 stopped 结果（审查 fix-regressions-2）。
+        return _stopped_update_result(store)
+
+
+def _stopped_update_result(store: Store) -> dict[str, Any]:
+    """等锁期间收到 stop 时的结构化返回（形状与 _update_locked 入口一致）。"""
+    try:
+        config = load_config(store)
+    except Exception:  # noqa: BLE001 - 读配置失败也给最小可用形状
+        config = {}
+    domains = list(config.get("domains") or [config.get("domain") or ""])
+    try:
+        ttl = int(config.get("ttl") or DEFAULT_TTL)
+    except (TypeError, ValueError, OverflowError):
+        ttl = DEFAULT_TTL
+    return {
+        "ok": False,
+        "stopped": True,
+        "provider": str(config.get("provider") or "cloudflare"),
+        "domain": domains[0] if domains else "",
+        "domains": domains,
+        "ip": "",
+        "type": str(config.get("record_type") or "A").upper(),
+        "ttl": ttl,
+        "results": [],
+    }
 
 
 def _update_locked(
@@ -1165,12 +1233,27 @@ def maybe_update(
 
     stop（threading.Event 或 None）置位时不写节流键、不再发起更新请求
     （审查 monitor-concurrency-3）。
-    审查 monitor-concurrency-7：整个节流判断与更新在 _ddns_lock 内完成，
+    审查 monitor-concurrency-7：节流判断与更新在 _ddns_lock 内完成，
     与手动更新/CLI 串行；跨进程锁等待超时返回结构化错误而不写库。
+    审查 monitor-concurrency-5：启用/配置的快速判定挪到取锁之前——DDNS 未启用
+    时监控每轮（15 秒）都会调这里，旧写法先取跨进程文件锁，每轮都建/删一次
+    <db>.ddns.lock，锁路径不可用时还会白等 30 秒再报误导性的「另一个进程正在执行」。
+    审查 monitor-concurrency-1：节流键在 update 返回后才写，update 途中 stop
+    置位（返回 stopped）时不写，重启后的自动更新不会白挡一个 interval。
     """
     try:
-        with _ddns_lock(store):
+        config = load_config(store)
+    except Exception:  # noqa: BLE001 - 配置读不出来按未启用处理，交给下一轮
+        return None
+    if not config.get("enabled") or not configured(config):
+        return None
+    if stop is not None and stop.is_set():
+        return None
+    try:
+        with _ddns_lock(store, stop=stop):
             return _maybe_update_locked(store, timeout=timeout, stop=stop)
+    except DdnsStopped as exc:
+        return {"ok": False, "stopped": True, "error": str(exc)}
     except DdnsError as exc:
         return {"ok": False, "error": str(exc)}
 
@@ -1185,7 +1268,9 @@ def _maybe_update_locked(
         return None
     try:
         last_attempt = float(store.get_setting(ATTEMPT_KEY, 0) or 0)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        # 审查 storage-config-7：存量超大整数（10**400）float() 抛 OverflowError，
+        # 与类型错误一样按 0 处理，避免每轮被外层吞掉、自动更新永久停摆。
         last_attempt = 0.0
     interval = max(MIN_INTERVAL, int(config.get("interval") or DEFAULT_INTERVAL))
     # 审查 monitor-concurrency-5：墙钟回拨后 now - last 为负，旧写法 `< interval`
@@ -1194,13 +1279,12 @@ def _maybe_update_locked(
     if last_attempt and 0 <= time.time() - last_attempt < interval:
         return None
     try:
-        store.set_setting(ATTEMPT_KEY, time.time())
-    except Exception:  # noqa: BLE001
-        pass
-    try:
         if stop is not None:
-            return update(store, timeout=timeout, stop=stop)
-        return update(store, timeout=timeout)
+            result = update(store, timeout=timeout, stop=stop)
+        else:
+            result = update(store, timeout=timeout)
+    except DdnsStopped as exc:
+        return {"ok": False, "stopped": True, "error": str(exc)}
     except DdnsError as exc:
         if stop is not None and stop.is_set():
             return {"ok": False, "stopped": True, "error": str(exc)}
@@ -1209,6 +1293,16 @@ def _maybe_update_locked(
         except Exception:  # noqa: BLE001
             pass
         return {"ok": False, "error": str(exc)}
+    # 审查 monitor-concurrency-1：节流键等到 update 真正返回之后才写；update 在
+    # 最后一个/唯一一个域名更新途中被 stop 打断时返回 stopped（不写 LAST_KEY、
+    # 不记事件、不发通知），此时若节流键已落库，重启后的自动更新会被 interval
+    # （默认 300 秒）白挡一个周期。与 usage.maybe_sample 同口径。
+    if not (isinstance(result, dict) and result.get("stopped")):
+        try:
+            store.set_setting(ATTEMPT_KEY, time.time())
+        except Exception:  # noqa: BLE001
+            pass
+    return result
 
 
 def status(store: Store, *, probe: bool = False) -> dict[str, Any]:

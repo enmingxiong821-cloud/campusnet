@@ -156,12 +156,25 @@ def read_fixture(path: Path | str) -> Fixture:
 
 
 def fetch_page(url: str, timeout: float = 8.0) -> str:
-    """抓取门户页正文（默认按 GBK/GB2312 嗅探解码，https 门户多为自签证书）。"""
+    """抓取门户页正文（默认按 GBK/GB2312 嗅探解码，https 门户多为自签证书）。
+
+    审查 login-protocols-5：url 来自 CLI / 报告输入，只接受 http/https 绝对地址——
+    stdlib 的 FileHandler 会把 file:// 读成本地文件写进 fixture；重定向目标由
+    probe._build_follow_opener 的 http(s)-only 重定向处理器把关（审查 security-surface-3）。
+    """
     import urllib.request
 
     from . import charset as charset_mod
     from . import probe as probe_mod
     from . import stealth
+    from .urlsafe import safe_urlsplit
+
+    try:
+        parts = safe_urlsplit((url or "").strip())
+    except ValueError as exc:
+        raise ValueError(f"门户地址格式非法：{url}") from exc
+    if parts.scheme.lower() not in ("http", "https") or not parts.netloc:
+        raise ValueError("门户地址只支持 http/https 绝对地址")
 
     # 审查 login-protocols-4：stealth.headers() 固定发 Accept-Encoding: gzip, deflate，
     # 响应必须按 Content-Encoding 解压后再解码，否则 gzip 门户页会被当文本解成乱码，

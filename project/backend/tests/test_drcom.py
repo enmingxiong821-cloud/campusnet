@@ -287,3 +287,40 @@ def test_request_http_exception_becomes_drcom_error() -> None:
 
     with pytest.raises(drcom.DrcomError):
         drcom._request(_BoomOpener(), "http://10.0.0.1/eportal/portal/login", timeout=1)
+
+
+# ---------- 审查 review5 login-protocols-3：stop 传进两次请求之间 ----------
+
+
+def test_drcom_login_stops_between_two_requests(monkeypatch) -> None:
+    """取完 rcn 后置位 stop：不再发第二步 portal/login 请求。"""
+    stop = threading.Event()
+    calls: list[str] = []
+
+    def fake_rcn(opener, root, referer, timeout):  # noqa: ANN001
+        stop.set()
+        return "tok"
+
+    def fake_request(opener, url, **kw):  # noqa: ANN001
+        calls.append(url)
+        return 200, '{"result":1}'
+
+    monkeypatch.setattr(drcom, "fetch_rcn", fake_rcn)
+    monkeypatch.setattr(drcom, "_request", fake_request)
+    state, message, _detail = drcom.login(
+        "http://10.0.0.1/eportal/portal/login", "u", "p", timeout=2.0, stop=stop
+    )
+    assert state == "error" and "停止指令" in message
+    assert calls == []
+
+
+def test_drcom_login_preset_stop_skips_rcn(monkeypatch) -> None:
+    stop = threading.Event()
+    stop.set()
+    monkeypatch.setattr(
+        drcom, "fetch_rcn", lambda *a, **k: pytest.fail("stop 已置位不该取 rcn")
+    )
+    state, message, _detail = drcom.login(
+        "http://10.0.0.1/eportal/portal/login", "u", "p", timeout=2.0, stop=stop
+    )
+    assert state == "error" and "停止指令" in message

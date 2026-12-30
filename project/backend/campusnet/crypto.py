@@ -171,11 +171,18 @@ class KeyPermissionError(RuntimeError):
 
 
 def _restrict_key_permissions(key_file: Path) -> None:
-    """POSIX 上把已有密钥文件收紧到 0600（与 auth 令牌同一口径，security-core-7）。"""
+    """POSIX 上把已有密钥文件收紧到 0600（与 auth 令牌同一口径，security-core-7）。
+
+    审查 storage-config-9：只收紧、不放大。用户特意把密钥设成只读（无写位，
+    如 0400/0444）时，以前无条件 chmod 0600 会把写位补回去、只读保护失效；
+    与 storage._restrict_permissions 同口径：有写位时收紧到 0600，无写位时
+    只摘掉组/其他权限位（0444 → 0400），保持只读。
+    """
     if os.name != "posix":
         return
     try:
-        key_file.chmod(0o600)
+        mode = os.stat(key_file).st_mode & 0o777
+        key_file.chmod(0o600 if mode & 0o222 else mode & ~0o077)
     except OSError as exc:
         raise KeyPermissionError(
             f"密钥文件 {key_file} 权限无法收紧到 0600：{type(exc).__name__}: {exc}。"
@@ -190,13 +197,13 @@ def _read_key_file(key_file: Path) -> bytes:
         raw = base64.urlsafe_b64decode(key_file.read_text(encoding="utf-8").strip().encode("ascii"))
     except Exception as exc:  # noqa: BLE001 - 统一转成可读的说明
         raise RuntimeError(
-            f"密钥文件 {key_file} 读不出或已损坏。已保留原文件不覆盖；"
+            f"密钥文件 {key_file} 读不出或已损坏。"
             "请先备份它，确认内容后删除再重试（删掉会生成新密钥，旧密文将无法解密）。"
         ) from exc
     if len(raw) != 32:
         raise RuntimeError(
             f"密钥文件 {key_file} 长度不对（{len(raw)} 字节，应为 32）。"
-            "已保留原文件不覆盖；请先备份再处理。"
+            "请先备份再处理。"
         )
     # 旧版本或外部改松权限留在磁盘上的密钥文件（常见 0644）在这里收紧。
     _restrict_key_permissions(key_file)
@@ -230,8 +237,20 @@ def _local_key() -> bytes:
     env = os.environ.get("CAMPUSNET_OBF_KEY")
     if env:
         return hashlib.sha256(env.encode("utf-8")).digest()
-    key_file = Path(os.environ.get("CAMPUSNET_KEY_FILE", _key_file_path())).expanduser()
+    # 审查 storage-config-8：与 paths.db_path 同一写法——strip 后空串回退默认路径。
+    # 以前不 strip：空串被当成 Path('.')（当前目录），_local_key 在 with_name 处
+    # 抛未捕获 ValueError；空白串则在 cwd 建一个带空格的密钥文件，换目录即换密钥。
+    raw_path = os.environ.get("CAMPUSNET_KEY_FILE", "").strip()
+    key_file = Path(raw_path).expanduser() if raw_path else Path(_key_file_path())
     if key_file.exists():
+        if not key_file.is_file():
+            # 审查 storage-config-2：CAMPUSNET_KEY_FILE 指到目录（或其它非普通文件）
+            # 时不能走「损坏密钥 → 改名备份」分支——那会把整个目录改名成
+            # .corrupt-*.bak。非普通文件直接报错，不动它。
+            raise RuntimeError(
+                f"密钥路径 {key_file} 不是普通文件（可能是目录）。"
+                "请把 CAMPUSNET_KEY_FILE 指向具体的密钥文件，或删除该设置后重试。"
+            )
         try:
             return _read_key_file(key_file)
         except KeyPermissionError:
@@ -247,8 +266,8 @@ def _local_key() -> bytes:
             except OSError:
                 raise exc from None
             print(
-                f"[警告] {exc} 已把损坏的密钥备份为 {backup}，并生成新密钥；"
-                "此前保存的 v2 密文需要把备份文件放回原位才能解开。",
+                f"[警告] {exc} 已把损坏的密钥文件 {key_file} 备份为 {backup}，"
+                "并生成新密钥；此前保存的 v2 密文需要把备份文件放回原位才能解开。",
                 file=sys.stderr,
             )
     key = secrets.token_bytes(32)

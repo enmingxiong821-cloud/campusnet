@@ -173,19 +173,26 @@ def test_ps_quote_escapes_curly_single_quotes() -> None:
         assert shortcuts_mod._ps_quote("a" + quote + "b") == "'a" + quote * 2 + "b'"
 
 
-def test_cmd_command_escapes_percent_expansion() -> None:
-    """审查 security-surface-6：cmd 在双引号内照样展开 %VAR%，_cmd_command 要写 %%。"""
-    command = '"C:\\100%TEMP%\\python.exe" "C:\\repo\\utils\\run.py" menu'
-    assert shortcuts_mod._cmd_command("/k", command) == (
-        '/k "' + command.replace("%", "%%") + '"'
+def test_cmd_command_escapes_percent_for_command_line() -> None:
+    """审查 ops-platform-3：.lnk 的 cmd /k 是命令行不是批处理——%% 不会被还原成 %
+    （旧 security-surface-6 的修法把含单个 % 的路径改成 100%%，%VAR% 也照旧展开）。
+    命令行的转义符是 ^：引号内先闭合引号写 ^%、再重新打开引号。"""
+    single = '"C:\\100%\\python.exe" "C:\\repo\\utils\\run.py" menu'
+    escaped = shortcuts_mod._cmd_command("/k", single)
+    assert escaped == '/k ""C:\\100"^%"\\python.exe" "C:\\repo\\utils\\run.py" menu"'
+    assert "%%" not in escaped
+
+    var = '"C:\\100%TEMP%\\python.exe" "C:\\repo\\utils\\run.py" menu'
+    assert shortcuts_mod._cmd_command("/k", var) == (
+        '/k ""C:\\100"^%"TEMP"^%"\\python.exe" "C:\\repo\\utils\\run.py" menu"'
     )
 
 
 def test_create_windows_escapes_percent_in_lnk_arguments(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """审查 security-surface-6：安装/解释器路径含 %VAR% 形态时，写进 .lnk 的
-    cmd /k 参数要把 % 写成 %%，否则 cmd 会把命令行展开改写。"""
+    """审查 ops-platform-3：安装/解释器路径含 %VAR% 形态时，写进 .lnk 的
+    cmd /k 参数要用命令行转义（^%），不能按批处理规则写 %%。"""
     command = '"C:\\100%TEMP%\\python.exe" "C:\\repo\\utils\\run.py" menu'
     scripts: list[str] = []
     monkeypatch.setattr(
@@ -201,9 +208,41 @@ def test_create_windows_escapes_percent_in_lnk_arguments(
 
     assert ok is True
     arguments = _extract_lnk_arguments(scripts[0])
-    assert "100%%TEMP%%" in arguments
-    assert "100%TEMP%" not in arguments
-    assert arguments == '/k "' + command.replace("%", "%%") + '"'
+    assert "%%" not in arguments
+    assert '\\100"^%"TEMP"^%' in arguments
+    assert arguments == shortcuts_mod._cmd_command("/k", command)
+
+
+def test_cmd_escaped_command_line_reaches_child_literally() -> None:
+    """审查 ops-platform-3 的实测回归：把 _cmd_command 的输出原样交给真实 cmd.exe，
+    含单个 % 与 %TEMP% 形态的路径必须原样（逐字符）到达子进程，不能被展开或改写。"""
+    if os.name != "nt":
+        pytest.skip("需要 cmd.exe 才能验证命令行转义")
+    import json
+    import sys
+    import tempfile
+
+    work = Path(tempfile.mkdtemp())
+    helper = work / "argv.py"
+    out = work / "out.json"
+    helper.write_text(
+        "import json, pathlib, sys\n"
+        f"pathlib.Path({str(out)!r}).write_text(json.dumps(sys.argv[1:]), encoding='utf-8')\n",
+        encoding="utf-8",
+    )
+    argv = [
+        r"C:\Program Files\100%\python.exe",
+        r"C:\Program Files\100%TEMP%\a%b%PATH%c\x.exe",
+        "plain%",
+        "%TEMP%",
+    ]
+    inner = subprocess.list2cmdline([sys.executable, str(helper), *argv])
+    arguments = shortcuts_mod._cmd_command("/c", inner)
+    assert arguments.startswith('/c "')
+    # .lnk 的 Arguments 就是 switch + 外层引号包住的命令行，原样交给 cmd.exe
+    proc = subprocess.run("cmd.exe /d " + arguments, capture_output=True, timeout=60)
+    assert proc.returncode == 0, proc.stderr.decode("mbcs", errors="replace")
+    assert json.loads(out.read_text(encoding="utf-8")) == argv
 
 
 def test_run_powershell_without_exe(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -348,9 +387,10 @@ def test_elevate_command_line_wraps_k_and_leaves_other_arguments() -> None:
     assert shortcuts_mod._ps_quote('/k "' + command + '"') in line
     plain = "Start-Process foo"
     assert shortcuts_mod._ps_quote(plain) in shortcuts_mod.elevate_command_line(plain)
-    # 审查 security-surface-6：走这条路的 cmd 命令同样要转义 %
+    # 审查 ops-platform-3：走这条路的 cmd 命令同样按命令行规则转义 %（^% 而不是 %%）
     percent = shortcuts_mod.elevate_command_line("/k cmd %TEMP%")
-    assert "%%TEMP%%" in percent
+    assert "^%TEMP^%" in percent
+    assert "%%TEMP%%" not in percent
 
 
 def _extract_lnk_arguments(script: str) -> str:

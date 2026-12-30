@@ -221,8 +221,10 @@ def test_p2_web2_settings_save_requires_loaded() -> None:
     assert "+$('setStealthJitter').value || 0" not in save_body
     assert "usageIntervalText === ''" in save_body
     assert "stealthJitterText === ''" in save_body
-    assert "usage_sample_interval: Math.max(0, +usageIntervalText)" in save_body
-    assert "stealth_jitter_pct: Math.min(50, Math.max(0, +stealthJitterText))" in save_body
+    # 审查 frontend-web-6：整数字段改走 intVal（取整 + 按后端 _SETTING_RANGES 钳位），
+    # 仍不能留空被静默当成 0；轮询抖动上限与后端范围表对齐为 100。
+    assert "usage_sample_interval: intVal(usageIntervalText, '用量自动采样间隔', 0, 0, 86400)" in save_body
+    assert "stealth_jitter_pct: intVal(stealthJitterText, '轮询抖动', 0, 0, 100)" in save_body
 
     # HTML 默认值：通知开关默认「否」，保存按钮在加载成功前禁用
     assert re.search(r'<select id="setQualityNotify"><option value="0">否</option><option value="1">是</option></select>', src)

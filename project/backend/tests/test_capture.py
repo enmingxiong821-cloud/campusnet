@@ -105,7 +105,8 @@ def test_build_capture_replaces_credentials_with_placeholders() -> None:
     draft = capture.build_capture(BASH_CURL, username="20240001", password="pw-plain")
     assert draft.username_field == "userId"
     assert draft.password_field == "upass"
-    assert draft.landing_url == "http://10.0.0.1/eportal/index.jsp?wlanuserip=10.0.0.9"
+    # security-surface-4：landing_url 去掉 Referer 的查询串（可能带 user/pass 明文）
+    assert draft.landing_url == "http://10.0.0.1/eportal/index.jsp"
     fields = draft.capture["fields"]
     assert fields["userId"] == capture.PH_USER
     assert fields["upass"] == capture.PH_PW
@@ -580,7 +581,7 @@ def test_cli_curl_apply_updates_account(store, account, capsys) -> None:  # noqa
     assert "已写入账号" in out
     saved = store.get_account(acc_id)
     assert saved.login_mode == "http"
-    assert saved.portal_url == "http://10.0.0.1/eportal/index.jsp?wlanuserip=10.0.0.9"
+    assert saved.portal_url == "http://10.0.0.1/eportal/index.jsp"
     assert saved.username_field == "userId"
     assert saved.password_field == "upass"
     template = capture.load(saved.extra_fields)
@@ -1051,3 +1052,50 @@ def test_scrub_kv_shares_stealth_vocabulary() -> None:
     for leaked in ("deadbeef", "abcdef", "JSESSIONID", "token123", "abc123"):
         assert leaked not in out, leaked
     assert "chksum=***" in out and "rcn=***" in out
+
+
+# ------ review5 security-surface-4 ------
+
+
+def test_landing_url_drops_referer_query_and_userinfo() -> None:
+    """security-surface-4：Referer 查询串里的明文账号/密码不能进 landing_url。"""
+    text = (
+        'curl "http://10.0.0.1/login.jsp" '
+        '-H "Referer: http://10.0.0.1/portal/index.jsp?user=20240001&password=pw-plain" '
+        '-d "a=1"'
+    )
+    draft = capture.build_capture(text, username="20240001", password="pw-plain")
+    assert draft.landing_url == "http://10.0.0.1/portal/index.jsp"
+    assert "pw-plain" not in draft.landing_url and "20240001" not in draft.landing_url
+    blob = json.dumps(draft.as_dict(), ensure_ascii=False)
+    assert "pw-plain" not in blob
+
+    # userinfo 里的账号密码也不带进落地页
+    draft2 = capture.build_capture(
+        'curl "http://10.0.0.1/login.jsp" -H "Referer: http://u1:pw2@10.0.0.1/portal/index.jsp?x=1"'
+    )
+    assert draft2.landing_url == "http://10.0.0.1/portal/index.jsp"
+    assert "u1" not in draft2.landing_url and "pw2" not in draft2.landing_url
+
+
+def test_cli_curl_apply_never_persists_referer_credentials(store, capsys) -> None:  # noqa: ANN001
+    """security-surface-4：curl --apply 写进 accounts.portal_url 的是去查询串后的落地页。"""
+    account = Account(
+        name="宿舍",
+        portal_url="http://10.0.0.1/login",
+        username="20240001",
+        password="pw-plain",
+    )
+    acc_id = store.add_account(account)
+    text = (
+        "curl 'http://10.0.0.1/eportal/InterFace.do?method=login' -X POST "
+        "-H 'Referer: http://10.0.0.1/portal/index.jsp?user=20240001&pass=pw-plain' "
+        "--data 'userId=20240001&upass=pw-plain'"
+    )
+    assert cli.main(["curl", "--text", text, "--account", str(acc_id), "--apply", "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["landing_url"] == "http://10.0.0.1/portal/index.jsp"
+    assert "pw-plain" not in json.dumps(payload, ensure_ascii=False)
+    saved = store.get_account(acc_id)
+    assert saved.portal_url == "http://10.0.0.1/portal/index.jsp"
+    assert "pw-plain" not in saved.portal_url

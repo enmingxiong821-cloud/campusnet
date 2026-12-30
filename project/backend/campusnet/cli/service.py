@@ -4,13 +4,28 @@ from __future__ import annotations
 
 import argparse
 import json
+import sqlite3
 import sys
 
 from ..paths import stdout_ready
-from ..storage import Store
+
+
+def _port_error(port: int) -> str | None:
+    """审查 cli-api-10：越界端口在 ports.is_port_free 里被当成「已被占用」，
+    serve 会给出「端口 -1 已被占用，建议 --port 19」这种误导推荐；console 会把
+    它原样拼进 URL。入口先按 1–65535 拦住（argparse 的 --port 也走同一约束）。
+    """
+    if not 1 <= port <= 65535:
+        return f"--port 必须在 1–65535 之间：{port}"
+    return None
 
 
 def cmd_serve(args: argparse.Namespace) -> int:
+    # 参数校验必须在 setup_logging / 实例锁 / Store 之前：非法端口不该产生任何副作用。
+    port_err = _port_error(int(args.port))
+    if port_err:
+        print(port_err, file=sys.stderr)
+        return 2
     from ..logging_setup import setup_logging
     from ..server import serve
 
@@ -38,6 +53,10 @@ def cmd_console(args: argparse.Namespace) -> int:
     stdout_ready()
     import webbrowser
 
+    port_err = _port_error(int(args.port))
+    if port_err:
+        print(port_err, file=sys.stderr)
+        return 2
     scheme = "https" if getattr(args, "tls", False) else "http"
     url = f"{scheme}://{args.host}:{args.port}"
     opened = webbrowser.open(url)
@@ -55,8 +74,51 @@ def cmd_logs(args: argparse.Namespace) -> int:
     if not target.exists():
         print("还没有日志文件；跑过 serve 之后才会有。")
         return 0
-    lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+    try:
+        lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError as exc:
+        # 审查 cli-api-7：日志文件被锁、无权限、或同名路径其实是个目录时，
+        # read_text 抛 PermissionError / IsADirectoryError——给一行错误退 1，
+        # 不把 traceback 甩给用户。
+        print(f"读不了日志文件 {target}：{exc}", file=sys.stderr)
+        return 1
     print("\n".join(lines[-max(1, int(args.lines)) :]))
+    return 0
+
+
+def cmd_db_backup(args: argparse.Namespace) -> int:
+    """把数据库完整备份到指定文件（审查 storage-config-11）。
+
+    用 sqlite3 backup API，WAL 里未 checkpoint 的改动也一并带走；POSIX 上备份
+    以 0600 落盘。库损坏时 backup 会抛 DatabaseError，这里给一行错误退 1。
+    """
+    stdout_ready()
+    from .. import storage as storage_mod
+
+    try:
+        path = storage_mod.backup_database(args.out, source=args.source or None)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        print(f"备份失败：{exc}", file=sys.stderr)
+        return 1
+    print(f"已备份数据库到：{path}")
+    return 0
+
+
+def cmd_db_restore(args: argparse.Namespace) -> int:
+    """用备份文件恢复数据库（审查 storage-config-11）。
+
+    先对备份做 quick_check 并拒绝高于当前结构版本的备份，再原子替换并清掉旧库
+    遗留的 -wal / -shm / -journal。恢复前请先停止服务进程。
+    """
+    stdout_ready()
+    from .. import storage as storage_mod
+
+    try:
+        path = storage_mod.restore_database(args.file, target=args.target or None)
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        print(f"恢复失败：{exc}", file=sys.stderr)
+        return 1
+    print(f"已从备份恢复数据库：{path}")
     return 0
 
 
@@ -69,8 +131,11 @@ def cmd_openapi(args: argparse.Namespace) -> int:
     from .. import server as server_mod
     from ..monitor import MonitorManager
 
-    store = Store()
-    handler = server_mod.build_handler(store, MonitorManager())
+    # 审查 cli-api-5：契约只是路由表的视图，不需要数据库。以前先 Store() 再
+    # build_handler：数据库损坏/只读时 openapi 直接崩，正常调用也会 mkdir + init_db
+    # 产生建库副作用。build_handler 只在闭包里引用 store，传 None 即可（体检/列表
+    # 路由仍齐全），不碰磁盘。
+    handler = server_mod.build_handler(None, MonitorManager())
     spec = openapi_mod.build(handler.routes.keys())
     text = json.dumps(spec, ensure_ascii=False, indent=2, sort_keys=True)
     if args.out:

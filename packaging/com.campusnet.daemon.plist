@@ -13,6 +13,7 @@
     sudo dscl . -create /Users/campusnet UserShell /usr/bin/false
     sudo dscl . -create /Users/campusnet UniqueID 420
     sudo dscl . -create /Users/campusnet PrimaryGroupID 420
+    sudo dscl . -create /Users/campusnet NFSHomeDirectory /opt/campusnet
     sudo dscl . -create /Groups/campusnet
     sudo dscl . -create /Groups/campusnet PrimaryGroupID 420
     sudo install -d -o campusnet -g campusnet /opt/campusnet
@@ -20,6 +21,12 @@
     sudo chown -R campusnet:campusnet /opt/campusnet
     sudo install -m 0644 packaging/com.campusnet.daemon.plist /Library/LaunchDaemons/
     sudo launchctl load -w /Library/LaunchDaemons/com.campusnet.daemon.plist
+
+  NFSHomeDirectory 那一步不能省（审查 ops-platform-2）：加密密钥默认落在
+  ~/.campusnet_obf.key（有 CAMPUSNET_KEY_FILE 时按它走），HOME 指向不可写
+  位置 crypto 就退回进程内临时密钥——进程一重启密钥就换，旧账号密文再也
+  解不开。这里把家目录指到归 campusnet 的 /opt/campusnet，plist 的
+  EnvironmentVariables 又显式钉了 CAMPUSNET_KEY_FILE（与 Dockerfile 同一口径）。
 
   install.sh 的默认落点是 ~/Library/Application Support/campusnet，那是给
   「登录后自启」用的；LaunchDaemon 跑在独立账号下，读不到用户家目录，
@@ -73,8 +80,9 @@
         <false/>
     </dict>
 
-    <!-- 守护进程没有家目录，输出只能落到 /var/log；database/ 下的
-         autostart.log 仍由程序自己写。 -->
+    <!-- 输出落到 /var/log；database/ 下的 autostart.log 仍由程序自己写。
+         审查 ops-platform-2：安装步骤给守护进程设了可写的 NFSHomeDirectory
+         /opt/campusnet（密钥文件用），进程的系统输出仍走 /var/log。 -->
     <key>StandardOutPath</key>
     <string>/var/log/campusnet.log</string>
     <key>StandardErrorPath</key>
@@ -86,6 +94,11 @@
         <string>utf-8</string>
         <key>PYTHONUTF8</key>
         <string>1</string>
+        <!-- 审查 ops-platform-2：密钥文件钉进 /opt/campusnet（安装步骤把该目录
+             归 campusnet 所有），否则 HOME 不可写时 crypto 会落回进程内临时密钥，
+             重启后账号密文解不开——与 Dockerfile 的 CAMPUSNET_KEY_FILE 同一口径。 -->
+        <key>CAMPUSNET_KEY_FILE</key>
+        <string>/opt/campusnet/database/.campusnet_obf.key</string>
     </dict>
 </dict>
 </plist>

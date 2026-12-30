@@ -360,13 +360,16 @@ def test_dir_as_lock_path_fails_gracefully(tmp_path) -> None:  # noqa: ANN001
 def test_cross_process_blocking(tmp_path) -> None:  # noqa: ANN001
     """真起子进程验证互斥，这是 PID 文件唯一有效的验证方式。"""
     lock_path = tmp_path / "cross.lock"
+    # 只有需要在父进程操作期间持续持锁时才加 hold；单纯问「能不能拿到」不该
+    # 陪 helper 把 3 秒 sleep 睡满（原来第二次 subprocess.run 就白等满 3 秒）。
     helper = (
         "import sys, time;"
         "sys.path.insert(0, sys.argv[2]);"
         "from campusnet.lockfile import SingleInstance;"
         "l = SingleInstance(sys.argv[1]);"
-        "print('GOT' if l.acquire() else 'BLOCKED', flush=True);"
-        "time.sleep(3)"
+        "print('GOT' if l.acquire() else 'BLOCKED', flush=True)\n"
+        "if len(sys.argv) > 3 and sys.argv[3] == 'hold':\n"
+        "    time.sleep(3)\n"
     )
     backend = str(__import__("pathlib").Path(__file__).resolve().parents[1])
 
@@ -374,25 +377,36 @@ def test_cross_process_blocking(tmp_path) -> None:  # noqa: ANN001
     assert mine.acquire() is True
 
     proc = subprocess.Popen(
-        [sys.executable, "-c", helper, str(lock_path), backend],
+        [sys.executable, "-c", helper, str(lock_path), backend, "hold"],
         stdout=subprocess.PIPE,
         text=True,
     )
     try:
         assert proc.stdout.readline().strip() == "BLOCKED"
     finally:
-        proc.terminate()
+        if proc.poll() is None:
+            proc.terminate()
         proc.wait(timeout=10)
 
     mine.release()
 
-    done = subprocess.run(
+    # 释放后子进程应立刻拿到锁；读到 GOT 就收工并终止，不等保锁 sleep。
+    done = subprocess.Popen(
         [sys.executable, "-c", helper, str(lock_path), backend],
-        capture_output=True,
+        stdout=subprocess.PIPE,
         text=True,
-        timeout=30,
     )
-    assert done.stdout.strip().startswith("GOT")
+    try:
+        got = done.stdout.readline().strip()
+    finally:
+        if done.poll() is None:
+            done.terminate()
+        try:
+            done.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            done.kill()
+            done.wait(timeout=10)
+    assert got.startswith("GOT")
 
 
 # ---------- 锁的两条平台分支：两边都要走到（F2）----------

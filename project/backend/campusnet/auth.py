@@ -128,11 +128,17 @@ class ApiAuth:
                 pass
 
     def _restrict_permissions(self) -> None:
-        """POSIX 上必须收紧已有令牌；Windows 文件权限由 ACL 管理。"""
+        """POSIX 上必须收紧已有令牌；Windows 文件权限由 ACL 管理。
+
+        审查 storage-config-9：只收紧、不放大——有写位的文件收紧到 0600；用户
+        特意设成只读（无写位，如 0400/0444）的令牌只摘掉组/其他权限位
+        （0444 → 0400），不把写位补回去（与 storage._restrict_permissions 同口径）。
+        """
         if os.name != "posix":
             return
         try:
-            self.token_file.chmod(0o600)
+            mode = os.stat(self.token_file).st_mode & 0o777
+            self.token_file.chmod(0o600 if mode & 0o222 else mode & ~0o077)
         except OSError as exc:
             raise RuntimeError(
                 f"API 令牌文件权限无法收紧：{self.token_file}。"

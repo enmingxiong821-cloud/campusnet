@@ -224,8 +224,12 @@ def login(
     timeout: float = _TIMEOUT,
     on_progress: ProgressCallback | None = None,
     cookies: CookieJar | None = None,
+    stop: Any = None,
 ) -> tuple[str, str, str]:
-    """执行新版 Dr.COM ePortal 两步登录，返回 (state, message, detail)。"""
+    """执行新版 Dr.COM ePortal 两步登录，返回 (state, message, detail)。
+
+    stop（threading.Event 或 None）置位后不再发第二步请求（审查 login-protocols-3）。
+    """
     emit = on_progress or (lambda _s, _m: None)
     base = (portal_url or "").strip()
     root = eportal_root(base)
@@ -235,7 +239,13 @@ def login(
     insecure = base.lower().startswith("https")
     opener = _opener(insecure, cookies)
     emit("connect", f"正在获取 ePortal 一次性令牌（{root}）")
+    if stop is not None and stop.is_set():
+        emit("fail", "收到停止指令，已中断 Dr.COM 登录")
+        return "error", "收到停止指令，已中断 Dr.COM 登录", ""
     rcn = fetch_rcn(opener, root, base, timeout)
+    if stop is not None and stop.is_set():
+        emit("fail", "收到停止指令，已中断 Dr.COM 登录")
+        return "error", "收到停止指令，已中断 Dr.COM 登录", ""
     if not rcn:
         # 老版本 ePortal 没有 loadConfig/rcn 这一步，直接带账号密码打 portal/login
         # 也能登录（返回同样是 dr1003({...})）。按旧版 JSONP 继续试一次，
@@ -264,9 +274,15 @@ def login(
     }
     if rcn:
         params["rcn"] = rcn
+    if stop is not None and stop.is_set():
+        emit("fail", "收到停止指令，已中断 Dr.COM 登录")
+        return "error", "收到停止指令，已中断 Dr.COM 登录", ""
     url = f"{root}/portal/login?{urllib.parse.urlencode(params)}"
     emit("submit", f"{'令牌已取到' if rcn else '旧版接口'}，提交登录（账号 {username}）")
     status, text = _request(opener, url, method="POST", body={}, referer=base, xhr=True, timeout=timeout)
+    if stop is not None and stop.is_set():
+        emit("fail", "收到停止指令，已中断 Dr.COM 登录")
+        return "error", "收到停止指令，已中断 Dr.COM 登录", ""
     data = parse_json_body(text)
     state, message = interpret(data, text)
     if state == "failed" and status >= 400:

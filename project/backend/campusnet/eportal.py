@@ -146,8 +146,13 @@ def login(
     timeout: float = TIMEOUT,
     on_progress: ProgressCallback | None = None,
     cookies: CookieJar | None = None,
+    stop: Any = None,
 ) -> tuple[str, str, str]:
-    """执行经典 ACSetting 登录，返回 (state, message, detail)。"""
+    """执行经典 ACSetting 登录，返回 (state, message, detail)。
+
+    stop（threading.Event 或 None）置位后不再试剩下的 origin（审查 login-protocols-3）：
+    80/801/803 三个 origin 各 timeout 10 秒，不检查 stop 能把 stop() 的等待顶穿。
+    """
     emit = on_progress or (lambda _s, _m: None)
     base = (portal_url or "").strip()
     origins = _origins(base)
@@ -176,6 +181,9 @@ def login(
     errors: list[str] = []
     got_response = False
     for origin in origins:
+        if stop is not None and stop.is_set():
+            emit("fail", "收到停止指令，已中断 ACSetting 登录")
+            return "error", "收到停止指令，已中断 ACSetting 登录", f"stopped={origin}"
         host = safe_urlsplit(origin).hostname or ""
         query = urllib.parse.urlencode(
             {
@@ -199,6 +207,9 @@ def login(
         status, text = _request(
             _opener(insecure, cookies), url, data, referer=f"{origin}/", timeout=timeout
         )
+        if stop is not None and stop.is_set():
+            emit("fail", "收到停止指令，已中断 ACSetting 登录")
+            return "error", "收到停止指令，已中断 ACSetting 登录", f"stopped={origin}"
         if status == 0:
             errors.append(f"{origin}：连不上")
             continue

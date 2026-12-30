@@ -32,20 +32,55 @@ bool consoleNavigationAllowed(String baseUrl, String candidate) {
   return uri.scheme == base.scheme && uri.host == base.host && uri.port == base.port;
 }
 
-/// 审查 extension-mobile-9：JS 桥传来的 broadcast 必须是合法 IPv4 且与 host 同子网
-/// （按 /24 口径：前 3 段与 host 相同、末段 255，与 wol.dart guessBroadcast 一致）。
-/// host 不是 IPv4（域名）时退一步只接受点分 IPv4 的 .255 广播；非法值一律忽略。
+/// 审查 extension-mobile-6：拼「控制台地址 + #pair=配对码」的初始 URL。
+///
+/// 原先直接字符串拼 `'$baseUrl/#pair=$code'`：baseUrl 带子路径尾斜杠
+/// （如 `https://host/campusnet/`）时会得到 `/campusnet//#pair=…` 双斜杠路径，
+/// 不折叠斜杠的反代会 404、配对页打不开。这里用 Uri 规范地拼：去掉 baseUrl 末尾
+/// 的斜杠，统一补一个 `/` 再把配对码放进 fragment。
+String consoleInitialUrl(String baseUrl, String pairCode) {
+  final code = pairCode.trim();
+  if (code.isEmpty) return baseUrl;
+  final trimmed = baseUrl.replaceAll(RegExp(r'/+$'), '');
+  final base = Uri.tryParse('$trimmed/');
+  if (base == null) return '$trimmed/#pair=$code';
+  return base.replace(fragment: 'pair=$code').toString();
+}
+
+/// 审查 extension-mobile-9 / extension-mobile-1：JS 桥传来的 broadcast 必须是合法
+/// IPv4 广播地址。后端 /api/power/info 按路由表的真实掩码（/1../30）算定向广播，
+/// 算不出时回全局广播 255.255.255.255——校园网常见 /16、/20，Tailscale 是 /10，
+/// 原先只认 /24（前 3 段与 host 相同、末段 255）会把它们全判非法整条丢弃。
+/// 现在按 host 能落进哪个前缀的子网来认：
+///   * 全局广播 255.255.255.255 始终接受（后端算不出子网时的兜底）；
+///   * 0.0.0.0、host 自身、非 IPv4 一律拒绝；
+///   * host 是 IPv4 时，broadcast 必须是 host 所在某个 /1../30 子网的广播地址
+///     （网络位与 host 相同、主机位全 1）——接受 /16、/10、/23 等真实掩码，
+///     仍拒绝与 host 无关的乱填地址；
+///   * host 不是 IPv4（域名）时没有子网信息，只接受点分 IPv4 的 .255 广播。
 bool validWakeBroadcast(String host, String broadcast) {
   final parsed = InternetAddress.tryParse(broadcast);
   if (parsed == null || parsed.type != InternetAddressType.IPv4) return false;
+  final bb = parsed.rawAddress;
+  if (bb.length != 4) return false;
+  final b = (bb[0] << 24) | (bb[1] << 16) | (bb[2] << 8) | bb[3];
+  if (b == 0) return false; // 0.0.0.0 不是广播地址
+  if (b == 0xFFFFFFFF) return true; // 全局广播
   final hostAddr = InternetAddress.tryParse(host);
   if (hostAddr == null || hostAddr.type != InternetAddressType.IPv4) {
     return broadcast.endsWith('.255');
   }
   final hb = hostAddr.rawAddress;
-  final bb = parsed.rawAddress;
-  if (hb.length != 4 || bb.length != 4) return false;
-  return hb[0] == bb[0] && hb[1] == bb[1] && hb[2] == bb[2] && bb[3] == 255;
+  if (hb.length != 4) return false;
+  final h = (hb[0] << 24) | (hb[1] << 16) | (hb[2] << 8) | hb[3];
+  if (h == b) return false; // host 自身不是广播地址
+  for (var prefix = 1; prefix <= 30; prefix++) {
+    final mask = (0xFFFFFFFF << (32 - prefix)) & 0xFFFFFFFF;
+    if ((h & mask) != (b & mask)) continue;
+    // 广播地址 = 网络地址 | ~mask：主机位必须全 1。
+    if ((b | mask) == 0xFFFFFFFF) return true;
+  }
+  return false;
 }
 
 class ConsolePage extends StatefulWidget {
@@ -99,10 +134,7 @@ class _ConsolePageState extends State<ConsolePage> {
   bool get _hasManualTarget =>
       widget.store.targets.any((t) => t.manual && (t.host.isEmpty || t.host == _host));
 
-  String get _initialUrl {
-    final code = widget.pairCode;
-    return code.isEmpty ? widget.baseUrl : '${widget.baseUrl}/#pair=$code';
-  }
+  String get _initialUrl => consoleInitialUrl(widget.baseUrl, widget.pairCode);
 
   Future<void> _probe() async {
     setState(() => _probing = true);
