@@ -198,8 +198,13 @@ def test_start_bat_keeps_ampersand_path_and_propagates_failure(tmp_path: Path) -
     env = dict(os.environ)
     env["PATH"] = str(pydir) + os.pathsep + r"C:\Windows\System32"
     env.pop("PYTHONPATH", None)
+    # 不让子进程写 .pyc：下面会两次覆盖写等长的 __main__.py，而 pyc 校验只比
+    # 「mtime 整秒 + 文件大小」——同一秒内写完会继续加载旧字节码，CI 上第二次
+    # 调用 run_bat(0) 仍跑出 5；本地环境开着 PYTHONDONTWRITEBYTECODE 不会暴露。
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
 
     def run_bat(code: int) -> int:
+        shutil.rmtree(pkg / "__pycache__", ignore_errors=True)
         (pkg / "__main__.py").write_text(
             f"import sys\nsys.exit({code})\n", encoding="utf-8"
         )
