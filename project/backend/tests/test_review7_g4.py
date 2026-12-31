@@ -499,6 +499,10 @@ def test_sc7_restrict_journal_during_write_transaction(
         )
         assert db_conn.in_transaction is True
         assert journal.exists()
+        # POSIX 上 SQLite 建的 -journal 会沿用库文件已收紧的 0600（本就不用再 chmod），
+        # 这里显式放大到 0644 模拟 umask 建出的现场，让提交前收紧把它收回来——
+        # 否则 Linux CI 上 journal_calls 为空。Windows 上 chmod 只动只读位，无副作用。
+        os.chmod(journal, 0o644)
 
     journal_calls = fake_os.journal_calls
     assert journal_calls, "写事务提交前应收紧 -journal 权限"

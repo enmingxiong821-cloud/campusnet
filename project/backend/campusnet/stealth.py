@@ -484,7 +484,10 @@ def make_writable(path: Path | str) -> None:
         if os.name == "nt":
             os.chmod(target, stat.S_IWRITE | stat.S_IREAD)
         else:
-            os.chmod(target, 0o600)
+            # 目录要保留属主可进入位（0o700）；给 0o600 会把 x 位摘掉，后续
+            # os.walk 下不去、shutil.rmtree / rglob 报 PermissionError（Linux CI）。
+            # 普通文件仍收紧到 0o600。
+            os.chmod(target, 0o700 if target.is_dir() else 0o600)
     except OSError:
         pass
 
