@@ -10,6 +10,8 @@
 
 <!-- 发版前的改动先记在这里；打 tag 时改成对应版本的 `## [x.y.z] - YYYY-MM-DD` 段。 -->
 
+## [2.21.0] - 2026-12-31
+
 ### 修复（v2.20.0 全量审查 review7：P2 18 条 + P3 90 条）
 - **P2 18 条**：browser_login 落点校验只比主机名（同主机 http→https 与 CAS/SSO 跳转不再被误判中止）；
   classify_response 的凭据失败标记回到原文匹配（script-only「密码错误」重新判终态、进 600 秒冷却）；
@@ -1385,6 +1387,7 @@ GHCR 多架构镜像、四平台单文件分发）、**远程开关机**（前�
 - 开源发布准备（README / LICENSE / CI / Release）、自测指南、
   端口冲突应对说明，以及「提交目标为 `origin/main`」的入库约定。
 
+[2.21.0]: https://github.com/enmingxiong821-cloud/campusnet/compare/v2.20.0...v2.21.0
 [2.20.0]: https://github.com/enmingxiong821-cloud/campusnet/compare/v2.19.0...v2.20.0
 [2.19.0]: https://github.com/enmingxiong821-cloud/campusnet/compare/v2.18.0...v2.19.0
 [2.18.0]: https://github.com/enmingxiong821-cloud/campusnet/compare/v2.17.0...v2.18.0
