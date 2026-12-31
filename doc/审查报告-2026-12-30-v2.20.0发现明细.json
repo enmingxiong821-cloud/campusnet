@@ -151,8 +151,8 @@
    "verdict": "confirmed",
    "verify_reason": "wake_via_relay 对带空格 URL 抛 InvalidURL；假中继回 GARBAGE 抛 BadStatusLine；500 停滞或半截 body 抛 Timeout/ConnectionResetError，非 RelayError；CLI 实测直出 traceback。relay.py:455 未捕 HTTPException，448 行 exc.read 在 except 内。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "security-core-2",
@@ -169,7 +169,7 @@
    "verify_reason": "API_TOKEN_FILE=<普通文件>/tok 时 token 与 serve 均报「数据库文件损坏或无法打开」退 1：auth.py:75 mkdir、96 os.open 的 OSError 未归一化，serve:3354/account.py:319 只捕 RuntimeError，落入 cli:726 兜底。同 cli-api-2，根因 fix-regressions-5。",
    "duplicate_of": "fix-regressions-5",
    "status": "duplicate",
-   "commit": ""
+   "commit": "ec31294"
   },
   {
    "id": "security-core-3",
@@ -185,8 +185,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测 <db目录>/tls 为普通文件时 serve --tls 报「数据库文件损坏或无法打开」退 1；直调 ensure_self_signed 抛 FileExistsError。server.py:3408 无 try/except（3410-3422 只护 load_cert_chain）；与 fix-regressions-5 同文案但 serve 缺口独立。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "security-core-4",
@@ -202,8 +202,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测 generate_self_signed(days=-1,bits=1024) 后 _cert_pair_valid 返回 True，ensure_self_signed 原样沿用、cert/key 字节未变；全仓无 notAfter/有效期检查（仅 selfcert.py:237 生成处），默认 days=825。docstring「有效则原样返回」未实现，过期后永不自愈。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "security-core-5",
@@ -219,8 +219,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测无 Host 请求：HTTP/1.1→400，HTTP/1.2 与 HTTP/1.9→200（1.0 的 200 正常），2.0 被 stdlib 505。server.py:857 只判 request_version=='HTTP/1.1'，不合 RFC 9110 §2.5/9112 §3.2；空 Host 仍被下游回环/同源校验拒绝，无直接绕过，P3。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "security-core-6",
@@ -236,8 +236,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测 _pair_source_failed 同源 [False,False,True,True,True]，2000 源全 False 且表增至 2000；server.py:2204 按 address[0] 记键，2267-2272 失败写事件。但服务仅 IPv4（ports.py:147-151 拒 IPv6，AF_INET），IPv6 /64 路径不成立，实绕需多 IPv4 源，P3。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "security-surface-1",
@@ -253,8 +253,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测：真 Playwright goto 异常含完整 URL；假桩复现 portal.py:1743-1744 把 exc 原文写进 message，monitor.py:1928/2058-2064 经 storage.py:637 scrub 后 user=/foo= 仍入 events；1252/1317/1614 emit 直出 URL 进 /api/progress 无脱敏。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "security-surface-2",
@@ -270,8 +270,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测：update_account 改名/换学号后，storage.py:486-488 SELECT 仅 portal_url,username，不匿名化事件也不写 tombstone；build_bundle 的 events.json 与 logs/ 仍含旧名/旧学号，deleted_account_aliases()==[]。仅 delete_account(529-554) 有处理。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "security-surface-3",
@@ -287,8 +287,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测 stub：list_events 抛 RuntimeError('db locked') 时 bundle.py:351 try 中断，name_map 停在 338 行 {}，375 行 _redact_log_text 无映射，logs/ 尾部「探活 张三2023 (20231234567) 失败」原样进包；store=None 同。354 行注释不成立。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "security-surface-4",
@@ -304,8 +304,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测：connect_lan 打桩返回 (True, '... | 警告：含明文凭据的 802.1X 临时文件未能清理…C:\\\\Temp\\\\...') 且探活 online=True 时，portal.py:3243-3245 成功分支丢弃 out，message/detail 不含警告也无事件；dot1x.py:405-410 警告只在失败/未放行分支回显。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "security-surface-5",
@@ -321,8 +321,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测：build_capture 对 auth:{value:SECRETVALUE}、session:[{data:SECRETLIST}]，capture.py:142-147 先递归 dict/list 换子键名，148-161 敏感键判断看不到 auth/session，两值原样留 capture.body；cli/net.py:1892 存 extra_fields 原样输出。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "security-surface-6",
@@ -338,8 +338,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测：GBK 文件调 credentials.read_export 抛裸 UnicodeDecodeError（非 OSError；credentials.py:188-193 只捕 OSError），cli cred import 在 cli/account.py:527-530 只捕 ExportError、cli/__init__.py:726 也不兜，实际 traceback。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "security-surface-7",
@@ -355,8 +355,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测（Windows）：过期 browser-fail-*.png 设只读后 _prune_screenshots 返回 [] 且文件仍在；stealth.wipe_file 的 open('r+b') 遇 PermissionError→False，logging_setup.py:145 只看返回值不 chmod 重试；先清只读位后 wipe 返回 True 即删。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "login-protocols-1",
@@ -372,8 +372,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测假 playwright：http://10.0.0.1/login 落 https 同主机或 cas.school.edu.cn 均 error「主机不一致」filled=0（portal.py:1626-1635，_endpoint_of 带端口）；README 写明 CAS/验证码用 browser，属 review6 修复回归。与 fix-regressions-1 同根，取其为根。 [整合：双向重复归一，本条为根]",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "login-protocols-2",
@@ -389,8 +389,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测可见登录表单+<script>alert('密码错误')</script>→failed/terminal=False（875-905 allow_raw_markers 只认可见文本空或 SPA 空壳），script-only 才 terminal。http_login 1410 与 monitor 1949/1974 因此不进 600s 冷却重登。同根 fix-regressions-2。 [整合：双向重复归一，本条为根]",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "login-protocols-3",
@@ -406,8 +406,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测 200 正文 'Microsoft Connect Test'：/portal/、/auth/、/login/ 均 online=False/portal_page，/status 正常（probe.py:309-322）。_NoRedirect 下 resp.geturl() 即请求 URL，319 行实判 probe_url 自身 token；自定义此类 probe_url 恒离线。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "login-protocols-4",
@@ -423,8 +423,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测 build_capture 模板保留 {'login_type':1,'remember':True}（capture.py:709）；capture_login 1134-1136 经 render→str(value) 实发 body 变 \"login_type\":\"1\",\"remember\":\"True\"（_fetch 证实）。整型/布尔字段被改型，布尔成 Python 大写。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "login-protocols-5",
@@ -440,8 +440,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测 http_login status=0/503 且 final_url 带查询串时 detail 原样含 ?wlanuserip=…&ticket=…（portal.py:1278/1280）；1126、1598、1650、1656、1744、1749 同。login_now（server.py:1419）原样回 API；7f1ca27 只改 auto/session_state。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "login-protocols-6",
@@ -457,8 +457,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测 monkeypatch _fetch 跑 /a→/next1→/next2：每跳 referer 为 ''、.../next1、.../next2（portal.py:769 把已解析的目标 final_url 当下一跳 referer，自引用而非来源页）。仅影响校验 Referer 的 WAF/SSO 门户与抓包证据，P3 维持。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "login-protocols-7",
@@ -474,8 +474,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测 http 302→自签 https 门户页（CONFIG ip/ac_id/enc）：_fetch_portal_page 与 _ip_from_portal_page 均返空（2957 只按 portal_url 前缀定 insecure，2970 status=0 返空）；直接 https portal_url 可抓到。ac_id 退 '1'、ip 退路由猜；漏此 helper。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "login-protocols-8",
@@ -491,8 +491,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测 detect_dns_hijack('10.0.0.1')=='10.0.0.1'，私网字面量同，8.8.8.8→None；discovery.py:295 只排 localhost/::1/127.*，与 292「回环与 IP 字面量」注释相反；getaddrinfo 取回自身被 _is_private_ipv4 判真，698-705 写虚假劫持 hint。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "login-protocols-9",
@@ -508,8 +508,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测 ruijie.login(query_string=123) 抛 TypeError: memoryview...（ruijie.py:273）；portal.ruijie_login 传非字符串 queryString 同样抛，portal.py:2748 只捕 HTTPException/ValueError。API/CLI/import 已校验/str() 化，仅直改库/旧库可达。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "login-protocols-10",
@@ -525,8 +525,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测 302→自签 https：ruijie.logout 抛 RuijieError、drcom.logout 抛 DrcomError（仅按 base 前缀定 insecure，无 is_tls_verify_error 重试）；同场景 ruijie.login 成功。logout_account（logout.py:515）折成 state=error，与登录口径不一致。P3 维持。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "monitor-concurrency-1",
@@ -542,8 +542,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测（_opener u1 抛错/u2 正常）：带 stop 的 speedtest_auto 只试 ['http://u1/x']、skipped=stopped、ev 已 set；不传 stop 两源都试 ok=True。_speedtest_targets:1589 无条件 stop.set() 置位外部 stop，1933 随即 break（bufferbloat:2064 传同一事件）。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "monitor-concurrency-2",
@@ -559,8 +559,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测：他进程持 tune.lock（超时 0.2）→apply_fixes 返 tune_busy、备份记录 False；server.py:2791/cli/net.py:1410 仍写 tune_dns_interface=以太网，释放后 restore 发 source=dhcp 且 ok=True。空备份标记 1249 只在 _apply_fixes_locked 内，提前返回未落。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "monitor-concurrency-3",
@@ -576,8 +576,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测（探活失败+_portal_recheck=(True,'会话在线')，连续 5 次 check_account）：events=10（5 条 probe 探活失败+5 条 portal_state），unknown/portal_session，无去重；_loop:644-659 连续 3 轮后 ok=False→5s 复核，约 1440 条/小时，2000 条事件表约 1.5 小时刷满。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "monitor-concurrency-4",
@@ -593,8 +593,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测 interval=60/retry=5/warmup=0：_next_delay(started,False,590)=60.0，_next_delay(started,False,0)=5.0。monitor.py:863-865 的 deferred_wait>0 分支先于 868 not all_ok 返回，混合轮（A 冷却+B 掉线）被拉长到整个 interval。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "monitor-concurrency-5",
@@ -610,8 +610,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测 balance=50/used_gb=1：evaluate_alerts(low, prev 为离线 NULL)=[]；紧接 evaluate_alerts(low2, prev=low)=[]；仅 previous=None 或 prev 高值时触发。usage.py:321/334 跳过 NULL 后下一次前值已低，高→离线→低这次跨越永不告警（注释称『下一次有值再判断』不成立）。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "monitor-concurrency-6",
@@ -627,8 +627,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测 sample_quality 打桩为 {'ok':True,'skipped':'busy'} 后 cli.main(['quality']) 抛 KeyError grade（cli/net.py:1106；main 只捕 DatabaseError/RuntimeError/OSError）；cmd_quality 只判 None；--json 打 ok:true 退 0。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "monitor-concurrency-7",
@@ -644,8 +644,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测主线程持 <db>.usage.lock 时线程调 maybe_sample 等锁 0.25s，期间写 SAMPLE_LAST_KEY=now 模拟他进程刚采完；释放后该调用仍 saved=1、无 skipped=throttled 并覆写节流键——节流判定 usage.py:528 在锁外。quality 的 _quality_last_at 仅内存，等锁成功后照样再采、streak 双计。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "monitor-concurrency-8",
@@ -661,8 +661,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测超时 1.5s、他进程持 tune.lock：线程 A 在 apply_fixes 等锁时，主线程带已 set 的 stop 调 apply_fixes 耗时 1.45s 才返『收到停止指令』非立即。speedup.py:1149/1293、failover.py:446/491 先持 RLock 再等文件锁，等锁不感知 stop；ddns._ddns_lock 已修同型。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "storage-config-1",
@@ -678,8 +678,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测复现：好备份 106496B 后对同一 out 以垃圾源再 backup_database 抛 DatabaseError，out 仍在且 size=0（storage.py:1316-1329 先 unlink/预建才连源，坏源失败已毁旧备份）；空 SQLite 源 backup 成功 8192B 而 restore 以版本 0 拒绝。P2 维持。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "storage-config-2",
@@ -695,8 +695,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测：Monitor(interval=3600,warmup=0) 首轮后置 interval=10 并 start() 返回 False，等 1.0s rounds 仍 1（monitor.py:504-511 不 set _wake，702 睡旧 delay）；server.py:1602/1835 仅赋值；前端 PUT 后调 start 并 toast 已应用。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "storage-config-3",
@@ -712,8 +712,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测 4 进程各 set_pause 25 个不同账号共 100 条，结束后仅剩 37 条。logout.py:62 _PAUSE_LOCK 是进程内 RLock，115-149 读改写跨两个事务（storage.py:794-815 无跨进程锁），CLI 与服务端并发会互相覆盖。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "storage-config-4",
@@ -729,8 +729,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测：CAMPUSNET_PROFILES_DIR 指不存在目录时 profiles --validate 退出 0、13 条 OK、stderr 空（profiles.py:114-115 返回空）；用户目录两份同 id 被 197 行 dict 折叠，env 下 validate 不报错，显式 --dir 才报重复。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "storage-config-5",
@@ -746,8 +746,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测 git check-ignore：campusnet.db.pre-restore-*.bak、*.db-wal.old-*、*.db-journal 均未忽略；ci.yml 敏感模式与 check_distribution 均不覆盖（is_distribution_source=False）。restore 确实生成 .bak/.old-*（storage.py:1285,1417）。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "storage-config-6",
@@ -763,8 +763,8 @@
    "verdict": "confirmed",
    "verify_reason": "代码确凿：storage.py:1285-1295 先生成 .pre-restore-*.bak，_copy_db_via_backup（1265）用 sqlite3.connect 默认 umask 建文件并写全库，关闭后才 chmod 0600；与 backup_database/restore 临时文件先 os.open 0600 预建口径不一致，POSIX 窗口存在。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "storage-config-7",
@@ -780,8 +780,8 @@
    "verdict": "confirmed",
    "verify_reason": "代码确凿：_restrict_permissions 仅 266/311/379/395 调用；普通写走 _connection(314-322)，connect() 时 -journal 还不存在，首个 DML 后 SQLite 才按 umask 建 db-journal，commit 前无 chmod。非 WAL 介质上每次写事务都有窗口。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "storage-config-8",
@@ -798,7 +798,7 @@
    "verify_reason": "部分成立、与 security-surface-6 同根：实测 20 万层嵌套 JSON 使 read_export 抛 RecursionError；但 RecursionError 是 RuntimeError 子类，cli.main 已兜住(rc=1)，非 traceback，而是误报「数据库文件损坏」而非导入失败 rc=2；import_accounts 同。",
    "duplicate_of": "security-surface-6",
    "status": "duplicate",
-   "commit": ""
+   "commit": "ec31294"
   },
   {
    "id": "storage-config-9",
@@ -814,8 +814,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测 set_setting('notify_after_failures', True) 后 Notifier.from_store().after_failures==1（默认 3）：notify.py:272-279 int(float(True))=1 不抛错；monitor/usage 已排除 bool，notify 遗漏，旧版白名单前可落库 bool 脏值。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "cli-api-1",
@@ -831,8 +831,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测：notify --url notaurl 退1甩 traceback（notify.py:52 Request 在 try 外，_send:65 同）；menu.configure_notify 先落库坏值再抛 ValueError，run_menu(426-444) 不捕；PUT notify_url=notaurl→200，notify/test→500 而非契约 502。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "cli-api-2",
@@ -849,7 +849,7 @@
    "verify_reason": "实测 TOKEN_FILE 指 <文件>/token 时 token 退1，stderr『数据库文件损坏或无法打开：[WinError 183]』+db-restore 指引；cli/__init__.py:726 把所有 OSError 套库损坏文案，系 storage-config-7 修复回归。与 fix-regressions-5 同根，取其为根。",
    "duplicate_of": "fix-regressions-5",
    "status": "duplicate",
-   "commit": ""
+   "commit": "ec31294"
   },
   {
    "id": "cli-api-3",
@@ -865,8 +865,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测 _read_passphrase：文件 b'  secret pw  \\n'→'secret pw'（account.py:450 .strip()），getpass 分支原样返回 '  secret pw  '（466/482）；带首尾空格口令换输入方式导出/导入即报『口令不对』，两端不一致。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "cli-api-4",
@@ -882,8 +882,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测 capport --timeout nan/-1 与 update --timeout nan/-1 均 rc=1，输出『…不可用：ValueError…』/『获取最新 Release 失败：ValueError…』；cli/net.py:1711/1957 直传 argparse float 无校验无上界，同文件 discover/egress/usage 都按 (0,600] 校验退2。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "cli-api-5",
@@ -899,8 +899,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测 serve --host ::1 --port 34591 --no-autostart：rc=1，『不支持 IPv6 监听地址…只支持 IPv4』后紧跟『换个端口启动：…--port 34611 / 或先关掉占用它的那个程序』；ports.py:147-151 用 OSError 抛 IPv6 错误，server.py:3372-3379 对一切 OSError 无条件追加占用提示。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "cli-api-6",
@@ -916,8 +916,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测 monitor/start interval=\"60\"→200 存60、60.9→200 截60，同值 PUT /api/settings→400『interval 需要整数』（server.py:1588/1747）；logout int(pause_seconds)(1436) 与 speed_test streams(2610) 同样宽松。interval=true 已 1588 拒。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "cli-api-7",
@@ -933,8 +933,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测 power wake --port 70000/0、--mac not-a-mac、--broadcast not-an-ip 均 rc=1『操作失败：…』（power.py:405-424 抛 PowerError，cli:118-120 退1），而 --relay-timeout 入口校验退2；--relay 分支不校验 port，70000 经 relay.py:418 发中继。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "cli-api-8",
@@ -950,8 +950,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测 wifi --connect ''→rc=0 打印网卡/配置列表；--connect '   '→rc=1『SSID 规则为空』。cli/__init__.py:185 默认 ''，cli/net.py:430-432 `or ''` 后 `if best or connect`，显式空串与未传不可区分；脚本 wifi --connect \"$SSID\" 变量为空时误判成功。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "cli-api-9",
@@ -967,8 +967,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测（替身 Monitor 计数）cmd_quality watch=-1 连续采样3轮、每次 sleep(5) 才被中断：cli/net.py:1113 `if not args.watch: break` 负数真值不 break，1116 `max(5, int(args.watch))`；--watch 1 也睡5秒，入口无校验。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "cli-api-10",
@@ -984,8 +984,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测 patch failover.restore 返回 missing=['7']、restored=[] 时 cmd_failover --restore rc=0 仅输出『没有需要恢复的度量记录』：failover.py:521-526 无 message，cli/net.py:1532-1536 只判 restored，missing 仅 --json 可见。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "frontend-web-1",
@@ -1001,8 +1001,8 @@
    "verdict": "confirmed",
    "verify_reason": "核实 .panel overflow:hidden(:53) 全局，overflow-x:auto 与 min-width 仅在 @media(max-width:640px)(:215/:218-224)。实测 768/700/641px：表宽 780>面板 720，overflowX=visible，删除按钮越出面板右缘、elementFromPoint 不命中；640px 起可滚动。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "frontend-web-2",
@@ -1018,8 +1018,8 @@
    "verdict": "confirmed",
    "verify_reason": "核实 renderCards :1325-1326 仅按 last_state 计 online/offline，未剔除「检测异常」账号，errN(:1338) 只进 cOfflineSub。实测 logged_in+本轮 check_error：徽标/#netText 检测异常、#cOfflineSub「1 个检测异常」，但 #cOnline=1、#cOnlineSub「100% 可用」。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "frontend-web-3",
@@ -1035,8 +1035,8 @@
    "verdict": "confirmed",
    "verify_reason": "核实 refresh :1622-1625 仅在 last_results JSON 变化或见 checking 1→0 时 _resultsGen+=1；status()(monitor.py:2288-2296) 无 last_results_at；check_error 每轮 JSON 相同。实测登录后立即检测 toast 报 1 个检测异常，仪表盘仍已登录/在线/一切正常。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "frontend-web-4",
@@ -1052,8 +1052,8 @@
    "verdict": "confirmed",
    "verify_reason": "核实 saveSettings :2096 await PUT 后无条件清 settingsDirty/_settingsEdited(:2101-2105)，未比对 _settingsEditSeq。实测 PUT 延迟 1.5s：保存中改 #setQuietHours 并失焦，PUT 返回后 dirty=false、服务端 quiet_hours 仍空；切回设置页字段被回填为空且无提示。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "frontend-web-5",
@@ -1069,8 +1069,8 @@
    "verdict": "confirmed",
    "verify_reason": "核实 pairHashCode(:3252-3258) 正则不认 #?pair= 且 [^&]* 吞 #frag；:870/:969/:3314/:3360-3366 仍用 includes('pair=')。实测需令牌未认证：#?pair= 与 #foopair= 无 claim 无令牌框停在「连接中…」；#pair=CODE#frag 判格式错清 hash；#pair=CODE 正常。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "frontend-web-6",
@@ -1086,8 +1086,8 @@
    "verdict": "confirmed",
    "verify_reason": "核实 loadEvents 成功分支 :1569 有 if(req!==_eventsReq) return，catch(:1591-1596) 无序号判断直接 toast。实测第 1 次 /api/events 延迟 1.2s 返回 500，50ms 后点刷新第 2 次立即 200 显示 1 行，随后仍弹「加载日志失败: 内部错误 boom」。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "frontend-web-7",
@@ -1103,8 +1103,8 @@
    "verdict": "confirmed",
    "verify_reason": "核实 toast 更新分支(:1097-1112) 只改文本/类名并重排 fade/drop 定时器，未复位 opacity/transition；fade 3400ms 置 opacity=0(:1103-1106)、drop 3800ms 删记录。实测 3.5s 同 key 再报，文本已更新但 inline opacity=0、computed≈0.05，消息不可见。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "extension-mobile-1",
@@ -1120,8 +1120,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测：classify(成功JSON+含「密码错误」script,200) 判 failed；checkOnce 首轮落 600s 冷却（935-940），次轮 credential_cooldown、仅 1 次 POST。bg.js:471-495 原文匹配且凭据词表先于成功标记；portal.py:871-890 已改可见文本。与 fix-regressions-3 同根因，本条更全为根。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "extension-mobile-2",
@@ -1137,8 +1137,8 @@
    "verdict": "confirmed",
    "verify_reason": "Chromium 实测：仅授权 http 源时 contains(https)=false；302 到未授权 host/scheme 时 follow fetch 抛 TypeError，双源授权才跟到 200。options.js:287-298 只按配置 URL 的 scheme 申请源；bg.js:220 follow 令 234-260 分支不走，注释 200-205 却称可跟跳放行。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "extension-mobile-3",
@@ -1154,8 +1154,8 @@
    "verdict": "confirmed",
    "verify_reason": "Node vm 三轮实测：quiet_hours「597/598/599 分钟后恢复」与 paused「597/598/599 秒」各写 3 条事件。bg.js:815 summary 拼 message，823/837 去重键含 summary；倒计时源自 monitor.py:1206-1208、1369-1374 每轮变，去重失效，8 小时≈480 条>maxEvents 200 刷空。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "extension-mobile-4",
@@ -1171,8 +1171,8 @@
    "verdict": "confirmed",
    "verify_reason": "Node vm 实测 btnProbe：200 门户页与 200 空页均报「已放行（HTTP 200）」，opaqueredirect 报未放行。options.js:425 redirect:'manual'、439 仅凭 resp.ok/204 不读正文；background probeOnce 261-285 判门户页未放行、234-259 跟 302 判在线。仅设置页自测失真，P3。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "extension-mobile-5",
@@ -1188,8 +1188,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测 classify('已在线时长 02:13:45',200)、'已在线设备数：3' 均判 already_online；后端 portal.py:848-855 已收窄短语表，test_portal.py:625-648 断言应 failed。background.js:497-499 仍含裸「已在线」；仅误报账号已在线（920-927 落登录成功但探活仍失败），不误置在线、不冷却，P3。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "extension-mobile-6",
@@ -1205,8 +1205,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测 classify('ac认证失败',200)→failed/门户返回登录失败，isCredentialFailure=false；'用户名不存在'/'账号不存在'→success。bg.js:98-112 hints 含三词，但 483-489/502-505 不产出含它们的 message，935-940 不冷却；portal.py:550-562 可判 terminal。P3。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "extension-mobile-7",
@@ -1222,8 +1222,8 @@
    "verdict": "confirmed",
    "verify_reason": "仓库外 flutter 测试（off/ok/off）：3 秒后 pings=3，界面仍有「停止等待」「等它开机」、无「没等到它应答」、「重新检测」onPressed=null。wake_view.dart:203-207 成功分支未复位 _waiting；onAwoke=console_page.dart:372 _probe 复核失败则 WakeView 不换下树。P3。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "extension-mobile-8",
@@ -1239,8 +1239,8 @@
    "verdict": "confirmed",
    "verify_reason": "console_page.dart:182 仅 onPageFinished 调 _syncWakeInfo，注入 JS 只在 0/4/12 秒试 power/info；server.py:3350 非回环 host 令 auth_required=True；index.html:3193-3208 令牌登录成功不 reload。取令牌常晚于 12 秒，401 后 MAC 不同步。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "extension-mobile-9",
@@ -1256,8 +1256,8 @@
    "verdict": "confirmed",
    "verify_reason": "仓库外 flutter 测试：mock ping 挂起时点「重新检测」→pings=2 且按钮仍可点，再点→pings=3。wake_view.dart:329 只判 _waiting，离线态 console_page.dart:361 不显 spinner；_probe 157-198 无重入保护，两次可达时第二个走 196 reload 紧跟 loadRequest。P3。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "ops-platform-1",
@@ -1273,8 +1273,8 @@
    "verdict": "confirmed",
    "verify_reason": "shortcuts.py:166-193 只转义 % 与引号外 ^，& 未处理；实测无空格 & 路径经 list2cmdline 不加引号，_cmd_command('/c',...) 被 cmd 规则2 剥引号后 & 成命令分隔符，子进程收到截断路径、marker 未落盘；^& 与逐参数加引号均实测修复。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "ops-platform-2",
@@ -1290,8 +1290,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测 updater.py:147-157：platform_key 对 linux armv7l/armv6l/armv8l 返回 linux-arm64、win32 x86 返回 windows-x64，pick_asset 命中对应资产（release.yml 仅四平台）；与 156 行 32 位不映射 x64 注释矛盾。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "ops-platform-3",
@@ -1307,8 +1307,8 @@
    "verdict": "confirmed",
    "verify_reason": "进程内复现：task_enabled=False 且 _write_entry 抛 OSError(13) 时 install() 返回 success=True/installed=True/effective=False，detail 自称写入失败登录后不会自启；bootstart.py:980 第5参恒 True，cli/system.py:86 只看 installed 故退出码 0。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "ops-platform-4",
@@ -1324,8 +1324,8 @@
    "verdict": "confirmed",
    "verify_reason": "utils/start.bat:40 与 start.sh:9 写死 --port 2268，覆盖 CAMPUSNET_API_PORT；serve --port 默认 API_PORT（cli/__init__.py:89），bootstart install --port 默认同为 API_PORT（:368），README:1014 列该变量为服务端口，改端口后两处端口不一致。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "ops-platform-5",
@@ -1341,8 +1341,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测：系统单元存在且 disabled、用户单元 enabled+active+linger=yes 时 status() 返回 installed=True/effective=True（bootstart.py:1284-1311）；verify() 1551 行仅凭系统单元存在即走 _verify_linux_system_unit()，得 False 与 status 相反。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "ops-platform-6",
@@ -1358,8 +1358,8 @@
    "verdict": "confirmed",
    "verify_reason": "7f1ca27 前 darwin 一律 macos-arm64；现 updater.py:150-151 只看 platform.machine()，Rosetta 下 x86_64 解释器得 macos-x64，而 release.yml 无 macos-x64 资产 → pick_asset None，update 不再匹配可运行的 macos-arm64，属已修项回归。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "ops-platform-7",
@@ -1375,8 +1375,8 @@
    "verdict": "confirmed",
    "verify_reason": "install.sh:40-56 默认落点已改 campusnet-src（旧目录有 utils/run.py 才沿用）；packaging/campusnet.service:17 与 com.campusnet.daemon.plist:31 注释仍写默认在 ~/.local/share/campusnet 与 ~/Library/Application Support/campusnet。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "ops-platform-8",
@@ -1392,8 +1392,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测 state=False 分支：bootstart.py:941-943 固定写「不再写启动文件夹载体」，961-965 又追加「已补写启动文件夹登录脚本」（已存在则「保留了…」），同一 detail 自相矛盾；状态未知分支同样复现。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "dev-process-1",
@@ -1409,8 +1409,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测 ci.yml:212/:249 模式对 database/tls/key.pem、doc/网络详情-*.md、nul 均 0 命中；is_distribution_source 四者皆 False，SENSITIVE_SUFFIXES 无 .pem、NAMES 无 nul；git add -f 后四步 secrets 全绿。review6 只补三红线目录，属遗留缺口。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "dev-process-2",
@@ -1426,8 +1426,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测临时仓库：加手机号后改回 clean，check_distribution --repo . rc=0；ci.yml:276 逐提交模式只认 SID/UserId，历史 + 行命中 0 而实际含手机号。内容规则(:221-238)只在当前树拟分发文件生效。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "dev-process-3",
@@ -1443,8 +1443,8 @@
    "verdict": "confirmed",
    "verify_reason": "release.yml:643-654 生成镜像标签直接拼 ${REF_NAME} 无斜杠替换；实跑 feature/x 得 :feature/x 与 :latest，违反 Docker tag 字符类；verify:286、build-binary:495 已 slug，此处是 review6 dev-process-7 修漏第三处。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "dev-process-4",
@@ -1460,8 +1460,8 @@
    "verdict": "confirmed",
    "verify_reason": "utils/pre-commit:31 调 --repo，scan_file:213-219 读工作区 path.read_text；实测 staged 写手机号后工作区改 clean，钩子 rc=0，git show :leak.txt 仍含手机号。test_precommit_hook 无 staged 用例。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "dev-process-5",
@@ -1477,8 +1477,8 @@
    "verdict": "confirmed",
    "verify_reason": "install.bat 实测非 UTF-8（offset 33 失败）、GBK 正常（426 非 ASCII、33 处 CRLF），首行自述必须 GBK；.editorconfig:3-4 全局 utf-8 且 :14-15 对 bat 只设 eol。转 UTF-8 后 test_ops_p3.py:110-120 仍全过，无用例守编码。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "dev-process-6",
@@ -1494,8 +1494,8 @@
    "verdict": "confirmed",
    "verify_reason": "ci.yml/mobile.yml/codeql.yml 全文无 docker；测试只静态断言 Dockerfile FROM 摘要(:38-56)与 tailscale pin(:449-454)，无 docker build/buildx；唯一构建在 release.yml:609-682 仅 tag/workflow_dispatch 触发。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "dev-process-7",
@@ -1511,8 +1511,8 @@
    "verdict": "confirmed",
    "verify_reason": "ci.yml:46/:82 与 release.yml:127-128 的 ruff/compileall 不含 plugins/ packaging/；测试只读 plugin.json 与路径清单，无用例执行 notify_echo/main.py；packaging/entry.py 仅 release.yml:469 用；二者随 :311/:328 进源码包。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "dev-process-8",
@@ -1528,8 +1528,8 @@
    "verdict": "confirmed",
    "verify_reason": ".pre-commit-config.yaml:8,13,18 均 language: system、entry 裸 python，框架不探测解释器；utils/pre-commit:20-29 已探测 python3→python，CONTRIBUTING:50-51 推荐 pre-commit 等价入口，仅 python3 的 Linux 必失败；无测试引用该配置。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "dev-process-9",
@@ -1545,8 +1545,8 @@
    "verdict": "confirmed",
    "verify_reason": "git grep「校验包内无凭据」只命中 test_workflows.py:401（guarded 只查 if）；「--root」仅 release.yml:406 出现；gates['secrets'](:620-624) 只含 --repo .；test_distribution_check 的 --root 用例不读 workflow。删掉 :390-406 任一段无断言红。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "dev-process-10",
@@ -1562,8 +1562,8 @@
    "verdict": "confirmed",
    "verify_reason": "ci.yml:88-90 注释写 90.75%（14980/1385）；实测 .coverage 为 20867/1517/92.73%，与 doc/工作状态存档.md:3215 的 review6 记录一致；14980/1385 是 :2587 旧数（c9efd87 写入后未更新），无测试核对。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "dev-process-11",
@@ -1579,8 +1579,8 @@
    "verdict": "confirmed",
    "verify_reason": "wol_test.dart:15-30 的 _backendVector 为硬编码常量，只比 Dart magicPacket；test_power.py:74-80 不读 Dart；git grep 仅 mobile.yml:14 注释与历史报告。后端改 power.py 会触发重跑但对比旧常量仍绿，与注释所称逐字节守卫不符。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "tests-quality-1",
@@ -1596,8 +1596,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测复跑全量（无 coverage）1 failed/3746 passed/308.9s（ddns 回环超时）；单跑 100-continue 38 次失败 1 次（6.99s）；所引 5 处 test 行号核对均为 3/5/10s 短死线（PORTAL_PATHS 实为 26 非 24）。全量随机红属实，维持 P2。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "tests-quality-2",
@@ -1614,7 +1614,7 @@
    "verify_reason": "单跑 test_expect_100_continue 38 次复现 1 次 TimeoutError（6.99s）；test_review5_g1.py:206/210 的 sock.settimeout(5) 核实。与 tests-quality-1 同为 5s 死线根因且该用例已被 1 点名，判重复。",
    "duplicate_of": "tests-quality-1",
    "status": "duplicate",
-   "commit": ""
+   "commit": "ec31294"
   },
   {
    "id": "tests-quality-3",
@@ -1630,8 +1630,8 @@
    "verdict": "confirmed",
    "verify_reason": "coverage 实测 server.py 128-129/132/135/139-140/142 及 665-668 全 missing；test_review6_g1.py:551-560 参数仅 6 值；实测 validate_account(portal_url='http://:8080/x') 返回 None 而 _endpoint_of 返回 ''，400 兜底确无测试可达。属实。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "tests-quality-4",
@@ -1647,8 +1647,8 @@
    "verdict": "confirmed",
    "verify_reason": "coverage 实测 bootstart.py 358/383-384/391-398/409/415 全 missing；tests 仅 test_review6_g6.py:286 走 schtasks XML 成功路，_task_action_via_powershell 无用例引用，20 行兜底零覆盖属实。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "tests-quality-5",
@@ -1664,8 +1664,8 @@
    "verdict": "confirmed",
    "verify_reason": "coverage 实测 speedup 150/156-158/175-178/185-187/220-223/255-260/270-273、monitor 302-328、usage 76/84/92-94/111-114/121-123、failover 64-65/80-82/87-88 均 missing；g3:583-660 只覆目录与等锁前 stop，属实。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "tests-quality-6",
@@ -1681,8 +1681,8 @@
    "verdict": "confirmed",
    "verify_reason": "实跑 coverage run -m pytest audit/test_audit_verify.py（78 passed）后 audit_verify.py 389/396/400-401/407/411/418/533/536-537/541/547 全 missing；全仓 tests grep 无 pass_on_groups 命中，属实。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "tests-quality-7",
@@ -1698,8 +1698,8 @@
    "verdict": "confirmed",
    "verify_reason": "以 .coverage 与 git show 7f1ca27 新增语句行交叉复算：24 文件 248 行 missing（finder 252，量级一致）；storage 35/dot1x 16/selfcert 9/relay 9 等代表行号核对均为 OSError/回滚/清理兜底分支，属实。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "tests-quality-8",
@@ -1715,8 +1715,8 @@
    "verdict": "confirmed",
    "verify_reason": "三处确凿：test_review6_g2.py:427（仅 lp6 调用）、test_server.py:3300-3302、test_server_tls.py:93→serve(tls=True) 默认 bits=2048；test_portal_p3.py:640 已有共享 fixture。本机生成 2048 实测 0.21s（finder 0.82s 随机器），仍属重复生成。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "tests-quality-9",
@@ -1732,8 +1732,8 @@
    "verdict": "confirmed",
    "verify_reason": "test_review6_g1.py:135-151 确为 create_connection/settimeout 均 5s，且 except (TimeoutError,OSError): break 后返回空 head，超时只剩断言失败无法诊断。5s 死线与 1 重叠，但静默吞超时是独立缺陷，不判重复。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "tests-quality-10",
@@ -1750,7 +1750,7 @@
    "verify_reason": "test_discovery.py:617-627 确为真调 scan_all_gateways([host_port,'127.0.0.1:9'],timeout=3.0)，PORTAL_PATHS 实为 26 条（finder 写 24，次要）。该用例与打桩修法均已被 tests-quality-1 点名，判重复。",
    "duplicate_of": "tests-quality-1",
    "status": "duplicate",
-   "commit": ""
+   "commit": "ec31294"
   },
   {
    "id": "docs-consistency-1",
@@ -1766,8 +1766,8 @@
    "verdict": "confirmed",
    "verify_reason": "verify_signatures 首行「规则 20 条/夹具 132 条」，events.jsonl 132 行合法；7f1ca27 夹具 124→132。README:10/27 与底稿:56/452 仍写 124；test_review5_docs.py:25-43 只做两文档互锁，6 passed 且不核对 events.jsonl 行数。detection-audit-9 为其子集。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "docs-consistency-2",
@@ -1784,7 +1784,7 @@
    "verify_reason": "实测 DET-S5-01 对 logs/browser-fail-*.png 返回 set()，Temp 路径 {0}；:25 要求 TargetFilename 含 \\Temp\\；log_dir():54-56 默认 DATABASE_DIR/logs，portal.py:1534-1536 写截图于此。README:119「两条轨迹可直接命中」不成立，同根 detection-audit-7。",
    "duplicate_of": "detection-audit-7",
    "status": "duplicate",
-   "commit": ""
+   "commit": "ec31294"
   },
   {
    "id": "docs-consistency-3",
@@ -1800,8 +1800,8 @@
    "verdict": "confirmed",
    "verify_reason": "核实：S1-03.yml:26-29 增 .cmd/.bat/.lnk/.vbs.tmp；S1-05.yml:23-24 增 .service/.desktop.tmp；S1-06.yml:21 增 .plist.tmp；S5-03.yml:24 含 .12hex.tmp；S3-01.yml:20 增 program_index=；底稿:93/95/96/195/298 均无，全文无 .tmp。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "docs-consistency-4",
@@ -1817,8 +1817,8 @@
    "verdict": "confirmed",
    "verify_reason": "server.py:2635-2642 的 elif upload_flag 把非空 url 传给 speedtest_upload(urls=[url.strip()])，speedup.py:1784 用作 POST 候选；cli/net.py:1207-1213 同义，仅 both(:2626) 不传。README:451 称 upload 不使用 url，与代码相反。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "docs-consistency-5",
@@ -1834,8 +1834,8 @@
    "verdict": "confirmed",
    "verify_reason": "auto 模式且 task_registered()(:906) 时，参数不一致会 register_task 重注册(:919-930)，task_enabled() 为 False/None 会保留或补写启动文件夹 .cmd(:947-975)；并非「只有 mode=task 才走 register_task」。该括号系 7f1ca27 修 docs-consistency-4 新写法。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "docs-consistency-6",
@@ -1851,8 +1851,8 @@
    "verdict": "confirmed",
    "verify_reason": "本机实测 bootstart.python_executable() 与 task_action()[0] 均返回 pythonw.exe；bootstart.py:158-165、527-539 显示 Windows 优先同目录 pythonw.exe。底稿:83 与 :401 仍写 python.exe；同文:68 已写优先 pythonw.exe，DET-S1-04 等规则已覆盖。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "docs-consistency-7",
@@ -1868,8 +1868,8 @@
    "verdict": "confirmed",
    "verify_reason": "底稿:51 S5 行仍写「中（部分能力未接线）」，blame 显示自 c916b68 未改；7f1ca27 已改 KJ-4(:32-35) 为仅 playwright_launch_args(S6) 未接线，:269-274 列 wipe_file 两处调用点，:379 称其余一次性产物接线后覆盖。矩阵与同文矛盾。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "detection-audit-1",
@@ -1885,8 +1885,8 @@
    "verdict": "confirmed",
    "verify_reason": "checks.spec:224-228 stages 含 portal_state/login；judge 遇 pass_on_groups 即弃 pass_on(:521-554 要同 date+account 三阶段全)。monitor.py:1759 portal_state 仅探活失败+门户会话时写，在线只 probe；库 2000 条全 probe，judge=INCONCLUSIVE。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "detection-audit-2",
@@ -1902,8 +1902,8 @@
    "verdict": "confirmed",
    "verify_reason": "S2-03/S4-01:26 timeframe 在顶层，detection 仅 selection/condition；Sigma 规范属 detection。缩进后实测 validate_rule 报『selection timeframe 必须是映射或列表』（sigma_lite.py:91,546 把非 condition 键当 selection）；README:109 不成立。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "detection-audit-3",
@@ -1919,8 +1919,8 @@
    "verdict": "confirmed",
    "verify_reason": "复核：_validate_selection:262-320 对 {} 零循环、对 [{}] 递归零报错；_match_selection:410-415 all([]) 恒真。实测 selection={} 与 [{}] 均 validate_rule=[]、evaluate_rule hits={0}，[[]] 也过校验。review6 detection-audit-9 为同类新载体。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "detection-audit-4",
@@ -1936,8 +1936,8 @@
    "verdict": "confirmed",
    "verify_reason": "复核：:96 WINDOWS_ACCOUNT_CONTEXT_RE 账号组与 :102 WINDOWS_DOMAIN_ACCOUNT_RE 账号段不含空格。实测 Redactor({})：'DOMAIN\\Alice Smith'→'DOMAIN\\<user> Smith'，运行身份、/RU 同样只到空格，仅 <User_Id> XML 全脱敏；review6 只修了 Users 路径。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "detection-audit-5",
@@ -1953,8 +1953,8 @@
    "verdict": "confirmed",
    "verify_reason": "Redactor.__init__:241 只 compile(pattern) 不验 repl。实测 extra=[['abc','\\9']] 抛 re.PatternError invalid group reference 9；main:818/1014、run_check:624 脱敏不在捕 re.error 的 try 内，--dry-run 未捕获退出 1 不产底稿，非配置错误 2。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "detection-audit-6",
@@ -1970,8 +1970,8 @@
    "verdict": "confirmed",
    "verify_reason": "复核：validate_substituted_criteria:443-467 只编译 pass_on/fail_on，不查替换后空串、不覆 line_re。实测 pass_on='{{P}}' 加 --var P= --run 得 exit 0、PASS；line_re 含 {{AR}} 传 'AR=(' 后校验不报错、judge 吞 re.error 出 INCONCLUSIVE 退出 1。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "detection-audit-7",
@@ -1987,8 +1987,8 @@
    "verdict": "confirmed",
    "verify_reason": "DET-S5-01:25 限 TargetFilename 含 \\Temp\\；实测 evaluate_rule：browser-fail-*.png→set()、Temp→{0}；logging_setup.py:126-147 调 wipe_file 删 logs 下 *-fail-*.png。README:119「可直接命中」不成立；同 docs-consistency-2。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "detection-audit-8",
@@ -2004,8 +2004,8 @@
    "verdict": "confirmed",
    "verify_reason": "portal.rules:7 pcre 无 ^：xwww.msftconnecttest.com 命中而 Python 精确 host 不中；:9/11/13/15/17/19/22 的 http.uri content 无边界，/eportal/portal/loginX 子串命中而 path_suffix 不中；:21 pcre 已锚定。test_detection.py:548 只比字面量。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "detection-audit-9",
@@ -2022,7 +2022,7 @@
    "verify_reason": "复核：detection/README.md:10、27 仍写 124 条事件夹具；wc -l events.jsonl=132，verify_signatures 首行输出『规则 20 条 / 夹具事件 132 条』；7f1ca27 追加 8 条夹具未同步文档。docs-consistency-1 覆盖 4 处与测试互锁，是根条目，本条为其子集。",
    "duplicate_of": "docs-consistency-1",
    "status": "duplicate",
-   "commit": ""
+   "commit": "ec31294"
   },
   {
    "id": "fix-regressions-1",
@@ -2039,7 +2039,7 @@
    "verify_reason": "实测复现：_endpoint_of 带默认端口，桩实测 http://10.0.0.1/login 落地 https://10.0.0.1/login 得 error「落点与门户主机不一致（:443 ≠ :80）」，filled=0；校验 1626-1635 在等表单/已在线判断前，1257 等处明说 http→https 常见。同 login-protocols-1。",
    "duplicate_of": "login-protocols-1",
    "status": "duplicate",
-   "commit": ""
+   "commit": "ec31294"
   },
   {
    "id": "fix-regressions-2",
@@ -2056,7 +2056,7 @@
    "verify_reason": "实测复现：带 <title> 的 SPA 壳页可见文本含标题「校园网统一身份认证 加载中...」，不在 _SPA_SHELL_TEXTS(860)，allow_raw_markers=False，script-only 密码错误判 terminal=False（停留登录页）；去 title 则 terminal=True。同 7f1ca27 可见文本根因，同 login-protocols-2。",
    "duplicate_of": "login-protocols-2",
    "status": "duplicate",
-   "commit": ""
+   "commit": "ec31294"
   },
   {
    "id": "fix-regressions-3",
@@ -2073,7 +2073,7 @@
    "verify_reason": "Node vm 实测：扩展 classify 对「登录成功」+script 内 msgMap 密码错误返回 failed（密码错误或认证失败），后端同文本返回 success；483-489 直接对整段原文判凭据失败且排在 491-495 成功标记前，935-937 写 credentialBackoffUntil+600000。同 extension-mobile-1。",
    "duplicate_of": "extension-mobile-1",
    "status": "duplicate",
-   "commit": ""
+   "commit": "ec31294"
   },
   {
    "id": "fix-regressions-4",
@@ -2089,8 +2089,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测 socket：PATCH /index.html→200 OK 静态首页，TRACE /→200 OK，PATCH /api/settings→405 JSON，CONNECT→404。因 _dispatch fn is None 且 allowed=[] 即调 _serve_static（3169-3181，不查方法）；7f1ca27 前为 501，违背 cli-api-9。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "fix-regressions-5",
@@ -2106,8 +2106,8 @@
    "verdict": "confirmed",
    "verify_reason": "模拟 restore 清理失败抛 RuntimeError（storage.py:1450）：main 印「数据库损坏…已还原但旧 WAL 删不掉」并建议 db-restore。cli/__init__.py:726 宽捕 DatabaseError/RuntimeError/OSError 全打数据库文案，cmd_db_restore 不捕 RuntimeError。同 cli-api-2。 [整合：双向重复归一，本条为根]",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "fix-regressions-6",
@@ -2123,8 +2123,8 @@
    "verdict": "confirmed",
    "verify_reason": "failover switch_to/restore、speedup apply_fixes/restore_defaults 的 stop 仅测试传（test_review6_g3.py:653、integration:316）；server.py:2463/2480/2782/2785 与 cli/net.py:1398/1403/1528/1569 均未传，等锁照旧 30 秒。修复未接线。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   },
   {
    "id": "fix-regressions-7",
@@ -2140,8 +2140,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测：_detail_url 对带 userinfo 的越界端口 URL 仍回显 user:pw@，因 safe_urlsplit 抛 ValueError 后 805-806 回退只截 ?/#，未照 capture.py:547 rsplit('@',1)[-1]；正常分支 807-810 已剥 userinfo，capture.display_url 同输入不泄。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "ec31294"
   }
  ],
  "duplicates": [
@@ -2195,5 +2195,15 @@
    "duplicate_of": "extension-mobile-1",
    "severity": "P2"
   }
- ]
+ ],
+ "disposition": {
+  "updated": "2026-12-31",
+  "by": "v2.20.0 全量审查（review7）修复轮",
+  "commit": "ec31294",
+  "note": "108 条独立确认（P2 18 / P3 90）在 ec31294 全部处置；10 条同根因重复（status=duplicate）随根条目一并修复。逐条 status/commit 由 review7 修复轮补齐。",
+  "counts": {
+   "fixed": 108,
+   "duplicate": 10
+  }
+ }
 }
