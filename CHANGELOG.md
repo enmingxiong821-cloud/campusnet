@@ -10,6 +10,24 @@
 
 <!-- 发版前的改动先记在这里；打 tag 时改成对应版本的 `## [x.y.z] - YYYY-MM-DD` 段。 -->
 
+### 修复（v2.21.0 全量审查 review8：P1 1 条 + P2 8 条 + P3 63 条）
+- **P1 1 条**：http_login 表单提交前校验门户落点与表单 action 主机——跨主机 302 / iframe / form action
+  不再把已存账号密码 POST 给异主机（同主机 http→https 自签与同端点照常放行）。
+- **P2 8 条**：browser_login 在等待表单后、填写前、点击提交前重新校验落地端点（JS/meta 二次跳转的
+  异主机页不再被填密码），同主机换端口按别的服务拒绝；urllib 默认 opener 收紧为只跟随 http/https
+  重定向（ddns / speedup / notify / egress / powerprep / updater 不再被 ftp:// 302 带偏）；classify_response
+  原文终态回退加限制（脚本 error map 里的「密码错误」不再把非空壳页误判终态、进 600 秒冷却）；probe
+  跟随 302 到 https 自签时以 insecure 重探一次；扩展 probeOnce 只在真的发生重定向后按 URL 判门户；
+  移动端配对码输入框改文本键盘（Crockford base32 含字母）；单文件冻结版在 Linux/macOS 首次
+  `bootstart install` 先建数据目录（WorkingDirectory 不再指向不存在的目录）。
+- **P3 63 条**：http_login 嵌套页 TLS 自签重试、logout 通用注销 http→https 自签重试、探活 302 detail
+  查询串截断、监控进度/注销 URL 脱敏、capport / wifi 停止响应、用量告警首次字段、storage 旧库
+  (user_version=0) 备份恢复、settings 响应不再泄漏 ddns_config / notify_key（notify_key 落库封装）、
+  CLI 参数与类型收紧（--history / --switch / serve --host、POST 字段）、OpenAPI 补 408/431 与 401 语义、
+  前端可访问性/布局/状态口径、扩展 classify 终局规则与告警去重、移动端唤醒按钮禁用、bootstart 载体
+  判定与 start 脚本 PYTHONPATH、pre-commit 候选与 --staged 扫描、.gitignore *.pem 与失败截图、
+  DET-S3-06 eportal ACSetting 规则与 audit 脱敏修正、文档计数/存档时间、测试稳定性与覆盖率等。
+
 ### 文档
 - README 与 CHANGELOG 补记 v2.19.0 已新增的 `db-backup` / `db-restore` 整库备份/恢复
   命令（含 `doctor` 的 `PRAGMA quick_check` 完整性检查），换机 FAQ 补齐入口说明。

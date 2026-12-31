@@ -153,8 +153,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测：非回环明文 HTTP 带令牌，mode=task+密码→400 且未调 register_task；同源 mode=auto+密码→200，bootstart.py:919-922 auto 重注册分支把密码传给 register_task（491-502 进 -Password）。server.py:1926 门禁只判 mode==\"task\"。前端/CLI 仅 task 送密码，P3。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "security-core-2",
@@ -170,8 +170,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测：PUT /api/settings 写入 notify_key/notify_url 后 settings 表 value 为明文 JSON、库文件字节含原 token、GET 也回显明文；settings_update(1861-1867) 未封装、notify.py:301 直读，与 ddns token_obf/账号密码走封装、bundle 视为密文打码口径不一致。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "security-surface-1",
@@ -188,7 +188,7 @@
    "verify_reason": "实跑 test_http_login_action_host.py：action 指向 evil.example 时账密被 POST 过去且 state=success；portal.py:1491-1502 只验 scheme，缺同主机关禁。与 login-protocols-1 同根因（覆盖 action/302/iframe 更全，P1），按该条为根。",
    "duplicate_of": "login-protocols-1",
    "status": "duplicate",
-   "commit": ""
+   "commit": "7a1de04"
   },
   {
    "id": "security-surface-2",
@@ -204,8 +204,8 @@
    "verdict": "confirmed",
    "verify_reason": "portal.py:1755-1764 只在 goto 返回瞬间比一次 _landing_host；之后 _wait_for_login_form 最长 20 秒及 1788-1801 填写前都不再看 page.url。假 Playwright 桩复现 DCL 后跳异主机时 fill/click 落在 evil.example 并回 success。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "security-surface-3",
@@ -221,8 +221,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测 portal_url=10.0.0.1/login 落到 :9999 时 browser_login 放行并把账密填给该端口。_landing_host(831-848) 只取 hostname，1755-1757 仅比它；review7 本意仅放行默认端口/scheme 升级，却放任任意端口（test_review7_g2:286），较 review6 的 host:port 要求过宽。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "security-surface-4",
@@ -238,8 +238,8 @@
    "verdict": "confirmed",
    "verify_reason": "ddns.py:387、speedup.py:1556/1585、notify.py:82/97 用默认处理器（含 FTPHandler 与放行 ftp:// 的重定向）；实跑 test_ftp_redirect.py 确认 302→ftp://127.0.0.1:<port> 三处各 1 次真实 FTP 连接。与 review6 login-protocols-1 同根因残留，本轮无重复条目。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "security-surface-5",
@@ -255,8 +255,8 @@
    "verdict": "confirmed",
    "verify_reason": "实跑 test_capport_emit/test_logout_raw_url：monitor 1696/1726-1729/1749/1771、logout 477/486/496、srun 636 的 URL 查询串原样进 _progress 与注销 detail，不 scrub。本条覆盖三模块更全，是 login-protocols-6 的根（对方已标 dup）。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "security-surface-6",
@@ -272,8 +272,8 @@
    "verdict": "confirmed",
    "verify_reason": "probe.py:352-353 把 urljoin 后的 Location（含原始查询串）写入 detail，monitor.py:1880-1886 原样拼进探活失败事件；实跑 test_probe_detail_leak.py：events.message 里 user=20231234567、foo=SECRETXYZ 原样保留，stealth.py:407-418 只遮名单参数名。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "security-surface-7",
@@ -290,7 +290,7 @@
    "verify_reason": "实跑 test_probe_https_redirect.py：http 探针 302 到同主机自签 https 返 tls_error，insecure=True 才放行。probe.py:355-368 递归沿用 insecure=False，probe_configured 只看配置 scheme（481-483）。与 login-protocols-4 同根因同段，归并到 P2 根。",
    "duplicate_of": "login-protocols-4",
    "status": "duplicate",
-   "commit": ""
+   "commit": "7a1de04"
   },
   {
    "id": "login-protocols-1",
@@ -306,8 +306,8 @@
    "verdict": "confirmed",
    "verify_reason": "portal.py 1379-1410/1491-1534 无落点与提交主机校验，369-385 不限主机；实测门户 302 到 localhost 表单后 http_login 把账号密码 POST 给该主机并回 success；browser_login 1755-1764、capture_login 1199-1208 有校验。与 security-surface-1 同根因，本条为根。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "login-protocols-2",
@@ -323,8 +323,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测：980-1002 credential_raw_ok 令非成功页原文可命中，可见「验证码错误/系统繁忙」+脚本 errMap 含「密码错误」→terminal=True，1536-1543 不探活；同输入 v2.20.0 为 False，系 review7 lp-2 回归；monitor 2075-2104 进 600 秒冷却。P2。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "login-protocols-3",
@@ -340,8 +340,8 @@
    "verdict": "confirmed",
    "verify_reason": "logout.py 476-480 只按配置 scheme 定 insecure，status==0 即 error，缺 1383-1398 式 TLS 重试；drcom/ruijie 已加，通用漏改(http/eportal 走 579-582)。实测 http 302→自签 https 报 CERTIFICATE_VERIFY_FAILED，同门户 http_login 成功。P3。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "login-protocols-4",
@@ -357,8 +357,8 @@
    "verdict": "confirmed",
    "verify_reason": "probe.py 344-368 的 3xx 递归沿用 insecure 与 opener，自签 https 即 tls_error；probe_configured 只看配置串，monitor 不传 insecure。实测 http 探针 302→自签 https 恒 tls_error，insecure=True 方放行。与 security-surface-7 同根因，本条为根。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "login-protocols-5",
@@ -374,8 +374,8 @@
    "verdict": "confirmed",
    "verify_reason": "portal.py 477/499 的 _nested_login_page 用 insecure=False opener 抓 iframe/meta/JS，477 不查 hdrs.error 直接 continue，无 1383-1398 式重试。实测 http 200 壳页 meta refresh→自签 https：报「没找到登录表单」(forms=0)；同门户 302 则可救回。P3。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "login-protocols-6",
@@ -392,7 +392,7 @@
    "verify_reason": "logout.py 486/496 的 final=/url= 未过 _detail_url(796-814)；实测 detail=url=http://10.0.0.1/eportal/logout.jsp?token=… 原样进 logout_account(652) 与 API/CLI。与 security-surface-5 同根因（同列 477/486/496），同危取更全者为根。",
    "duplicate_of": "security-surface-5",
    "status": "duplicate",
-   "commit": ""
+   "commit": "7a1de04"
   },
   {
    "id": "monitor-concurrency-1",
@@ -408,8 +408,8 @@
    "verdict": "confirmed",
    "verify_reason": "成立：capport.py:97 无 stop，_build_follow_opener 用默认 10 跳；monitor.py:1697 timeout=6.0 循环线程直调。实测 302 自环 11 请求 3.1s，stop(1.0)=False、4.55s 才退；最坏 11×6≈66s 超 15s。probe.py:305 已逐跳查 stop，capport 未同步。维持 P3。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "monitor-concurrency-2",
@@ -425,8 +425,8 @@
    "verdict": "confirmed",
    "verify_reason": "成立：wifi.py:405 只在入口 419 与等待循环查 stop，之后 current_ssid/saved_profiles/scan(12s,:554)/connect_to 均不查。实测 stop 在首个 netsh 置位后仍发 3 个 netsh(8+12+8=28s)，加 probe_ssid 44s 超 15s。需 wifi_auto_connect+netsh 慢。维持 P3。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "monitor-concurrency-3",
@@ -442,8 +442,8 @@
    "verdict": "confirmed",
    "verify_reason": "成立：_previous_baseline(usage.py:344) 逐字段回扫，字段全 NULL 则键缺失、previous 非 None；evaluate_alerts 392/405 仍查 previous is None，prev=None 不告警。实测先无余额、再首现余额 10≤50 → alerts=[]，新账号同值触发。srun 缺字段即 NULL。维持 P3。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "storage-config-1",
@@ -459,8 +459,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测：93721d7^ schema 建的 user_version=0 旧库 Store() 正常迁到 v9，但 backup/restore 均抛「结构版本为 0…拒绝」ValueError，CLI 退出 1；version<1（1371/1453）由 ec31294 修 review7 时引入，属回归：后置 _RESTORE_REQUIRED_TABLES 检查已能拦空库。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "storage-config-2",
@@ -476,8 +476,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测：save_config 后 GET /api/settings 原样返回 ddns_config（token_obf、key_id、zone、带 token 的 source_arg），PUT 同样；同刻 /api/ddns 只回布尔，bundle 白名单脱敏。all_settings（842-855）仅过滤 deleted_account_aliases；前端不读该键，同鉴权门，P3。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "storage-config-3",
@@ -493,8 +493,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测：200000 层嵌套 JSON 使 read_export 抛 RecursionError 非 ExportError，CLI 报「错误：RecursionError」rc=1 非 rc=2；合法封套调 import_accounts 同样抛。review7 该条随 security-surface-6 只修 UnicodeDecodeError，200/217 行仍可复现。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "storage-config-4",
@@ -510,8 +510,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测：database/logs/browser-fail-*.png 未被 git 忽略（check-ignore 退 1）；_name_rules=[]、非分发源、SENSITIVE_SUFFIXES 无 .png；ci.yml:213 与 release.yml:188 正则只有 \\.log$；截图落 logging_setup.log_dir() 默认 database/logs。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "cli-api-1",
@@ -527,8 +527,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测：库中 notify_channel=bark、notify_url='notaurl' 时 PUT /api/settings 任意合法设置回 400，仅置空 notify_url 才 200；server.py:1815-1825 校验不看渠道，前端 1992 无条件回填、2033-2039 只隐藏不清值、2107 无条件提交。ec31294 加校验未管渠道/存量，属回归；触发需存量或隐藏坏值，P3。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "cli-api-2",
@@ -544,8 +544,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测：PUT 写 speedtest_url=http://127.0.0.1:9/custom 后 POST /api/speed/test {} 仍调 speedtest_auto(urls=None)（server.py:2702 起身无 get_setting），仅显式 url 生效；cli/net.py:1203 读设置且 1204-1211 校验在分支前，存量 speedtest_url='http://[bad' 使 speedtest --upload rc=2 不进上传分支；README:451 宣称可用。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "cli-api-3",
@@ -561,8 +561,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测：openapi.build 66 个 operation 均无 408/431（_BASE_RESPONSES 104-111 仅 400/401/403/405/413/500）；真实 socket：Content-Length 不足停 5s 得 408 JSON，70KB 头得 431 text/html（server.py:821-831 用 send_error）。契约漏声明且 431 非 JSON 属实。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "cli-api-4",
@@ -578,8 +578,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测：failover_metrics={'99999':30} 时 POST /api/failover/restore 返回 restored=[]、missing=['99999']；前端 index.html:2634 只看 restored.length，仍 toast「没有需要恢复的记录」，部分恢复也隐藏 missing；CLI 文本分支 1562-1575 已按 review7 cli-api-10 修。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "cli-api-5",
@@ -595,8 +595,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测（桩 sample_quality 计数）：--history 2 采样 0 次；--history 0 采样 1 次并打印新样本 rc=0（net.py:1071 if args.history 把 0 当假，__init__.py:551 default=0）；--history -1 采样 0 次却显示 1 条（storage.py:1012 钳成 1），与 help「不重新采样」相悖。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "cli-api-6",
@@ -612,8 +612,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测：resolve_ports 对 host='not a host'、'no-such-host.invalid'、'192.0.2.1' 均抛 OSError「端口 34567（服务）已被占用」；serve --host 'not a host' rc=1 且打印换端口/关程序提示。ports.py is_port_free 把 bind 的 gaierror/EADDRNOTAVAIL 统统当 False，resolve_ports 只拦 IPv6/越界端口。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "cli-api-7",
@@ -629,8 +629,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测：failover --switch '' --no-elevate rc=0 输出出口列表（走 status 分支），--switch '   ' rc=1「找不到出口」；cli/__init__.py:298 default=''、net.py:1577 按真值判断，与已按 default=None 修的 wifi --connect 口径不一致。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "cli-api-8",
@@ -646,8 +646,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测（模拟非管理员、桩 _relaunch_elevated）：cli.main(['failover','--switch','不存在的网卡名']) 直接调用 _relaunch_elevated，adapters 0 次调用即提权；net.py:1546-1553 提权判断先于 1592-1607 的网卡匹配；review7 cli-api-10 只补了 --auto 缺 primary/backup 预检。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "cli-api-9",
@@ -663,8 +663,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测：POST /api/wifi/connect ssid=123 → 200 按「123」连、patterns=[1] → 200；failover/switch adapter=123 → 404 非 400；speed/test seconds=true → 1.0、'9' → 9.0（_clamped_float float()）。server.py 2618/2623、2548-2559、2721 无类型检查，与 _strict_int_field 口径不一致。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "cli-api-10",
@@ -680,8 +680,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测：openapi.build 的 POST /api/v1/auth/login 与 /api/v1/pair/claim 的 responses['401'] 均为 {description:'需要控制台令牌'}（openapi.py:105 通用项，_EXTRA_RESPONSES:206-229 无覆盖）；server.py:2451-2468 login 401 是「控制台令牌不正确」，2381-2419 claim 401 是配对码无效/过期/已用。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "frontend-web-1",
@@ -697,8 +697,8 @@
    "verdict": "confirmed",
    "verify_reason": "node 实测：last_state=offline+check_error 时 netState(:1261) 先返回 offline，而 renderCards(:1337-1340) 按 errIds 剔除后 cOffline=0、副标题「1 个检测异常」，徽标 :1445-1449 显示检测异常。ec31294 只改卡片未改 netState，属 review7 修复引入的顶栏/卡片矛盾。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "frontend-web-2",
@@ -714,8 +714,8 @@
    "verdict": "confirmed",
    "verify_reason": "node 实测：renderQuality 在 latest=null 的早退分支(:2309-2319)不重置 qSummary 与 qScore.style.color，界面同时显示「尚未采样」和旧「近 3 次：均分 85…」及 var(--ok)。server.py:2664-2671 窗口内无样本时 latest=None，触发可达；qSummary 仅 :2335 写入。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "frontend-web-3",
@@ -731,8 +731,8 @@
    "verdict": "confirmed",
    "verify_reason": "Playwright 1280×900 实测：progressPanel show=false、opacity=0、display=block，高 98.5px、留白 138.5px。CSS :153-159 仅改 opacity，.pg-head 内边距与 :empty::after 仍撑高；renderProgress(:1011-1014) 只切 .show，与 :1031 注释不符。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "frontend-web-4",
@@ -748,8 +748,8 @@
    "verdict": "confirmed",
    "verify_reason": "Playwright 375px 实测：bootHint/detectResult/pluginList 的 right=389/492/877 越出视口，scrollWidth=375，被 .panel{overflow:hidden}(:53) 裁掉。.row(:139)/.hint(:137) 无 min-width:0/overflow-wrap，仅 #wakeHint(:232) 例外。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "frontend-web-5",
@@ -765,8 +765,8 @@
    "verdict": "confirmed",
    "verify_reason": "Playwright 无障碍快照实测：#evtAccount、#evtLevel 为无名 combobox（无 label/aria-label/title，全文件仅 :313 一处 aria-label）；电源页 6 输入与 #inpSpeedBind labels=0，仅靠 placeholder 当可访问名。源码 :333-339、:382、:626-640 无 label 关联。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "extension-mobile-1",
@@ -782,8 +782,8 @@
    "verdict": "confirmed",
    "verify_reason": "background.js:279-281 取 resp.url||url 无条件 probeIsPortalUrl（175-178），probe.py:323-327 已限 redirected 才判 URL。实测 /portal/ok 200 OK：扩展 portal_page、后端 online；mock 无跳转 detectportal 也 portal_page，默认探针无 token。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "extension-mobile-2",
@@ -799,8 +799,8 @@
    "verdict": "confirmed",
    "verify_reason": "setup_page.dart:202 keyboardType=number、:205 hint「6 位数字」；pair.py:17-25 的码是 Crockford base32 含字母。flutter test 实测为 number；采样 12 码全含字母（纯数字率 0.09%）。Android 数字键盘无字母键，配对码输入不可用；令牌登录仍可用。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "extension-mobile-3",
@@ -816,8 +816,8 @@
    "verdict": "confirmed",
    "verify_reason": "background.js:710-712 对 2xx/3xx 直接判 success，缺 portal.py:1073-1081「is_portal_url+状态集→failed 提交后仍停留在登录页」。实测 200 登录页：扩展 success、后端 failed；41 语料差 11 条；checkOnce 记 info 登录结果 success 与「登录成功但探活仍失败」。有探活复核兜底。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "extension-mobile-4",
@@ -833,8 +833,8 @@
    "verdict": "confirmed",
    "verify_reason": "background.js:1112-1114 no_portal warning 无去重，同函数探活失败/缺权限/冷却均有 last* 键。实测 portalUrl 空、本地服务不可达连跑 3 轮：events 4 条含 3 条相同「未配置门户地址」；interval 1 分、maxEvents 200，约 3.3 小时刷满。门户留空是合法配置。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "extension-mobile-5",
@@ -850,8 +850,8 @@
    "verdict": "confirmed",
    "verify_reason": "wake_view.dart:419 唤醒按钮未判 widget.probing（345 已判），dispose 101-104 不回调 onWaitingChanged(false)。flutter test 实测探活挂起时唤醒可点并可进入等待；探活成功建 WebView 会 dispose WakeView，循环因 !mounted 返回，_waking 永真、404 刷新永久禁用。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "ops-platform-1",
@@ -867,8 +867,8 @@
    "verdict": "confirmed",
    "verify_reason": "paths.py:46 冻结时 ROOT=data_home（新机不存在）；bootstart.py:714/796 写 WorkingDirectory=ROOT，install(1000/1017) 不建 ROOT，cmd_bootstart 不开 Store。复跑：安装报成功、unit 落盘而 data_home 不存在，systemd/launchd 起不来。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "ops-platform-2",
@@ -884,8 +884,8 @@
    "verdict": "confirmed",
    "verify_reason": "start.bat:18/43、start.sh:7/11 用 PYTHONPATH 注入 backend，目录含 os.pathsep(; 或 :) 即被拆开。复跑 startbat_semicolon.py：真实 cmd.exe 下 a;b/repo 运行 start.bat rc=1，报 No module named campusnet，失败提示误引导查端口/Python。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "ops-platform-3",
@@ -901,8 +901,8 @@
    "verdict": "confirmed",
    "verify_reason": "setup_flow.py:155-159 快捷方式失败只记 ! 提示、不进 blockers，report.ok 仍 True，cmd_setup(account.py:557) 退 0；install.ps1:200 随即打印「桌面已生成…快捷方式」。实测 monkeypatch create 失败后 report.ok=True、blockers=[]，自相矛盾。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "ops-platform-4",
@@ -918,8 +918,8 @@
    "verdict": "confirmed",
    "verify_reason": "boot-acceptance.py:39-47 只判 supported/installed/effective，不调 verify；status() 对启动文件夹/LaunchAgent 默认 effective=True(bootstart.py:1360/1356)。实测启动文件夹存在时 check_boot_entry 返回 True，与文件头「登录后 vs 无需登录要分清」判据不符。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "ops-platform-5",
@@ -935,8 +935,8 @@
    "verdict": "confirmed",
    "verify_reason": "pre-commit:30 仅探测 python3 python，install.sh:76 则是 python3 python py，install.ps1:63、start.bat 均含 py。实测 PATH 只放假 py：scan 报「未找到 python3 / python」rc=1，hook 跳过扫描 rc=0，敏感门禁失效。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "ops-platform-6",
@@ -952,8 +952,8 @@
    "verdict": "confirmed",
    "verify_reason": "bootstart.py:993 在禁用/未知任务且启动文件夹脚本写入成功时仍 effective=False，detail(966-970) 却写「登录后仍会拉起」，无任务同载体(1078-1080)为 effective=True。实测 activate 自相矛盾，doctor:209-210 判 FAIL。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "ops-platform-7",
@@ -969,8 +969,8 @@
    "verdict": "confirmed",
    "verify_reason": "verify() 1574-1579 系统单元未生效且无用户 unit 时直接返回 system_verify，未像 status() 1330-1337 再查 XDG desktop；review7 ops-platform-5 修复只补了用户 unit。实测 status 报 XDG effective=True，verify 反提示启用系统单元，会重复载体。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "dev-process-1",
@@ -986,8 +986,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测：临时仓库 staged 交付文件/note.md、_tmp/leak.txt、database/*.db，--staged rc=0 报检查 0 个文件，sh utils/pre-commit rc=0，--repo 同样跳过；497-502 先按 is_distribution_source 过滤致 _name_rules 失效；project/ 下手机号对照 rc=1。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "dev-process-2",
@@ -1003,8 +1003,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测：临时仓库提交含本机路径 C:\\Users\\alice\\cc 的 leak_path.py 后删除，--repo 与 --history 均 rc=0，手机号对照 rc=1。_history_line_rules 仅三类规则，缺 LOCAL_USER_PATH(_content_rules:259 有)；ci.yml:273-285 只兜 SID/UserId，:316 注释与实现不符。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "dev-process-3",
@@ -1020,8 +1020,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测：临时仓库 git add -f 只含转义正则的 utils/local_sensitive.txt，--staged/--repo/--history 全 rc=0；_name_rules 为空、is_distribution_source True；ci.yml:213 与 release.yml:188/226 模式及 SENSITIVE_NAMES:16 均缺该名字，清单可全绿入库。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "dev-process-4",
@@ -1037,8 +1037,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测 git check-ignore foo.pem、release.pem 均 rc=1（仅 database/tls/ 命中），.gitignore 无 *.pem；ci.yml:213 含 \\.pem$、SENSITIVE_SUFFIXES 含 .pem，git add -A 不拦、push 后 CI 才红，与 SECURITY.md:44 及 review7 门禁口径不一致。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "tests-quality-1",
@@ -1054,8 +1054,8 @@
    "verdict": "confirmed",
    "verify_reason": "核实 ci.yml:158-160、release.yml:146-153 只在跑 test_console_browser.py 的步骤设 CAMPUSNET_BROWSER_CHANNEL；主 pytest 步骤 ci.yml:94-97 未设。全量实测见 test_review7_g8.py:112 skipped，该浏览器用例在任何 CI/release 流程都不执行。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "tests-quality-2",
@@ -1071,8 +1071,8 @@
    "verdict": "confirmed",
    "verify_reason": "复现 test_review7_g1.py:195-219 单次 recv 即 close：20 次中 3 次抛 ConnectionAborted/ResetError 走 relay.py:482，17 次走 479-481；全量覆盖率也缺 481 而 482 已执行。用例 289-293 只断言 RelayError，两路都过。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "tests-quality-3",
@@ -1088,8 +1088,8 @@
    "verdict": "confirmed",
    "verify_reason": "全量 coverage 实测 storage.py 缺 1366,1368,1375,1378,1389-1392,1397,1402,1415-1416 共 12 行；现有 sc1 两用例只到 1363/1372。实测 user_version=999、缺表、_sqlite_tables/_read_user_version→None 经公开入口均触发对应 ValueError。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "tests-quality-4",
@@ -1105,8 +1105,8 @@
    "verdict": "confirmed",
    "verify_reason": "cov 测 monitor 缺 104-105,115-116,118,121-122,128,774,857-858,1600；usage 缺 59-60,74-75,77,358-359,603,607,626-627,635-636(25行)。test_monitor:2021 与 test_review3_g8:324 stop 在假 sample 内/入口593，未到 774/603。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "tests-quality-5",
@@ -1122,8 +1122,8 @@
    "verdict": "confirmed",
    "verify_reason": "全量 coverage 实测 drcom 缺 396,418,429，ruijie 缺 391,401,403,407,422，共 8 行。test_review7_g2.py:672 只走重试成功路径，:698 只在入口置 stop；w1b 只补了 login 的 non_tls/insecure/stop 参数化，logout 同类分支未补。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "tests-quality-6",
@@ -1139,8 +1139,8 @@
    "verdict": "confirmed",
    "verify_reason": "全量 coverage 实测 audit_verify.py 缺 263,266,622,631-633。实测 C5-01 line_re 对 test_review7_g10.py:104 的缺账号名行匹配成功（account 为空格），走 641 返回 False 而非 622；__init__ 252 预校验 repl 使 263-266 正常构造不可达。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "tests-quality-7",
@@ -1156,8 +1156,8 @@
    "verdict": "confirmed",
    "verify_reason": "重算 ec31294 新增可执行行 871、全量 coverage 缺 92，扣 tq3(12)+tq4(25)+tq5(8)+relay481 恰余 46，逐行实测均 missing；bundle.py:159-162 因 test_review7_g4.py:138 先删号确未跑。storage 338/340、stealth 490 为 POSIX-only，Linux CI 可覆盖。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "tests-quality-8",
@@ -1173,8 +1173,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测 test_review7_w1.py:836-845（所引 367-376 实为 _make_backup_db 助手，行号有误）单跑 3 次耗时 1.12/1.10/1.10s：bind 后 close 再直连已关闭回环端口，Windows 等约 1s 才 ConnectionRefused；与 v2.19 tests-quality-6 同型再引入。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "docs-consistency-1",
@@ -1190,8 +1190,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测 DET-S5-01.yml:28-39 已有 selection_screenshot（-fail-/.png），verify_signatures.py 退出码 0；但 detection/README.md:58 与情报底稿:296 仍只写删除 \\Temp\\，:286 建议加 browser-fail-*.png 白名单、:302 仍限定 \\Temp\\，与 README:119 矛盾。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "docs-consistency-2",
@@ -1207,8 +1207,8 @@
    "verdict": "confirmed",
    "verify_reason": "研究底稿:146 仍写 wipe_file/wipe_files「当前无生产调用点」；dot1x.py:343-348 与 logging_setup.py:126-154 均已调用 stealth.wipe_file，README.md:29/490、detection/README.md:119 已写两处调用点，底稿与现行文档矛盾。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "docs-consistency-3",
@@ -1224,8 +1224,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测 utils/run.py --help 列出 db-backup/db-restore（cli/__init__.py:668-676、service.py:89-120 有实现），README/CHANGELOG 零命中；README:346 与 :853 换机 FAQ 只写 cred export/import，CHANGELOG 2.19.0 :45-58 未列。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "docs-consistency-4",
@@ -1241,8 +1241,8 @@
    "verdict": "confirmed",
    "verify_reason": "doc/工作状态存档.md:3 仍写「更新时间：2026-12-23」，同文件 :3309 已是 2026-12-31 第 65 节（v2.21.0，bd2b0ee 2026-12-31）；头部停在 2.3.0 轮，与正文 30 余节日期矛盾。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "docs-consistency-5",
@@ -1258,8 +1258,8 @@
    "verdict": "confirmed",
    "verify_reason": "报告:5 括号拆分 1+8+68+99+2=178 不等于 186；明细 JSON stats.confirmed=186、independent=178，severity_counts 合计 178（items 178 条），口径混用；括号紧跟 186 造成歧义无法复算。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "docs-consistency-6",
@@ -1275,8 +1275,8 @@
    "verdict": "confirmed",
    "verify_reason": "v2.13 明细 INFO-2 仍 status=not_done、commit 空串，报告:8 仍称 db-backup/quick_check 未做代码改动；实际 storage.py:1207/1340/1421 已实现、cli/__init__.py:668-676 有命令、v2.18 storage-config-11 已 fixed（34b7bd8），旧产物未回填。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "detection-audit-1",
@@ -1292,8 +1292,8 @@
    "verdict": "confirmed",
    "verify_reason": "Redactor(extra=[['abc',r'\\g<nope>']]) 在 audit_verify.py:252 抛 IndexError(unknown group name)；253 行 except 与 263 行只收 re.error，main 实跑退出码 1+Traceback 而非 2。review7 detection-audit-5 只覆盖 PatternError，属回归。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "detection-audit-2",
@@ -1309,8 +1309,8 @@
    "verdict": "confirmed",
    "verify_reason": "Redactor({}) 实测：HKLM\\...\\Windows NT\\CurrentVersion... 的 NT\\CurrentVersion 段被替换，SYSTEM\\CurrentControlSet\\Control 同中招；ec31294^ 旧正则对带路径前缀者不命中，是 audit_verify.py:109 lookahead 加反斜杠的回归。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "detection-audit-3",
@@ -1326,8 +1326,8 @@
    "verdict": "confirmed",
    "verify_reason": "HTTPServer 实抓 eportal.login()：POST /eportal/?c=ACSetting&a=Login...，UA Chrome/131、Accept-Encoding: identity；归一化后 sigma_lite 20 规则与 9 签名全不命中；detection/ 无 ACSetting。portal.py:2154/2239 以 eportal 为自动候选。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "detection-audit-4",
@@ -1343,8 +1343,8 @@
    "verdict": "confirmed",
    "verify_reason": "checks.spec.json:129 的 C3-01 命令只做 sqlite substr(前10)/length 并 print，实测输出 [('v3.dpapi.A', 317)]；133 行 pass_criteria 却写长度与明文不符、文件权限仅当前用户可读，134 行写任一存储位置；audit/ 无 icacls/ACL 检查、不扫其它列/config.json。判据覆盖大于实测。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "detection-audit-5",
@@ -1360,8 +1360,8 @@
    "verdict": "confirmed",
    "verify_reason": "portal.rules:10 头为 $HOME_NET -> $HOME_NET，host pcre 全为公网探测域名（同 signatures.json NET-S2-01）。Suricata 默认 HOME_NET 仅私网，在线解析到公网 IP 不命中，仅 DNS 劫持到内网才中；注释与 README 未提示目的地址改 any。Python 签名不看地址仍命中，两侧不一致。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "detection-audit-6",
@@ -1377,8 +1377,8 @@
    "verdict": "confirmed",
    "verify_reason": "对真实 schtasks /query /tn campusnet /v /fo list（GBK）输出跑 Redactor({})：作为用户运行: 行的本机账号名原样保留（同输出主机名与 C:\\Users 路径已脱敏）。audit_verify.py:98-101 只认 /RU 与运行身份，237-239 环境用户名规则要求前置反斜杠或 /，裸账号不命中。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "fix-regressions-1",
@@ -1394,8 +1394,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测复现：apply_fixes 在 1197-1198 锁外先写 tune_dns_managed=True，锁忙未改 DNS 也落标记；restore 因 1485 的 not managed 跳过 source=dhcp（v2.20.0 对照组会发），1513-1516 清空 tune_dns_interface。v2.19.0 确有只写接口名的旧存量，属真实回归，边缘路径维持 P3。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   },
   {
    "id": "fix-regressions-2",
@@ -1411,8 +1411,8 @@
    "verdict": "confirmed",
    "verify_reason": "实测复现：导入 test_review7_g8，renderCards() 内局部 errIds 等价改名后，静态用例报 AssertionError 而 node 行为用例通过；448 以审查注释作切片终点、332 仅查声明存在、694-698 断言源码次序、integration 209-213 只验属性回显属实。534 负向断言属合理守卫，不推翻结论。P3。",
    "duplicate_of": "",
-   "status": "not_done",
-   "commit": ""
+   "status": "fixed",
+   "commit": "7a1de04"
   }
  ],
  "duplicates": [
@@ -1431,5 +1431,15 @@
    "duplicate_of": "security-surface-5",
    "severity": "P3"
   }
- ]
+ ],
+ "disposition": {
+  "updated": "2026-12-31",
+  "by": "v2.21.0 全量审查（review8）修复轮",
+  "commit": "7a1de04",
+  "note": "72 条独立确认（P1 1 / P2 8 / P3 63）在 7a1de04 全部处置；3 条同根因重复（status=duplicate）随根条目一并修复。逐条 status/commit 由 review8 修复轮补齐。",
+  "counts": {
+   "fixed": 72,
+   "duplicate": 3
+  }
+ }
 }
