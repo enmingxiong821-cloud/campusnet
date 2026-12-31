@@ -113,12 +113,16 @@ def test_probe_redirect_to_portal_is_offline(server: str) -> None:
 
 @pytest.mark.parametrize("path", ["/relative", "/nested/relative", "/scheme-relative"])
 def test_relative_portal_redirect_is_absolute(server: str, path: str) -> None:
-    expected = f"{server}/srun_portal_pc?ac_id=1&theme=pro"
+    # 审查 review8 security-surface-6：final_url / detail 只留 scheme://host/path，
+    # 查询串（wlanuserip/ticket 等）被剥掉；detect_portal_url 仍返回完整门户地址。
+    expected = f"{server}/srun_portal_pc"
+    full = expected + "?ac_id=1&theme=pro"
     result = probe_mod.probe(server + path)
     assert not result.online
     assert result.status == "redirected"
     assert result.final_url == expected
-    assert probe_mod.detect_portal_url(server + path) == expected
+    assert "?" not in result.detail
+    assert probe_mod.detect_portal_url(server + path) == full
 
 
 def test_normal_relative_redirect_is_followed(server: str) -> None:

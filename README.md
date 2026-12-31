@@ -346,6 +346,11 @@ python utils/run.py update --download .
 # 生成故障排查包（doctor + 最近事件 + 脱敏设置 + 日志尾部）
 python utils/run.py bundle --out campusnet-bundle.zip
 
+# 整库备份 / 恢复（db-backup 走 sqlite3 backup API，WAL 未 checkpoint 的改动一并带走；
+# 恢复先对备份做完整性检查并原子替换，请先停服务）
+python utils/run.py db-backup --out campusnet-backup.db
+python utils/run.py db-restore campusnet-backup.db
+
 # 桌面一键快捷方式（在桌面生成一个「校园网自连」菜单快捷方式，双击即用）
 python utils/run.py shortcut
 
@@ -857,6 +862,12 @@ Bark、Server酱、PushPlus、企业微信、钉钉、飞书、Telegram、ntfy�
 Windows 上密码原本走 DPAPI（绑当前用户 + 这台机器），所以**只备份
 `database/campusnet.db` 是不够的**，换机后解不开。加 `--passphrase-file` 可以让
 脚本或无人值守方式执行，不必交互输入口令。
+
+同一台机器上整库备份/恢复（含 settings、事件与用量历史）用
+`python utils/run.py db-backup --out campusnet-backup.db` 备份、
+`python utils/run.py db-restore campusnet-backup.db` 恢复（恢复前先停服务）；
+`python utils/run.py doctor` 会用 `PRAGMA quick_check` 检查数据库完整性，库损坏时
+先保留同目录的 `-wal` / `-shm` 再处理。
 
 **怎么用手机 / 平板远程开关机**
 

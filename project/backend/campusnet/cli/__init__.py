@@ -295,7 +295,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     fo = p_failover.add_mutually_exclusive_group()
     fo.add_argument("--status", action="store_true", help="只查看出口（默认行为）")
-    fo.add_argument("--switch", default="", metavar="网卡|IP", help="切到指定网卡（名称或本机 IPv4）")
+    # 审查 review8 cli-api-7：默认值改用 None——--switch '' 与「没给 --switch」必须可分，
+    # 显式空串/空白由 cmd_failover 按参数错退 2，不再落到只读 status 分支。
+    fo.add_argument("--switch", default=None, metavar="网卡|IP", help="切到指定网卡（名称或本机 IPv4）")
     fo.add_argument("--auto", action="store_true", help="按 --primary/--backup 探测结果自动选主/备")
     fo.add_argument("--restore", action="store_true", help="按切换前保存的度量恢复")
     p_failover.add_argument("--primary", default="", help="自动模式的主用网卡名关键字")
@@ -548,7 +550,9 @@ def build_parser() -> argparse.ArgumentParser:
         "quality", help="网络质量：延迟 / 抖动 / 丢包 / DNS / 门户往返采样与历史"
     )
     p_quality.add_argument("--json", action="store_true", help="输出 JSON")
-    p_quality.add_argument("--history", type=int, default=0, help="只看最近 N 条历史，不重新采样")
+    # 审查 review8 cli-api-5：默认值是 None 而不是 0——显式 --history 0 以前被当成假，
+    # 落进采样分支去真实探测并写库；现在 0/负数由 cmd_quality 按参数错退 2。
+    p_quality.add_argument("--history", type=int, default=None, help="只看最近 N 条历史，不重新采样")
     p_quality.add_argument(
         "--watch",
         type=int,

@@ -26,8 +26,11 @@ repo_root=$(git rev-parse --show-toplevel) || exit 0
 # Store 占位 python3 也过得了 command -v，一跑就打印「Python was not found」并退出
 # 9009，会被选成扫描器，钩子每次提交都误报「疑似敏感内容」。与 install.sh 同口径：
 # 候选必须真的跑得起来且是 Python 3.10+ 才收下，否则继续试下一个候选。
+# 审查 ops-platform-5：Windows 只装了 py 启动器（没把 python 加进 PATH）时，
+# 候选漏了 py 会让敏感扫描整段跳过、pre-commit 框架的 scan 钩子直接失败；
+# py 与其他候选一样跑版本校验，避免 py 指向 3.9 时误选。
 python_bin=""
-for candidate in python3 python; do
+for candidate in python3 python py; do
     if ! command -v "$candidate" >/dev/null 2>&1; then
         continue
     fi
@@ -56,7 +59,7 @@ run_sensitive_scan() {
 case "$mode" in
     ruff)
         if [ -z "$python_bin" ]; then
-            echo "❌ 未找到 python3 / python（3.10+），无法运行 ruff 静态检查。" >&2
+            echo "❌ 未找到 python3 / python / py（3.10+），无法运行 ruff 静态检查。" >&2
             exit 1
         fi
         cd "$repo_root" || exit 1
@@ -64,7 +67,7 @@ case "$mode" in
         ;;
     profiles)
         if [ -z "$python_bin" ]; then
-            echo "❌ 未找到 python3 / python（3.10+），无法校验厂商规则。" >&2
+            echo "❌ 未找到 python3 / python / py（3.10+），无法校验厂商规则。" >&2
             exit 1
         fi
         cd "$repo_root" || exit 1
@@ -86,10 +89,10 @@ if [ -n "$python_bin" ]; then
     fi
 else
     if [ "$mode" = "scan" ]; then
-        echo "❌ 未找到 python3 / python（3.10+），无法执行敏感内容扫描。" >&2
+        echo "❌ 未找到 python3 / python / py（3.10+），无法执行敏感内容扫描。" >&2
         exit 1
     fi
-    echo "⚠️  未找到 python3 / python，跳过敏感内容扫描；请勿在无法扫描时提交凭据。" >&2
+    echo "⚠️  未找到 python3 / python / py，跳过敏感内容扫描；请勿在无法扫描时提交凭据。" >&2
 fi
 
 # 2) 空白错误：尾随空格 / 冲突标记（<<<<<<< ======= >>>>>>>）。只给 git hook 用。

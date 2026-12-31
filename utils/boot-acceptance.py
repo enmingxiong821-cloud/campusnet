@@ -36,6 +36,22 @@ from campusnet.storage import Store  # noqa: E402
 ONLINE_STATES = ("online", "logged_in")
 
 
+def _is_no_login_carrier(st: object) -> bool:
+    """载体是否是「无需登录」语义（计划任务 / 系统级单元 / LaunchDaemon）。
+
+    审查 ops-platform-4：启动文件夹、XDG autostart、LaunchAgent 都要有人登录
+    才会拉起；只看 installed/effective 会把「登录后自启」当「来电自启」验收通过。
+    BootStatus.no_login 是首选判据；旧对象/桩没有该字段时再从 detail 兜底识别
+    （真正的「无需登录」载体 detail 必带「无需登录」，登录后载体的说明里会带
+    「登录后」或只是「XDG 登录自启动」，两者不会混淆）。
+    """
+    explicit = getattr(st, "no_login", None)
+    if isinstance(explicit, bool):
+        return explicit
+    detail = str(getattr(st, "detail", ""))
+    return "无需登录" in detail and "登录后" not in detail
+
+
 def check_boot_entry() -> tuple[bool, str]:
     st = bootstart_mod.status()
     if not st.supported:
@@ -44,6 +60,12 @@ def check_boot_entry() -> tuple[bool, str]:
         return False, "未安装开机启动项"
     if not st.effective:
         return False, f"已安装但本机不会执行：{st.detail}"
+    if not _is_no_login_carrier(st):
+        hint = bootstart_mod.unattended_hint()
+        detail = f"只装了登录后自启，不满足「无需登录」：{st.detail}"
+        if hint:
+            detail += f"；{hint}"
+        return False, detail
     return True, st.detail or f"已注册（{st.path or '计划任务'}）"
 
 

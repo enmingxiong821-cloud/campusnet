@@ -2,6 +2,7 @@
 library;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import 'api.dart';
 import 'store.dart';
@@ -199,10 +200,20 @@ class _SetupPageState extends State<SetupPage> {
           const SizedBox(height: 16),
           TextField(
             controller: _pairController,
-            keyboardType: TextInputType.number,
+            // 审查 review8 extension-mobile-2：后端配对码是 Crockford base32（10 个数字 + 22 个
+            // 大写字母，6 位码约 99.9% 含字母）。原先 TextInputType.number 在 Android 上只弹
+            // 纯数字软键盘，字母打不出来，配对入口基本不可用。改用普通文本键盘并关闭纠错/联想，
+            // 输入时自动大写、只保留字母数字（与 index.html 的 /^[A-Z0-9]{1,32}$/ 同字符集）。
+            keyboardType: TextInputType.text,
+            autocorrect: false,
+            enableSuggestions: false,
+            textCapitalization: TextCapitalization.characters,
+            inputFormatters: [
+              FilteringTextInputFormatter.allow(RegExp(r'[A-Za-z0-9]')),
+            ],
             decoration: const InputDecoration(
               labelText: '配对码（可选）',
-              hintText: '6 位数字',
+              hintText: '6 位字母/数字（大小写不敏感）',
               helperText: '电脑控制台点「生成配对码」拿到。留空则进控制台后再登录',
               border: OutlineInputBorder(),
             ),

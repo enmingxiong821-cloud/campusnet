@@ -84,7 +84,15 @@ BAD_STATUSES = ("FAIL", "INCONCLUSIVE", "ERROR")
 SID_RE = re.compile(r"\bS-1-\d+(?:-\d+){2,}\b")
 # 审查 detection-audit-4：用户名段允许空格，必须匹配到下一个路径分隔符为止
 # （旧实现 [^\s] 遇到 `C:\Users\Alice Smith\` 只脱掉 Alice，Smith 原样泄露）。
-WINDOWS_USERS_RE = re.compile(r"(?i)([A-Za-z]:[\\/]+Users[\\/]+)[^\\/\r\n\"'<>]+")
+# 审查 detection-audit-2（review8）：空格分段加终止约束（`(?!\S*[:：])` 后面跟字段
+# 标签 `状态:` 的分段不吞），账号后必须是路径分隔符/行尾/标点，不再把行内后续文本
+# （`C:\Users\alice 状态: 就绪` 的 `状态`）一并当用户名吃掉。
+_USERS_TAIL = r"(?=$|[\\/\s\"'<>.,;:!?()\[\]{}，。；：！？）])"
+WINDOWS_USERS_RE = re.compile(
+    r"(?i)([A-Za-z]:[\\/]+Users[\\/]+)"
+    r"[^\\/\r\n\"'<>:：\s,;]+(?: (?!\S*[:：])[^\\/\r\n\"'<>:：\s,;]+)*"
+    + _USERS_TAIL
+)
 UNIX_USERS_RE = re.compile(r"(?i)(/home/|/Users/)[^/\r\n\"'<>]+")
 # 审查 detection-audit-4：schtasks XML 的 <User_Id>/<UserId>/<Author> 里是 HOST\user，
 # 路径规则不覆盖；显式脱敏反斜杠后的账号名（用户名允许空格，到标签结束）。
@@ -95,18 +103,34 @@ WINDOWS_ACCOUNT_XML_RE = re.compile(
 # 审查 detection-audit-4（review7）：账号名允许空格——/RU "DOMAIN\Alice Smith" 的
 # 账号到引号为止，未加引号时到空白/引号/斜杠/行尾分隔符为止（旧实现在空格处截断，
 # 后半段 Smith 原样泄露）。
+# 审查 detection-audit-2（review8）：空格分段只吃到「后面跟字段标签
+# （`状态:` 等）」之前，`运行身份: CORP\Alice 状态: 就绪` 不再吞掉后续字段。
 WINDOWS_ACCOUNT_CONTEXT_RE = re.compile(
     r"(?i)((?:/RU\s+|\u8fd0\u884c\u8eab\u4efd[:\uff1a]?\s*)[\"']?[^\s<>\\\"']+\\)"
-    r"([^\s<>\"'\\/]+(?: [^\s<>\"'\\/]+)*)"
+    r"([^\s<>\"'\\/:：,;]+(?: (?!\S*[:：])[^\s<>\"'\\/:：,;]+)*)"
+)
+# 审查 detection-audit-6（review8）：schtasks /query /v /fo list 把账号名写在
+# 「作为用户运行: <user>」「Run As User: <user>」「登录身份: <user>」行（S4U 任务
+# 只有裸用户名、没有 DOMAIN\ 前缀），旧规则要求账号前有 \ 或 /，裸账号名原样泄露。
+# 带域（DOMAIN\user）时连域一起脱敏；后面的 `状态:` 等字段不吞。
+WINDOWS_RUNAS_USER_RE = re.compile(
+    r"(?i)((?:\u4f5c\u4e3a\u7528\u6237\u8fd0\u884c|Run As User|\u767b\u5f55\u8eab\u4efd)"
+    r"\s*[:：]\s*[\"']?)"
+    r"(?:[^\s<>\"'\\/:：,;]+[\\/]+)?"
+    r"([^\s<>\"'\\/:：,;]+(?: (?!\S*[:：])[^\s<>\"'\\/:：,;]+)*)"
 )
 # 通用 DOMAIN\user：全大写域名 + 含小写字母的账号名，仅匹配独立的单段反斜杠对，
 # 不碰注册表/路径（HKLM\SYSTEM 全大写且多段反斜杠、C:\Windows\System32\... 多段）。
 # 审查 detection-audit-4（review7）：账号允许单个空格分段（DOMAIN\Alice Smith 整体
-# 脱敏），结尾 lookahead 放宽到分隔符/行尾。
+# 脱敏）。
+# 审查 detection-audit-2（review8）：尾随边界收回归负向——账号名后不得紧跟反斜杠
+# 或单词字符（`Windows NT\CurrentVersion\...`、`SYSTEM\CurrentControlSet\Control`
+# 这类多段注册表路径不再命中），也不得在半截账号处停下（空格后仍接
+# `单词\` 时回退）；`Windows NT\` 产品键名显式排除（行尾也不误伤）。
 WINDOWS_DOMAIN_ACCOUNT_RE = re.compile(
-    r"(?<![\\A-Za-z0-9_])([A-Z][A-Z0-9_-]*\\)"
-    r"([A-Za-z](?=[A-Za-z0-9_.-]*(?: [A-Za-z0-9_.-]+)*[a-z])[A-Za-z0-9_.-]*(?: [A-Za-z0-9_.-]+)*)"
-    r"(?=[\\\s\"'<>.,;:!?()\[\]{}，。；：！？）]|$)"
+    r"(?<!(?i:Windows) )(?<![\\A-Za-z0-9_])([A-Z][A-Z0-9_-]*\\)"
+    r"([A-Za-z](?=[A-Za-z0-9_.-]*(?: [A-Za-z0-9_.-]+)*[a-z])[A-Za-z0-9_.-]*(?: (?!\S*[:：])[A-Za-z0-9_.-]+)*)"
+    r"(?![\\A-Za-z0-9_.-])(?! [A-Za-z0-9_.-]+[\\/])"
 )
 
 
@@ -222,6 +246,7 @@ class Redactor:
             (UNIX_USERS_RE, r"\1<user>"),
             (WINDOWS_ACCOUNT_XML_RE, r"\1<user>"),
             (WINDOWS_ACCOUNT_CONTEXT_RE, r"\1<user>"),
+            (WINDOWS_RUNAS_USER_RE, r"\1<user>"),
             (WINDOWS_DOMAIN_ACCOUNT_RE, r"\1<user>"),
         ]
         # 用环境里的真实账号名兜住裸 DOMAIN\user / HOST\user：仅替换紧跟在 \ 或 /
@@ -249,8 +274,10 @@ class Redactor:
                 repl_text = str(repl)
                 # 审查 detection-audit-5（review7）：替换模板（如 \9 引用不存在的分组）
                 # 只在 sub() 时才抛 re.error，必须在配置加载期试跑一次拦成配置错误退出 2。
+                # 审查 detection-audit-1（review8）：`\g<name>` 引用不存在的命名组时
+                # CPython 抛的是 IndexError（不是 re.error），同样要拦成配置错误。
                 compiled.sub(repl_text, "")
-            except (TypeError, ValueError, re.error) as exc:
+            except (TypeError, ValueError, re.error, IndexError) as exc:
                 _config_error(f"目标档案 redact.extra 非法：{item!r} ({exc})")
             self.patterns.append((compiled, repl_text))
 
@@ -260,9 +287,10 @@ class Redactor:
         for pattern, repl in self.patterns:
             try:
                 text = pattern.sub(repl, text)
-            except re.error:
+            except (re.error, IndexError):
                 # 审查 detection-audit-5（review7）：__init__ 已校验 repl 模板，这里只做
                 # 兜底，不让坏模板在写证据/底稿中途抛 traceback。
+                # 审查 detection-audit-1（review8）：\g<name> 的 IndexError 同样兜底。
                 continue
         return text
 

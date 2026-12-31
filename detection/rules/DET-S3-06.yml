@@ -1,0 +1,30 @@
+id: DET-S3-06
+title: 华为 AC / 旧 Dr.COM ePortal ACSetting 登录提交（c=ACSetting + a=Login）
+status: experimental
+author: campusnet detection engineering
+date: 2026/12/31
+description: 'eportal.login()（经典 ACSetting 协议）发 POST /eportal/?c=ACSetting&a=Login&protocol=...&wlanuserip=...，
+  表单固定带 DDDDD=<账号>&upass=<密码>&R1/R2/R3/R6/para/0MKKey；stealth.opener_headers() 只带 UA/Accept/Accept-Language，
+  Accept-Encoding 是 urllib 默认的 identity。这是产品第四种登录协议（审查 detection-audit-3），
+  与 DET-S3-01/02/03/04/05 同构：method + path 后缀 + query 固定键 + 表单字段交叉。'
+references:
+- https://attack.mitre.org/techniques/T1071/001/
+tags:
+- attack.command_and_control
+- attack.t1071.001
+logsource:
+  category: web
+  product: proxy
+detection:
+  selection_login:
+    method: POST
+    path|endswith: /eportal/
+    query|contains|all:
+    - c=ACSetting
+    - a=Login
+    body|contains: DDDDD=
+  condition: selection_login
+falsepositives:
+- 浏览器正常登录华为 AC / 旧 Dr.COM 的 ACSetting 门户
+- 门户页面表单直提交的脚本化测试工具
+level: medium

@@ -47,6 +47,10 @@ class BootStatus:
     #: 这个载体在本机是否真的会拉起服务。装了但不会生效（没有桌面会话的 XDG、
     #: 没开 systemd 的 WSL）必须和「已开启」区分开，否则用户重启后才发现没联网。
     effective: bool = True
+    #: 载体是否是「无需登录」语义：只有 Windows 计划任务、/etc/systemd/system
+    #: 系统单元、/Library/LaunchDaemons 的 LaunchDaemon 为 True；启动文件夹、
+    #: XDG autostart、LaunchAgent 都是登录后才拉起（审查 ops-platform-4）。
+    no_login: bool = False
 
     def as_dict(self) -> dict[str, object]:
         return {
@@ -57,6 +61,7 @@ class BootStatus:
             "platform": platform_name(),
             "success": self.success,
             "effective": self.effective,
+            "no_login": self.no_login,
         }
 
 
@@ -833,6 +838,22 @@ def _write_entry(path: Path, text: str) -> None:
             pass
 
 
+def _ensure_data_root() -> str | None:
+    """写 Linux/macOS 载体前确保数据目录 ROOT 存在（审查 ops-platform-1）。
+
+    单文件冻结版的 ROOT 是 data_home()（Linux ~/.local/share/campusnet、
+    macOS ~/Library/Application Support/campusnet），新机器上还没跑过 setup/serve
+    时它并不存在；而 systemd 单元的 WorkingDirectory、plist 的 WorkingDirectory
+    只带路径不负责创建目录，目录缺失时 systemd 直接 CHDIR 失败、launchd 报
+    EX_CONFIG，开机自启会静默失效。失败返回错误字符串，成功（含已存在）返回 None。
+    """
+    try:
+        ROOT.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        return f"{type(exc).__name__}: {exc}"
+    return None
+
+
 def _run_quiet(args: list[str]) -> tuple[bool, str]:
     """跑一条系统命令并合并输出；失败不抛，交给调用方决定怎么报。"""
     kwargs: dict[str, Any] = {}
@@ -864,6 +885,14 @@ def install(
     name = platform_name()
     if name not in ("windows", "linux", "darwin"):
         return BootStatus(False, False, None, f"不支持的平台：{name}", False)
+    if mode != "task" and password:
+        # 审查 review8 security-core-1：只有计划任务模式（mode="task"）的 register_task
+        # 才会把账户密码交给任务计划程序；auto 模式（及默认载体）用不到密码，
+        # 但 auto 重注册分支会把传入的密码经 register_task → Register-ScheduledTask
+        # -Password 消费掉。这里直接拒绝，别让密码在非 task 模式下被静默使用。
+        return BootStatus(
+            True, False, None, "auto 模式不接受账户密码（仅 --mode task 使用）", False
+        )
     path = entry_path()
     try:
         launch_args(host, port)
@@ -990,9 +1019,25 @@ def install(
             return BootStatus(
                 True, False, launcher, detail + launcher_note, False, effective=False
             )
-        return BootStatus(True, True, None, detail + launcher_note, True, effective=False)
+        # 审查 ops-platform-6：启动文件夹登录脚本写入成功时它在本机确实会拉起服务
+        # （登录后），与「无计划任务」分支（上面的启动文件夹路径）口径一致；
+        # 计划任务被禁用/状态未知只是「开机即用」不成立，不等于不会生效。
+        return BootStatus(True, True, None, detail + launcher_note, True, effective=True)
     systemctl = shutil.which("systemctl") if name == "linux" else None
     desktop_note = ""
+    if name in ("linux", "darwin"):
+        # 审查 ops-platform-1：载体里的 WorkingDirectory / Path 指向 ROOT，写之前
+        # 先把它建出来，否则冻结版新机上开机自启会静默失效。
+        root_error = _ensure_data_root()
+        if root_error is not None:
+            return BootStatus(
+                True,
+                False,
+                path,
+                f"无法创建数据目录 {ROOT}：{root_error}；未写入自启动载体"
+                "（载体里的工作目录指向该目录，目录不存在时开机启动会失败）",
+                False,
+            )
     try:
         if name == "windows":
             _write_entry(path, windows_launcher_text(host, port))
@@ -1190,6 +1235,7 @@ def _linux_system_unit_status() -> BootStatus | None:
             "系统级单元存在，但无法确认启用状态：未找到 systemctl",
             True,
             effective=False,
+            no_login=True,
         )
     ok, message = _run_quiet([systemctl, "is-enabled", SYSTEMD_UNIT])
     enabled = ok and message.strip() == "enabled"
@@ -1205,7 +1251,9 @@ def _linux_system_unit_status() -> BootStatus | None:
         detail = "系统级 systemd 单元正在运行，但未设为开机启用（sudo systemctl enable campusnet）"
     else:
         detail = f"系统级单元存在但未确认启用：{message or active_message}"
-    return BootStatus(True, enabled or active, unit, detail, True, effective=enabled)
+    return BootStatus(
+        True, enabled or active, unit, detail, True, effective=enabled, no_login=True
+    )
 
 
 def _macos_daemon_status() -> BootStatus | None:
@@ -1222,6 +1270,7 @@ def _macos_daemon_status() -> BootStatus | None:
             "已安装系统级 LaunchDaemon，但未找到 launchctl，无法确认加载状态",
             True,
             effective=False,
+            no_login=True,
         )
     ok, message = _run_quiet([launchctl, "print", f"system/{LAUNCHDAEMON_LABEL}"])
     if ok:
@@ -1232,6 +1281,7 @@ def _macos_daemon_status() -> BootStatus | None:
             "已启用系统级 LaunchDaemon（开机即运行，无需登录）",
             True,
             effective=True,
+            no_login=True,
         )
     return BootStatus(
         True,
@@ -1240,6 +1290,7 @@ def _macos_daemon_status() -> BootStatus | None:
         f"已安装系统级 LaunchDaemon，但当前未加载：{message or 'launchctl print 失败'}",
         True,
         effective=False,
+        no_login=True,
     )
 
 
@@ -1291,6 +1342,7 @@ def status() -> BootStatus:
             detail,
             True,
             effective=effective,
+            no_login=True,
         )
     if name == "linux":
         # 审查 P2-54：系统级单元（开机即运行）优先于用户级载体。
@@ -1572,7 +1624,18 @@ def verify() -> tuple[bool, str]:
             if system_verify[0]:
                 return system_verify
         unit = _linux_unit_path()
+        desktop = _linux_desktop_path()
+        xdg_verify = (
+            False,
+            "已写入 XDG 登录自启动（登录后才会运行），不能证明无需登录；"
+            f"{unattended_hint()}",
+        )
         if not unit.exists():
+            # 审查 ops-platform-7：与 status() 对齐——系统单元没生效、用户单元也没装，
+            # 但 XDG autostart 在时 status 报「已注册 XDG 登录自启动」；verify 不能
+            # 反过来劝人启用系统单元（会和 XDG 双载体抢实例锁）。
+            if desktop.exists():
+                return xdg_verify
             if system_verify is not None:
                 # 只有系统级载体：如实报它的验证结论（与以前一致）。
                 return system_verify
@@ -1589,6 +1652,10 @@ def verify() -> tuple[bool, str]:
         )
         enabled = ok_enabled and enabled_out.strip() == "enabled"
         if not enabled:
+            # status() 在用户单元未启用、旧 XDG 载体还在时如实报 desktop（1330-1337 行），
+            # verify 同口径：别让用户去启用 unit 与 XDG 双载体并存、各拉一份服务。
+            if desktop.exists():
+                return xdg_verify
             tail = enabled_out.strip() or "未确认"
             return False, (
                 f"systemd 用户单元未启用：{tail}——执行 "

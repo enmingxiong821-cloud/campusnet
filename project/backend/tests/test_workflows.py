@@ -350,6 +350,11 @@ def test_secrets_history_scan_covers_same_patterns_as_current_check() -> None:
         r"\.apk$",
         r"\.aab$",
         r"(^|/)(_tmp|交付文件|协作记忆)/",
+        # dev-process-3：本机私有敏感标识清单只留本地，git add -f 也要拦下。
+        r"(^|/)utils/local_sensitive\.txt$",
+        # storage-config-4：浏览器登录失败截图（database/logs/ 与 *-fail-*.png）。
+        r"(^|/)database/logs/",
+        r"-fail-.*\.png$",
     ]
     current_start = text.index("检查敏感文件是否被提交")
     history_start = text.index("检查数据库与密钥是否可恢复")
@@ -622,7 +627,9 @@ def test_release_verify_covers_every_ci_job_gate() -> None:
         ],
         "console-browser": [
             "python -m playwright install --with-deps chromium",
-            "python -m pytest project/backend/tests/test_console_browser.py -q",
+            # tests-quality-1：同一步已装 Chromium 且设 CAMPUSNET_BROWSER_CHANNEL，
+            # 一并收集 test_review7_g8.py（768px 浏览器回归不再永远 skip）。
+            "python -m pytest project/backend/tests/test_console_browser.py project/backend/tests/test_review7_g8.py -q",
         ],
         "extension": [
             "node --check project/frontend/extension/background.js",
@@ -666,6 +673,12 @@ def test_release_verify_covers_every_ci_job_gate() -> None:
             str(step.get("env", {}).get("CAMPUSNET_BROWSER_CHANNEL")) == "chromium"
             for step in browser
         ), f"{label} 的 test_console_browser.py 步骤缺 CAMPUSNET_BROWSER_CHANNEL=chromium"
+        # tests-quality-1：test_review7_g8.py 的浏览器回归依赖同一环境变量，
+        # 必须与 test_console_browser.py 在同一步里收集，否则缺变量永远 skip。
+        assert any(
+            "project/backend/tests/test_review7_g8.py" in str(step.get("run", ""))
+            for step in browser
+        ), f"{label} 的浏览器步骤缺 test_review7_g8.py"
 
 
 def test_contributing_redline_lists_collab_memory_like_agents() -> None:
@@ -1099,3 +1112,40 @@ def test_ci_coverage_comment_matches_recorded_measurement_not_stale_snapshot() -
     archive = (ROOT / "doc/工作状态存档.md").read_text(encoding="utf-8")
     assert "92.73%（20867 语句 / 1517 未覆盖）" in archive, "存档 review6 记录应与注释口径一致"
 
+
+
+def test_archive_header_updated_date_matches_last_numbered_section() -> None:
+    """docs-consistency-4：工作状态存档头部「更新时间」必须等于最后一节标题里的日期。
+
+    头部曾停在 2026-12-23（2.3.0 轮），文件末尾却已有 2026-12-31 的第 66 节；
+    读者按头部判断新鲜度会误以为 v2.4.0–v2.21.0 都不在档。
+    """
+    text = (ROOT / "doc/工作状态存档.md").read_text(encoding="utf-8")
+    header = re.search(r"^更新时间：(\d{4}-\d{2}-\d{2})\s*$", text, re.M)
+    assert header, "存档头部缺「更新时间：YYYY-MM-DD」"
+    dates = re.findall(r"^## [零一二三四五六七八九十百]+、(\d{4}-\d{2}-\d{2})", text, re.M)
+    assert dates, "存档里找不到编号章节标题"
+    assert header.group(1) == dates[-1], (
+        f"头部更新时间 {header.group(1)} 与最后一节日期 {dates[-1]} 不一致"
+    )
+
+
+def test_gitignore_ignores_pem_files_like_ci_gate() -> None:
+    """dev-process-4：.gitignore 必须忽略 *.pem，与 CI 的 \\.pem$ 门禁同口径。"""
+    gitignore = (ROOT / ".gitignore").read_text(encoding="utf-8")
+    lines = [line.strip() for line in gitignore.splitlines()]
+    assert "*.pem" in lines, ".gitignore 密钥段缺 *.pem"
+    assert not any(line.startswith("!") and "pem" in line for line in lines), (
+        "*.pem 不能被反选"
+    )
+    git = shutil.which("git")
+    if git is None:
+        pytest.skip("没有 git，跳过 git check-ignore 实跑")
+    for name in ("foo.pem", "release.pem"):
+        proc = subprocess.run(
+            [git, "check-ignore", "--no-index", "--quiet", "--", name],
+            cwd=str(ROOT),
+            capture_output=True,
+            timeout=30,
+        )
+        assert proc.returncode == 0, f"{name} 应被 .gitignore 忽略"

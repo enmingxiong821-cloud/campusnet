@@ -413,7 +413,8 @@ def test_auto_install_disabled_task_keeps_and_rewrites_launcher(
     result = boot_mod.install(host="127.0.0.1", port=2268)
 
     assert result.installed is True
-    assert result.effective is False
+    # 审查 ops-platform-6：启动文件夹脚本写入成功 → 登录后仍会拉起，effective=True
+    assert result.effective is True
     assert "禁用" in result.detail
     assert "保留" in result.detail
     assert launcher.exists()
@@ -434,7 +435,8 @@ def test_auto_install_disabled_task_creates_launcher_when_missing(
     result = boot_mod.install(host="127.0.0.1", port=2268)
 
     assert result.installed is True
-    assert result.effective is False
+    # 审查 ops-platform-6：启动文件夹脚本写入成功 → 登录后仍会拉起，effective=True
+    assert result.effective is True
     assert "禁用" in result.detail
     assert "补写" in result.detail
     launcher = boot_mod._windows_launcher_path()
@@ -459,7 +461,8 @@ def test_auto_install_unknown_task_state_keeps_launcher(
     result = boot_mod.install(host="127.0.0.1", port=2268)
 
     assert result.installed is True
-    assert result.effective is False
+    # 审查 ops-platform-6：启动文件夹脚本写入成功 → 登录后仍会拉起，effective=True
+    assert result.effective is True
     assert "无法确认" in result.detail
     assert launcher.exists()
     assert "2268" in launcher.read_text(encoding="utf-8")

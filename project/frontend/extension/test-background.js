@@ -3102,6 +3102,164 @@ function probeWith(fetchImpl) {
       });
     }
 
+    /* ==================================================================
+       review8 G8_ext_mobile 回归用例（extension-mobile-1/3/4）
+       ================================================================== */
+
+    describe('⑰ review8 G8_ext_mobile：probeOnce 只在重定向后判门户 URL、classify 停留登录页终局规则、no_portal 告警去重');
+
+    console.log('\n[extension-mobile-1：probeOnce 只在真的重定向后按 URL 判门户（对齐后端 probe.py）]');
+    {
+      const probeWith = (fetchImpl, url = 'http://probe.test/x') => {
+        const { api } = loadBackground({ data: {} }, fetchImpl);
+        return api.probeOnce(url);
+      };
+
+      // 自定义探测地址自身含 portal/auth 字样、响应 200 且 resp.url === 请求 URL、正文正常：
+      // 未发生重定向，不能再被 URL 特征恒判 portal_page（与后端 probe.py 同口径）。
+      const portalUrlNoRedirect = await probeWith(async (url) => ({
+        ok: true, status: 200, url, text: async () => 'OK',
+      }), 'http://probe.test/portal/ok');
+      check('自定义 URL 含 portal 字样、200 无重定向正文正常 → online true', () => {
+        eq(portalUrlNoRedirect.online, true, 'online');
+        eq(portalUrlNoRedirect.status, 'online', 'status');
+      });
+
+      const authUrlNoRedirect = await probeWith(async (url) => ({
+        ok: true, status: 200, url, text: async () => 'welcome',
+      }), 'http://probe.test/auth/login');
+      check('自定义 URL 含 auth/login 字样、200 无重定向正常正文 → online true', () => {
+        eq(authUrlNoRedirect.online, true, 'online');
+        eq(authUrlNoRedirect.status, 'online', 'status');
+      });
+
+      const detectPortal = await probeWith(async (url) => ({
+        ok: true, status: 200, url, text: async () => 'success',
+      }), 'http://detectportal.firefox.com/success.txt');
+      check('Firefox 官方探针 detectportal.firefox.com/success.txt 回 200 success → online true', () => {
+        eq(detectPortal.online, true, 'online');
+        eq(detectPortal.status, 'online', 'status');
+      });
+
+      // 真重定向到门户 URL（resp.redirected=true 或最终地址与请求地址不同）仍判 portal_page。
+      const redirectedPortal = await probeWith(async () => ({
+        ok: true, status: 200, redirected: true,
+        url: 'http://portal.example/login', text: async () => 'welcome',
+      }));
+      check('对照：redirected=true 重定向到门户 URL → 仍判 portal_page', () => {
+        eq(redirectedPortal.online, false, 'online');
+        eq(redirectedPortal.status, 'portal_page', 'status');
+      });
+
+      const finalUrlChanged = await probeWith(async () => ({
+        ok: true, status: 200, url: 'http://portal.example/login', text: async () => 'welcome',
+      }));
+      check('对照：resp.url 与请求地址不同（重定向落点）且是门户 URL → 仍判 portal_page', () => {
+        eq(finalUrlChanged.online, false, 'online');
+        eq(finalUrlChanged.status, 'portal_page', 'status');
+      });
+
+      const bodyPortalNoRedirect = await probeWith(async (url) => ({
+        ok: true, status: 200, url, text: async () => '<html>请登录校园网</html>',
+      }), 'http://probe.test/portal/ok');
+      check('对照：未重定向但正文是门户页 → 仍按正文判 portal_page', () => {
+        eq(bodyPortalNoRedirect.online, false, 'online');
+        eq(bodyPortalNoRedirect.status, 'portal_page', 'status');
+      });
+    }
+
+    console.log('\n[extension-mobile-3：classify 补「提交后仍停留在登录页」终局规则（对齐 portal.py:1073-1081）]');
+    {
+      const loginPage = '<html><body><form><input type="text" name="username">'
+        + '<input type="password" name="password">'
+        + '<button>登录</button></form></body></html>';
+      const stayLogin = probeApi.classify(loginPage, 200, 'http://10.0.0.1/eportal/portal/login');
+      check('登录页 200 判 failed「提交后仍停留在登录页」（不再掉进 2xx 兜底 success）', () => {
+        eq(stayLogin.state, 'failed', 'state');
+        eq(stayLogin.message, '提交后仍停留在登录页', 'message');
+        eq(stayLogin.terminal, false, 'terminal');
+      });
+      const successPage = probeApi.classify('<html><body>认证成功，欢迎使用</body></html>', 200,
+        'http://10.0.0.1/srun_portal_success?ac_id=1');
+      check('success.html 200 判 success「门户跳转到登录成功页」', () => {
+        eq(successPage.state, 'success', 'state');
+        eq(successPage.message, '门户跳转到登录成功页', 'message');
+      });
+      const emptyPortal = probeApi.classify('', 200, 'http://10.0.0.1/eportal/portal/login');
+      check('空 body 200 + 门户 URL 判 failed「提交后仍停留在登录页」', () => {
+        eq(emptyPortal.state, 'failed', 'state');
+        eq(emptyPortal.message, '提交后仍停留在登录页', 'message');
+      });
+      const nonPortal = probeApi.classify('<html>OK</html>', 200, 'http://10.0.0.1/');
+      check('非门户 URL 200 仍按兜底判 success', () => {
+        eq(nonPortal.state, 'success', 'state');
+        eq(nonPortal.message, 'HTTP 200，未匹配到失败标记', 'message');
+      });
+      const portal403 = probeApi.classify('', 403, 'http://10.0.0.1/eportal/portal/login');
+      check('门户 URL 403 也判 failed「提交后仍停留在登录页」', () => {
+        eq(portal403.state, 'failed', 'state');
+        eq(portal403.message, '提交后仍停留在登录页', 'message');
+      });
+    }
+
+    console.log('\n[extension-mobile-4：「未配置门户地址，跳过自动登录」warning 去重（3 轮只写 1 条）]');
+    {
+      const storage = {
+        data: {
+          enabled: true,
+          portalUrl: '',
+          probeUrls: ['http://probe.test/x'],
+          useLocalService: true,
+        },
+      };
+      const { api } = loadBackground(storage, async () => {
+        throw new TypeError('Failed to fetch');
+      });
+      const r1 = await api.checkOnce();
+      const r2 = await api.checkOnce();
+      const r3 = await api.checkOnce();
+      check('门户留空 + 本地服务不可达连跑 3 轮：no_portal 只写 1 条 warning，lastMessage 照常更新', () => {
+        eq(r1.reason, 'no_portal', '第 1 轮 reason');
+        eq(r2.reason, 'no_portal', '第 2 轮 reason');
+        eq(r3.reason, 'no_portal', '第 3 轮 reason');
+        const events = storage.data.events || [];
+        const noPortal = events.filter(e => e.message.includes('未配置门户地址，跳过自动登录'));
+        eq(noPortal.length, 1, '未配置门户地址 warning 条数');
+        eq(noPortal[0].level, 'warning', 'level');
+        eq(noPortal[0].stage, 'login', 'stage');
+        eq(events.filter(e => e.message.includes('探活失败')).length, 1, '探活失败 warning 也只 1 条');
+        truthy(String(storage.data.__state.lastMessage).includes('未放行'), 'lastMessage 照常更新');
+        eq(storage.data.__state.lastServiceLog, 'no_portal', '去重键已持久化');
+      });
+
+      // 探活恢复（online）会清 lastServiceLog，再次掉线应能重新记一条。
+      let online = false;
+      const storage2 = {
+        data: {
+          enabled: true,
+          portalUrl: '',
+          probeUrls: ['http://probe.test/x'],
+          useLocalService: false,
+        },
+      };
+      const { api: api2 } = loadBackground(storage2, async () => {
+        if (online) return { ok: true, status: 200, text: async () => 'OK' };
+        throw new TypeError('Failed to fetch');
+      });
+      await api2.checkOnce();
+      await api2.checkOnce();
+      online = true;
+      await api2.checkOnce();
+      online = false;
+      await api2.checkOnce();
+      await api2.checkOnce();
+      check('探活恢复后再次掉线，no_portal warning 能再记一条（共 2 条）', () => {
+        const msgs = (storage2.data.events || [])
+          .filter(e => e.message.includes('未配置门户地址，跳过自动登录'));
+        eq(msgs.length, 2, '两段掉线各 1 条');
+      });
+    }
+
     console.log(`\n=== 结果：${passed} 通过，${failures.length} 失败 ===\n`);
     for (const [name, s] of groupStats) {
       const mark = s.failed === 0 ? 'OK  ' : 'FAIL';

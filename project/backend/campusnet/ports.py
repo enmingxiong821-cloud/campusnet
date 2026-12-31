@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import socket
 
@@ -137,6 +138,41 @@ def _who_holds(port: int, host: str) -> str:
     return ""
 
 
+def _validate_listen_host(host: str) -> str:
+    """校验监听地址（审查 review8 cli-api-6）：只接受 localhost 与本机可绑定的 IPv4。
+
+    旧实现把 bind 的 gaierror / EADDRNOTAVAIL 在 is_port_free 里统统当成「已被
+    占用」，于是 `--host 'not a host'`、拼错的主机名或不属于本机的 IP 都被报成
+    「端口已被占用」并建议换端口/关程序。这类参数错误换端口解决不了，直接按
+    PortConfigError 说清原因。IPv6 监听地址同样在这里拦（只支持 IPv4）。
+    """
+    text = str(host or "")
+    if _family_for_host(text) == socket.AF_INET6:
+        raise PortConfigError(
+            f"不支持 IPv6 监听地址 {text}：服务目前只支持 IPv4 监听"
+            "（本机用 127.0.0.1，局域网用 0.0.0.0）"
+        )
+    if not text or text.strip() != text:
+        raise PortConfigError(f"监听地址不合法：{host!r}")
+    if text.lower() != "localhost":
+        try:
+            ipaddress.IPv4Address(text)
+        except ValueError:
+            raise PortConfigError(
+                f"不支持的监听地址 {text!r}：只接受 IPv4 地址（如 127.0.0.1 / 0.0.0.0）或 localhost"
+            ) from None
+    # 临时 bind 一次确认这个地址确实属于本机（非本机 IP 会 EADDRNOTAVAIL）；
+    # 这是地址本身不可用，不是「端口被占用」，不能落进 is_port_free 的 False 分支。
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind((text, 0))
+    except OSError as exc:
+        raise PortConfigError(
+            f"监听地址 {text} 不是本机可用的 IPv4 地址：{exc}"
+        ) from exc
+    return text
+
+
 def resolve_ports(
     requested: dict[int, str],
     host: str = "127.0.0.1",
@@ -152,12 +188,10 @@ def resolve_ports(
     `::1` / `::` 这类 IPv6 监听地址在预检能过、bind 阶段却以不透明的
     getaddrinfo failed 退出。resolve_ports 是 serve 的预检入口：遇到 IPv6 监听
     地址直接抛清晰的 OSError（serve 打印 [错误] 后退出 1），明确只支持 IPv4。
+    审查 review8 cli-api-6：非法主机名 / 不属于本机的地址同样属 PortConfigError
+    （不再是 is_port_free 吞错后的「端口已被占用」）。
     """
-    if _family_for_host(host) == socket.AF_INET6:
-        raise PortConfigError(
-            f"不支持 IPv6 监听地址 {host}：服务目前只支持 IPv4 监听"
-            "（本机用 127.0.0.1，局域网用 0.0.0.0）"
-        )
+    _validate_listen_host(host)
     # 审查 cli-api-10：越界端口在此之前会被 is_port_free 判成「已被占用」，
     # 报出「端口 -1 已被占用，建议 --port 19」这种误导信息；入口先按范围拦住。
     for port in requested:

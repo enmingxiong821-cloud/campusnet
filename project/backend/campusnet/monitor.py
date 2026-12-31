@@ -1067,12 +1067,22 @@ class Monitor:
             account.extra_fields.get("wifi_auto_connect") or ""
         ).strip().lower() in ("1", "true", "yes", "on")
         try:
-            check = wifi_mod.ensure_campus_wifi(wanted)
+            # 审查 monitor-concurrency-2：身份检查与自动连回的每一步子进程（probe_ssid /
+            # current_ssid / saved_profiles / scan / connect_to）都传同一个 stop，
+            # 置位后不再发出后续 netsh；旧打桩签名没有 stop 参数时不传。
+            stop = self._loop_stop_event()
+            if stop is not None and stop.is_set():
+                return
+            ensure_kwargs: dict[str, Any] = {}
+            if stop is not None and probe_mod._accepts_stop(wifi_mod.ensure_campus_wifi):
+                ensure_kwargs["stop"] = stop
+            check = wifi_mod.ensure_campus_wifi(wanted, **ensure_kwargs)
+            if stop is not None and stop.is_set():
+                return
             if auto_connect and (not check.ok or not check.ssid):
                 self.emit_progress(
                     account, "wifi", f"尝试连回校园网 Wi-Fi：{check.detail}"
                 )
-                stop = self._loop_stop_event()
                 if stop is not None:
                     check = wifi_mod.connect_campus_wifi(wanted, stop=stop)
                     if stop.is_set():
@@ -1693,11 +1703,21 @@ class Monitor:
         login_account = account
         capport_url = capport_mod.from_extra(account.extra_fields)
         if capport_url and not forced:
-            self.emit_progress(account, "capport", f"查询 Captive Portal API：{capport_url}")
+            self.emit_progress(
+                account,
+                "capport",
+                f"查询 Captive Portal API：{portal._detail_url(capport_url)}",
+            )
+            # 审查 monitor-concurrency-1：把后台循环的停止事件传下去，capport 慢跳转
+            # 链上 stop 能逐跳收手；旧打桩签名没有 stop 参数时不传，保持兼容。
+            fetch_kwargs: dict[str, Any] = {}
+            if probe_mod._accepts_stop(capport_mod.fetch):
+                fetch_kwargs["stop"] = self._loop_stop_event()
             cp = capport_mod.fetch(
                 capport_url,
                 timeout=6.0,
                 insecure=capport_mod.truthy(account.extra_fields.get("capport_insecure")),
+                **fetch_kwargs,
             )
             if cp.ok and cp.captive is False:
                 if self._is_loop_thread():
@@ -1723,7 +1743,11 @@ class Monitor:
                 )
             if cp.ok and cp.captive is True:
                 capport_captive = True
-                portal_note = f"，门户 {cp.user_portal_url}" if cp.user_portal_url else ""
+                portal_note = (
+                    f"，门户 {portal._detail_url(cp.user_portal_url)}"
+                    if cp.user_portal_url
+                    else ""
+                )
                 self.emit_progress(
                     account, "capport", f"Captive Portal API：captive=true{portal_note}"
                 )
@@ -1749,7 +1773,7 @@ class Monitor:
                         self.emit_progress(
                             account,
                             "warn",
-                            f"user-portal-url（{cp.user_portal_url}）与账号门户不同主机，已忽略",
+                            f"user-portal-url（{portal._detail_url(cp.user_portal_url)}）与账号门户不同主机，已忽略",
                         )
             else:
                 self.emit_progress(
@@ -1768,7 +1792,9 @@ class Monitor:
                 login_account.portal_url,
             )
         else:
-            self.emit_progress(account, "probe", f"正在探测 {account.probe_url}")
+            self.emit_progress(
+                account, "probe", f"正在探测 {portal._detail_url(account.probe_url)}"
+            )
             check = self._probe_account(account.probe_url)
             if not check.online and self._loop_stop_requested():
                 # 探活循环被停止指令打断（多目标逐个探测途中）：按提前跳过处理，
@@ -1877,8 +1903,10 @@ class Monitor:
             # 审查 monitor-concurrency-3：确定不走 portal_session 分支后，再写
             # 「探活失败」warning（冷却/日限等待仍由后面的分支按档位去重写一次）。
             if deferred_gate is None:
+                # 审查 security-surface-6：探活 detail（如 'HTTP 302 -> ...'）里的
+                # URL 统一过 portal._detail_url，查询串票据不落进事件表。
                 self._safe_add_event(
-                    f"{account.name}: 探活失败 {check.status} - {check.detail}",
+                    f"{account.name}: 探活失败 {check.status} - {portal._sanitize_exception(check.detail)}",
                     level="warning",
                     stage="probe",
                     state=STATE_OFFLINE,

@@ -277,8 +277,13 @@ async function probeOnce(url, timeoutMs = 5000, depth = 0, canary = undefined) {
         }
       }
       const finalUrl = resp.url || url;
-      // 跟到门户页、或 200 直接吐登录页：都判未放行（后端 portal_page）。
-      if (probeIsPortalUrl(finalUrl) || probeLooksLikePortalBody(body)) {
+      // 审查 review8 extension-mobile-1（对齐后端 probe.py 的 review7 login-protocols-3）：
+      // 只有真的发生了重定向（resp.redirected，或最终地址与请求地址不同）才按 URL 判门户页。
+      // 自定义探测地址自身含 portal/auth/login 等字样时（如 detectportal.firefox.com/success.txt、
+      // 校内 /portal/ 探针），未跳转的正常 200 响应不能再被 URL 特征恒判 portal_page；
+      // 正文门户特征判定保留（200 直接吐登录页仍判未放行）。
+      const redirected = !!resp.redirected || (finalUrl !== '' && finalUrl !== url);
+      if ((redirected && probeIsPortalUrl(finalUrl)) || probeLooksLikePortalBody(body)) {
         return { online: false, status: 'portal_page', detail: `HTTP ${resp.status} 但返回了门户页` };
       }
       // 默认探针核对正文（RFC 8952 canary）：200 空页/劫持页不判在线（后端 captive_unknown）。
@@ -707,6 +712,22 @@ function classify(text, status, url) {
     return { state: 'failed', message: '门户返回登录失败', terminal: false };
   }
 
+  // 审查 review8 extension-mobile-3：与后端 portal.classify_response（portal.py:1073-1081）
+  // 对齐的两条 URL 终局规则。原先这里直接掉进 2xx 兜底判 success，门户对登录 POST
+  // 静默回显登录页（200 且不带「密码错误」等失败文案）时会被记成「登录结果 success」，
+  // 真实原因（仍停留在登录页）被掩盖。顺序同后端：
+  //   1) 先认「跳到了登录成功页」——成功页 URL 常带 portal/login 字样
+  //      （srun_portal_success / login/success.html），先判门户会把正确登录判失败；
+  //   2) 再判「提交后仍停留在门户/登录页」（含空 body 200、回显登录表单等）判 failed；
+  //   3) 最后才是 2xx/3xx 兜底成功。
+  if (looksAlreadyAuthenticated(url)) {
+    return { state: 'success', message: '门户跳转到登录成功页', url, terminal: false };
+  }
+  if (probeIsPortalUrl(url)
+      && [200, 301, 302, 303, 307, 308, 401, 403].includes(status)) {
+    return { state: 'failed', message: '提交后仍停留在登录页', url, terminal: false };
+  }
+
   if (status >= 200 && status < 400) {
     return { state: 'success', message: `HTTP ${status}，未匹配到失败标记`, terminal: false };
   }
@@ -1109,8 +1130,16 @@ async function checkOnce(opts) {
     await saveState();
 
     // 这里才轮到扩展自己的 fetch 登录，此时没有门户地址就无事可做。
+    // 审查 review8 extension-mobile-4：这条 warning 按 state.lastServiceLog 去重（与同函数
+    // 探活失败/缺权限/冷却同款键）。门户留空是合法配置（只探活、登录交给本地服务），
+    // 本地服务又不可达时每轮 alarm 都会走到这里——不去重约 200 分钟就把 maxEvents=200 的
+    // 环形缓冲刷成同一句话。探活恢复、改设置、重置都会清 lastServiceLog，下次仍能再记。
     if (!settings.portalUrl) {
-      await logEvent('warning', 'login', '未配置门户地址，跳过自动登录');
+      if (state.lastServiceLog !== 'no_portal') {
+        await logEvent('warning', 'login', '未配置门户地址，跳过自动登录');
+        state.lastServiceLog = 'no_portal';
+        await saveState();
+      }
       return { online: false, probe, reason: 'no_portal' };
     }
 

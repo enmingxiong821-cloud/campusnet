@@ -7,12 +7,12 @@
 ## 快速验证
 
 ```bash
-python detection/verify_signatures.py          # 20 条 Sigma × 137 条事件夹具
-python detection/network/verify_network.py     # 9 条 HTTP 签名 × 41 条请求 + 6 条 beacon + 9 条 TLS（含 2 条黄金向量）
-python -m pytest detection -q                  # 62 条自测
+python detection/verify_signatures.py          # 21 条 Sigma × 139 条事件夹具
+python detection/network/verify_network.py     # 10 条 HTTP 签名 × 44 条请求 + 6 条 beacon + 9 条 TLS（含 2 条黄金向量）
+python -m pytest detection -q                  # 63 条自测
 ```
 
-预期输出：两个脚本退出码均为 0，末尾打印「全部通过 / 夹具比对：全部匹配」；pytest 62 passed。
+预期输出：两个脚本退出码均为 0，末尾打印「全部通过 / 夹具比对：全部匹配」；pytest 63 passed。
 脚本退出码：0 通过；1 夹具比对/覆盖失败；2 输入或规则有问题（规则目录/夹具缺失、坏 JSON 或非对象夹具行、规则结构校验失败）。
 
 依赖：`PyYAML`（仅规则解析用）。`tshark` 可选，用于从真实抓包提取 JA3/HTTP 字段。
@@ -23,15 +23,15 @@ python -m pytest detection -q                  # 62 条自测
 |---|---|
 | `sigma_lite.py` | Sigma 子集评估器（logsource、字段修饰符、布尔条件、`count() by` 聚合；`|endswith` 支持 `*`/`?` 通配；`validate_rule` 校验 condition 类型/布尔语法并拒绝常量数字） |
 | `verify_signatures.py` | 规则结构校验 + 夹具逐条比对 + 覆盖检查（每条规则至少 1 正例、1 同 logsource 负例） |
-| `rules/DET-S*.yml` | 20 条 Sigma 规则（Windows 主机侧 + Linux/macOS 自启载体 S1-05/S1-06） |
-| `fixtures/events.jsonl` | 137 条事件夹具，`expect` 是期望命中的规则 ID 集合（精确相等） |
+| `rules/DET-S*.yml` | 21 条 Sigma 规则（Windows 主机侧 + Linux/macOS 自启载体 S1-05/S1-06） |
+| `fixtures/events.jsonl` | 139 条事件夹具，`expect` 是期望命中的规则 ID 集合（精确相等） |
 | `network/signatures.json` | 9 条归一化 HTTP 签名（NET-*） |
 | `network/http_fixtures.jsonl` | 41 条请求夹具（与 `fixtures/events.jsonl` 的 web 事件同源） |
 | `network/beacon_fixtures.jsonl` | 6 组时间戳，验证轮询节律 CV 判定 |
 | `network/tls_fixtures.jsonl` | 9 条 TLS 夹具：2 条黄金向量（固定 ClientHello 十六进制 → 期望 JA3 string/hash/SNI）+ 7 条分类夹具（哈希字面量，不随运行时指纹变化） |
 | `network/ja3.py` | 纯标准库 ClientHello 解析 + JA3 计算 + 来源分类（Python 基线列表 + 浏览器基线） |
 | `network/verify_network.py` | HTTP / beacon / TLS 三组回放；HTTP `match` 键白名单 + 值类型校验（未知键、空 match、非字符串数组、坏 `path_re` 直接报错）；`path_suffix` 大小写敏感（与 `portal.rules` 的 content/pcre 一致），`host_suffix` 忽略大小写；`python_baseline.json` 与浏览器基线（chrome/edge/firefox 必须为字符串数组、`_fixture_only` 必须为布尔）一起严格加载 |
-| `network/portal.rules` | 与 NET-* 对应的 Suricata 告警规则（sid 9002001–9003008） |
+| `network/portal.rules` | 与 NET-* 对应的 Suricata 告警规则（sid 9002001–9003009） |
 | `network/browser_baseline.json` | 浏览器 JA3 基线（本机真实抓包，`_fixture_only: false`）；只用于 `browser` 标签，浏览器大版本升级后需重抓 |
 | `network/python_baseline.json` | 实测的 Python/OpenSSL JA3 列表（Python 3.13/OpenSSL 3.0 与 3.11/3.12/OpenSSL 3.5 实测）；用于 `python-ssl` 标签，换大版本后追加 |
 | `test_detection.py` | 工装自测（边界、负对照、聚合阈值、JA3 解析） |
@@ -54,8 +54,9 @@ python -m pytest detection -q                  # 62 条自测
 | S3 认证 | DET-S3-03 | medium | T1071.001 | 锐捷：`InterFace.do?method=pageInfo` / `method=login` + `passwordEncrypt=true`（仅 pageInfo 返回 RSA 公钥的加密分支） |
 | S3 认证 | DET-S3-05 | low | T1071.001 | 锐捷：`InterFace.do?method=login` + `passwordEncrypt=false` + `queryString=`（pageInfo 无 RSA 公钥时的明文分支） |
 | S3 认证 | DET-S3-04 | high | T1071.001 | 认证接口 + 浏览器 UA + `Accept-Encoding: gzip, deflate`（缺 `br`） |
+| S3 认证 | DET-S3-06 | medium | T1071.001 | 华为 AC / 旧 Dr.COM：POST `/eportal/?c=ACSetting&a=Login` + 表单 `DDDDD=` |
 | S4 保活 | DET-S4-01 | low | T1071.001 | python/冻结 exe 10 分钟对同 DestinationIp 建连 >15 次（80/443） |
-| S5 痕迹 | DET-S5-01 | low | T1070.004 | python/冻结 exe 删除 `\Temp\` 下文件（Sysmon 23/26） |
+| S5 痕迹 | DET-S5-01 | low | T1070.004 | python/冻结 exe 删除 `\Temp\` 下文件，或删除 `*-fail-*.png`（过期浏览器失败截图，任意目录；Sysmon 23/26） |
 | S5 痕迹 | DET-S5-02 | medium | T1112 | python/reg.exe/冻结 exe 写 HiberbootEnabled / fDenyTSConnections / NetworkThrottlingIndex / NonBestEffortLimit（powerprep 走 reg add，Sysmon 13 的 Image 是 reg.exe） |
 | S5 痕迹 | DET-S5-03 | low | T1552.001 | 导出 `campusnet-credentials.json`（python/冻结 exe） |
 | S6 传输 | DET-S6-01 | high | T1071.001 | UA 声称浏览器但 TLS 指纹分类为 `python-ssl` |
@@ -72,6 +73,7 @@ python -m pytest detection -q                  # 62 条自测
 | NET-S2-01 | HTTP | 探测域名 + 浏览器 UA + `gzip, deflate`（缺 br） |
 | NET-S3-01 / 02 / 03 / 05 | HTTP | 三类门户登录序列（与 DET-S3-01/02/03/05 同构；NET-S3-05 是锐捷明文分支） |
 | NET-S3-04 | HTTP | 认证接口 + 浏览器 UA + `gzip, deflate`（缺 br） |
+| NET-S3-06 | HTTP | ACSetting 登录（与 DET-S3-06 同构；sid 9003009） |
 | BEACON | 时间序列 | n≥8、中位间隔 2–1800s、间隔 CV < 0.35 → 周期轮询 |
 | TLS-CLASS | JA3 | `ja3 ∈ python_baseline.json ∪ {当前解释器 python_ja3()}` → `python-ssl`；命中 `browser_baseline.json` → `browser`；否则 `unknown` |
 

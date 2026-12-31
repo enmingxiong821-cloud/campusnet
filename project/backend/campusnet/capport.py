@@ -16,7 +16,9 @@ Windows 上纯标准库拿不到 DHCP option 114 的原始报文（需要抓 DHC
 from __future__ import annotations
 
 import json
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from typing import Any
@@ -26,6 +28,42 @@ from .urlsafe import safe_urlsplit
 
 ACCEPT = "application/captive+json"
 MAX_BODY = 64 * 1024
+#: 审查 monitor-concurrency-1：逐跳跟随的上限与总预算，与 probe.MAX_REDIRECTS / 15 秒同口径。
+MAX_REDIRECTS = 5
+TOTAL_BUDGET = 15.0
+
+
+class _RedirectHop(Exception):
+    """内部信号：某一跳收到 3xx，由 fetch 的逐跳循环决定是否继续跟随。"""
+
+    def __init__(self, code: int, location: str) -> None:
+        super().__init__(f"HTTP {code} -> {location}")
+        self.code = code
+        self.location = location
+
+
+class _HopRedirect(urllib.request.HTTPRedirectHandler):
+    """把 3xx 抛回 fetch 的逐跳处理器（审查 monitor-concurrency-1）。
+
+    挂在 probe._build_follow_opener() 的 opener 上时 handler_order=100 先于内置的
+    _HttpOnlyRedirect（500）执行：不在 opener 内部自动跟跳（urllib 默认 10 跳、
+    每跳拿一整份 timeout，最坏 10×6=60 秒以上，期间 stop 完全失效），而是把
+    3xx 变成 _RedirectHop 信号，交给外层循环逐跳检查 stop、总预算与跳数上限。
+    """
+
+    handler_order = 100
+
+    def http_error_302(self, req, fp, code, msg, headers):  # noqa: ANN001, D102
+        location = ""
+        if headers is not None:
+            location = headers.get("Location") or headers.get("URI") or ""
+        try:
+            fp.close()
+        except Exception:  # noqa: BLE001 - 关不关得掉都不影响重定向判定
+            pass
+        raise _RedirectHop(int(code), str(location))
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
 
 @dataclass
@@ -94,8 +132,18 @@ def parse(body: str) -> CapportResult:
     )
 
 
-def fetch(api_url: str, timeout: float = 6.0, insecure: bool = False) -> CapportResult:
-    """GET captive portal API；任何网络/格式错误都折成 ok=False，绝不抛异常。"""
+def fetch(
+    api_url: str,
+    timeout: float = 6.0,
+    insecure: bool = False,
+    stop: Any = None,
+) -> CapportResult:
+    """GET captive portal API；任何网络/格式错误都折成 ok=False，绝不抛异常。
+
+    stop（审查 monitor-concurrency-1）：threading.Event 之类，置位后不再发下一跳。
+    重定向改为逐跳跟随：最多 MAX_REDIRECTS 跳，整条链共用 TOTAL_BUDGET 秒总预算；
+    不再交给 urllib 默认的 10 跳自动跟随（每跳一整份 timeout，最坏 66 秒）。
+    """
     url = (api_url or "").strip()
     try:
         parts = safe_urlsplit(url)
@@ -103,19 +151,57 @@ def fetch(api_url: str, timeout: float = 6.0, insecure: bool = False) -> Capport
         return CapportResult(False, detail="captive API 地址格式非法")
     if parts.scheme.lower() not in ("http", "https") or not parts.netloc:
         return CapportResult(False, detail="captive API 地址必须是 http/https 绝对地址")
+    deadline = time.monotonic() + TOTAL_BUDGET
+    current = url
+    seen = {url}
     try:
         opener = probe_mod._build_follow_opener(insecure)
-        request = urllib.request.Request(
-            url, headers={"Accept": ACCEPT, "Cache-Control": "no-cache"}
-        )
-        with opener.open(request, timeout=timeout) as resp:
-            raw = resp.read(MAX_BODY)
-            body = raw.decode("utf-8", errors="replace")
-            result = parse(body)
-            if result.ok:
-                content_type = (resp.headers.get("Content-Type") or "").split(";")[0].strip()
-                result.detail = f"HTTP {resp.status}" + (f" {content_type}" if content_type else "")
-            return result
+        # 测试打桩的 opener 可能只实现了 open（没有 add_handler）：真实
+        # OpenerDirector 才挂可停止的逐跳重定向处理器。
+        if hasattr(opener, "add_handler"):
+            opener.add_handler(_HopRedirect())
+        for hop in range(MAX_REDIRECTS + 1):
+            if stop is not None and stop.is_set():
+                return CapportResult(False, detail="收到停止指令，已中断 captive API 查询")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return CapportResult(False, detail="captive API 查询超时")
+            request = urllib.request.Request(
+                current, headers={"Accept": ACCEPT, "Cache-Control": "no-cache"}
+            )
+            try:
+                with opener.open(
+                    request, timeout=max(0.05, min(float(timeout), remaining))
+                ) as resp:
+                    raw = resp.read(MAX_BODY)
+                    body = raw.decode("utf-8", errors="replace")
+                    result = parse(body)
+                    if result.ok:
+                        content_type = (resp.headers.get("Content-Type") or "").split(";")[0].strip()
+                        result.detail = f"HTTP {resp.status}" + (
+                            f" {content_type}" if content_type else ""
+                        )
+                    return result
+            except _RedirectHop as hop_exc:
+                status = hop_exc.code
+                if hop_exc.location:
+                    try:
+                        nxt = urllib.parse.urljoin(current, hop_exc.location)
+                        scheme = safe_urlsplit(nxt).scheme.lower()
+                    except ValueError:
+                        return CapportResult(False, detail=f"HTTP {status}")
+                    # 只跟 http/https（ftp:// 等一律拒掉，不发连接），不跟已访问过的
+                    # 地址，跳数到上限就停。
+                    if (
+                        scheme in ("http", "https")
+                        and nxt not in seen
+                        and hop < MAX_REDIRECTS
+                    ):
+                        seen.add(nxt)
+                        current = nxt
+                        continue
+                return CapportResult(False, detail=f"HTTP {status}")
+        return CapportResult(False, detail="跳转超过上限")
     except urllib.error.HTTPError as exc:
         return CapportResult(False, detail=f"HTTP {exc.code}")
     except urllib.error.URLError as exc:

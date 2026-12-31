@@ -368,7 +368,8 @@ def test_windows_auto_install_disabled_task_detail_not_contradictory(
     result = boot_mod.install(port=2268)
 
     assert result.installed is True
-    assert result.effective is False
+    # 审查 ops-platform-6：启动文件夹登录脚本写入成功 → 登录后仍会拉起，effective=True
+    assert result.effective is True
     assert "禁用" in result.detail
     assert "不再写启动文件夹" not in result.detail
     assert "已补写启动文件夹登录脚本" in result.detail
@@ -392,7 +393,8 @@ def test_windows_auto_install_unknown_state_detail_not_contradictory(
     result = boot_mod.install(port=2268)
 
     assert result.installed is True
-    assert result.effective is False
+    # 审查 ops-platform-6：启动文件夹登录脚本写入成功 → 登录后仍会拉起，effective=True
+    assert result.effective is True
     assert "无法确认" in result.detail
     assert "不再写启动文件夹" not in result.detail
     assert "已补写启动文件夹登录脚本" in result.detail

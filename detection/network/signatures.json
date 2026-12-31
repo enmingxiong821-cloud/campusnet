@@ -229,6 +229,32 @@
         "浏览器正常使用锐捷门户",
         "门户 pageInfo 未返回 RSA 公钥时的明文回退"
       ]
+    },
+    {
+      "id": "NET-S3-06",
+      "title": "华为 AC / 旧 Dr.COM ePortal ACSetting 登录提交（c=ACSetting + a=Login + DDDDD）",
+      "attack": [
+        "T1071.001"
+      ],
+      "level": "medium",
+      "match": {
+        "method": [
+          "POST"
+        ],
+        "path_suffix": [
+          "/eportal/"
+        ],
+        "query_contains_all": [
+          "c=ACSetting",
+          "a=Login"
+        ],
+        "body_contains_all": [
+          "DDDDD="
+        ]
+      },
+      "falsepositives": [
+        "浏览器正常登录华为 AC / 旧 Dr.COM 的 ACSetting 门户"
+      ]
     }
   ]
 }

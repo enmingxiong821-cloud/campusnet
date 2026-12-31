@@ -197,6 +197,12 @@ def read_export(path: Path | str) -> dict[str, Any]:
         raise CredentialFileError(f"读不到导出文件：{exc}") from exc
     try:
         envelope = json.loads(raw, parse_constant=_reject_json_constant)
+    except RecursionError as exc:
+        # 审查 review8 storage-config-3：超深嵌套（如 '[' * 200000）的 JSON 让
+        # 解码器抛 RecursionError（RuntimeError 子类，不是 ValueError），以前裸穿透到
+        # CLI 落到通用异常兜底报「错误：RecursionError」退出 1，这里统一转成
+        # CredentialFileError（CLI 退 2）。
+        raise CredentialFileError("导出文件不是合法 JSON：嵌套过深") from exc
     except ValueError as exc:  # 含 json.JSONDecodeError（其子类）
         raise CredentialFileError(f"导出文件不是合法 JSON：{exc}") from exc
     if not isinstance(envelope, dict) or envelope.get("kind") != KIND:
@@ -214,6 +220,11 @@ def import_accounts(
     plain = crypto.decrypt_blob(envelope, passphrase)
     try:
         data = json.loads(plain.decode("utf-8"))
+    except RecursionError as exc:
+        # 审查 review8 storage-config-3：封套能解出口令、但明文是超深嵌套 JSON 时，
+        # json.loads 抛 RecursionError（不是 JSONDecodeError），同样归到
+        # CredentialFileError / ExportError，调用方与 CLI 都不会收到裸异常。
+        raise CredentialFileError("导出内容解析失败：嵌套过深") from exc
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise CredentialFileError(f"导出内容解析失败：{exc}") from exc
     records = data.get("accounts") if isinstance(data, dict) else None

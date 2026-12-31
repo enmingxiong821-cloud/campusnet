@@ -833,13 +833,23 @@ def test_raw_response_times_out_with_diagnostic_message(monkeypatch) -> None:  #
         acceptor.join(timeout=5)
 
 
-def test_raw_response_fails_loudly_when_connect_refused() -> None:
+def test_raw_response_fails_loudly_when_connect_refused(monkeypatch) -> None:  # noqa: ANN001
+    """tests-quality-8：连接失败走显式 fail；打桩 create_connection，不建真 socket 干等。"""
     import test_review6_g1 as g1
 
-    probe = socket.socket()
-    probe.bind(("127.0.0.1", 0))
-    port = probe.getsockname()[1]
-    probe.close()
+    connect_calls: list[tuple[str, int]] = []
+
+    def refuse(address, timeout=None):  # noqa: ANN001, ANN202
+        connect_calls.append((address[0], address[1]))
+        raise ConnectionRefusedError("connection refused")
+
+    monkeypatch.setattr(g1.socket, "create_connection", refuse)
+    started = time.monotonic()
     with pytest.raises(pytest.fail.Exception) as error:
-        g1._raw_response(port, b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
-    assert "连接/发送请求失败" in str(error.value)
+        g1._raw_response(9, b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+    elapsed = time.monotonic() - started
+    message = str(error.value)
+    assert "连接/发送请求失败" in message
+    assert "ConnectionRefusedError" in message
+    assert connect_calls == [("127.0.0.1", 9)]
+    assert elapsed < 0.5, f"连接被拒应立即失败，不应等系统回环超时（耗时 {elapsed:.2f}s）"

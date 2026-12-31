@@ -283,13 +283,17 @@ def test_lp1_browser_login_allows_same_host_http_to_https_landing(monkeypatch) -
     assert page.filled == []
 
 
-def test_lp1_browser_login_allows_same_host_different_port_success_landing(monkeypatch) -> None:  # noqa: ANN001
+def test_lp1_browser_login_rejects_same_host_different_port_landing(monkeypatch) -> None:  # noqa: ANN001
+    """审查 review8 security-surface-3：同主机换端口也是另一个服务，必须拒绝。"""
     page = _FakePage(landed_url="https://10.0.0.1:9443/srun_portal_success")
-    _install_playwright(monkeypatch, page)
+    state = _install_playwright(monkeypatch, page)
     acc = _account(portal_url="http://10.0.0.1:8080/login", login_mode="browser")
     result = portal.browser_login(acc, timeout=0.2)
-    assert result.state == "already_online"
-    assert result.detail == "url=https://10.0.0.1:9443/srun_portal_success"
+    assert result.state == "error"
+    assert "主机不一致" in result.message
+    assert "10.0.0.1:9443" in result.message and "10.0.0.1:8080" in result.message
+    assert page.filled == []
+    assert state["closed"] is True
 
 
 def test_lp1_browser_login_rejects_cross_host_cas_landing(monkeypatch) -> None:  # noqa: ANN001

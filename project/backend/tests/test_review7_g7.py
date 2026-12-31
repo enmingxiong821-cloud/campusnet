@@ -221,6 +221,45 @@ def test_dev_process_2_history_scan_catches_deleted_sensitive_content(tmp_path: 
         assert "legacy_base='9e00518'" in run
 
 
+def test_dev_process_2_history_scan_catches_deleted_local_user_path(tmp_path: Path) -> None:
+    """dev-process-2：本机用户路径先加进分发文件再删掉，--history 必须命中。
+
+    当前树扫描 _content_rules 有 LOCAL_USER_PATH，逐提交扫描 _history_line_rules
+    却只复刻了学号/手机号/凭据三类：提交后再删的本机路径永久留在公开历史而门禁全绿。
+    """
+    scanner_rel = "utils/check_distribution.py"
+    repo = _make_repo(tmp_path)
+    base = _git(repo, "rev-parse", "HEAD").strip()
+
+    leak_rel = "project/backend/campusnet/leak_path.py"
+    leak = repo / leak_rel
+    leak.parent.mkdir(parents=True, exist_ok=True)
+    leak.write_text(
+        'path = r"C:\\Users\\alice\\Desktop\\campusnet"\n', encoding="utf-8"
+    )
+    _git(repo, "add", leak_rel)
+    _git(repo, "commit", "-q", "-m", "add local user path")
+    leak.unlink()
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", "drop local user path")
+
+    repo_scan = subprocess.run(
+        [sys.executable, scanner_rel, "--repo", "."],
+        cwd=str(repo), capture_output=True, text=True, encoding="utf-8", errors="replace",
+        timeout=120,
+    )
+    assert repo_scan.returncode == 0, f"前提核对：当前树已改干净，--repo 应为 0：{repo_scan.stdout}"
+
+    hist = subprocess.run(
+        [sys.executable, scanner_rel, "--history", f"{base}..HEAD"],
+        cwd=str(repo), capture_output=True, text=True, encoding="utf-8", errors="replace",
+        timeout=120,
+    )
+    assert hist.returncode == 1, f"逐提交历史扫描必须命中已删除的本机用户路径：{hist.stdout}"
+    assert "疑似本机用户路径" in hist.stdout
+    assert leak_rel in hist.stdout
+
+
 # ---------------------------------------------------------------- dev-process-3
 
 

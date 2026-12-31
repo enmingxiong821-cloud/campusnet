@@ -22,6 +22,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from typing import Any
 
+from . import probe as probe_mod
 from . import tls as tls_mod
 from .charset import decode_bytes
 
@@ -562,6 +563,27 @@ def _check_auto_logon() -> PowerItem:
     )
 
 
+_STOCK_URLOPEN = urllib.request.urlopen
+
+
+def _open_time_request(
+    request: urllib.request.Request, timeout: float, context: Any
+) -> Any:
+    """打开时间比对请求（审查 security-surface-4）。
+
+    默认的 urllib.request.urlopen 会装 FTPHandler/FileHandler，且默认重定向处理器
+    放行 ftp://（302 Location: ftp://host:port 会让本机真去连那个端口）。默认路径
+    改用与 probe.build_portal_opener 同口径的直连 opener（只认 http(s) 重定向，
+    insecure=True 的上下文照旧跳过证书校验）；若 urllib.request.urlopen 被替换
+    （既有用例靠它打桩避免真实联网），仍走那个注入点。
+    """
+    urlopen = urllib.request.urlopen
+    if urlopen is not _STOCK_URLOPEN:
+        return urlopen(request, timeout=timeout, context=context)
+    opener = probe_mod.build_portal_opener(True, follow=True)
+    return opener.open(request, timeout=timeout)
+
+
 def _check_time_skew() -> PowerItem:
     """时间偏差：断电后主板电池老化会导致时钟漂移，HMAC/HTTPS 握手会失败。"""
     target = os.environ.get("CAMPUSNET_TIME_SERVER", DEFAULT_TIME_TARGET)
@@ -570,7 +592,7 @@ def _check_time_skew() -> PowerItem:
     context = tls_mod.portal_context(insecure=True)
     request = urllib.request.Request(target, headers={"User-Agent": "campusnet"})
     try:
-        with urllib.request.urlopen(request, timeout=5, context=context) as response:
+        with _open_time_request(request, timeout=5, context=context) as response:
             header = response.headers.get("Date", "")
     except Exception:  # noqa: BLE001 - 连不上就跳过，不把体检判成红
         return PowerItem("时间偏差", OK, "未能联网比对（已跳过）")

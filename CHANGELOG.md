@@ -10,6 +10,10 @@
 
 <!-- 发版前的改动先记在这里；打 tag 时改成对应版本的 `## [x.y.z] - YYYY-MM-DD` 段。 -->
 
+### 文档
+- README 与 CHANGELOG 补记 v2.19.0 已新增的 `db-backup` / `db-restore` 整库备份/恢复
+  命令（含 `doctor` 的 `PRAGMA quick_check` 完整性检查），换机 FAQ 补齐入口说明。
+
 ## [2.21.0] - 2026-12-31
 
 ### 修复（v2.20.0 全量审查 review7：P2 18 条 + P3 90 条）

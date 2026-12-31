@@ -210,21 +210,6 @@ def test_web1_delete_button_clickable_at_768px_browser() -> None:
 # ────────────────────────── frontend-web-2 ──────────────────────────
 
 
-def test_web2_cards_exclude_check_error_accounts_static() -> None:
-    src = _read()
-    cards = _slice(src, "function renderCards()", "function acctTime(a)")
-    assert "const errIds = new Set(active.filter(a => accountUnknownNote(a, results) === '检测异常').map(a => a.id));" in cards
-    assert "const rated = active.filter(a => !errIds.has(a.id));" in cards
-    assert "const online = active.filter(a => !errIds.has(a.id) && ['online','logged_in'].includes(a.last_state));" in cards
-    assert "const offline = active.filter(a => !errIds.has(a.id) && ['offline','failed'].includes(a.last_state));" in cards
-    assert "Math.round(online.length / rated.length * 100)" in cards
-    assert "rated.length ?" in cards
-    assert "const errN = errIds.size;" in cards
-    # errIds 要在 online/offline/可用率之前建好
-    assert cards.index("const errIds") < cards.index("const rated") < cards.index("const online")
-    assert cards.index("const rated") < cards.index("$('cOnlineSub')")
-
-
 def test_web2_cards_check_error_behavior() -> None:
     """last_state=logged_in 但本轮 check_error：在线=0、可用率不再 100%、检测异常单独计数。"""
     src = _read()
@@ -317,19 +302,6 @@ console.log(JSON.stringify(out));
 
 
 # ────────────────────────── frontend-web-3 ──────────────────────────
-
-
-def test_web3_probe_bumps_results_gen_and_accepts_round_timestamp() -> None:
-    src = _read()
-    probe = _slice(src, "async function probeNow()", "let settingsDirty = false;")
-    check_call = probe.index("await api('/api/check'")
-    bump = probe.index("_resultsGen += 1;")
-    assert bump > check_call, "检测完成后要显式推进结果代数"
-    assert bump < probe.index("refresh();", check_call), "推进要发生在 refresh() 渲染之前"
-    ref = _slice(src, "async function refresh() {", "async function loadInterfaces() {")
-    assert "if (resultsSig !== _lastResultsSig || (_monitorWasChecking && !state.monitor.checking)) _resultsGen += 1;" in ref
-    assert "if (state.monitor.last_results_at != null && state.monitor.last_results_at !== _lastResultsAt) {" in ref
-    assert "let _lastResultsAt;" in src
 
 
 def test_web3_probe_again_after_manual_login_shows_check_error() -> None:
@@ -433,20 +405,34 @@ const statusApi = (lr) => async path => {
 # ────────────────────────── frontend-web-4 ──────────────────────────
 
 
-def test_web4_save_inflight_edit_static() -> None:
+def test_web4_settings_field_listeners_mark_edit_seq() -> None:
+    """设置字段的 input/change 监听都要标脏并记下字段编辑序号（行为断言）。"""
     src = _read()
-    save = _slice(src, "async function saveSettings()", "async function testNotify()")
-    body = save[save.index("await once($('btnSaveSettings')"):]
-    assert "const saveSeq = _settingsEditSeq;" in body
-    assert "const submittedEdits = {};" in body
-    assert body.index("const saveSeq = _settingsEditSeq;") < body.index("await api('/api/settings'")
-    assert "if (_settingsEditSeq === saveSeq) {" in body
-    assert body.index("if (_settingsEditSeq === saveSeq) {") > body.index("await api('/api/settings'")
-    assert "_settingsEdited.clear();" in body
-    assert "保存期间有新的修改，请再次保存" in body
-    assert "_settingsEdited.delete(fid)" in body
-    loop = _slice(src, "for (const id of SETTINGS_FIELDS) {", "// 审查 frontend-web-5：设置页首次加载")
-    assert loop.count("_settingsFieldSeq[id] = _settingsEditSeq;") == 2, "input/change 监听都要记字段序号"
+    loop = _slice(src, "for (const id of SETTINGS_FIELDS) {", "let _settingsRetryTick = 0;")
+    js = r"""
+const loopSrc = __LOOP__;
+const els = {};
+const $ = id => els[id] || (els[id] = {handlers: {}, addEventListener(type, fn) { (this.handlers[type] = this.handlers[type] || []).push(fn); }});
+const head = "let settingsDirty = false; let _settingsEditSeq = 0; const _settingsEdited = new Set(); const _settingsFieldSeq = {}; const SETTINGS_FIELDS = ['setInterval', 'setQuietHours'];";
+const tail = "\n; return { peek: () => ({dirty: settingsDirty, seq: _settingsEditSeq, edited: [..._settingsEdited], fieldSeq: {..._settingsFieldSeq}}), fire(id, type) { for (const fn of ($(id).handlers[type] || [])) fn(); } };";
+const factory = new Function('$', head + loopSrc + tail);
+const ui = factory($);
+const out = {};
+ui.fire('setInterval', 'input');
+out.afterInput = ui.peek();
+ui.fire('setQuietHours', 'change');
+out.afterChange = ui.peek();
+console.log(JSON.stringify(out));
+""".replace("__LOOP__", json.dumps(loop))
+    out = _node(js)
+    ai = out["afterInput"]
+    assert ai["dirty"] is True and ai["seq"] == 1
+    assert ai["edited"] == ["setInterval"]
+    assert ai["fieldSeq"]["setInterval"] == 1
+    ac = out["afterChange"]
+    assert ac["dirty"] is True and ac["seq"] == 2
+    assert ac["edited"] == ["setInterval", "setQuietHours"]
+    assert ac["fieldSeq"]["setInterval"] == 1 and ac["fieldSeq"]["setQuietHours"] == 2
 
 
 def test_web4_save_inflight_edit_behavior() -> None:
@@ -529,22 +515,124 @@ function makeEnv() {
 # ────────────────────────── frontend-web-5 ──────────────────────────
 
 
-def test_web5_pair_hash_unified_static() -> None:
+def test_web5_old_loose_pair_includes_removed() -> None:
+    """旧版宽松 includes('pair=') 扫描必须全部移除（负向守卫，不钉实现文本）。"""
     src = _read()
-    assert "location.hash.includes('pair=')" not in src, "六处宽松 includes('pair=') 都应替换为 pairHashCode()"
-    pair = _slice(src, "function pairHashCode() {", "async function claimPairFromHash() {")
-    assert "location.hash.match(" not in pair, "不再用易吞后缀的正则"
-    assert "const raw = String(location.hash || '').replace(/^[#?]+/, '');" in pair
-    assert "if (eq < 0 || part.slice(0, eq) !== 'pair') continue;" in pair
-    assert ".split('#')[0]" in pair
-    assert "if (res.status === 401 && authRequired && !authPending && pairHashCode() === null" in src
-    assert "if (authRequired && !data.authenticated && pairHashCode() === null) showAuth();" in src
-    hc = _slice(src, "window.addEventListener('hashchange', () => {", "renderInstallHint();")
-    assert "if (pairHashCode() === null) return;" in hc
-    timer = _slice(src, "state.timer = setInterval(async () => {", "}, 10000);")
-    assert "if (pairHashCode() !== null && await claimPairFromHash()) return;" in timer
-    assert "if (pairHashCode() !== null) return;" in timer
-    assert "if (authRequired && !authAuthenticated && pairHashCode() === null) return;" in timer
+    assert "location.hash.includes('pair=')" not in src
+
+
+def test_web5_pair_hash_call_sites_behavior() -> None:
+    """api 401 / initAuth / hashchange / 轮询都用 pairHashCode() 判断待兑换（行为断言）。"""
+    src = _read()
+    api_src = _slice(src, "async function api(path, opts = {}) {", "let authRequired = false;")
+    init_src = _slice(src, "async function initAuth() {", "const progress = {")
+    hc_src = _slice(src, "window.addEventListener('hashchange', () => {", "renderInstallHint();")
+    timer_start = src.index("let _pollBusy = false;")
+    timer_end = src.index("}, 10000);", timer_start) + len("}, 10000);")
+    timer_src = src[timer_start:timer_end]
+    js = r"""
+const apiSrc = __API__;
+const initSrc = __INIT__;
+const hcSrc = __HC__;
+const timerSrc = __TIMER__;
+
+async function runApi(pairVal, pendingVal) {
+  const st = {shown: []};
+  const fetchStub = async () => ({
+    status: 401,
+    ok: false,
+    headers: {get: () => 'application/json'},
+    json: async () => ({ok: false, error: 'unauthorized'}),
+  });
+  class AbortStub { constructor() { this.signal = {}; } abort() {} }
+  const head = "const API_TIMEOUT_MS = 120000;";
+  const tail = "\n; return api;";
+  const f = new Function('fetch','AbortController','setTimeout','clearTimeout','showAuth','pairHashCode','authRequired','authPending', head + apiSrc + tail);
+  const api = f(fetchStub, AbortStub, () => 1, () => {}, msg => st.shown.push(msg), () => pairVal, true, pendingVal);
+  try { await api('/api/accounts'); } catch (e) {}
+  return st.shown;
+}
+
+async function runInit(pairVal, data) {
+  const shown = [];
+  const fetchStub = async () => ({ok: true, status: 200, json: async () => data});
+  class AbortStub { constructor() { this.signal = {}; } abort() {} }
+  const head = "let authRequired=false; let authAuthenticated=false; let authReady=false; let authPending=false;";
+  const tail = "\n; return { initAuth, state: () => ({authRequired, authAuthenticated, authReady, authPending}) };";
+  const f = new Function('fetch','AbortController','setTimeout','clearTimeout','showAuth','pairHashCode', head + initSrc + tail);
+  const ui = f(fetchStub, AbortStub, () => 1, () => {}, msg => shown.push(msg), () => pairVal);
+  await ui.initAuth();
+  return {shown, state: ui.state()};
+}
+
+function runHash(pairVal, pendingVal) {
+  const st = {hidden: 0, claimed: 0, handler: null};
+  const windowStub = {addEventListener(ev, fn) { if (ev === 'hashchange') st.handler = fn; }};
+  const f = new Function('window','pairHashCode','authPending','hideAuth','claimPairFromHash', hcSrc);
+  f(windowStub, () => pairVal, pendingVal, () => { st.hidden += 1; }, () => { st.claimed += 1; });
+  st.handler();
+  return {hidden: st.hidden, claimed: st.claimed};
+}
+
+async function runTimer(pairVal, opts) {
+  const calls = [];
+  const state = {timer: null};
+  const setIntervalStub = (fn, ms) => fn;
+  const $ = () => ({hidden: true});
+  const params = ['state','setInterval','$','authReady','authPending','authAuthenticated','authRequired','settingsLoaded',
+    'pairHashCode','claimPairFromHash','initAuth','refresh','pollProgress','loadUsageHistory','loadEvents','loadQuality','loadPlugins','loadSettings'];
+  const f = new Function(...params, timerSrc + "\n; return { fire: () => state.timer(), busy: () => _pollBusy };");
+  const ui = f(state, setIntervalStub, $,
+    opts.authReady !== false, opts.authPending === true, opts.authAuthenticated !== false, opts.authRequired === true, true,
+    () => pairVal, async () => opts.claimResult === true, async () => ({}),
+    async () => { calls.push('refresh'); }, async () => { calls.push('pollProgress'); },
+    async () => { calls.push('usage'); }, async () => { calls.push('events'); },
+    async () => { calls.push('quality'); }, async () => { calls.push('plugins'); }, async () => ({silent: true}));
+  await ui.fire();
+  return calls;
+}
+
+(async () => {
+  const out = {};
+  out.api_401_null = await runApi(null, false);
+  out.api_401_pair = await runApi('ABC', false);
+  out.api_401_pending = await runApi(null, true);
+
+  out.init_null = await runInit(null, {required: true, authenticated: false});
+  out.init_pair = await runInit('ABC', {required: true, authenticated: false});
+  out.init_open = await runInit(null, {required: false, authenticated: true});
+
+  out.hc_null = runHash(null, false);
+  out.hc_pair = runHash('ABC', false);
+  out.hc_pending = runHash('ABC', true);
+
+  out.timer_pending = await runTimer(null, {authPending: true});
+  out.timer_claimed = await runTimer('ABC', {claimResult: true});
+  out.timer_claim_false = await runTimer('ABC', {claimResult: false});
+  out.timer_need_auth = await runTimer(null, {authRequired: true, authAuthenticated: false});
+  out.timer_ok = await runTimer(null, {authRequired: true, authAuthenticated: true});
+  console.log(JSON.stringify(out));
+})();
+""".replace("__API__", json.dumps(api_src)).replace("__INIT__", json.dumps(init_src)).replace("__HC__", json.dumps(hc_src)).replace("__TIMER__", json.dumps(timer_src))
+    out = _node(js)
+    assert len(out["api_401_null"]) == 1 and "会话已失效" in out["api_401_null"][0]
+    assert out["api_401_pair"] == [], "待兑换配对码时 401 不应弹令牌框"
+    assert out["api_401_pending"] == [], "令牌框已开着时 401 不重复弹"
+
+    assert len(out["init_null"]["shown"]) == 1, "无配对码且未认证 → 弹令牌框"
+    assert out["init_null"]["state"]["authRequired"] is True
+    assert out["init_pair"]["shown"] == [], "待兑换配对码时 initAuth 不弹令牌框"
+    assert out["init_open"]["shown"] == [] and out["init_open"]["state"]["authRequired"] is False
+
+    assert out["hc_null"] == {"hidden": 0, "claimed": 0}
+    assert out["hc_pair"] == {"hidden": 0, "claimed": 1}
+    assert out["hc_pending"] == {"hidden": 1, "claimed": 1}, "token 框开着时 hashchange 先收起再兑换"
+
+    assert out["timer_pending"] == [], "authPending 时轮询暂停业务请求"
+    assert out["timer_claimed"] == [], "配对兑换成功的那轮不再刷新"
+    assert out["timer_claim_false"] == [], "瞬时失败保留 hash 时本轮不落进 refresh 弹令牌框"
+    assert out["timer_need_auth"] == [], "需要令牌且未认证且无待兑换码时暂停业务轮询"
+    assert out["timer_ok"] == ["refresh", "pollProgress"], "正常轮询继续刷新"
 
 
 def test_web5_pair_hash_behavior() -> None:
@@ -686,16 +774,6 @@ function makeEnv() {
 
 
 # ────────────────────────── frontend-web-7 ──────────────────────────
-
-
-def test_web7_toast_update_resets_opacity_static() -> None:
-    src = _read()
-    toast_src = _slice(src, "const _toastSeen = new Map();", "async function once(btns, fn) {")
-    assert "existing.el.style.opacity = '1';" in toast_src
-    assert "existing.el.style.transition = '';" in toast_src
-    update_branch = toast_src[toast_src.index("if (existing && now - existing.at < 4000) {"):toast_src.index("const el = document.createElement('div');")]
-    assert update_branch.index("existing.el.style.opacity = '1';") < update_branch.index("existing.fade = setTimeout")
-    assert update_branch.index("existing.el.style.transition = '';") < update_branch.index("existing.fade = setTimeout")
 
 
 def test_web7_toast_update_visible_after_fade_started() -> None:

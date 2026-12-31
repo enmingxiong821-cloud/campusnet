@@ -2335,12 +2335,12 @@ def test_windows_auto_install_cleans_existing_launcher_when_task_exists(
     assert not launcher.exists()
 
 
-def test_windows_auto_install_reports_disabled_task_as_ineffective(
+def test_windows_auto_install_disabled_task_still_effective_via_launcher(
     fake_home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """审查 ops-platform-8 + ops-platform-9：沿用的计划任务被禁用时，
-    auto 重装不能报 effective=True；审查 fix-regressions-4：此时任务不会运行，
-    必须保留/补写启动文件夹 .cmd 作为登录后的可用载体，不能把它删了。"""
+    """审查 ops-platform-6：沿用的计划任务被禁用时，启动文件夹 .cmd 已成功写入，
+    effective 应为 True（与无计划任务分支同口径）——「开机即用」不成立但「登录后仍会
+    拉起」是本机真实会生效的载体；审查 fix-regressions-4：此时必须保留/补写 .cmd。"""
     _force(monkeypatch, "windows")
     monkeypatch.setattr(boot_mod, "verify_launch", lambda: (True, ""))
     monkeypatch.setattr(boot_mod, "task_registered", lambda: True)
@@ -2352,7 +2352,7 @@ def test_windows_auto_install_reports_disabled_task_as_ineffective(
     result = boot_mod.install(port=2268)
 
     assert result.installed is True
-    assert result.effective is False
+    assert result.effective is True
     assert "禁用" in result.detail
     launcher = boot_mod._windows_launcher_path()
     assert launcher.exists()

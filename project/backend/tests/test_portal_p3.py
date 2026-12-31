@@ -751,7 +751,7 @@ def test_http_login_submits_to_https_action_without_cert_check(
             '<input name="password" name="upass"></form>'
         )
         acc = _acc(
-            portal_url="http://10.0.0.1/login",
+            portal_url="http://127.0.0.1/login",
             probe_url="http://probe.invalid/ok",
             login_mode="http",
         )

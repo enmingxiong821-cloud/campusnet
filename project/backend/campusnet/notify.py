@@ -19,11 +19,13 @@ import os
 import subprocess
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Any
 
-from . import stealth
+from . import crypto, stealth
+from .urlsafe import safe_urlsplit
 
 DEFAULT_AFTER_FAILURES = 3
 TIMEOUT = 5.0
@@ -68,6 +70,42 @@ def is_http_url(url: str) -> bool:
     return parts.scheme.lower() in ("http", "https") and bool(host)
 
 
+class _HttpOnlyRedirect(urllib.request.HTTPRedirectHandler):
+    """只跟随 http/https 重定向（审查 review8 security-surface-4）。
+
+    CPython 默认 HTTPRedirectHandler 的 scheme 白名单含 ftp://：webhook 应答
+    302 Location: ftp://host/ 时，默认 urlopen 挂着的 FTPHandler 会真的去连那个
+    主机端口。通知地址的应答是外部可控输入，非 http(s) 目标直接拒掉。
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D102, ANN001
+        # 相对 Location 按 RFC 3986 相对当前 URL 解析后再判 scheme（/new → 同源 http(s)）。
+        target = urllib.parse.urljoin(str(req.full_url or ""), str(newurl or ""))
+        try:
+            scheme = safe_urlsplit(target).scheme.lower()
+        except ValueError:
+            scheme = ""
+        if scheme not in ("http", "https"):
+            raise urllib.error.HTTPError(
+                req.full_url,
+                code,
+                f"拒绝重定向到非 http/https 地址：{newurl}",
+                headers,
+                fp,
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _http_opener() -> urllib.request.OpenerDirector:
+    """发通知用的 opener：沿用环境代理设置，但重定向只认 http(s)。
+
+    build_opener 按类去重：传了 HTTPRedirectHandler 子类实例就不再挂默认的
+    （放行 ftp:// 的）重定向处理器。审查 review8 security-surface-4（原为默认
+    urllib.request.urlopen）。
+    """
+    return urllib.request.build_opener(_HttpOnlyRedirect())
+
+
 def _post(url: str, payload: dict[str, Any]) -> bool:
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     # 审查 cli-api-1：Request() 在 url 无 scheme / 空串时立刻抛 ValueError，
@@ -79,7 +117,7 @@ def _post(url: str, payload: dict[str, Any]) -> bool:
         request = urllib.request.Request(
             url, data=body, headers={"Content-Type": "application/json"}
         )
-        with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+        with _http_opener().open(request, timeout=TIMEOUT) as response:
             return 200 <= int(response.status) < 300
     except Exception:  # noqa: BLE001 - 通知失败不能影响监控
         return False
@@ -94,7 +132,7 @@ def _send(url: str, method: str = "POST", body: bytes | None = None) -> bool:
         return False
     try:
         request = urllib.request.Request(url, data=body, method=method, headers=headers)
-        with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
+        with _http_opener().open(request, timeout=TIMEOUT) as response:
             return 200 <= int(response.status) < 300
     except Exception:  # noqa: BLE001
         return False
@@ -299,6 +337,11 @@ class Notifier:
         if not url:
             url = str(store.get_setting("notify_url", "") or "").strip()
         key = str(store.get_setting("notify_key", "") or "").strip()
+        # 审查 review8 security-core-2：notify_key 落库前经 crypto.obfuscate 封装
+        # （v2. 本机密钥 / v3.dpapi. Windows DPAPI），读出后还原；旧版存量明文
+        # （无封装前缀）原样兼容。
+        if key.startswith(("v2.", "v3.dpapi.")):
+            key = crypto.deobfuscate(key).strip()
         raw = store.get_setting("notify_after_failures", DEFAULT_AFTER_FAILURES)
         if isinstance(raw, bool):
             # 审查 storage-config-9：bool 是 int 子类，float(True)=1.0 不会抛错，

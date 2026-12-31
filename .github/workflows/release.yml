@@ -150,7 +150,9 @@ jobs:
           # 不设 CAMPUSNET_BROWSER_CHANNEL 时 test_console_browser.py 的 4 个用例会
           # pytest.skip，所以这里必须装 Chromium 并显式指定 chromium 通道。
           python -m playwright install --with-deps chromium
-          python -m pytest project/backend/tests/test_console_browser.py -q
+          # tests-quality-1：同一步已装 Chromium 且设了 CAMPUSNET_BROWSER_CHANNEL，
+          # 把 review7 新增的 768px 浏览器回归 test_review7_g8.py 一并收集，不再永远 skip。
+          python -m pytest project/backend/tests/test_console_browser.py project/backend/tests/test_review7_g8.py -q
 
       # dev-process-8：这三条原来合成一个 run 块，Windows 格默认 pwsh 只按最后一条
       # 原生命令的退出码判成败——manifest.json 写成非法 JSON 时前两条的失败会被
@@ -185,7 +187,7 @@ jobs:
           # 历史扫描同口径的正则（(^|/) 锚定任意深度），当前树与历史不再两套口径。
           # dev-process-3：_tmp/、交付文件/、协作记忆/ 是入库红线目录，.gitignore 只能
           # 挡普通 git add（git add -f 即绕过），当前树与历史里都不许出现。
-          for pattern in '\.db$' '\.db-wal$' '\.db-shm$' '\.db-journal$' '(^|/)\.env$' '\.key$' '\.pem$' '\.api-token$' '(^|/)config\.json$' '(^|/)audit/evidence\.json$' '(^|/)audit/workpaper\.md$' '(^|/)database/backup/' '(^|/)database/tls/' '\.log$' '(^|/)\.coverage$' '(^|/)key\.properties$' '\.jks$' '\.keystore$' '\.apk$' '\.aab$' '\.pre-restore-.*\.bak$' '\.db-(wal|shm|journal)\.old-' '(^|/)doc/网络详情-.*\.md$' '(^|/)nul$' '(^|/)(_tmp|交付文件|协作记忆)/'; do
+          for pattern in '\.db$' '\.db-wal$' '\.db-shm$' '\.db-journal$' '(^|/)\.env$' '\.key$' '\.pem$' '\.api-token$' '(^|/)config\.json$' '(^|/)audit/evidence\.json$' '(^|/)audit/workpaper\.md$' '(^|/)database/backup/' '(^|/)database/tls/' '\.log$' '(^|/)\.coverage$' '(^|/)key\.properties$' '\.jks$' '\.keystore$' '\.apk$' '\.aab$' '\.pre-restore-.*\.bak$' '\.db-(wal|shm|journal)\.old-' '(^|/)doc/网络详情-.*\.md$' '(^|/)nul$' '(^|/)(_tmp|交付文件|协作记忆)/' '(^|/)utils/local_sensitive\.txt$' '(^|/)database/logs/' '-fail-.*\.png$'; do
             if git ls-files | grep -Eq "$pattern"; then
               echo "::error::敏感文件被提交: $pattern"
               fail=1
@@ -223,7 +225,7 @@ jobs:
           leaked=""
           # dev-process-6：与当前树检查同一组口径，补上日志/覆盖率/签名材料/移动端产物。
           # dev-process-3：红线目录 _tmp/、交付文件/、协作记忆/ 同样不许进入历史。
-          for pattern in '(^|/)\.env$' '(^|/)config\.json$' '\.key$' '\.api-token$' '\.db$' '\.db-wal$' '\.db-shm$' '\.db-journal$' '(^|/)database/backup/' '\.log$' '(^|/)\.coverage$' '(^|/)key\.properties$' '\.jks$' '\.keystore$' '\.apk$' '\.aab$' '\.pre-restore-.*\.bak$' '\.db-(wal|shm|journal)\.old-' '(^|/)doc/网络详情-.*\.md$' '(^|/)nul$' '(^|/)(_tmp|交付文件|协作记忆)/'; do
+          for pattern in '(^|/)\.env$' '(^|/)config\.json$' '\.key$' '\.api-token$' '\.db$' '\.db-wal$' '\.db-shm$' '\.db-journal$' '(^|/)database/backup/' '\.log$' '(^|/)\.coverage$' '(^|/)key\.properties$' '\.jks$' '\.keystore$' '\.apk$' '\.aab$' '\.pre-restore-.*\.bak$' '\.db-(wal|shm|journal)\.old-' '(^|/)doc/网络详情-.*\.md$' '(^|/)nul$' '(^|/)(_tmp|交付文件|协作记忆)/' '(^|/)utils/local_sensitive\.txt$' '(^|/)database/logs/' '-fail-.*\.png$'; do
             if printf '%s\n' "$history" | grep -Eq "$pattern"; then
               echo "::error::历史中存在匹配 $pattern 的敏感文件"
               leaked="$leaked $pattern"

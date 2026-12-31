@@ -20,6 +20,14 @@
   "P3": 99,
   "info": 2
  },
+ "severity_counts_unique": {
+  "P0": 1,
+  "P1": 8,
+  "P2": 68,
+  "P3": 99,
+  "info": 2
+ },
+ "severity_counts_note": "severity_counts 与 severity_counts_unique 均为去重后 178 条独立确认的严重度拆分（合计 178）；stats.confirmed=186 是合并前的原始确认数（另 8 条同根因重复项并入根条目、未另列严重度）。",
  "dim_stats": {
   "security-core": {
    "P0": 1,
@@ -83,11 +91,11 @@
  "disposition": {
   "updated": "2026-12-28",
   "by": "dev-process-5（v2.15.0 全量审查 D 组）",
-  "note": "每条 item 末尾的 status（fixed/partial/not_done）与 commit 是逐条处置状态；commit 按存档第 44–45 节的提交批次填——P2 首批 12 条=b8350c9、P2 其余 56 条=40721ce、P3 文档一致性 14 条=c996179、P3 其余 85 条=c9efd87（P3-55 单独 99f5246）；不确定的条目按批次标 fixed 并在 notes 说明。",
+  "note": "每条 item 末尾的 status（fixed/partial/not_done）与 commit 是逐条处置状态；commit 按存档第 44–45 节的提交批次填——P2 首批 12 条=b8350c9、P2 其余 56 条=40721ce、P3 文档一致性 14 条=c996179、P3 其余 85 条=c9efd87（P3-55 单独 99f5246）；不确定的条目按批次标 fixed 并在 notes 说明。 2026-12-31 回填：INFO-2 已由 v2.18.0 storage-config-11（34b7bd8）修复，status 由 not_done 改为 fixed，counts 同步。",
   "counts": {
-   "fixed": 171,
+   "fixed": 172,
    "partial": 6,
-   "not_done": 1
+   "not_done": 0
   },
   "commit_batches": {
    "P0-1": "fa4ac82",
@@ -3343,9 +3351,9 @@
    "verify_reason": "backend grep integrity_check/quick_check/VACUUM/.backup(/DatabaseError/malformed/corrupt 在 campusnet/ 下仅命中 crypto.py 的密钥文件损坏处理；init_db 遇损坏库直接抛出 sqlite3.DatabaseError 无捕获无修复入口；CLI 只有 credentials export/import（cli/account.py:244-278，credentials.py 导出 _FIELDS 仅账号字段，不含 settings/events/usage/quality）。credentials.py:1-5 明确说明备份 db 文件不能跨机恢复密码。属缺功能类风险。",
    "merged_titles": [],
    "id": "INFO-2",
-   "status": "not_done",
-   "commit": "",
-   "notes": "观察项：db-backup / db-restore 与 doctor 的 quick_check 未做代码改动。"
+   "status": "fixed",
+   "commit": "34b7bd8",
+   "notes": "已由 v2.18.0 storage-config-11 在 34b7bd8 修复：storage.py 提供 integrity_check（PRAGMA quick_check）/ backup_database / restore_database，CLI 新增 db-backup / db-restore，doctor 接入 integrity_check；本轮（2026-12-31）回填旧轮明细状态。"
   }
  ],
  "refuted": [

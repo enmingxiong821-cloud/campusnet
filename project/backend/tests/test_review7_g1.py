@@ -184,8 +184,39 @@ def _header(head: bytes, name: bytes) -> bytes:
     return b""
 
 
+def _read_full_request(conn: socket.socket) -> None:
+    """把一条 HTTP 请求连同请求体读完，避免带未读数据关连接触发 RST 竞态。"""
+    buf = b""
+    while b"\r\n\r\n" not in buf:
+        chunk = conn.recv(65536)
+        if not chunk:
+            return
+        buf += chunk
+    head, _sep, rest = buf.partition(b"\r\n\r\n")
+    length = 0
+    for line in head.split(b"\r\n")[1:]:
+        key, _, value = line.partition(b":")
+        if key.strip().lower() == b"content-length":
+            try:
+                length = int(value.strip())
+            except ValueError:
+                length = 0
+            break
+    while len(rest) < length:
+        chunk = conn.recv(65536)
+        if not chunk:
+            return
+        rest += chunk
+
+
 def _one_shot_tcp_server(payload: bytes, *, hold_seconds: float = 0.0) -> int:
-    """只回一段固定字节的本地 TCP 服务（security-core-1 的假中继），返回端口。"""
+    """只回一段固定字节的本地 TCP 服务（security-core-1 的假中继），返回端口。
+
+    审查 review8 tests-quality-2：必须先把客户端请求（含请求体）读完再回包并
+    优雅 shutdown(SHUT_WR)，否则未读数据会让 close 发 RST，客户端有时抛
+    ConnectionResetError 走 relay 的 OSError 分支，而不是确定命中断言要验的
+    HTTPException（BadStatusLine）分支。
+    """
     srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind(("127.0.0.1", 0))
@@ -199,12 +230,16 @@ def _one_shot_tcp_server(payload: bytes, *, hold_seconds: float = 0.0) -> int:
             conn, _ = srv.accept()
             conn.settimeout(5.0)
             try:
-                conn.recv(65536)
+                _read_full_request(conn)
             except OSError:
                 pass
             conn.sendall(payload)
             if hold_seconds:
                 time.sleep(hold_seconds)
+            try:
+                conn.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
         except OSError:
             pass
         finally:
@@ -289,8 +324,9 @@ def test_wake_via_relay_rejects_malformed_url_as_relayerror(bad_url: str) -> Non
 def test_wake_via_relay_non_http_response_is_relayerror() -> None:
     """中继回 'GARBAGE'（BadStatusLine）必须折成 RelayError，不是 http.client 异常。"""
     port = _one_shot_tcp_server(b"GARBAGE\r\n\r\n")
-    with pytest.raises(relay.RelayError):
+    with pytest.raises(relay.RelayError, match="不是合法的 HTTP") as excinfo:
         relay.wake_via_relay(f"http://127.0.0.1:{port}", MAC, TOKEN, timeout=5.0)
+    assert "BadStatusLine" in str(excinfo.value)
 
 
 def test_wake_via_relay_stalled_error_body_is_relayerror() -> None:

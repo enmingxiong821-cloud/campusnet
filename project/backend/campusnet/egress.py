@@ -26,6 +26,9 @@ import urllib.error
 import urllib.request
 from typing import Any
 
+from . import probe as probe_mod
+from .urlsafe import safe_urlsplit
+
 STUN_MAGIC = 0x2112A442
 STUN_BINDING_REQUEST = 0x0001
 STUN_BINDING_SUCCESS = 0x0101
@@ -272,10 +275,22 @@ def nat_mapping(
 
 
 def _http_get(url: str, timeout: float = HTTP_TIMEOUT) -> str:
+    # 审查 security-surface-4：入口只认 http/https，且用 http(s)-only 重定向处理器
+    # （probe._HttpOnlyRedirect 同口径）替换默认处理器，302 Location: ftp:// 会被拒、
+    # 不会让本机对任意 host:port 发起 FTP 连接。
+    try:
+        scheme = safe_urlsplit(url).scheme.lower()
+    except ValueError as exc:
+        raise EgressError(f"{url} 失败：地址无法解析") from exc
+    if scheme not in ("http", "https"):
+        raise EgressError(f"{url} 失败：只支持 http/https")
     request = urllib.request.Request(
         url, headers={"User-Agent": "campusnet-egress", "Accept": "application/json,text/plain,*/*"}
     )
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    opener = urllib.request.build_opener(
+        probe_mod._NoProxy(),
+        probe_mod._HttpOnlyRedirect(),
+    )
     try:
         with opener.open(request, timeout=timeout) as resp:
             return resp.read(4096).decode("utf-8", "replace")

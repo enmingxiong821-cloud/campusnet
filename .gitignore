@@ -34,6 +34,9 @@ database/backup/
 
 # 密码混淆密钥，绝不能入库
 *.key
+# dev-process-4：PEM 私钥/证书与 CI 的 \.pem$ 门禁、SENSITIVE_SUFFIXES 同口径，
+# 不只在 database/tls/ 下——散落任意目录的 *.pem 一次 git add -A 就会被带走。
+*.pem
 .campusnet_obf.key
 *.api-token
 
@@ -43,6 +46,12 @@ database/backup/
 /config.json
 *.log
 nul
+
+# storage-config-4：浏览器登录失败截图（{tag}-fail-YYYYmmdd-HHMMSS.png，默认落
+# database/logs/）可能含门户页面与账号信息，按目录与命名通配一并忽略；与 CI 敏感
+# 文件门禁（database/logs/、-fail-.*\.png$）和 check_distribution 同口径。
+database/logs/
+*-fail-*.png
 
 # 本机敏感标识清单（真实校园内网地址、学校 SSID 等）。
 # 仓库里只放 utils/local_sensitive.example.txt，真实清单保持本地。

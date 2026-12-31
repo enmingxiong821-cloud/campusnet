@@ -101,12 +101,16 @@ _SUMMARIES: dict[tuple[str, str], str] = {
 #: 通用错误响应（审查 cli-api-11：响应状态码不能再是一套手写的 200/400/401/403/500）。
 #: 413 来自分发层对所有请求的 1 MiB 请求体上限，任何操作都可能遇到。
 #: 405 来自分发层对「路径存在但方法不支持」的拒绝（审查 cli-api-4）。
+#: 408 / 431 同样来自分发层：请求体读取超时或连接中断回 408；请求头总字节数
+#: 超过 64 KiB 上限回 431（审查 review8 cli-api-3）。
 _BASE_RESPONSES: dict[str, str] = {
     "400": "参数错误",
     "401": "需要控制台令牌",
     "403": "跨来源请求被拒绝",
     "405": "该路径不支持此 HTTP 方法",
+    "408": "请求体读取超时或连接中断",
     "413": "请求体超过 1 MiB 上限",
+    "431": "请求头总字节数超过 64 KiB 上限",
     "500": "服务端错误",
 }
 
@@ -217,7 +221,13 @@ _EXTRA_RESPONSES: dict[tuple[str, str], dict[str, str]] = {
     ("DELETE", "/api/wake-plans/{id}"): {"404": "计划不存在"},
     ("DELETE", "/api/devices/{id}"): {"404": "设备不存在"},
     ("POST", "/api/devices/{id}/wake"): {"404": "设备不存在"},
-    ("POST", "/api/pair/claim"): {"429": "尝试次数过多，请稍后再试"},
+    # 审查 review8 cli-api-10：这两处 401 不是「需要控制台令牌」——login 是令牌
+    # 本身不正确（带 WWW-Authenticate: Bearer），claim 是配对码无效/过期/已用。
+    ("POST", "/api/auth/login"): {"401": "控制台令牌不正确"},
+    ("POST", "/api/pair/claim"): {
+        "401": "配对码无效、已过期或已被使用",
+        "429": "尝试次数过多，请稍后再试",
+    },
     # 审查 cli-api-4：failover 的 403 不只表示跨来源被拒，也含「需要管理员权限」
     # （server 把 FailoverError.needs_admin 映射成 403）。
     ("POST", "/api/failover/switch"): {

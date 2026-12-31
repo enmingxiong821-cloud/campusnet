@@ -1083,6 +1083,27 @@ def test_real_spec_splits_manual_firmware_and_captcha_items():
     assert "extra_fields" in c2_03["manual"]
 
 
+def test_real_spec_c3_01_criteria_align_with_command_scope():
+    """detection-audit-4（review8）：C3-01 判据只声称命令真正核验的内容，权限拆到 C3-03。"""
+    checks = _real_checks()
+    c3_01 = checks["C3-01"]
+    # 旧判据夸大为「权限仅当前用户可读」「长度与明文不符」「任一存储位置」，命令并不核验
+    assert "文件权限仅当前用户可读" not in c3_01["pass_criteria"]
+    assert "长度与明文不符" not in c3_01["pass_criteria"]
+    assert "任一存储位置" not in c3_01["pass_criteria"]
+    assert "任一存储位置" not in c3_01["fail_criteria"]
+    # 判据写清实际范围：只有 accounts 第一个 *_obf 列的前缀；长度不作通过条件
+    assert "第一个 *_obf 列" in c3_01["pass_criteria"]
+    assert "不作通过条件" in c3_01["pass_criteria"]
+    assert "C3-03" in c3_01["pass_criteria"] and "C3-03" in c3_01["fail_criteria"]
+    # 文件权限拆成独立 manual 项，含 icacls / stat 核对步骤，无自动命令
+    c3_03 = checks["C3-03"]
+    assert "manual" in c3_03
+    assert "command" not in c3_03 and "pass_on" not in c3_03 and "fail_on" not in c3_03
+    assert "icacls" in c3_03["manual"] and "stat" in c3_03["manual"]
+    assert checks["C3-01"].get("side_effects")
+
+
 def test_cli_timeout_must_be_finite_positive(tmp_path, capsys):
     """detection-audit-11：--timeout inf/nan/0/负值按配置错误退出 2，不抛 OverflowError。"""
     spec_path = _write(tmp_path, "s.json", _spec(_check()))
@@ -1405,10 +1426,28 @@ def test_redactor_masks_spaced_windows_usernames_in_contexts():
     assert out == r'/RU "HOST\<user>" /TR "cmd"' and "Smith" not in out
     out = red(r"/RU HOST\Alice Smith /TR x")
     assert out == r"/RU HOST\<user> /TR x" and "Smith" not in out
+    # detection-audit-2（review8）：行内字段不吃后续标签文本
+    out = red(r"运行身份: CORP\Alice 状态: 就绪")
+    assert out == r"运行身份: CORP\<user> 状态: 就绪" and "Alice" not in out
+    out = red(r"C:\Users\alice 状态: 就绪")
+    assert out == r"C:\Users\<user> 状态: 就绪"
+    # detection-audit-6（review8）：schtasks /v /fo list 的裸账号名上下文
+    out = red("作为用户运行: alice")
+    assert out == "作为用户运行: <user>" and "alice" not in out
+    out = red("作为用户运行: alice 状态: 就绪")
+    assert out == "作为用户运行: <user> 状态: 就绪"
+    out = red(r"作为用户运行: CORP\alice")
+    assert out == "作为用户运行: <user>" and "alice" not in out
+    out = red("Run As User: alice")
+    assert out == "Run As User: <user>" and "alice" not in out
     # 系统路径/注册表仍不误伤
     for safe in (
         r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Power",
         r"C:\Windows\System32\schtasks.exe",
+        # detection-audit-2（review8）：注册表路径里 `NT\CurrentVersion`、多段路径不得当账号
+        r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile",
+        r"SYSTEM\CurrentControlSet\Control",
+        r"Windows NT\CurrentVersion",
     ):
         assert red(safe) == safe
 
@@ -1419,22 +1458,28 @@ def test_redactor_bad_replacement_template_is_config_error(tmp_path, capsys):
         av.Redactor({"redact": {"extra": [["abc", r"\9"]]}})
     assert exc.value.code == 2
     assert "redact.extra" in capsys.readouterr().err
-    # 经 main：退出 2，不抛未捕获 PatternError，也不写证据/底稿
-    target = _write(tmp_path, "t.json", {
-        "name": "bad-repl",
-        "workdir": str(tmp_path),
-        "redact": {"extra": [["abc", r"\9"]]},
-    })
-    spec_path = _write(tmp_path, "s.json", _spec(_check()))
+    # detection-audit-1（review8）：`\g<name>` 引用不存在的命名组抛 IndexError，同样退出 2
     with pytest.raises(SystemExit) as exc:
-        av.main([
-            "--spec", str(spec_path), "--target", str(target),
-            "--out-dir", str(tmp_path), "--run",
-        ])
+        av.Redactor({"redact": {"extra": [["abc", r"\g<nope>"]]}})
     assert exc.value.code == 2
     assert "redact.extra" in capsys.readouterr().err
-    assert not (tmp_path / "evidence.json").exists()
-    assert not (tmp_path / "workpaper.md").exists()
+    # 经 main：退出 2，不抛未捕获 PatternError/IndexError，也不写证据/底稿
+    for bad_repl in (r"\9", r"\g<nope>"):
+        target = _write(tmp_path, "t.json", {
+            "name": "bad-repl",
+            "workdir": str(tmp_path),
+            "redact": {"extra": [["abc", bad_repl]]},
+        })
+        spec_path = _write(tmp_path, "s.json", _spec(_check()))
+        with pytest.raises(SystemExit) as exc:
+            av.main([
+                "--spec", str(spec_path), "--target", str(target),
+                "--out-dir", str(tmp_path), "--run",
+            ])
+        assert exc.value.code == 2, bad_repl
+        assert "redact.extra" in capsys.readouterr().err
+        assert not (tmp_path / "evidence.json").exists()
+        assert not (tmp_path / "workpaper.md").exists()
     # 合法模板仍可加载并执行替换
     red = av.Redactor({"redact": {"extra": [["a(b)c", r"\1!"]]}})
     assert red("abc") == "b!"

@@ -341,6 +341,12 @@ def _previous_int(previous: dict[str, Any] | None, key: str) -> int | None:
     return value
 
 
+#: _previous_baseline 的占位：历史样本里该字段从未有过非 NULL 值（审查 monitor-concurrency-3）。
+#: 与「显式给 NULL」（一直 NULL 的离线样本/直接调用）区分开：前者按该字段首次有值
+#: 照样触发一次告警，后者维持 storage-config-3 的「不当成首次再触发」语义。
+_NO_BASELINE = object()
+
+
 def _previous_baseline(
     store: Store, account_id: int, limit: int = 2000
 ) -> dict[str, Any] | None:
@@ -350,8 +356,10 @@ def _previous_baseline(
     这一行当基准，evaluate_alerts 跳过跨阈值判断；而紧接着的下一轮前值已经是
     当前低值（不再满足跨越条件），「高 → 离线 → 低」这次跨越就永久丢失了。
     这里逐字段往更早的样本回扫，离线样本不打断基线；账号没有可用基线时返回 None
-    （等同首次采样，照旧触发一次）。存储层的 latest_usage_sample 不在本组可改范围，
-    等价语义落在这里。
+    （等同首次采样，照旧触发一次）。历史上某字段从未有过非 NULL 值时记
+    ``_NO_BASELINE``（审查 monitor-concurrency-3）：调用方按「该字段首次出现值」
+    照样触发一次，而不是把这个低值/高值当成「上一条就是它」静默吞掉。
+    存储层的 latest_usage_sample 不在本组可改范围，等价语义落在这里。
     """
     try:
         rows = store.list_usage_samples(account_id=account_id, limit=limit)
@@ -367,7 +375,18 @@ def _previous_baseline(
                 continue
             baseline[key] = value
             break
-    return baseline or None
+        else:
+            baseline[key] = _NO_BASELINE
+    return baseline
+
+
+def _is_first_sample(previous: dict[str, Any] | None, key: str) -> bool:
+    """该字段是不是首次有值：没有上一条采样，或历史里从未有过该字段的有效值。"""
+    if previous is None:
+        return True
+    if not isinstance(previous, dict):
+        return False
+    return previous.get(key) is _NO_BASELINE
 
 
 def evaluate_alerts(
@@ -379,7 +398,9 @@ def evaluate_alerts(
     用户可能一直不知道余额见底。审查 monitor-concurrency-5：``_finish_sample``
     用 ``_previous_baseline`` 逐字段回扫最近一条非 NULL 的样本作 previous，
     离线样本（NULL）不再吞掉「高 → 离线 → 低」这次跨越；直接调用时 previous
-    里显式给 NULL 的字段仍按无基准处理，不触发。
+    里显式给 NULL 的字段仍按无基准处理，不触发。审查 monitor-concurrency-3：
+    ``_previous_baseline`` 对历史上从未有值的字段记 ``_NO_BASELINE``，这里按
+    「该字段首次出现值」照样触发一次（previous 非 None 但缺该字段也一样）。
     """
     if not item.get("ok") or not item.get("online"):
         return []
@@ -389,7 +410,9 @@ def evaluate_alerts(
     if limits["balance"] > 0 and isinstance(balance, int):
         if balance <= limits["balance"]:
             prev = _previous_int(previous, "user_balance")
-            if previous is None or (prev is not None and prev > limits["balance"]):
+            if _is_first_sample(previous, "user_balance") or (
+                prev is not None and prev > limits["balance"]
+            ):
                 alerts.append(
                     {
                         "kind": "balance",
@@ -402,7 +425,9 @@ def evaluate_alerts(
     if limits["used_bytes"] > 0 and isinstance(used, int):
         if used >= limits["used_bytes"]:
             prev = _previous_int(previous, "sum_bytes")
-            if previous is None or (prev is not None and prev < limits["used_bytes"]):
+            if _is_first_sample(previous, "sum_bytes") or (
+                prev is not None and prev < limits["used_bytes"]
+            ):
                 alerts.append(
                     {
                         "kind": "used",

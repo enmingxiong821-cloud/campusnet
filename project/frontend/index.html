@@ -137,6 +137,10 @@
   .hint{font-size:12px;color:var(--txt-mute);margin-top:4px}
   .sub-time{font-size:11px;color:var(--txt-mute);margin-top:3px;white-space:nowrap}
   .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+  /* 审查 review8 frontend-web-4：.row 里的长串（自启动落点路径、识别到的门户 URL、插件描述）
+     没有断行点，flex 子项默认 min-width:auto 会整段顶出去被 .panel{overflow:hidden} 裁掉；
+     允许在任意字符处折行并允许收缩，窄屏才能看全。 */
+  .row .hint{min-width:0;overflow-wrap:anywhere}
   .flex-end{justify-content:flex-end}
   .auth-bg{
     position:fixed;inset:0;background:rgba(6,8,12,.82);backdrop-filter:blur(8px);z-index:100;
@@ -149,14 +153,15 @@
   .auth-card p{color:var(--txt-dim);font-size:13px;margin-bottom:18px}
   .auth-card .hint{min-height:20px;color:var(--err);margin:8px 0 0}
 
-  /* 实时进度面板 */
+  /* 实时进度面板
+     审查 review8 frontend-web-3：隐藏态原先只用 opacity:0，盒子仍占着 ~98.5px 高度，
+     首屏在卡片与页签栏之间常驻一条空白。隐藏时真正折叠（display:none），.show 才显示。 */
   #progressPanel{
+    display:none;
     margin-bottom:20px;padding:0;overflow:hidden;
-    opacity:0;transform:translateY(-6px);
-    transition:opacity .22s ease,transform .22s ease;
-    pointer-events:none;
   }
-  #progressPanel.show{opacity:1;transform:none;pointer-events:auto}
+  #progressPanel.show{display:block;animation:pgPanelIn .22s ease}
+  @keyframes pgPanelIn{from{opacity:0;transform:translateY(-6px)}to{opacity:1;transform:none}}
   .pg-head{
     display:flex;align-items:center;gap:10px;padding:13px 18px;
     border-bottom:1px solid var(--line);
@@ -175,7 +180,8 @@
     border-radius:999px;background:var(--accent-soft);color:var(--accent);
   }
   .pg-body{padding:12px 18px;max-height:260px;overflow-y:auto}
-  .pg-body:empty::after{
+  /* 审查 review8 frontend-web-3：占位文案只在面板显示（.show）时渲染，隐藏态不撑高。 */
+  #progressPanel.show .pg-body:empty::after{
     content:'等待检测…';color:var(--txt-mute);font-size:12.5px;
   }
   .pg-item{
@@ -330,8 +336,8 @@
 
     <section id="tab-events" role="tabpanel" aria-labelledby="tab-btn-events" hidden>
       <div class="panel-body row">
-        <select id="evtAccount" style="max-width:220px"><option value="">全部账号</option></select>
-        <select id="evtLevel" style="max-width:130px">
+        <select id="evtAccount" aria-label="按账号筛选" style="max-width:220px"><option value="">全部账号</option></select>
+        <select id="evtLevel" aria-label="按级别筛选" style="max-width:130px">
           <option value="">全部级别</option>
           <option value="error">仅错误</option>
           <option value="warning">仅警告</option>
@@ -379,7 +385,7 @@
           <label class="hint" style="margin:0;display:inline-flex;align-items:center;gap:4px" title="每块物理网卡各绑自己的源 IP 测一遍"><input type="checkbox" id="chkSpeedPerIface"> 逐网卡</label>
           <label class="hint" style="margin:0;display:inline-flex;align-items:center;gap:4px" title="只解析 AAAA，强制走 IPv6 连接"><input type="checkbox" id="chkSpeedIpv6"> IPv6</label>
           <label class="hint" style="margin:0;display:inline-flex;align-items:center;gap:4px" title="POST 灌数据到 Cloudflare __up 端点，测上行吞吐"><input type="checkbox" id="chkSpeedUpload"> 上行</label>
-          <input id="inpSpeedBind" class="mono" placeholder="绑定网卡名或 IP（可空）" style="width:190px">
+          <input id="inpSpeedBind" class="mono" aria-label="测速绑定网卡名或 IP（可空）" placeholder="绑定网卡名或 IP（可空）" style="width:190px">
           <span class="hint" style="margin:0" id="speedTestResult">多线程并发下载，测当前链路的下行吞吐（约 6 秒）</span>
         </div>
         <div id="speedTestDetail" style="margin-top:8px"></div>
@@ -624,18 +630,18 @@
 
         <h4 style="margin:18px 0 8px">唤醒计划（定时发 WOL）</h4>
         <div class="row">
-          <input id="planName" placeholder="名称" style="max-width:140px">
-          <input id="planMac" placeholder="MAC 如 AA:BB:CC:DD:EE:FF" style="max-width:210px">
-          <input id="planSchedule" placeholder="07:30 或 mon-fri 07:30" style="max-width:190px">
+          <input id="planName" aria-label="唤醒计划名称" placeholder="名称" style="max-width:140px">
+          <input id="planMac" aria-label="唤醒计划 MAC 地址" placeholder="MAC 如 AA:BB:CC:DD:EE:FF" style="max-width:210px">
+          <input id="planSchedule" aria-label="唤醒计划时间表" placeholder="07:30 或 mon-fri 07:30" style="max-width:190px">
           <button id="btnAddPlan">+ 添加计划</button>
         </div>
         <div id="wakePlanList"></div>
 
         <h4 style="margin:18px 0 8px">设备清单（一键唤醒）</h4>
         <div class="row">
-          <input id="devName" placeholder="名称" style="max-width:140px">
-          <input id="devMac" placeholder="MAC" style="max-width:210px">
-          <input id="devNote" placeholder="备注（可选）" style="max-width:160px">
+          <input id="devName" aria-label="设备名称" placeholder="名称" style="max-width:140px">
+          <input id="devMac" aria-label="设备 MAC 地址" placeholder="MAC" style="max-width:210px">
+          <input id="devNote" aria-label="设备备注（可选）" placeholder="备注（可选）" style="max-width:160px">
           <button id="btnAddDevice">+ 添加设备</button>
         </div>
         <div id="deviceList"></div>
@@ -1258,13 +1264,18 @@ function netState() {
   if (!list.length) return all.length ? 'disabled' : 'none';
   const active = list.filter(a => pauseLeftSec(a) <= 0);
   if (!active.length) return 'paused';
-  if (active.some(a => ['offline', 'failed'].includes(a.last_state))) return 'offline';
+  const results = lastResultMap();
+  // 审查 review8 frontend-web-1：本轮检测异常（check_error）的账号先按 renderCards 的 errIds
+  // 同口径剔除，再判掉线——否则上一轮 offline/failed 的账号本轮检测异常时，顶栏仍报红色
+  // 「掉线」而卡片掉线为 0、行徽标显示「检测异常」，三处口径互相矛盾。
+  const errs = new Set(active.filter(a => accountUnknownNote(a, results) === '检测异常').map(a => a.id));
+  if (active.some(a => ['offline', 'failed'].includes(a.last_state))
+      && active.some(a => !errs.has(a.id) && ['offline', 'failed'].includes(a.last_state))) return 'offline';
   // 审查 frontend-web-3：剩下的按最近一轮结果的 reason 与卡片/行徽标同口径——被暂停时段
   // 挡下、被网络规则跳过、本轮检测异常都不是「在线未确认」，只有真没法解释的 unknown
   // 才继续报「在线未确认」。
   // 审查 review6 frontend-web-1：本轮检测异常（check_error）要排在线前面——上一轮还在线的
   // 账号本轮异常时 last_state 仍是 online/logged_in，原来先返回 'online' 会把顶栏刷成绿色在线。
-  const results = lastResultMap();
   const notes = active.map(a => accountUnknownNote(a, results) || accountSkipText(a, results));
   if (notes.includes('检测异常')) return 'error';
   if (active.some(a => ['online', 'logged_in'].includes(a.last_state))) return 'online';
@@ -1990,7 +2001,14 @@ async function loadSettings(opts = {}) {
     if (!keepField('setAutostart')) $('setAutostart').value = (settings.autostart === false) ? '0' : '1';
     if (!keepField('setNotifyChannel')) $('setNotifyChannel').value = settings.notify_channel ?? 'generic';
     if (!keepField('setNotifyUrl')) $('setNotifyUrl').value = settings.notify_url ?? '';
-    if (!keepField('setNotifyKey')) $('setNotifyKey').value = settings.notify_key ?? '';
+    if (!keepField('setNotifyKey')) {
+      $('setNotifyKey').value = settings.notify_key ?? '';
+      // 审查 review8 security-core-2：服务端不再回显 notify_key（只回 has_notify_key 布尔）；
+      // 留空提交会被当成「清除」——已保存时用 placeholder 提示留空=不改。
+      $('setNotifyKey').placeholder = settings.has_notify_key
+        ? '已保存（留空=不改；填写新值才覆盖）'
+        : 'Bark 填设备 key；Telegram 填 bot_token/chat_id；Gotify 填 host/app_token';
+    }
     if (!keepField('setNotifyAfter')) $('setNotifyAfter').value = settings.notify_after_failures ?? 3;
     const ev = Array.isArray(settings.notify_events) ? settings.notify_events : ['recovered', 'failing'];
     state.notifyEvents = ev;
@@ -2036,6 +2054,9 @@ function toggleNotifyFields() {
   const toast = channel === 'toast';
   $('notifyUrlLabel').hidden = !generic;
   $('notifyKeyLabel').hidden = generic || toast;
+  // 审查 review8 cli-api-1（前端侧）：切到非 generic 渠道时清掉隐藏的 Webhook 输入框——
+  // 残留的坏 notify_url 不仅用户看不见、改不了，还会随保存一起 PUT 被后端 400 拒掉整份设置。
+  if (!generic) $('setNotifyUrl').value = '';
 }
 
 async function saveSettings() {
@@ -2101,11 +2122,14 @@ async function saveSettings() {
       // 监控没开时改「间隔 / 无头 / 开机自启」会被静默丢弃，提示语却照样说
       // 「设置已保存」——用户改完、重启程序，看到的还是老值。
       // 审查 frontend-web-6：各整数字段按 server._SETTING_RANGES 取整 + 钳位。
+      // 审查 review8 cli-api-1（前端侧）：非 generic 渠道的 Webhook 字段是隐藏的，隐藏输入框里
+      // 残留的坏 notify_url 会随保存一起 PUT 被后端 400 拒掉整份设置；只在 generic 渠道提交它。
+      const notifyChannel = $('setNotifyChannel').value;
+      // 审查 review8 security-core-2：notify_key 留空=不改（不放进 PUT）；服务端空串=清除。
+      const notifyKeyInput = $('setNotifyKey').value.trim();
       const putBody = {
         ...body,
-        notify_channel: $('setNotifyChannel').value,
-        notify_url: $('setNotifyUrl').value.trim(),
-        notify_key: $('setNotifyKey').value.trim(),
+        notify_channel: notifyChannel,
         notify_after_failures: intVal($('setNotifyAfter').value, '失败通知次数', 3, 1, 100),
         notify_events: [...new Set([
           ...(state.notifyEvents || ['recovered', 'failing']).filter(x => x !== 'quality' && x !== 'ddns'),
@@ -2125,6 +2149,10 @@ async function saveSettings() {
         stealth_redact: $('setStealthRedact').value === '1',
         stealth_mask_network: $('setStealthMask').value === '1',
       };
+      // 审查 review8 cli-api-1（前端侧）：只有通用 Webhook 渠道才带 notify_url。
+      if (notifyChannel === 'generic') putBody.notify_url = $('setNotifyUrl').value.trim();
+      // 审查 review8 security-core-2：只有输入了新 key 才提交；留空=不改库里的已存 key。
+      if (notifyKeyInput) putBody.notify_key = notifyKeyInput;
       // 审查 review6 frontend-web-7：后端 usage.sample_interval() 对任何非 0 值取
       // max(60, v)（MIN_SAMPLE_INTERVAL=60）——用量采样间隔填 1–59 秒实际一律按 60 生效，
       // 界面却回显原值。这里按同一口径把 1–59 调成 60 并明确提示（0=关闭保持不动）。
@@ -2310,11 +2338,15 @@ function renderQuality(d) {
     $('qGrade').textContent = '—';
     $('qGrade').className = 'badge s-unknown';
     $('qScore').textContent = '—';
+    $('qScore').style.color = '';
     $('qScoreSub').textContent = '尚未采样';
     $('qLatency').textContent = '—'; $('qJitter').textContent = '抖动 —';
     $('qLoss').textContent = '—'; $('qOnline').textContent = '—';
     $('qDns').textContent = '—'; $('qPortal').textContent = '—';
     $('qDetail').textContent = '每分钟自动采样，也可手动触发';
+    // 审查 review8 frontend-web-2：样本滑出窗口（latest=null）后不复位汇总行，会同时显示
+    // 「尚未采样」和上一条「近 N 次：均分…」；旧分数颜色也残留在「—」上。
+    $('qSummary').textContent = '暂无采样数据';
     return;
   }
   $('qGrade').textContent = s.grade || '—';
@@ -2333,6 +2365,9 @@ function renderQuality(d) {
   const sm = d.summary || {};
   if ((sm.count || 0) > 0) {
     $('qSummary').textContent = `近 ${sm.count} 次：均分 ${sm.avg_score}，最低 ${sm.min_score}，平均延迟 ${qNum(sm.avg_latency_ms)} ms，平均丢包 ${qNum(sm.avg_loss_pct)}%，在线率 ${qNum(sm.online_pct)}%`;
+  } else {
+    // 审查 review8 frontend-web-2：有 latest 但窗口内无汇总样本时也要复位，别留旧汇总。
+    $('qSummary').textContent = '暂无采样数据';
   }
 }
 
@@ -2631,7 +2666,22 @@ async function restoreFailover() {
   await once($('btnFailoverRestore'), async () => {
     try {
       const r = await api('/api/failover/restore', { method:'POST', body:{ confirm:true }, timeout:0 });
-      toast((r.result?.restored || []).length ? '已恢复接口度量' : '没有需要恢复的记录', 'ok');
+      // 审查 review8 cli-api-4：restore 返回 {restored, missing}——当前不在出口列表的已存网卡
+      // （重启后索引变化 / 网卡被禁用）保留着原始度量，只看 restored 会把它们误报成
+      // 「没有需要恢复的记录」或把部分恢复说成全部完成；文案与 cli/net.py 文本分支一致。
+      const restored = r.result?.restored || [];
+      const missing = r.result?.missing || [];
+      let msg;
+      if (restored.length && missing.length) {
+        msg = `已恢复 ${restored.length} 项；以下网卡当前不在出口列表、度量仍保留：${missing.join(', ')}；网卡恢复后请重新执行 failover --restore`;
+      } else if (missing.length) {
+        msg = `以下网卡的度量记录仍保留（当前不在出口列表）：${missing.join(', ')}；网卡恢复后请重新执行 failover --restore`;
+      } else if (restored.length) {
+        msg = '已恢复接口度量';
+      } else {
+        msg = '没有需要恢复的记录';
+      }
+      toast(msg, restored.length ? 'ok' : '');
       await loadFailover();
     } catch (e) { toast('恢复失败：' + e.message, 'err'); }
   });

@@ -247,6 +247,10 @@ class _ConsolePageState extends State<ConsolePage> with WidgetsBindingObserver {
       _probedOnce = true;
       _reachable = reachable;
       _tlsFailure = !reachable && result.tlsFailure;
+      // 审查 review8 extension-mobile-5：探活成功切到 WebView 会把 WakeView 换下树（dispose
+      // 只做 _generation++，不回调 onWaitingChanged(false)）。这里主动复位 _waking，任何
+      // WakeView 被替换的路径都不会把「等待开机」真值留给 AppBar 刷新的禁用条件。
+      if (reachable) _waking = false;
     });
     if (reachable && _controller == null) {
       _controller = WebViewController()

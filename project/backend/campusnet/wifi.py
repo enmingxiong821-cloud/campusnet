@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import inspect
 import math
 import os
 import re
@@ -116,13 +117,39 @@ class AccessPoint:
         return not any(token in low for token in ("开放", "open", "none", "无"))
 
 
-def _run_netsh(args: list[str], timeout: float = NETSH_TIMEOUT) -> tuple[bool, str]:
+def _accepts_stop(func: Any) -> bool:
+    """func 是否接受 stop 关键字参数（兼容旧打桩签名）。"""
+    try:
+        params = inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        return False
+    return "stop" in params or any(
+        param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()
+    )
+
+
+def _with_stop(func: Any, *args: Any, stop: Any = None, **kwargs: Any) -> Any:
+    """把 stop 传给支持它的内部步骤；旧打桩签名不接受时不传（保持兼容）。"""
+    if stop is not None and _accepts_stop(func):
+        return func(*args, stop=stop, **kwargs)
+    return func(*args, **kwargs)
+
+
+def _stop_requested(stop: Any) -> bool:
+    return stop is not None and bool(stop.is_set())
+
+
+def _run_netsh(args: list[str], timeout: float = NETSH_TIMEOUT, stop: Any = None) -> tuple[bool, str]:
     """跑一条系统命令并返回 (成功, 合并输出)。
 
     名字是历史沿用（Windows 上调用的是 netsh）；macOS / Linux 的
     iwgetid、nmcli、networksetup、airport 也走这里，保持超时、编码与
     CREATE_NO_WINDOW 的处理只有一份。刻意不接受环境里的代理配置：
     这是本机系统调用，与 http_proxy 无关。
+
+    stop（审查 monitor-concurrency-2）：threading.Event 之类。置位后不再发起
+    新命令，且运行中的子进程会被杀掉（Popen + 分片轮询等待），不会让一个卡住的
+    netsh 拖穿 stop() 的 15 秒等待。
     """
     kwargs: dict[str, Any] = {}
     if os.name == "nt":
@@ -130,15 +157,61 @@ def _run_netsh(args: list[str], timeout: float = NETSH_TIMEOUT) -> tuple[bool, s
         # 会直接 raise ValueError，而那个 ValueError 不属于
         # (OSError, SubprocessError)，会漏出这个 except。
         kwargs["creationflags"] = CREATE_NO_WINDOW
+    if stop is None:
+        try:
+            proc = subprocess.run(args, capture_output=True, timeout=timeout, **kwargs)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            return False, f"{type(exc).__name__}: {exc}"
+        # netsh 按控制台代码页（中文 Windows 上是 GBK）写管道，UTF-8 硬解会把
+        # SSID 里和「媒体已断开连接」这类中文全部变成 U+FFFD。
+        out = decode_bytes(proc.stdout or b"")
+        err = decode_bytes(proc.stderr or b"")
+        return proc.returncode == 0, (out + err).strip()
+    if stop.is_set():
+        return False, "收到停止指令，未执行命令"
     try:
-        proc = subprocess.run(args, capture_output=True, timeout=timeout, **kwargs)
+        popen = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, **kwargs)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         return False, f"{type(exc).__name__}: {exc}"
-    # netsh 按控制台代码页（中文 Windows 上是 GBK）写管道，UTF-8 硬解会把
-    # SSID 里和「媒体已断开连接」这类中文全部变成 U+FFFD。
-    out = decode_bytes(proc.stdout or b"")
-    err = decode_bytes(proc.stderr or b"")
-    return proc.returncode == 0, (out + err).strip()
+    deadline = time.monotonic() + timeout
+    out_bytes, err_bytes = b"", b""
+    try:
+        while True:
+            if stop.is_set():
+                popen.kill()
+                try:
+                    popen.communicate(timeout=1.0)
+                except Exception:  # noqa: BLE001 - 已杀掉的进程收尾失败不影响结果
+                    pass
+                return False, "收到停止指令，已终止命令"
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                popen.kill()
+                try:
+                    popen.communicate(timeout=1.0)
+                except Exception:  # noqa: BLE001 - 已杀掉的进程收尾失败不影响结果
+                    pass
+                return False, f"TimeoutExpired: 命令超过 {timeout:.1f} 秒"
+            try:
+                out_bytes, err_bytes = popen.communicate(timeout=min(0.1, remaining))
+                break
+            except subprocess.TimeoutExpired:
+                continue
+    finally:
+        if popen.poll() is None:
+            popen.kill()
+    out = decode_bytes(out_bytes or b"")
+    err = decode_bytes(err_bytes or b"")
+    return popen.returncode == 0, (out + err).strip()
+
+
+def _run_netsh_stop(
+    args: list[str], timeout: float = NETSH_TIMEOUT, stop: Any = None
+) -> tuple[bool, str]:
+    """带 stop 的 _run_netsh 调用；旧打桩签名没有 stop 参数时按原样调用。"""
+    if stop is not None and _accepts_stop(_run_netsh):
+        return _run_netsh(args, timeout=timeout, stop=stop)
+    return _run_netsh(args, timeout=timeout)
 
 
 def _platform() -> str:
@@ -172,8 +245,8 @@ def _parse_netsh_ssid(out: str) -> str:
     return ""
 
 
-def _windows_ssid_probe() -> SsidProbe:
-    ok, out = _run_netsh(["netsh", "wlan", "show", "interfaces"])
+def _windows_ssid_probe(stop: Any = None) -> SsidProbe:
+    ok, out = _run_netsh_stop(["netsh", "wlan", "show", "interfaces"], stop=stop)
     if not ok:
         return SsidProbe(status=SSID_ERROR, detail=out)
     ssid = _parse_netsh_ssid(out)
@@ -187,17 +260,17 @@ def _tool_missing(out: str) -> bool:
     return (out or "").lstrip().startswith("FileNotFoundError")
 
 
-def _linux_ssid_probe() -> SsidProbe:
+def _linux_ssid_probe(stop: Any = None) -> SsidProbe:
     """Linux：优先 iwgetid（wireless-tools），其次 NetworkManager 的 nmcli。"""
     ran = False
-    ok, out = _run_netsh(["iwgetid", "-r"])
+    ok, out = _run_netsh_stop(["iwgetid", "-r"], stop=stop)
     if not _tool_missing(out):
         ran = True
         if ok and out.strip():
             ssid = out.strip().splitlines()[0].strip()
             if ssid:
                 return SsidProbe(ssid=ssid, status=SSID_CONNECTED)
-    ok, out = _run_netsh(["nmcli", "-t", "-f", "active,ssid", "dev", "wifi"])
+    ok, out = _run_netsh_stop(["nmcli", "-t", "-f", "active,ssid", "dev", "wifi"], stop=stop)
     if not _tool_missing(out):
         ran = True
         if ok:
@@ -247,10 +320,10 @@ def _airport_binary() -> str | None:
     return None
 
 
-def _darwin_ssid_probe() -> SsidProbe:
+def _darwin_ssid_probe(stop: Any = None) -> SsidProbe:
     """macOS：networksetup 走系统自带，airport -I 作为兜底。"""
     tool_found = False
-    ok, out = _run_netsh(["networksetup", "-listallhardwareports"])
+    ok, out = _run_netsh_stop(["networksetup", "-listallhardwareports"], stop=stop)
     if _tool_missing(out):
         networksetup_missing = True
     else:
@@ -265,8 +338,8 @@ def _darwin_ssid_probe() -> SsidProbe:
                 # networksetup 正常应答但列表里没有 Wi-Fi 端口：确实没有无线网卡
                 return SsidProbe(status=SSID_NO_WIRELESS, detail="未发现 Wi-Fi 网卡")
             for device in devices:
-                ok_dev, out_dev = _run_netsh(
-                    ["networksetup", "-getairportnetwork", device]
+                ok_dev, out_dev = _run_netsh_stop(
+                    ["networksetup", "-getairportnetwork", device], stop=stop
                 )
                 answer = (out_dev or "").strip()
                 if not ok_dev or not answer:
@@ -288,7 +361,7 @@ def _darwin_ssid_probe() -> SsidProbe:
     airport = _airport_binary()
     if airport:
         tool_found = True
-        ok, out = _run_netsh([airport, "-I"])
+        ok, out = _run_netsh_stop([airport, "-I"], stop=stop)
         if ok:
             match = re.search(r"^\s*SSID:\s*(.+?)\s*$", out or "", re.M)
             if match and match.group(1).strip():
@@ -303,16 +376,21 @@ def _darwin_ssid_probe() -> SsidProbe:
     )
 
 
-def probe_ssid() -> SsidProbe:
-    """探测当前 SSID 并带回状态：读到了 / 没有无线连接 / 平台不支持 / 查询失败。"""
+def probe_ssid(stop: Any = None) -> SsidProbe:
+    """探测当前 SSID 并带回状态：读到了 / 没有无线连接 / 平台不支持 / 查询失败。
+
+    stop（审查 monitor-concurrency-2）：置位后不再发起新的系统查询。
+    """
+    if _stop_requested(stop):
+        return SsidProbe(status=SSID_ERROR, detail="收到停止指令，跳过 SSID 探测")
     name = _platform()
     try:
         if name == "windows":
-            return _windows_ssid_probe()
+            return _with_stop(_windows_ssid_probe, stop=stop)
         if name == "darwin":
-            return _darwin_ssid_probe()
+            return _with_stop(_darwin_ssid_probe, stop=stop)
         if name == "linux":
-            return _linux_ssid_probe()
+            return _with_stop(_linux_ssid_probe, stop=stop)
     except Exception as exc:  # noqa: BLE001 - 探测失败按读不到 SSID 处理
         return SsidProbe(status=SSID_ERROR, detail=f"{type(exc).__name__}: {exc}")
     return SsidProbe(
@@ -321,21 +399,24 @@ def probe_ssid() -> SsidProbe:
     )
 
 
-def current_ssid() -> str:
+def current_ssid(stop: Any = None) -> str:
     """当前连上的无线网 SSID；有线连接、网卡关闭或平台读不到时返回空串。
 
     Windows 走 netsh，输出是本地化的（中英文标签不同），所以按 `SSID :`
     的形状取值而不写死关键词，并跳过 BSSID 行。macOS / Linux 走各自的
     系统工具（审查 ops-platform-4）；需要区分「读不到」的原因时用 probe_ssid()。
     """
-    return probe_ssid().ssid
+    return _with_stop(probe_ssid, stop=stop).ssid
 
 
-def ensure_campus_wifi(ssid_patterns: list[str], connect_wait: float = CONNECT_WAIT) -> WifiCheck:
+def ensure_campus_wifi(
+    ssid_patterns: list[str], connect_wait: float = CONNECT_WAIT, stop: Any = None
+) -> WifiCheck:
     """确保连上校园网；ssid_patterns 为空时直接放行，不发任何命令。
 
     pattern 列表是「或」关系，全部不匹配才算走到别的网。
     大小写不敏感——校园网 SSID 常写作 CAMPUS / campus 两种。
+    stop（审查 monitor-concurrency-2）：每一步系统查询前检查，置位后立即返回。
 
     连不上不抛错也不阻断登录：调用方拿到 ok=False 后应记一条 warning
     再照常走认证流程。热点下认证必然失败，但那是门户该报的错，
@@ -346,8 +427,12 @@ def ensure_campus_wifi(ssid_patterns: list[str], connect_wait: float = CONNECT_W
         # 空白项等价于未配置。判断放到 strip 之后而不是只判列表非空：
         # 用户从配置文件读出 ["", ""] 时不该被算成「配了规则且不匹配」。
         return WifiCheck(True, "未配置 SSID 规则，跳过网络身份检查")
+    if _stop_requested(stop):
+        return WifiCheck(False, "收到停止指令，放弃无线身份检查")
 
-    probe = probe_ssid()
+    probe = _with_stop(probe_ssid, stop=stop)
+    if _stop_requested(stop):
+        return WifiCheck(False, "收到停止指令，放弃无线身份检查", probe.ssid)
     ssid = probe.ssid
     if not ssid:
         # 有线连接是常态，不能因为读不到 SSID 就判定「不在校园网」；
@@ -372,18 +457,18 @@ def ensure_campus_wifi(ssid_patterns: list[str], connect_wait: float = CONNECT_W
     )
 
 
-def connect_to(ssid: str) -> tuple[bool, str]:
+def connect_to(ssid: str, stop: Any = None) -> tuple[bool, str]:
     """切到指定 SSID（按无线配置名发 `netsh wlan connect`）。"""
-    return _run_netsh(["netsh", "wlan", "connect", f"name={ssid}"])
+    return _run_netsh_stop(["netsh", "wlan", "connect", f"name={ssid}"], stop=stop)
 
 
-def saved_profiles() -> list[str]:
+def saved_profiles(stop: Any = None) -> list[str]:
     """已保存的无线网络配置名（`netsh wlan show profiles`），读不到返回空列表。
 
     中英文输出字段名不同（「所有用户配置文件」/「All User Profile」），
     只认冒号后的名字并结合标签判断，不写死整段文案。
     """
-    ok, out = _run_netsh(["netsh", "wlan", "show", "profiles"])
+    ok, out = _run_netsh_stop(["netsh", "wlan", "show", "profiles"], stop=stop)
     if not ok:
         return []
     names: list[str] = []
@@ -412,6 +497,8 @@ def connect_campus_wifi(
     否则在 saved_profiles() 里找第一个与任一 pattern 包含匹配（大小写不敏感）
     的配置，`netsh wlan connect name=<配置名>`，然后最多等 connect_wait 秒
     轮询 current_ssid()。找不到匹配配置或 netsh 失败返回 ok=False，不抛异常。
+    审查 monitor-concurrency-2：每一步系统调用（current_ssid / saved_profiles /
+    _best_saved_ssid(scan) / connect_to）之前都检查 stop，置位后不再发新的 netsh。
     """
     wanted = [p.strip() for p in ssid_patterns if p and p.strip()]
     if not wanted:
@@ -419,14 +506,20 @@ def connect_campus_wifi(
     if stop is not None and stop.is_set():
         return WifiCheck(False, "收到停止指令，放弃等待无线连回")
 
-    current = current_ssid()
+    current = _with_stop(current_ssid, stop=stop)
+    if _stop_requested(stop):
+        return WifiCheck(False, "收到停止指令，放弃等待无线连回", current)
     if current and any(p.lower() in current.lower() for p in wanted):
         return WifiCheck(True, f"已连接校园网（{current}）", current)
 
-    profiles = saved_profiles()
+    profiles = _with_stop(saved_profiles, stop=stop)
+    if _stop_requested(stop):
+        return WifiCheck(False, "收到停止指令，放弃等待无线连回", current)
     # 同一 SSID 常有 2.4G/5G 多个 BSSID：先扫描一次挑信号最好的已保存 AP，
     # 扫描不可用时退回「第一个匹配配置」，保持旧行为。
-    target = _best_saved_ssid(wanted, profiles)
+    target = _with_stop(_best_saved_ssid, wanted, profiles, stop=stop)
+    if _stop_requested(stop):
+        return WifiCheck(False, "收到停止指令，放弃等待无线连回", current)
     if not target:
         return WifiCheck(
             False,
@@ -434,7 +527,9 @@ def connect_campus_wifi(
             current,
         )
 
-    ok, output = connect_to(target)
+    ok, output = _with_stop(connect_to, target, stop=stop)
+    if _stop_requested(stop):
+        return WifiCheck(False, "收到停止指令，放弃等待无线连回", current)
     if not ok:
         return WifiCheck(False, f"连接无线网「{target}」失败：{output[:80]}", current)
 
@@ -445,7 +540,7 @@ def connect_campus_wifi(
         if stop is not None and stop.is_set():
             # 审查 monitor-concurrency-1：停止指令置位后不再等满 connect_wait。
             return WifiCheck(False, "收到停止指令，放弃等待无线连回", ssid)
-        ssid = current_ssid()
+        ssid = _with_stop(current_ssid, stop=stop)
         if ssid and any(p.lower() in ssid.lower() for p in wanted):
             return WifiCheck(True, f"已连接校园网（{ssid}）", ssid)
         if time.monotonic() >= deadline:
@@ -544,14 +639,14 @@ def parse_networks(text: str) -> list[AccessPoint]:
     return aps
 
 
-def scan(interface: str = "") -> list[AccessPoint]:
+def scan(interface: str = "", stop: Any = None) -> list[AccessPoint]:
     """扫描附近 AP；非 Windows 或无线关闭时返回空列表。"""
     if os.name != "nt":
         return []
     args = ["netsh", "wlan", "show", "networks", "mode=bssid"]
     if interface.strip():
         args.append(f"interface={interface.strip()}")
-    ok, out = _run_netsh(args, timeout=12.0)
+    ok, out = _run_netsh_stop(args, timeout=12.0, stop=stop)
     return parse_networks(out) if ok else []
 
 
@@ -590,12 +685,12 @@ def best_ap(
     return ranked[0] if ranked else None
 
 
-def _best_saved_ssid(wanted: list[str], profiles: list[str]) -> str:
+def _best_saved_ssid(wanted: list[str], profiles: list[str], stop: Any = None) -> str:
     """在「已保存配置」范围内挑信号最好的 SSID；扫描不到就退回首个匹配配置。"""
     names = {name.lower() for name in profiles}
     ranked = [
         ap
-        for ap in rank_aps(scan(), wanted)
+        for ap in rank_aps(_with_stop(scan, stop=stop), wanted)
         if ap.ssid.lower() in names
     ]
     if ranked:

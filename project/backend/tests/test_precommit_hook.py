@@ -242,3 +242,71 @@ def test_hook_blocks_staged_secret_even_when_worktree_is_clean(tmp_path: Path) -
     assert git("rev-parse", "HEAD").stdout.strip() == base_head
     tracked = git("ls-tree", "-r", "--name-only", "HEAD").stdout
     assert leak_rel not in tracked, "被拦下的提交不应把含手机号的文件写进 HEAD"
+
+
+def test_hook_blocks_force_added_redline_files(tmp_path: Path) -> None:
+    """dev-process-1：git add -f 的红线路径（交付文件/、_tmp/、database/*.db）必须被钩子拦下。
+
+    main() 的 --staged/--repo 过滤原来只认 is_distribution_source：这三类路径不在分发面
+    里却被 _name_rules 判为「敏感文件名」，过滤把它整条丢掉后扫描器报「已检查 0 个
+    文件」并 rc=0，钩子阶段静默放行、提交直接落进公开历史。
+    """
+    sh = shutil.which("sh")
+    if sh is None:
+        pytest.skip("没有 sh，无法执行钩子（Windows 上装了 Git Bash 才有）")
+
+    def prepare(name: str) -> tuple[Path, dict[str, str]]:
+        repo = tmp_path / name
+        (repo / "utils").mkdir(parents=True)
+        shutil.copy2(SCANNER, repo / "utils" / "check_distribution.py")
+        shutil.copy2(HOOK, repo / "utils" / "pre-commit")
+        (repo / "utils" / "pre-commit").chmod(0o755)
+        (repo / "README.md").write_text("干净的说明\n", encoding="utf-8")
+        bindir = tmp_path / f"bin_{name}"
+        bindir.mkdir()
+        wrapper = bindir / "python3"
+        wrapper.write_text(
+            '#!/bin/sh\nexec "{}" "$@"\n'.format(Path(sys.executable).as_posix()),
+            encoding="utf-8",
+            newline="\n",
+        )
+        wrapper.chmod(0o755)
+        env = os.environ.copy()
+        env["PATH"] = os.pathsep.join([str(bindir), env.get("PATH", "")])
+        env["PYTHONIOENCODING"] = "utf-8"
+        for args in (["init", "-q"], ["add", "README.md"], ["commit", "-q", "-m", "base"]):
+            proc = subprocess.run(
+                ["git", "-c", "user.name=test", "-c", "user.email=test@example.com",
+                 "-c", "commit.gpgsign=false", *args],
+                cwd=str(repo), capture_output=True, text=True, encoding="utf-8",
+                errors="replace", timeout=60, env=env,
+            )
+            assert proc.returncode == 0, proc.stderr
+        return repo, env
+
+    cases = [
+        ("交付文件/note.md", "内部资料\n"),
+        ("_tmp/x.txt", "抓包工作区\n"),
+        ("database/x.db", "not a real sqlite file\n"),
+    ]
+    for index, (rel, content) in enumerate(cases):
+        repo, env = prepare(f"repo{index}")
+        target = repo / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+        staged = subprocess.run(
+            ["git", "add", "-f", rel], cwd=str(repo), capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=60,
+        )
+        assert staged.returncode == 0, staged.stderr
+        proc = subprocess.run(
+            [sh, "utils/pre-commit"],
+            cwd=str(repo), capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=120, env=env,
+        )
+        assert proc.returncode != 0, (
+            f"staged 红线文件 {rel} 必须被钩子拦下，退出码 {proc.returncode}\n"
+            f"stdout:\n{proc.stdout[-1500:]}\nstderr:\n{proc.stderr[-500:]}"
+        )
+        assert "提交被拦截" in proc.stderr
+        assert "敏感文件名" in proc.stdout, proc.stdout

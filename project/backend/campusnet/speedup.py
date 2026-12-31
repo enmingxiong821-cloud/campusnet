@@ -33,6 +33,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path, PureWindowsPath
 from typing import Any
 
+from . import probe as probe_mod
 from . import stealth
 from . import tls as tls_mod
 from .quality import _decode as _decode_text
@@ -600,10 +601,12 @@ def _dns_is_auto(alias: str) -> bool:
 DNS_BACKUP_SETTING = "tune_dns_backup"
 #: 审查 monitor-concurrency-1：改过 DNS 的接口名，只在 DNS 修改成功时写入。
 DNS_INTERFACE_SETTING = "tune_dns_interface"
-#: 审查 monitor-concurrency-2：新版本 apply_fixes 一以 include_dns 启动就写这个
-#: 标记（哪怕本次等 tune 锁失败 / 锁路径不可用 / 被停止提前返回）。restore 据此
-#: 不再走旧版「只记了接口名就恢复自动获取」的 source=dhcp 迁移兜底：旧版存量
-#: （升级前就写了 tune_dns_interface）没有这个标记，迁移兜底仍可用一次。
+#: 审查 monitor-concurrency-2 / fix-regressions-1：新版本 apply_fixes 只有在
+#: _apply_fixes_locked 的 include_dns 分支真正准备改 DNS 之前才写这个标记（与空
+#: 备份表一起落）；锁忙 / 锁路径不可用 / 被停止 / 没有 DNS 候选等提前返回路径不改
+#: DNS，也不留标记。restore 据此不再走旧版「只记了接口名就恢复自动获取」的
+#: source=dhcp 迁移兜底：旧版存量（升级前就写了 tune_dns_interface）没有这个标记，
+#: 迁移兜底仍可用一次。
 DNS_MANAGED_SETTING = "tune_dns_managed"
 _IPV4_RE = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])")
 
@@ -640,9 +643,11 @@ def _dns_backup_recorded() -> bool:
 
 
 def _mark_dns_managed() -> None:
-    """审查 monitor-concurrency-2：新版本 apply_fixes 启动（include_dns、非 dry-run）
-    就落标记，等 tune 锁失败/锁路径不可用/被停止提前返回时也落，restore 见到
-    标记就不再走旧版 source=dhcp 兜底。写失败不影响主流程。"""
+    """审查 monitor-concurrency-2 / fix-regressions-1：新版本真正准备改 DNS 时
+    （_apply_fixes_locked 的 include_dns 分支、改前备份之前）落标记；锁忙 / 锁路径
+    不可用 / 被停止 / rank_dns 拿不到候选等提前返回路径不改 DNS，也不落这个标记，
+    旧版只留 tune_dns_interface 的存量仍能走 restore 的 source=dhcp 迁移兜底。
+    写失败不影响主流程。"""
     try:
         from .storage import Store
 
@@ -1190,12 +1195,12 @@ def apply_fixes(
     审查 monitor-concurrency-8：先在进程锁外用可感知 stop 的跨进程文件锁排队，
     拿到文件锁后才进 _TUNE_LOCK 临界区（照 ddns._ddns_lock）；旧写法先持 RLock
     再等文件锁，同进程第二个线程会无超时地堵在 RLock 上、stop 也失效。
-    审查 monitor-concurrency-2：include_dns 一启动就落「新版本接管」标记，锁忙 /
-    不可用 / 停止提前返回时 restore 也不会掉进旧版 source=dhcp 兜底。
+    审查 monitor-concurrency-2 / fix-regressions-1：「新版本接管」标记 tune_dns_managed
+    只在 _apply_fixes_locked 的 include_dns 分支里、真正准备改 DNS 之前才落；锁忙 /
+    不可用 / 停止等提前返回路径没改 DNS，不留标记，旧版存量（只有
+    tune_dns_interface、无备份表）的 restore 仍会走 source=dhcp 迁移兜底。
     """
     stop = _effective_stop(stop)
-    if include_dns and not dry_run:
-        _mark_dns_managed()
     with _tune_process_lock(stop) as (status, detail):
         if status == "busy":
             return [_tune_busy_result("tune_busy")]
@@ -1294,6 +1299,12 @@ def _apply_fixes_locked(
             if not alias:
                 results.append(FixResult("dns", "切换 DNS", "", False, "读不到网卡名"))
             else:
+                # 审查 fix-regressions-1：tune_dns_managed 标记移到这里——只有走到
+                # 真正要改 DNS 的分支（有候选、有网卡名，即将备份与提交）才落；
+                # 锁忙 / 不可用 / 停止 / 没有 DNS 候选等提前返回路径不改 DNS，也不
+                # 留永久标记，旧版存量仍能靠 source=dhcp 迁移兜底恢复。
+                if not dry_run:
+                    _mark_dns_managed()
                 # 审查 monitor-concurrency-1：先落一个空备份表作为「新版本已接管 DNS
                 # 回滚」的标记：即使本次被静态 DNS 门禁拦下（server/CLI 仍可能无条件
                 # 写 tune_dns_interface），restore 见到备份表存在就不再走旧版的
@@ -1486,9 +1497,11 @@ def _restore_defaults_locked(
             # 旧版本只记了接口名、没存原始配置：保留「恢复自动获取」的迁移兜底。
             # 审查 monitor-concurrency-1：新版本备份表存在（哪怕 {}）时不再兜底，
             # 防止「静态 DNS 被门禁拦下 → 仍记了接口名 → restore 误发 source=dhcp」。
-            # 审查 monitor-concurrency-2：这个兜底只对真正旧版存量生效——新版本
-            # apply_fixes 一以 include_dns 启动就写 tune_dns_managed（哪怕锁忙 /
-            # 不可用 / 被停止提前返回）；迁移兜底不再以「备份表不存在」为条件。
+            # 审查 monitor-concurrency-2 / fix-regressions-1：这个兜底只对真正旧版
+            # 存量生效——新版本 apply_fixes 只有在 _apply_fixes_locked 的 include_dns
+            # 分支真正准备改 DNS 之前才写 tune_dns_managed（与空备份表一起落）；锁忙 /
+            # 不可用 / 被停止 / 无 DNS 候选等提前返回不改 DNS、也不留标记，旧版存量
+            # 仍可走这里恢复。
             ok = run_cmd("dns", f"DNS 恢复自动获取（{alias}）",
                     ["netsh", "interface", "ipv4", "set", "dnsservers", "name=" + alias, "source=dhcp"])
             if ok:
@@ -1550,13 +1563,18 @@ def _opener(source_ip: str = "", ipv6: bool = False):
     source_ip 非空时把每条连接绑到该本地 IPv4（多网卡时指定走哪块网卡）；
     ipv6=True 时只解析 AAAA 并走 IPv6 连接。两者都设时按源地址 + IPv6 绑定。
     那块网卡 / IPv6 没有到目标的链路时连不上，worker 里记错误、这条流不计字节。
+    审查 security-surface-4：不再用 urllib.request.build_opener（它会补上默认的
+    FTPHandler/FileHandler/DataHandler，且默认重定向放行 ftp://）；只装 HTTP/HTTPS
+    处理器与只认 http(s) 的重定向处理器（probe._HttpOnlyRedirect 同口径）。
     """
     ctx = tls_mod.portal_context(False)
     if not source_ip and not ipv6:
-        opener = urllib.request.build_opener(
-            urllib.request.ProxyHandler({}),
+        handlers: list[Any] = [
+            probe_mod._NoProxy(),
+            probe_mod._HttpOnlyRedirect(),
+            urllib.request.HTTPHandler(),
             urllib.request.HTTPSHandler(context=ctx),
-        )
+        ]
     else:
         class _BoundHTTPConnection(http.client.HTTPConnection):
             def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -1582,11 +1600,20 @@ def _opener(source_ip: str = "", ipv6: bool = False):
             def https_open(self, req: urllib.request.Request) -> Any:
                 return self.do_open(_BoundHTTPSConnection, req, context=ctx)
 
-        opener = urllib.request.build_opener(
-            urllib.request.ProxyHandler({}),
+        handlers = [
+            probe_mod._NoProxy(),
+            probe_mod._HttpOnlyRedirect(),
             _BoundHTTPHandler(),
             _BoundHTTPSHandler(),
-        )
+        ]
+    opener = urllib.request.OpenerDirector()
+    for handler in (
+        *handlers,
+        urllib.request.HTTPDefaultErrorHandler(),
+        urllib.request.HTTPErrorProcessor(),
+        urllib.request.UnknownHandler(),
+    ):
+        opener.add_handler(handler)
     opener.addheaders = [("User-Agent", stealth.user_agent()), ("Cache-Control", "no-cache")]
     return opener
 

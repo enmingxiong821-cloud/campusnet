@@ -206,8 +206,21 @@ def test_settings_accept_valid_or_empty_notify_url(api_env, store: Store) -> Non
 # ---------------------------------------------------------------- frontend-web-3
 
 
-def test_monitor_status_exposes_last_results_at(store: Store) -> None:
+def test_monitor_status_exposes_last_results_at(
+    store: Store, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """真跑一轮检测后再从 status() 读 last_results_at，验证时间戳由检测轮次更新。"""
+    from campusnet import ddns as ddns_mod
+
+    monkeypatch.setattr(ddns_mod, "maybe_update", lambda *a, **k: [])
     mon = Monitor(store, interval=45)
     assert mon.status()["last_results_at"] is None
-    mon.last_results_at = 1735689600.5
-    assert mon.status()["last_results_at"] == 1735689600.5
+
+    results, fresh = mon.try_check_all()
+    assert fresh is True and results == []
+
+    stamp = mon.status()["last_results_at"]
+    assert isinstance(stamp, float) and stamp > 0
+    assert mon.last_results_at == stamp
+    assert mon.status()["last_results"] == []
+

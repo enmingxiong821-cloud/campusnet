@@ -25,7 +25,7 @@ import verify_signatures as sig  # noqa: E402
 def test_all_sigma_rules_pass_fixture_replay() -> None:
     result = sig.run(sig.DEFAULT_RULES, sig.DEFAULT_FIXTURES)
     assert result["ok"], result["event_failures"]
-    assert result["rules"] == 20
+    assert result["rules"] == 21
     assert all(item["ok"] for item in result["coverage"])
 
 
@@ -298,10 +298,10 @@ def test_portal_rules_stay_in_sync_with_signatures() -> None:
     families = {re.sub(r"[A-Z]$", "", sid) for sid in by_id}
     msg_ids = set(re.findall(r"msg:\"DET (NET-S\d-\d+)", rules_text))
     assert families <= msg_ids, sorted(families - msg_ids)
-    # sid 唯一且连续覆盖 9002001、9003001–9003008
+    # sid 唯一且连续覆盖 9002001、9003001–9003009（9003009 = NET-S3-06 ACSetting）
     sids = re.findall(r"\bsid:(\d+);", rules_text)
-    assert len(sids) == len(set(sids)) == 9
-    assert set(sids) == {"9002001", *(str(n) for n in range(9003001, 9003009))}
+    assert len(sids) == len(set(sids)) == 10
+    assert set(sids) == {"9002001", *(str(n) for n in range(9003001, 9003010))}
     # NET-S2-01 的主机与 UA 集合必须完整出现在规则文本
     s2 = by_id["NET-S2-01"]["match"]
     for host in s2["host"]:
@@ -333,6 +333,19 @@ def test_portal_rules_use_only_known_suricata_http_keywords() -> None:
     assert used <= allowed, sorted(used - allowed)
     assert used & {"http.accept_enc", "http.header"}, "应使用 http.accept_enc 匹配 Accept-Encoding"
     assert rules_text.count("http.accept_enc;") == 2
+
+
+def test_portal_rules_destination_is_not_home_net() -> None:
+    """detection-audit-5（review8）：探测域名在线解析到公网，门户也可能在公网；规则目的地址
+    不能写死 $HOME_NET，否则按默认 HOME_NET 部署时在线探测/登录场景不告警。"""
+    rules_text = (net.HERE / "portal.rules").read_text(encoding="utf-8")
+    alert_lines = [ln for ln in rules_text.splitlines() if ln.startswith("alert ")]
+    assert alert_lines
+    for ln in alert_lines:
+        header = ln.split("(", 1)[0].strip()
+        assert "-> $HOME_NET" not in ln, header
+        assert header == "alert http $HOME_NET any -> any any", header
+    assert "-> $HOME_NET" not in rules_text
 
 
 def test_aggregation_group_fields_are_case_insensitive() -> None:
@@ -561,7 +574,7 @@ def test_portal_rules_content_matches_signatures() -> None:
         rule_lines.setdefault(m.group(1), []).append(ln)
     assert set(by_family) == set(rule_lines), (sorted(by_family), sorted(rule_lines))
 
-    for fam in ("NET-S3-01", "NET-S3-02", "NET-S3-03", "NET-S3-05"):
+    for fam in ("NET-S3-01", "NET-S3-02", "NET-S3-03", "NET-S3-05", "NET-S3-06"):
         sigs = by_family[fam]
         text = "\n".join(rule_lines[fam])
         sig_methods = {m for s in sigs for m in (s["match"].get("method") or [])}
@@ -605,7 +618,7 @@ def test_portal_rules_content_matches_signatures() -> None:
 
     # 审查 detection-audit-13：query content 必须带 nocase（Python query_contains_* 与
     # Sigma query|contains 都是 casefold），path content 保持大小写敏感与 Python 一致。
-    for fam in ("NET-S3-01", "NET-S3-02", "NET-S3-03", "NET-S3-05"):
+    for fam in ("NET-S3-01", "NET-S3-02", "NET-S3-03", "NET-S3-05", "NET-S3-06"):
         text = "\n".join(rule_lines[fam])
         query_values = [
             str(v)
@@ -647,6 +660,7 @@ def test_portal_rules_content_matches_signatures() -> None:
         ("DET-S3-03", "selection_login", "NET-S3-03B"),
         ("DET-S3-04", "selection", "NET-S3-04"),
         ("DET-S3-05", "selection_login", "NET-S3-05"),
+        ("DET-S3-06", "selection_login", "NET-S3-06"),
         ("DET-S2-02", "selection", "NET-S2-01"),
     ]
     for rid, sel_name, net_id in sigma_pairs:
@@ -745,7 +759,7 @@ def test_real_request_constructors_hit_rules_and_signatures(monkeypatch) -> None
     """detection-audit-13：用真实 drcom/srun/ruijie/probe 请求构造器捕获实际发出
     的 method/url/headers，回放到 Sigma 规则与 HTTP 签名，防再次漂移。"""
     sys.path.insert(0, str(HERE.parent / "project" / "backend"))
-    from campusnet import drcom, probe, ruijie, srun
+    from campusnet import drcom, eportal, probe, ruijie, srun
 
     rules = {r["id"]: r for r in sigma_lite.load_rules(sig.DEFAULT_RULES)}
     signatures = json.loads(net.SIGNATURES.read_text(encoding="utf-8"))["signatures"]
@@ -758,6 +772,7 @@ def test_real_request_constructors_hit_rules_and_signatures(monkeypatch) -> None
         hit_rules = {
             rid for rid in (
                 "DET-S2-02", "DET-S3-01", "DET-S3-02", "DET-S3-03", "DET-S3-04", "DET-S3-05",
+                "DET-S3-06",
             )
             if sigma_lite.evaluate_rule(rules[rid], [event])
         }
@@ -818,6 +833,19 @@ def test_real_request_constructors_hit_rules_and_signatures(monkeypatch) -> None
     assert len(fake.requests) == 2
     replay(fake.requests[0], ["DET-S3-02"], ["NET-S3-02A"])
     replay(fake.requests[1], ["DET-S3-02", "DET-S3-04"], ["NET-S3-02B", "NET-S3-04"])
+
+    # 5) ACSetting（华为 AC / 旧 Dr.COM）：POST /eportal/?c=ACSetting&a=Login + 表单 DDDDD
+    fake = _FakeOpener([
+        _FakeResponse(body=b"<script>Msg=00;time=0;msga=''</script>"),
+    ])
+    monkeypatch.setattr(eportal, "_opener", lambda *a, **k: fake)
+    state, _msg, _detail = eportal.login(
+        "http://10.0.0.1/eportal/index.jsp?wlanuserip=10.0.0.5",
+        "bob", "secret", ip="10.0.0.5", mac="aabbccddeeff", timeout=1.0,
+    )
+    assert state == "success"
+    assert len(fake.requests) == 1
+    replay(fake.requests[0], ["DET-S3-06"], ["NET-S3-06"])
 
 # ---------------------------------------------------------------- G5 审查（detection-audit）
 

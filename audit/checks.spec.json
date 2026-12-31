@@ -120,8 +120,8 @@
       "checks": [
         {
           "id": "C3-01",
-          "name": "数据库与配置文件明文扫描",
-          "mechanism": "账号密码应以本地密钥混淆/加密后入库；Windows 账户密码交由任务计划程序存入 LSA，而非注册表或脚本明文。",
+          "name": "数据库 accounts 表口令密文前缀（自动，仅首个 *_obf 列）",
+          "mechanism": "账号密码应以本地密钥混淆/加密后入库；Windows 账户密码交由任务计划程序存入 LSA，而非注册表或脚本明文。本自动命令只读 accounts 表第一个 *_obf 列的前 10 字符与长度并打印（审查 detection-audit-4）：判 PASS/FAIL 只依据前缀是否为 v2./v3. 密文标记，长度只作参考、不参与判定。文件权限与其它存储位置不在本自动项范围内，分别由 C3-03 人工项与人工复核确认。",
           "impact": "共用电脑或有本地读权限的进程可直接取走明文，等同认证能力被复制。",
           "command": [
             "{{PYTHON}}",
@@ -130,11 +130,20 @@
           ],
           "pass_on": "v3\\.dpapi|v2\\.",
           "fail_on": "\\('(?!v[23]\\.)",
-          "pass_criteria": "库中口令为密文/混淆态，长度与明文不符；文件权限仅当前用户可读",
-          "fail_criteria": "任一存储位置出现可直接复用的明文口令",
+          "pass_criteria": "自动命令只核验 accounts 表第一个 *_obf 列的前 10 字符前缀为 v2. 或 v3.dpapi 密文/混淆标记（长度仅随输出打印作参考，不作通过条件）；不覆盖 accounts 其余 *_obf 列与其它列、config.json、凭据导出文件，也不读取文件权限——这些未测项不计入本项 PASS，文件权限由 C3-03 人工确认，其余存储位置的明文扫描属人工复核范围",
+          "fail_criteria": "accounts 表第一个 *_obf 列的前 10 字符不是 v2./v3. 密文标记（疑似可直接复用的明文口令），或库/表无法读取；其它存储位置与文件权限不在本自动项判定范围（文件权限见 C3-03）",
           "side_effects": [
             "production-db"
           ]
+        },
+        {
+          "id": "C3-03",
+          "name": "凭据文件与数据库文件权限（人工确认）",
+          "mechanism": "数据库文件、config.json 与凭据导出文件若对同机其他账户可读，DPAPI/本地密钥密文可能被离线复制后破解或复用；文件 ACL 属部署环境状态，C3-01 的自动命令不读取权限（审查 detection-audit-4），只能现场用 icacls（Windows）/ stat（POSIX）核对。",
+          "impact": "同机低权限用户或共享目录读者可拿走数据库与配置，等同获得密文与密钥材料，C3-01 的静态保护前提被削弱。",
+          "manual": "Windows：对本机部署目录执行 icacls \"<部署目录>\\database\" 与 icacls \"<部署目录>\\config.json\"（或仓库根下同名文件的实际路径），确认仅有当前运行账户、SYSTEM、Administrators 可读写，Users/Everyone/其他本地账户无读权限；POSIX：stat -c '%a %U %G' 检查数据库与 config.json 为 600/700 且属主为运行用户。本项只做人工核对，不执行命令。",
+          "pass_criteria": "数据库文件、config.json 与凭据导出文件的 ACL 仅允许运行账户（Windows 另含 SYSTEM/Administrators）读写，无 Everyone/Users/其他本地账户读权限",
+          "fail_criteria": "任一凭据文件（数据库、config.json、凭据导出）对同机其他账户可读，或位于共享可写目录"
         },
         {
           "id": "C3-02",

@@ -386,20 +386,35 @@ def _usable_portal_url(raw: str, base_url: str) -> str:
 
 
 def portal_frame_urls(
-    page_html: str, base_url: str, limit: int = NESTED_PAGE_LIMIT
+    page_html: str,
+    base_url: str,
+    limit: int = NESTED_PAGE_LIMIT,
+    allowed_hosts: tuple[str, ...] | None = None,
 ) -> list[str]:
     """从包装页里找登录页的候选地址（iframe/frame src、meta refresh、JS 跳转）。
 
     返回去重后的绝对 URL，最多 limit 条；与 base_url 相同的地址不算候选。
+    审查 review8 login-protocols-1：候选默认只认与 base_url 同主机的目标——
+    壳页/iframe/meta/JS 指向异主机（攻击者页）时绝不跟，否则 http_login 会把
+    后续解析出的表单当作登录页把账号密码提交过去。需要放行额外主机时由调用方
+    显式传 allowed_hosts。
     """
     found: list[str] = []
     seen: set[str] = {base_url.split("#", 1)[0]}
+    base_host = _landing_host(base_url)
+    hosts = {base_host}
+    if allowed_hosts:
+        hosts |= {str(h or "").strip().lower() for h in allowed_hosts if str(h or "").strip()}
 
     def add(raw: str | None) -> None:
         target = _usable_portal_url(raw or "", base_url)
-        if target and target not in seen:
-            seen.add(target)
-            found.append(target)
+        if not target or target in seen:
+            return
+        host = _landing_host(target)
+        if not base_host or not host or host not in hosts:
+            return
+        seen.add(target)
+        found.append(target)
 
     for match in _FRAME_SRC_RE.finditer(page_html or ""):
         add(match.group(1) or match.group(2) or match.group(3))
@@ -425,6 +440,9 @@ def _nested_login_page(
     stop: Any = None,
     deadline: float | None = None,
     account: object | None = None,
+    *,
+    cookies: CookieJar | None = None,
+    opener_insecure: bool = False,
 ) -> tuple[str, str, list[LoginForm], LoginForm, object | None] | None:
     """首页没有表单时，顺着 iframe / frame / meta refresh / JS 跳转找登录页。
 
@@ -434,6 +452,11 @@ def _nested_login_page(
     stop 置位即刻返回 None；deadline（monotonic 时刻）到了也不再发请求，
     每跳 timeout 取 min(timeout, 剩余预算)（审查 login-protocols-9）。
     account 可选：账号显式配置的字段名也算登录表单（审查 login-protocols-2）。
+    审查 review8 login-protocols-1：候选与嵌套页自己的 302 只跟与 base_url 同
+    主机的目标（异主机目标默认不跟）。
+    审查 review8 login-protocols-5：传入 cookies + opener_insecure 后，对 https
+    目标遇证书校验错误会换 insecure=True 的 opener 重试一次（http 壳页经 meta
+    refresh / JS / iframe 跳到 https 自签登录页时不再报「没找到登录表单」）。
     """
     from . import profiles as profiles_mod
 
@@ -448,6 +471,37 @@ def _nested_login_page(
             return timeout
         return max(0.05, min(timeout, left))
 
+    active_opener = opener
+    active_insecure = opener_insecure
+
+    def fetch(target: str, referer: str) -> tuple[int, str, str, dict[str, str]]:
+        nonlocal active_opener, active_insecure
+        status, sub_body, sub_final, hdrs = _fetch(
+            active_opener, target, referer=referer, timeout=budget()
+        )
+        if (
+            status == 0
+            and not active_insecure
+            and cookies is not None
+            and _is_tls_verify_error(hdrs)
+        ):
+            try:
+                target_scheme = safe_urlsplit(target).scheme.lower()
+            except ValueError:
+                target_scheme = ""
+            if target_scheme == "https":
+                # 审查 review8 login-protocols-5：http 壳页用 meta refresh/JS/iframe
+                # 把浏览器带到同主机 https 自签登录页（不是 3xx，走不到 1383-1398
+                # 的 TLS 重试）；按入口 http 建的 insecure=False opener 只会拿到
+                # 证书错误。换跳过校验的 opener 重试一次，并在本次嵌套抓取里沿用。
+                active_opener = _opener(cookies, insecure=True)
+                active_insecure = True
+                status, sub_body, sub_final, hdrs = _fetch(
+                    active_opener, target, referer=referer, timeout=budget()
+                )
+        return status, sub_body, sub_final, hdrs
+
+    base_host = _landing_host(base_url)
     seen = {base_url.split("#", 1)[0]}
     frontier: list[tuple[str, str, int]] = [(base_url, page_html, NESTED_DEPTH)]
     fetched = 0
@@ -474,7 +528,7 @@ def _nested_login_page(
                 continue
             seen.add(target)
             fetched += 1
-            status, sub, sub_final, hdrs = _fetch(opener, target, referer=url, timeout=budget())
+            status, sub, sub_final, hdrs = fetch(target, url)
             # 子页自己也会 302（如 /login → /login?xxx）：_fetch 不跟随重定向
             # （刻意保留 Location 给登录提交判定用），这里顺着 Location 再跟
             # 最多 NESTED_REDIRECT_HOPS 跳，同一 CookieJar 继续携带（审查 P2-21）。
@@ -490,15 +544,20 @@ def _nested_login_page(
                 left = remaining()
                 if left is not None and left <= 0:
                     return None
-                nxt = urllib.parse.urljoin(current, hdrs["location"])
+                try:
+                    nxt = urllib.parse.urljoin(current, hdrs["location"])
+                except ValueError:
+                    break
                 if not _url_scheme_ok(nxt) or nxt in seen:
+                    break
+                # 审查 review8 login-protocols-1：嵌套页自己的 302 同样只跟门户
+                # 同一主机（异主机 Location 直接停，不把表单解析引到陌生主机）。
+                if _landing_host(nxt) != base_host:
                     break
                 seen.add(nxt)
                 hops += 1
                 current = nxt
-                status, sub, sub_final, hdrs = _fetch(
-                    opener, current, referer=url, timeout=budget()
-                )
+                status, sub, sub_final, hdrs = fetch(current, url)
             if status == 0 or not sub:
                 continue
             page_url = sub_final or current
@@ -848,6 +907,88 @@ def _landing_host(url: str) -> str:
         return ""
 
 
+def _landing_endpoint(url: str) -> tuple[str, int, bool] | None:
+    """URL 的落点端点：(host, port, 是否 scheme 默认端口)；无效或畸形返回 None。
+
+    审查 review8 security-surface-3：review7 把落点校验放宽成只比 hostname 后，
+    同主机换端口（10.0.0.1:80 → 10.0.0.1:9999）重新放行，已存密码被填给同主机
+    其它端口的服务。这里保留端口——只有 scheme 的默认端口（http:80 / https:443）
+    视为可互换，显式非默认端口（:8080 / :8443 / :9999）原样比较。含反斜杠 /
+    空白 / 控制字符的地址沿用 _landing_host / _endpoint_of 的口径视作无效
+    （Chromium 遇反斜杠会截断 authority）。
+    """
+    raw = str(url or "").strip()
+    if not raw:
+        return None
+    if any(ch == "\\" or ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        return None
+    try:
+        parts = safe_urlsplit(strip_url_userinfo(raw))
+        host = (parts.hostname or "").lower()
+        if not host:
+            return None
+        scheme = parts.scheme.lower()
+        if scheme not in ("http", "https"):
+            return None
+        port = parts.port
+    except ValueError:
+        return None
+    default_port = 443 if scheme == "https" else 80
+    if port is None:
+        return host, default_port, True
+    return host, port, port == default_port
+
+
+def _landing_same_endpoint(portal_url: str, landed_url: str) -> bool:
+    """落点是否仍属于门户同一端点（审查 review8 security-surface-3 / login-protocols-1）。
+
+    hostname 必须相同；端口相同放行；两端都是各自 scheme 的默认端口时也放行
+    （忽略 http:80 ↔ https:443 的默认端口升降——校园网关常见的 http→https
+    自签跳转）。任一端是显式非默认端口时端口必须完全一致：同主机换端口也是
+    另一个服务，绝不把已存密码填过去。
+    """
+    left = _landing_endpoint(portal_url)
+    right = _landing_endpoint(landed_url)
+    if left is None or right is None:
+        return False
+    if left[0] != right[0]:
+        return False
+    return left[1] == right[1] or (left[2] and right[2])
+
+
+def _landing_http_allowed(portal_url: str, landed_url: str) -> bool:
+    """http_login 路径的落点 / 提交地址是否仍在门户端点上（审查 review8 login-protocols-1）。
+
+    hostname 必须相同；端口相同或两端都是各自 scheme 默认端口（http:80↔https:443）
+    放行；门户是 http 而目标是同主机 https（scheme 升级，端口可不同）也放行——
+    校园网关常见「http 入口 302 到同主机 https 自签登录页」，本地回归用例只能
+    用随机端口模拟这一跳（review5 login-protocols-10 / review8 login-protocols-5）。
+    其余端口不一致（同 scheme 换端口、https→http 换端口）与异主机一律拒绝：
+    跨主机 302 / iframe / 表单 action 的本地复现是用 127.0.0.1:P → 127.0.0.1:Q
+    （同 hostname 不同端口）模拟的，必须靠端口比较才挡得住。
+    """
+    left = _landing_endpoint(portal_url)
+    right = _landing_endpoint(landed_url)
+    if left is None or right is None or left[0] != right[0]:
+        return False
+    if left[1] == right[1] or (left[2] and right[2]):
+        return True
+    try:
+        left_scheme = safe_urlsplit(strip_url_userinfo(str(portal_url).strip())).scheme.lower()
+        right_scheme = safe_urlsplit(strip_url_userinfo(str(landed_url).strip())).scheme.lower()
+    except ValueError:
+        return False
+    return left_scheme == "http" and right_scheme == "https"
+
+
+def _landing_endpoint_text(url: str) -> str:
+    """错误文案里展示的端点（host:port）；无法解析返回「无法解析」。"""
+    endpoint = _landing_endpoint(url)
+    if endpoint is None:
+        return "无法解析"
+    return f"{endpoint[0]}:{endpoint[1]}"
+
+
 def _probe_insecure(account: Account) -> bool:
     """probe_url 里配了 https 地址时跳过证书校验（审查 login-protocols-5）。
 
@@ -903,6 +1044,9 @@ _VISIBLE_SUCCESS_WORDS = (
     "登录成功",
     "登陆成功",
     "认证成功",
+    # 审查 review8 login-protocols-2：成功页可见文案只写「成功」时，内联脚本的
+    # msgMap（「成功」+「密码错误」）同样不能把页面判成凭据失败终态。
+    "成功",
     "login success",
     "login_ok",
     "already_authenticated",
@@ -924,6 +1068,76 @@ _VISIBLE_LOGIN_HINTS = (
     "username",
     "account",
 )
+
+
+# 审查 review8 login-protocols-2：可见文本里的「非凭据失败」提示词。门户在
+# 验证码错误 / 系统繁忙 / 会话过期重渲染登录页 / 正在跳转等待时回显的页面，
+# 内联脚本常带成对的错误文案表（msgMap / errMap 里同时写着「成功」「密码错误」）；
+# 这类页面绝不能把脚本原文里的终态凭据 token 当成本次登录的结论——review7 的
+# credential_raw_ok 让整页原文一律可命中，会把它们误判成密码错误终态，monitor
+# 随即进入 600 秒凭据冷却，期间网络恢复也不再自动登录。
+_VISIBLE_NON_CREDENTIAL_FAILURE_HINTS = (
+    "验证码",
+    "错误",
+    "失败",
+    "稍后",
+    "稍候",
+    "繁忙",
+    "重试",
+    "异常",
+    "超时",
+    "过期",
+    "跳转",
+    "刷新",
+    "维护",
+)
+
+# 成对键值文案表里「key: "值"」的值位置：`{1:"成功",2:"密码错误"}`、`err:"密码错误"`
+# 这类取值只是文案表条目，不是门户对本次登录的表态。只有明确的提示字段名
+# （msg / error_msg 等）才按提示语上下文放行（审查 review8 login-protocols-2）。
+_RAW_MAP_VALUE_RE = re.compile(
+    r"(?:[\{\,;]|^)\s*"
+    r"(?:[\"'](?P<qkey>[^\"']{1,40})[\"']|(?P<key>[A-Za-z_$][\w$.-]{0,40}|\d{1,5}))"
+    r"\s*[:：]\s*[\"']?\s*$"
+)
+_RAW_PROMPT_KEYS = (
+    "msg",
+    "msga",
+    "message",
+    "error_msg",
+    "errmsg",
+    "errormsg",
+    "tip",
+    "showmsg",
+    "alertmsg",
+)
+
+
+def _raw_credential_prompt_hit(marker: str, raw_low: str) -> bool:
+    """原文里的终态凭据标记是否出现在「提示语」上下文（审查 review8 login-protocols-2）。
+
+    review7 的 credential_raw_ok 让整页原文都能命中终态 token，于是一张成对的
+    错误文案表（msgMap={1:"成功",2:"密码错误"}）就能把非凭据失败判成密码错误。
+    这里只认提示语形式的出现：alert('密码错误')、layer.msg(...)、Msg=...、
+    var r="userDeny" 等；紧随成对键值的「key: "值"」取值位置（文案表 / error map）
+    的出现不算——只有 msg / error_msg 这类明确的提示字段名例外。
+    """
+    m = (marker or "").lower()
+    if not m or m not in raw_low:
+        return False
+    start = 0
+    while True:
+        idx = raw_low.find(m, start)
+        if idx < 0:
+            return False
+        start = idx + len(m)
+        window = raw_low[max(0, idx - 80):idx]
+        hit = _RAW_MAP_VALUE_RE.search(window)
+        if hit is None:
+            return True
+        key = (hit.group("qkey") or hit.group("key") or "").strip().lower()
+        if key in _RAW_PROMPT_KEYS:
+            return True
 
 
 def _success_evident(
@@ -980,6 +1194,9 @@ def classify_response(body: str, status: int, final_url: str) -> LoginResult:
     credential_raw_ok = (
         not allow_raw_markers
         and not _success_evident(low, raw_low, final_url, profile, eq_hit)
+        # 审查 review8 login-protocols-2：可见文本已给出「非凭据失败」提示
+        # （验证码错误、系统繁忙、稍后再试、正在跳转…）时不启用原文终态回退。
+        and not any(word in low for word in _VISIBLE_NON_CREDENTIAL_FAILURE_HINTS)
         and (
             probe_mod.is_portal_url(final_url)
             or any(hint in low for hint in _VISIBLE_LOGIN_HINTS)
@@ -994,12 +1211,15 @@ def classify_response(body: str, status: int, final_url: str) -> LoginResult:
             return True
         return allow_raw_markers and m in raw_low
 
-    # 终态凭据标记：非成功页时可回退原文（审查 review7 login-protocols-2）。
+    # 终态凭据标记：非成功页时可回退原文（审查 review7 login-protocols-2）；
+    # 审查 review8 login-protocols-2：原文回退只认提示语上下文，排除错误文案表。
     def _credential_hit(marker: str) -> bool:
         m = marker.lower()
         if m in low:
             return True
-        return (allow_raw_markers or credential_raw_ok) and m in raw_low
+        if allow_raw_markers:
+            return m in raw_low
+        return credential_raw_ok and _raw_credential_prompt_hit(m, raw_low)
 
     # 规则层「失败标记优先于成功标记」：门户失败时常把原登录页连同模板/JS 里的
     # 「登录成功」指导文案一起回显，先看成功标记会把错密码判成成功——又不带
@@ -1404,6 +1624,17 @@ def http_login(
         return LoginResult("error", f"连不上门户（{reason}）", f"url={_detail_url(final_url)}")
     if (status or 0) >= 400:
         return LoginResult("error", f"打开门户失败 HTTP {status}", f"url={_detail_url(final_url)}")
+    # 审查 review8 login-protocols-1（P1）：门户页落点必须仍在配置的门户同一端点
+    # （端口规则同 browser_login：只忽略 http:80↔https:443 默认端口升降，显式
+    # 非默认端口/异主机一律拒绝）。门户 302 到异主机时，后续解析出的表单会把已存
+    # 学号与密码提交过去——在这里就拒绝，也绝不在陌生页面上判「看起来已认证」。
+    if not _landing_http_allowed(portal, final_url or portal):
+        return LoginResult(
+            "error",
+            "门户落点与配置的门户主机不一致"
+            f"（{_landing_endpoint_text(final_url)} ≠ {_landing_endpoint_text(portal)}），已拒绝提交账号密码",
+            f"url={_detail_url(final_url)}",
+        )
     # 审查 login-protocols-2：按 IP 判定会话的门户已在线时会直接 302 到成功页，
     # 和 browser_login / auto_login 同口径先认「已认证」，不报没找到登录表单。
     if looks_already_authenticated(final_url):
@@ -1435,11 +1666,23 @@ def http_login(
             # 审查 login-protocols-9：整个嵌套抓取按总预算限时，不再 6 目标 × 4 跳 × timeout
             deadline=time.monotonic() + max(timeout, 1.0) * NESTED_BUDGET_FACTOR,
             account=account,
+            # 审查 review8 login-protocols-5：https 自签嵌套目标要能用跳证书校验的 opener 重试
+            cookies=cookies,
+            opener_insecure=insecure_scheme,
         )
         if _stop_requested(stop):
             return _interrupted_login()
         if nested is not None:
             final_url, page, forms, form, profile = nested
+            # 审查 review8 login-protocols-1：嵌套页（iframe/meta/JS）也只认门户同一
+            # 端点（portal_frame_urls 已按主机筛过；这里兜住同主机异端口）。
+            if form is not None and not _landing_http_allowed(portal, final_url):
+                return LoginResult(
+                    "error",
+                    "嵌套页的登录表单与门户主机不一致"
+                    f"（{_landing_endpoint_text(final_url)} ≠ {_landing_endpoint_text(portal)}），已拒绝提交账号密码",
+                    f"url={_detail_url(final_url)}",
+                )
             emit("parse", f"在嵌套页里找到登录表单（{_detail_url(final_url)}）")
     if form is None:
         if looks_already_authenticated(final_url):
@@ -1500,6 +1743,16 @@ def http_login(
         # 审查 login-protocols-2：form action 同样是页面给的外部输入，
         # file:// 会被 FileHandler 读出本地文件内容，只允许 http/https。
         return LoginResult("error", "登录表单提交地址只支持 http/https", action)
+    # 审查 review8 login-protocols-1（P1）：表单 action 是门户页给的外部输入——
+    # 指向异主机（或同主机异端口）时提交等于把已存学号与密码 POST 给陌生主机。
+    # 必须仍在门户同一端点（含 http→https 默认端口升级），否则拒绝提交。
+    if not _landing_http_allowed(portal, target):
+        return LoginResult(
+            "error",
+            "登录表单提交地址与门户不在同一主机"
+            f"（{_landing_endpoint_text(target)} ≠ {_landing_endpoint_text(portal)}），已拒绝提交账号密码",
+            f"target={_detail_url(target)}",
+        )
 
     data = None
     method = form.method
@@ -1746,28 +1999,47 @@ def browser_login(
                 )
                 if _stop_requested(stop):
                     return _interrupted_login()
-                # 审查 review6 security-core-1：goto 之后核对浏览器实际落地的主机与门户
+                # 审查 review6 security-core-1：goto 之后核对浏览器实际落地的端点与门户
                 # 是否一致——门户 302 到异主机（或解析差异导致 Chromium 落到别的 host）
                 # 时绝不把已存密码填给那个页面；不一致立即关闭上下文返回 error。
-                # 审查 review7 login-protocols-1：只比 hostname（忽略 scheme 与端口）——
-                # 入口写 http 而登录页 302 到同主机 https（自签）是校园网关常见形态，
-                # 按 host:port 全等会把同主机 http→https 误判「主机不一致」中止登录。
-                landed_host = _landing_host(getattr(page, "url", "") or "")
-                target_host = _landing_host(portal)
-                if not target_host or not landed_host or landed_host != target_host:
+                # 审查 review8 security-surface-3：落点比较不再只比 hostname——同主机
+                # 换端口（10.0.0.1:80 → 10.0.0.1:9999）同样是另一个服务，必须拒绝；
+                # 只忽略 http:80↔https:443 的默认端口升降（review7 login-protocols-1
+                # 的 http→https 自签常见形态）。
+
+                def _landing_abort() -> LoginResult | None:
+                    """浏览器当前落点是否已不在门户端点；不一致时关上下文并返回 error。
+
+                    审查 review8 security-surface-2：goto 返回瞬间只校验一次不够——
+                    _wait_for_login_form 最长等 20 秒，页面在这段时间里经 JS/meta
+                    跳到异主机后，后续选择器/填写/点击都会落在那个页面上。等待表单
+                    返回后、填写前、点击提交前都重新取 page.url 复核。
+                    """
                     landed_url = getattr(page, "url", "") or ""
+                    if _landing_same_endpoint(portal, landed_url):
+                        return None
                     ctx.close()
                     return LoginResult(
                         "error",
-                        f"浏览器落点与门户主机不一致（{landed_host or '无法解析'} ≠ {target_host or '无法解析'}），已中止登录",
+                        "浏览器落点与门户主机不一致"
+                        f"（{_landing_endpoint_text(landed_url)} ≠ {_landing_endpoint_text(portal)}），已中止登录",
                         f"url={_detail_url(landed_url)}",
                     )
+
+                blocked = _landing_abort()
+                if blocked is not None:
+                    return blocked
 
                 # 登录区由 JS 渲染，domcontentloaded 时还没出现。
                 # 先确认是不是已经认证过了——按 IP 判定的门户会直接跳成功页。
                 form_ready = _wait_for_login_form(page, timeout=timeout, stop=stop)
                 if _stop_requested(stop):
                     return _interrupted_login()
+                # 审查 review8 security-surface-2：等待表单的窗口里页面可能已被
+                # JS/meta 跳去异主机——这里必须重新校验，再决定填不填。
+                blocked = _landing_abort()
+                if blocked is not None:
+                    return blocked
                 if not form_ready:
                     if looks_already_authenticated(page.url):
                         final_url = page.url
@@ -1786,6 +2058,10 @@ def browser_login(
                     )
 
                 selectors = _browser_selectors(page, user_field, pass_field)
+                # 审查 review8 security-surface-2：填写前最后确认落点仍在门户端点。
+                blocked = _landing_abort()
+                if blocked is not None:
+                    return blocked
                 # 密码必须走 password_encoded：门户提交前要的是编码后的值。
                 # 填明文会让 base64/md5 模式的门户一律报密码错误，
                 # 而 Dr.COM 这类门户正是 base64，也是本项目的主目标场景。
@@ -1797,6 +2073,11 @@ def browser_login(
                         continue
                     if _stop_requested(stop):
                         return _interrupted_login()
+                    # 审查 review8 security-surface-2：每填一个字段前重新取 page.url
+                    # 核对落点——账号填完后页面被 JS/meta 跳到异主机时，密码绝不能再填。
+                    blocked = _landing_abort()
+                    if blocked is not None:
+                        return blocked
                     try:
                         page.fill(selector, value, timeout=8000)
                     except Exception:  # noqa: BLE001 - 换用键盘输入兜底
@@ -1815,6 +2096,10 @@ def browser_login(
                     if _stop_requested(stop):
                         return _interrupted_login()
 
+                # 审查 review8 security-surface-2：凭据填完后、填附加字段前再复核一次落点。
+                blocked = _landing_abort()
+                if blocked is not None:
+                    return blocked
                 # 只填真实存在且可编辑的控件，并给附加字段总预算：对每个键盲试
                 # 5 个选择器 × 1.5s 超时，隐藏域（user_ip/user_mac）与不存在的键
                 # （capture 等配置项）会白等十几秒到一分钟（审查 P2-14）。
@@ -1841,6 +2126,12 @@ def browser_login(
 
                 if _stop_requested(stop):
                     return _interrupted_login()
+                # 审查 review8 security-surface-2：点击提交前再复核一次落点——
+                # 填附加字段期间页面若被跳走，绝不把已填好账密的那一页提交/或
+                # 在异主机页上点登录按钮。
+                blocked = _landing_abort()
+                if blocked is not None:
+                    return blocked
                 # 审查 login-protocols-8：提交按钮不能靠逗号选择器——CSS 选择器列表
                 # 按文档顺序取第一个匹配，前面有任意 <button> 就会点错；按优先级逐个试。
                 submit_selectors = selectors.get("submit") or SUBMIT_SELECTORS
@@ -2507,6 +2798,9 @@ def session_state(
             stop=stop,
             deadline=deadline,
             account=account,
+            # 审查 review8 login-protocols-5：https 自签嵌套页同样的 TLS 重试口径
+            cookies=cookies,
+            opener_insecure=insecure,
         )
         is not None
     ):

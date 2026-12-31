@@ -368,6 +368,39 @@ def _interface_address(name: str, record_type: str) -> tuple[str, str]:
     )
 
 
+class _HttpOnlyRedirect(urllib.request.HTTPRedirectHandler):
+    """只跟随 http/https 重定向（审查 review8 security-surface-4）。
+
+    CPython 默认 HTTPRedirectHandler 的 scheme 白名单含 ftp://：IP 接口或 DNS
+    服务商（外部可控应答）回 302 Location: ftp://host/ 时，默认重定向处理器会
+    让挂着的 FTPHandler 真的去连那个主机端口。非 http(s) 目标直接拒掉。
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D102, ANN001
+        # 相对 Location 按 RFC 3986 相对当前 URL 解析后再判 scheme。
+        target = urllib.parse.urljoin(str(req.full_url or ""), str(newurl or ""))
+        try:
+            scheme = safe_urlsplit(target).scheme.lower()
+        except ValueError:
+            scheme = ""
+        if scheme not in ("http", "https"):
+            raise urllib.error.HTTPError(
+                req.full_url,
+                code,
+                f"拒绝重定向到非 http/https 地址：{newurl}",
+                headers,
+                fp,
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _http_opener() -> urllib.request.OpenerDirector:
+    """DDNS 用的直连 opener：不读系统代理，重定向只认 http(s)（security-surface-4）。"""
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({}), _HttpOnlyRedirect()
+    )
+
+
 def _http_text(url: str, timeout: float) -> str:
     try:
         parsed = safe_urlsplit(url or "")
@@ -384,7 +417,7 @@ def _http_text(url: str, timeout: float) -> str:
             "User-Agent": "campusnet-ddns/1.0",
         },
     )
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    opener = _http_opener()
     try:
         with opener.open(request, timeout=max(1.0, timeout)) as response:
             return response.read(64 * 1024).decode("utf-8", errors="replace")
@@ -583,7 +616,7 @@ def _http_json(
         else None
     )
     request = urllib.request.Request(url, data=data, headers=headers, method=method)
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    opener = _http_opener()
     try:
         with opener.open(request, timeout=timeout) as response:
             text = response.read(65536).decode("utf-8", "replace")

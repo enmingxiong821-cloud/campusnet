@@ -633,7 +633,11 @@ def srun_login(config: SrunConfig, on_progress=None, stop=None) -> tuple[bool, s
     if stop is not None and stop.is_set():
         return False, "登录已中断：收到停止指令"
 
-    emit("connect", f"正在向 {config.base_url} 取 challenge")
+    from . import portal as portal_mod
+
+    # 审查 security-surface-5：base_url 是账号门户地址，常带 ac_id/wlanuserip 这类
+    # 查询串；进度消息里统一过 portal._detail_url 去掉查询串与 userinfo。
+    emit("connect", f"正在向 {portal_mod._detail_url(config.base_url)} 取 challenge")
     token = get_challenge(config)
     if stop is not None and stop.is_set():
         return False, "登录已中断：收到停止指令"

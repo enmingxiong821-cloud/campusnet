@@ -416,7 +416,10 @@ class _WakeViewState extends State<WakeView> {
         ),
         const SizedBox(height: 16),
         FilledButton.icon(
-          onPressed: () => _wake(target),
+          // 审查 review8 extension-mobile-5：与「重新检测」同口径，父级探活进行中禁用唤醒。
+          // 否则探活挂起时点唤醒会进入等待（_waking=true），挂起的探活一旦成功切 WebView，
+          // WakeView 被 dispose 且不再回调 onWaitingChanged(false)，AppBar 刷新会永久禁用。
+          onPressed: widget.probing ? null : () => _wake(target),
           icon: const Icon(Icons.power_settings_new),
           label: const Text('唤醒这台电脑'),
         ),

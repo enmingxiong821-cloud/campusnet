@@ -22,7 +22,10 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Callable
 
+from . import probe as probe_mod
 from .urlsafe import safe_urlsplit
+
+_STOCK_URLOPEN = urllib.request.urlopen
 
 UPDATE_API = (
     "https://api.github.com/repos/enmingxiong821-cloud/campusnet/releases/latest"
@@ -95,13 +98,28 @@ class UpdateError(RuntimeError):
     """检查更新或下载失败。"""
 
 
+def _open_api_request(request: urllib.request.Request, timeout: float):
+    """请求 Release API：默认用只认 http(s) 重定向的直连 opener（审查 security-surface-4）。
+
+    urllib.request.urlopen 默认的 opener 带 FTPHandler/FileHandler，且默认重定向放行
+    ftp://（302 Location: ftp://host:port 会让本机真去连那个端口）；这里改用与
+    probe.build_portal_opener 同口径的 opener。若 urllib.request.urlopen 被替换
+    （test_updater 等既有用例靠它打桩），仍走那个注入点。
+    """
+    urlopen = urllib.request.urlopen
+    if urlopen is not _STOCK_URLOPEN:
+        return urlopen(request, timeout=timeout)
+    opener = probe_mod.build_portal_opener(False, follow=True)
+    return opener.open(request, timeout=timeout)
+
+
 def fetch_latest(api: str = UPDATE_API, timeout: float = TIMEOUT) -> dict[str, Any]:
     request = urllib.request.Request(
         api,
         headers={"Accept": "application/vnd.github+json", "User-Agent": "campusnet"},
     )
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with _open_api_request(request, timeout) as response:
             raw = response.read(2_000_000)
         data = json.loads(raw.decode("utf-8", "replace"))
     except Exception as exc:  # noqa: BLE001 - 调用方按 UpdateError 统一处理

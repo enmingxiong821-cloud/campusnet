@@ -350,6 +350,13 @@ def create_posix(
         directory.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         return False, f"无法创建快捷方式目录（{directory}）：{type(exc).__name__}: {exc}"
+    # 审查 ops-platform-1：Linux 的 .desktop 写了 Path={ROOT}（macOS 的 .command
+    # 也 cd 到 ROOT），单文件冻结版新机上 data_home 还没被 Store 创建，桌面环境
+    # 启动时工作目录不存在会直接起不来。与 bootstart.install 同口径先把它建出来。
+    try:
+        ROOT.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        return False, f"无法创建工作目录（{ROOT}）：{type(exc).__name__}: {exc}"
     created: list[str] = []
     for item in shortcuts:
         # 冻结运行时没有 utils/run.py 可指，前缀必须走 frozen_prefix()（= 单文件自身）。

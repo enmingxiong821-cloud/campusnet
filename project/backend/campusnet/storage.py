@@ -1368,8 +1368,10 @@ def backup_database(target: Path | str, *, source: Path | str | None = None) -> 
         raise ValueError(
             f"源数据库结构版本 {version} 高于当前支持的 {SCHEMA_VERSION}，拒绝备份"
         )
-    if version < 1:
-        raise ValueError(f"源数据库结构版本为 {version}，不是 campusnet 数据库，拒绝备份")
+    # 审查 review8 storage-config-1：user_version=0 是引入 PRAGMA user_version
+    # （93721d7）之前的老 campusnet 库——表结构与数据完整，Store.init_db 的迁移链
+    # 能把它迁到当前版本，不能一刀切拒掉。是否 campusnet 库交给下面的必需表检查
+    # （空库 / 无关库缺 accounts/settings/events 照样拒绝）。
     tables = _sqlite_tables(src_path)
     if tables is None:
         raise ValueError("源数据库无法读取表结构，拒绝备份")
@@ -1425,8 +1427,9 @@ def restore_database(source: Path | str, *, target: Path | str | None = None) ->
     结构版本；再写同目录临时文件、原子替换，最后清掉旧库遗留的 -wal / -shm /
     -journal——不回删的话旧 WAL 会被 SQLite 回放到新库上，库就又被带坏了。
 
-    审查 storage-config-1：备份必须是 campusnet 库（结构版本 1..SCHEMA_VERSION 且
-    含 accounts/settings/events 表），0 字节文件或无关 SQLite 库直接拒绝；替换前
+    审查 storage-config-1：备份必须是 campusnet 库（结构版本 0..SCHEMA_VERSION 且
+    含 accounts/settings/events 表；0 是旧版无 user_version 的库，还原后由 Store
+    迁移到当前版本），0 字节文件或无关 SQLite 库直接拒绝；替换前
     自动把当前库另存为带时间戳的 .pre-restore 备份。
     审查 storage-config-3：旧旁挂文件在 os.replace 之前先改名移走，失败即中止。
     审查 storage-config-4：用 sqlite3 backup API 复制，带 -wal 的备份不丢未 checkpoint 改动。
@@ -1450,10 +1453,9 @@ def restore_database(source: Path | str, *, target: Path | str | None = None) ->
         raise ValueError(
             f"备份的数据库结构版本 {version} 高于当前支持的 {SCHEMA_VERSION}，拒绝还原"
         )
-    if version < 1:
-        raise ValueError(
-            f"备份的数据库结构版本为 {version}，不是 campusnet 数据库备份，拒绝还原"
-        )
+    # 审查 review8 storage-config-1：user_version=0 是 93721d7 之前的老 campusnet
+    # 备份（当时 schema 不设 user_version），Store.init_db 能把还原后的库迁到当前
+    # 版本；与 backup_database 同口径，是否有必需表交给下面的结构检查。
     tables = _sqlite_tables(src_path)
     if tables is None:
         raise ValueError("备份文件无法读取表结构，拒绝还原")

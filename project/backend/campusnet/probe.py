@@ -239,6 +239,27 @@ def _decode_body(raw: bytes, headers: Any = None) -> str:
     return charset_mod.decode(raw, content_type=content_type)
 
 
+def _detail_url(url: str) -> str:
+    """回显到 detail / final_url 的 URL 去掉 userinfo、查询串与片段（审查 review8 security-surface-6）。
+
+    302 Location 的查询串是门户/劫持页可控的任意参数（user=学号、token、sig）：
+    原样写进 ProbeResult.detail 会随 monitor 的「探活失败」事件持久化进 events
+    表并进入 bundle；stealth.scrub 只遮名单里的参数名。统一走 portal._detail_url
+    同口径，只保留 scheme://host/path。
+    """
+    from . import portal as portal_mod
+
+    return portal_mod._detail_url(url)
+
+
+def _is_https_url(url: str) -> bool:
+    """地址是否是 https（审查 review8 login-protocols-4）。"""
+    try:
+        return safe_urlsplit(str(url or "").strip()).scheme.lower() == "https"
+    except ValueError:
+        return False
+
+
 def looks_like_portal_body(text: str) -> bool:
     """正文是否是门户/认证页。"""
     if not text:
@@ -347,10 +368,23 @@ def probe(
             try:
                 location = urljoin(exc.geturl() or url, location)
             except ValueError:
-                return ProbeResult(False, "bad_url", f"URL 无法解析：{location}", location)
+                safe = _detail_url(location)
+                return ProbeResult(False, "bad_url", f"URL 无法解析：{safe}", safe)
+            # 审查 review8 security-surface-6：Location 的查询串里的 wlanuserip/mac
+            # 等提示要在截断前先记进 portal 的提示缓存——final_url 去掉查询串后
+            # monitor 的 remember_redirect_hints(check.final_url) 抠不到它们。
+            try:
+                from . import portal as portal_mod
+
+                portal_mod.remember_redirect_hints(location)
+            except Exception:  # noqa: BLE001 - 记提示失败不影响探活
+                pass
+            safe_location = _detail_url(location)
             # 跳到门户才是掉线；跳到同站 https 属正常跳转
             if is_portal_url(location):
-                return ProbeResult(False, "redirected", f"HTTP {exc.code} -> {location}", location)
+                return ProbeResult(
+                    False, "redirected", f"HTTP {exc.code} -> {safe_location}", safe_location
+                )
             try:
                 followed = probe(
                     location,
@@ -362,9 +396,34 @@ def probe(
                     stop=stop,
                 )
             except Exception:  # noqa: BLE001
-                followed = ProbeResult(False, "redirected", f"HTTP {exc.code} -> {location}", location)
+                followed = ProbeResult(
+                    False, "redirected", f"HTTP {exc.code} -> {safe_location}", safe_location
+                )
+            # 审查 review8 login-protocols-4：探针配 http、被网关/门户 302 到 https
+            # 自签（校园网常见）时，递归沿用按入口 scheme 建的 insecure=False opener
+            # 只会拿到 tls_error → 恒判离线、每轮重复登录。对 https 目标换跳过校验
+            # 的 opener 重探一次（_opener=None + insecure=True 让递归重建 opener）。
+            if (
+                not followed.online
+                and not insecure
+                and followed.status == "tls_error"
+                and _is_https_url(location)
+            ):
+                try:
+                    followed = probe(
+                        location,
+                        timeout=timeout,
+                        insecure=True,
+                        _depth=_depth + 1,
+                        _canary=_canary,
+                        stop=stop,
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
             if followed.online:
-                return ProbeResult(True, "redirected_ok", f"HTTP {exc.code} -> {location}", location)
+                return ProbeResult(
+                    True, "redirected_ok", f"HTTP {exc.code} -> {safe_location}", safe_location
+                )
             return followed
         if exc.code in (204, 200):
             return ProbeResult(True, "online", f"HTTP {exc.code}", url)

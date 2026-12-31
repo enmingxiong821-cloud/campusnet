@@ -143,9 +143,10 @@ def _dns_stubs(monkeypatch: pytest.MonkeyPatch, cmds: list[list[str]]) -> None:
     monkeypatch.setattr(sp, "dns_target_interface", lambda: "以太网")
 
 
-def test_tune_busy_with_static_dns_never_restores_to_dhcp(
+def test_tune_busy_does_not_mark_dns_managed(
     tmp_db, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """审查 fix-regressions-1：锁忙提前返回没改 DNS，不落 tune_dns_managed 标记。"""
     _win(monkeypatch)
     path = sp._tune_lock_path()
     assert path is not None
@@ -161,20 +162,12 @@ def test_tune_busy_with_static_dns_never_restores_to_dhcp(
     assert len(results) == 1 and results[0].ok is False
     assert "另一个 tune" in results[0].detail
     assert sp._dns_backup_recorded() is False
-    assert sp._dns_managed_recorded() is True
+    assert sp._dns_managed_recorded() is False
+    assert Store().get_setting("tune_dns_interface", "") == ""
     assert not any("223.5.5.5" in c for c in cmds)
 
-    # server.speed_fix / cmd_tune 仍会无条件写 tune_dns_interface（跨组待删），
-    # 但新版本接管标记已落，restore 不得再发 source=dhcp。
-    Store().set_setting("tune_dns_interface", "以太网")
-    cmds.clear()
-    restored = sp.restore_defaults(dns_interface="以太网")
-    assert all(r.ok for r in restored)
-    assert [c for c in cmds if c[:3] == ["netsh", "interface", "ipv4"]] == []
-    assert Store().get_setting("tune_dns_interface", "") == ""
 
-
-def test_tune_unavailable_with_static_dns_never_restores_to_dhcp(
+def test_tune_unavailable_does_not_mark_dns_managed(
     tmp_db, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _win(monkeypatch)
@@ -187,17 +180,15 @@ def test_tune_unavailable_with_static_dns_never_restores_to_dhcp(
         results = sp.apply_fixes(include_dns=True, dns_servers_to_set=["223.5.5.5"])
         assert len(results) == 1 and results[0].ok is False
         assert "锁路径不可用" in results[0].detail
-        assert sp._dns_managed_recorded() is True
-        Store().set_setting("tune_dns_interface", "以太网")
+        assert sp._dns_managed_recorded() is False
+        assert sp._dns_backup_recorded() is False
     finally:
         path.rmdir()
-    cmds.clear()
-    restored = sp.restore_defaults(dns_interface="以太网")
-    assert all(r.ok for r in restored)
-    assert [c for c in cmds if c[:3] == ["netsh", "interface", "ipv4"]] == []
+    assert Store().get_setting("tune_dns_interface", "") == ""
+    assert not any("223.5.5.5" in c for c in cmds)
 
 
-def test_tune_stopped_with_static_dns_never_restores_to_dhcp(
+def test_tune_stopped_does_not_mark_dns_managed(
     tmp_db, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _win(monkeypatch)
@@ -210,12 +201,40 @@ def test_tune_stopped_with_static_dns_never_restores_to_dhcp(
     )
     assert len(results) == 1 and results[0].ok is False
     assert "收到停止指令" in results[0].detail
-    assert sp._dns_managed_recorded() is True
+    assert sp._dns_managed_recorded() is False
+    assert sp._dns_backup_recorded() is False
+    assert Store().get_setting("tune_dns_interface", "") == ""
+    assert not any("223.5.5.5" in c for c in cmds)
+
+
+def test_legacy_tune_dns_interface_still_restores_after_busy_apply_fixes(
+    tmp_db, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """审查 fix-regressions-1：旧版存量（只有 tune_dns_interface、无备份表）在一次
+    锁忙失败的 apply_fixes 之后，restore 仍走 source=dhcp 迁移兜底并清掉接口名。"""
+    _win(monkeypatch)
+    path = sp._tune_lock_path()
+    assert path is not None
+    holder = SingleInstance(path)
+    assert holder.acquire()
+    cmds: list[list[str]] = []
+    _dns_stubs(monkeypatch, cmds)
+    monkeypatch.setattr(sp, "CROSS_PROCESS_LOCK_TIMEOUT", 0.2)
     Store().set_setting("tune_dns_interface", "以太网")
+    try:
+        results = sp.apply_fixes(include_dns=True, dns_servers_to_set=["223.5.5.5"])
+        assert len(results) == 1 and results[0].ok is False
+        assert sp._dns_managed_recorded() is False
+        assert sp._dns_backup_recorded() is False
+    finally:
+        holder.release()
     cmds.clear()
     restored = sp.restore_defaults(dns_interface="以太网")
     assert all(r.ok for r in restored)
-    assert [c for c in cmds if c[:3] == ["netsh", "interface", "ipv4"]] == []
+    assert [
+        ["netsh", "interface", "ipv4", "set", "dnsservers", "name=以太网", "source=dhcp"]
+    ] == [c for c in cmds if c[:3] == ["netsh", "interface", "ipv4"]]
+    assert Store().get_setting("tune_dns_interface", "") == ""
 
 
 # ---------- monitor-concurrency-3：portal_session 告警去重，不先写探活失败 ----------

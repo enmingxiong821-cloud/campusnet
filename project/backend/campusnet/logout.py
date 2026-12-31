@@ -473,9 +473,24 @@ def _logout_generic(
     if not base:
         return STATE_ERROR, "未配置门户地址", ""
     cookies = session_mod.load(store, base, account.username)
-    opener = portal_mod._opener(cookies, insecure=base.lower().startswith("https"))
-    emit("connect", f"打开门户查找注销入口（{base}）")
+    insecure = base.lower().startswith("https")
+    opener = portal_mod._opener(cookies, insecure=insecure)
+    emit("connect", f"打开门户查找注销入口（{portal_mod._detail_url(base)}）")
     status, page, final_url, hdrs = portal_mod._fetch_follow(opener, base, timeout=8.0)
+    if (
+        status == 0
+        and portal_mod._redirected_to_https(final_url, insecure)
+        and portal_mod._is_tls_verify_error(hdrs)
+    ):
+        # 审查 login-protocols-3：http 门户 302 到 https 自签（校园网关常见），
+        # insecure 只看配置的 portal_url scheme 时会卡在证书校验上；照 http_login
+        # 1383-1398 的模式跳过校验重试一次，后面提交注销入口也沿用新 opener。
+        emit("connect", "门户跳转到 https，跳过证书校验重试")
+        insecure = True
+        opener = portal_mod._opener(cookies, insecure=True)
+        status, page, final_url, hdrs = portal_mod._fetch_follow(
+            opener, base, timeout=8.0
+        )
     if status == 0:
         return STATE_ERROR, f"连不上门户（{hdrs.get('error', '未知原因')}）", ""
     targets = _find_logout_targets(page, final_url or base)
@@ -483,7 +498,7 @@ def _logout_generic(
         return (
             STATE_UNSUPPORTED,
             "门户页面里没有找到注销链接或注销表单，可在浏览器里手动注销",
-            f"final={final_url}",
+            f"final={portal_mod._detail_url(final_url)}",
         )
     for index, (url, method, body, label) in enumerate(targets[:6], start=1):
         emit("submit", f"尝试注销入口 #{index}（{label[:40]}）")
@@ -493,7 +508,7 @@ def _logout_generic(
         if status2 == 0:
             continue
         if _looks_logged_out(status2, body2, final2):
-            return STATE_SUCCESS, "门户注销入口已受理", f"url={url}"
+            return STATE_SUCCESS, "门户注销入口已受理", f"url={portal_mod._detail_url(url)}"
     return (
         STATE_FAILED,
         "已找到注销入口，但门户没有返回成功标记",

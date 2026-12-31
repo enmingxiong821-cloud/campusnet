@@ -100,11 +100,66 @@ def test_c5_01_accepts_probe_only_online_account_and_checks_optional_stages() ->
     # 没有任何 probe：INCONCLUSIVE
     login_only = "2026-12-30 09:00:00 [info   ] login        校园网账号: 第 1 次登录 -> success\n"
     assert av.judge(ck, login_only, 0)[0] == "INCONCLUSIVE"
-    # 可选阶段记录解析不出账号（line_re 不匹配）：不能当无关行忽略
-    unparseable = probe + "2026-12-30 09:00:00 [info   ] login        : 缺账号名\n"
+    # 可选阶段记录解析不出账号（line_re 不匹配、loose_re 命中可选阶段）：不能当无关行忽略
+    unparseable = probe + "2026-12-30 09:00:00 [info   ] login        缺账号名\n"
     assert av.judge(ck, unparseable, 0)[0] == "INCONCLUSIVE"
+    assert av._match_pass_groups(ck, unparseable) is False
     # Traceback 仍 FAIL
     assert av.judge(ck, probe + "Traceback (most recent call last):\n", 0)[0] == "FAIL"
+
+
+def test_match_pass_groups_rejects_unparseable_optional_stage_lines() -> None:
+    """detection-audit-1：line_re 不匹配或分组字段为空的 optional_stages 行判不一致。"""
+    # line_re 要求 account 至少 1 个非空白字符并跟冒号；没有冒号的行只被 loose_re 命中
+    line_re = (
+        r"^(?P<date>\d{4}-\d{2}-\d{2}) \d{2}:\d{2}:\d{2} \[[^\]]+\]\s+"
+        r"(?P<stage>\S+)\s+(?P<account>[^:\s]+):"
+    )
+    ck = _check(pass_on_groups={
+        "line_re": line_re,
+        "stages": ["probe"],
+        "optional_stages": ["login"],
+        "group_by": ["date", "account"],
+    })
+    probe = "2026-12-30 18:55:01 [info   ] probe        acct: online\n"
+    assert av._match_pass_groups(ck, probe) is True
+    # line_re 不匹配但 loose_re 命中可选阶段 → 直接 False（可选记录不可解析）
+    no_colon = probe + "2026-12-30 09:00:00 [info   ] login        acct 缺冒号\n"
+    assert av._match_pass_groups(ck, no_colon) is False
+
+    # line_re 匹配但 account 分组为空 → 分组字段解析为空的可选记录判不一致
+    lax_line_re = (
+        r"^(?P<date>\d{4}-\d{2}-\d{2}) \d{2}:\d{2}:\d{2} \[[^\]]+\]\s+"
+        r"(?P<stage>\S+)\s*(?P<account>[^:]*):"
+    )
+    ck2 = _check(pass_on_groups={
+        "line_re": lax_line_re,
+        "stages": ["probe"],
+        "optional_stages": ["login"],
+        "group_by": ["date", "account"],
+    })
+    probe2 = "2026-12-30 18:55:01 [info   ] probe        acct: online\n"
+    assert av._match_pass_groups(ck2, probe2) is True
+    empty_account = probe2 + "2026-12-30 09:00:00 [info   ] login        : 缺账号名\n"
+    assert av._match_pass_groups(ck2, empty_account) is False
+    # 必选阶段的分组字段为空按忽略处理，不影响正常 probe 组通过
+    required_empty = "2026-12-30 00:00:00 [info   ] probe        : 缺账号名\n"
+    assert av._match_pass_groups(ck2, probe2 + required_empty) is True
+
+
+def test_redactor_call_swallows_re_error_from_bad_replacement() -> None:
+    """detection-audit-5：运行时 sub 抛 re.error 时跳过该规则原样继续，不写半截证据。"""
+    import re as re_mod
+
+    class _BoomPattern:
+        def sub(self, repl, text):  # noqa: ANN001, ANN202
+            raise re_mod.error("bad replacement template")
+
+    red = object.__new__(av.Redactor)
+    red.enabled = True
+    red.patterns = [(_BoomPattern(), r"\9"), (re_mod.compile("SECRET"), "<masked>")]
+
+    assert red("保留 SECRET 原文") == "保留 <masked> 原文"
 
 
 def test_pass_on_groups_optional_stages_config_validation(tmp_path, capsys) -> None:

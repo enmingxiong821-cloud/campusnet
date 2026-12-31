@@ -364,6 +364,171 @@ def test_sc1_backup_rejects_empty_sqlite_source(tmp_path: Path) -> None:
     assert [p for p in tmp_path.glob(".*.tmp")] == []
 
 
+def _make_campusnet_like_db(path: Path, *, version: int, tables: tuple[str, ...]) -> None:
+    conn = sqlite3.connect(path)
+    try:
+        for name in tables:
+            conn.execute(f"CREATE TABLE {name} (id INTEGER PRIMARY KEY)")
+        conn.execute(f"PRAGMA user_version = {version}")
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_sc1_backup_rejects_newer_schema_version_and_keeps_old_target(
+    tmp_path: Path,
+) -> None:
+    """审查 review8 tests-quality-3：结构版本高于当前支持的源库拒绝备份，旧备份不被改。"""
+    newer = tmp_path / "newer.db"
+    _make_campusnet_like_db(
+        newer,
+        version=storage_mod.SCHEMA_VERSION + 1,
+        tables=("accounts", "settings", "events"),
+    )
+    out = tmp_path / "backup.db"
+    out.write_bytes(b"OLD-GOOD-BACKUP")
+
+    with pytest.raises(ValueError, match="高于当前支持的"):
+        storage_mod.backup_database(out, source=newer)
+
+    assert out.read_bytes() == b"OLD-GOOD-BACKUP"
+    assert [p for p in tmp_path.glob(".*.tmp")] == []
+
+
+def test_sc1_backup_rejects_missing_required_tables(tmp_path: Path) -> None:
+    """审查 review8 tests-quality-3：缺 settings/events 的无关库不得产出「成功」备份。"""
+    live = tmp_path / "live.db"
+    Store(live).add_event("hello")
+    partial = tmp_path / "partial.db"
+    _make_campusnet_like_db(partial, version=1, tables=("accounts",))
+    out = tmp_path / "backup.db"
+    out.write_bytes(b"OLD-GOOD-BACKUP")
+
+    with pytest.raises(ValueError, match="缺少表") as excinfo:
+        storage_mod.backup_database(out, source=partial)
+
+    message = str(excinfo.value)
+    assert "settings" in message and "events" in message
+    assert out.read_bytes() == b"OLD-GOOD-BACKUP"
+    assert [p for p in tmp_path.glob(".*.tmp")] == []
+
+
+@pytest.mark.parametrize(
+    ("attr", "message"),
+    [
+        ("_read_user_version", "读不出结构版本"),
+        ("_sqlite_tables", "无法读取表结构"),
+    ],
+)
+def test_sc1_backup_rejects_unreadable_source_metadata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, attr: str, message: str
+) -> None:  # noqa: ANN001
+    """审查 review8 tests-quality-3：结构版本/表结构读不出时拒绝备份且不动目标。"""
+    live = tmp_path / "live.db"
+    Store(live).add_event("hello")
+    out = tmp_path / "backup.db"
+    out.write_bytes(b"OLD-GOOD-BACKUP")
+    monkeypatch.setattr(storage_mod, attr, lambda _path: None)
+
+    with pytest.raises(ValueError, match=message):
+        storage_mod.backup_database(out, source=live)
+
+    assert out.read_bytes() == b"OLD-GOOD-BACKUP"
+    assert [p for p in tmp_path.glob(".*.tmp")] == []
+
+
+def test_sc1_backup_tmp_create_oserror_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:  # noqa: ANN001
+    """审查 review8 tests-quality-3：临时文件建不出来时抛 OSError 且不写目标。"""
+    live = tmp_path / "live.db"
+    Store(live).add_event("hello")
+    out = tmp_path / "backup.db"
+
+    def deny(path, flags, mode=0o777):  # noqa: ANN001, ANN202
+        raise PermissionError("拒绝写入")
+
+    monkeypatch.setattr(storage_mod.os, "open", deny)
+
+    with pytest.raises(OSError, match="无法创建备份临时文件"):
+        storage_mod.backup_database(out, source=live)
+
+    assert not out.exists()
+    assert [p for p in tmp_path.glob(".*.tmp")] == []
+
+
+def test_sc1_backup_tmp_name_exhaustion_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:  # noqa: ANN001
+    """审查 review8 tests-quality-3：连续 8 次临时名重名时抛 RuntimeError。"""
+    live = tmp_path / "live.db"
+    Store(live).add_event("hello")
+    out = tmp_path / "backup.db"
+
+    def always_exists(path, flags, mode=0o777):  # noqa: ANN001, ANN202
+        raise FileExistsError("已存在")
+
+    monkeypatch.setattr(storage_mod.os, "open", always_exists)
+
+    with pytest.raises(RuntimeError, match="连续重名"):
+        storage_mod.backup_database(out, source=live)
+
+    assert not out.exists()
+    assert [p for p in tmp_path.glob(".*.tmp")] == []
+
+
+def test_sc1_backup_tmp_verification_failure_cleans_tmp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:  # noqa: ANN001
+    """审查 review8 tests-quality-3：临时备份校验失败时抛 ValueError 且清掉 tmp。"""
+    live = tmp_path / "live.db"
+    Store(live).add_event("hello")
+    out = tmp_path / "backup.db"
+
+    def fake_check(path):  # noqa: ANN001, ANN202
+        if Path(path) == live:
+            return True, "ok"
+        return False, "复制结果损坏"
+
+    monkeypatch.setattr(storage_mod, "integrity_check", fake_check)
+
+    with pytest.raises(ValueError, match="备份结果校验失败"):
+        storage_mod.backup_database(out, source=live)
+
+    assert not out.exists()
+    assert list(tmp_path.glob(f".{out.name}.backup.*.tmp")) == []
+
+
+def test_sc1_backup_cleanup_unlink_oserror_is_swallowed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:  # noqa: ANN001
+    """审查 review8 tests-quality-3：清理临时文件时 unlink 失败也要吞掉原异常仍报出。"""
+
+    live = tmp_path / "live.db"
+    Store(live).add_event("hello")
+    out = tmp_path / "backup.db"
+
+    def fake_check(path):  # noqa: ANN001, ANN202
+        if Path(path) == live:
+            return True, "ok"
+        return False, "复制结果损坏"
+
+    monkeypatch.setattr(storage_mod, "integrity_check", fake_check)
+    orig_unlink = Path.unlink
+
+    def deny_unlink(self, *a, **k):  # noqa: ANN001, ANN002, ANN003
+        if ".backup." in self.name and self.name.endswith(".tmp"):
+            raise OSError("unlink denied")
+        return orig_unlink(self, *a, **k)
+
+    monkeypatch.setattr(Path, "unlink", deny_unlink)
+
+    with pytest.raises(ValueError, match="备份结果校验失败"):
+        storage_mod.backup_database(out, source=live)
+
+    assert list(tmp_path.glob(f".{out.name}.backup.*.tmp")), "unlink 被拒时 tmp 应仍在"
+
+
 # ---------- storage-config-3：暂停表跨进程并发不丢条目 ----------
 
 

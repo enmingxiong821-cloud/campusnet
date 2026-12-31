@@ -13,7 +13,17 @@ import re
 import subprocess
 from pathlib import Path
 
-SENSITIVE_NAMES = {"config.json", ".env", ".campusnet_obf.key", ".coverage", "key.properties", "nul"}
+SENSITIVE_NAMES = {
+    "config.json",
+    ".env",
+    ".campusnet_obf.key",
+    ".coverage",
+    "key.properties",
+    "nul",
+    # dev-process-3：本机私有敏感标识清单（真实校园内网地址、学校 SSID）只留本地，
+    # 哪怕只写转义 IP 正则（`172\.26\.1\.1`）自匹配不到自己，按文件名也必须拦下。
+    "local_sensitive.txt",
+}
 #: 入库红线目录（CONTRIBUTING / AGENTS 的清单与 .gitignore 同口径）。.gitignore 只能
 #: 挡住普通 git add，git add -f 或 cp -r 会把它们带进分发树；扫描时按路径分量一律
 #: 当作敏感文件名拦下，不再只靠文档自觉（dev-process-3）。
@@ -40,6 +50,11 @@ SENSITIVE_SUFFIXES = (
 #: storage.py restore_database 会把旧旁挂文件改名为 `{side}.old-{token}`（token 为
 #: 随机 hex），token 长度不定，只能用后缀 + 正则认（storage-config-5）。
 DB_SIDECAR_OLD = re.compile(r"\.db-(?:wal|shm|journal)\.old-[0-9a-z]+$")
+#: storage-config-4：浏览器登录失败截图命名 `{tag}-fail-YYYYmmdd-HHMMSS.png`
+#: （logging_setup._SCREENSHOT_GLOB = "*-fail-*.png"，页面可能含账号信息），落点是
+#: database/logs/。SENSITIVE_SUFFIXES 只按字面 endswith 匹配，通配形态 `*-fail-*.png`
+#: 用正则单列，与 CI 门禁的 `-fail-.*\.png$` 同口径。
+FAIL_SCREENSHOT = re.compile(r"-fail-.*\.png$", re.IGNORECASE)
 #: .gitignore 声明「只能留本地」的敏感路径（dev-process-1）：
 #: - database/tls/：serve --tls 生成的自签证书与私钥（含 key.pem）；
 #: - doc/网络详情-*.md：本机排查快照，含真实 MAC、校园内网地址/网关、门户地址与 SSID。
@@ -163,6 +178,10 @@ def _is_sensitive_path(relative: Path) -> bool:
     """dev-process-1：.gitignore 声明只留本地的敏感路径（git add -f 能绕过忽略）。"""
     parts = relative.parts
     if len(parts) >= 2 and parts[:2] == SENSITIVE_TLS_DIR:
+        return True
+    # storage-config-4：过期浏览器失败截图（*-fail-*.png）含门户页面/账号信息，
+    # 不限于 database/logs/，按命名通配拦下（与 .gitignore 的 *-fail-*.png 同口径）。
+    if FAIL_SCREENSHOT.search(relative.name):
         return True
     return (
         len(parts) == 2
@@ -427,12 +446,22 @@ def history_added_lines(root: Path, revision_range: str) -> list[tuple[Path, str
 
 
 def _history_line_rules(text: str, *, fixture: bool) -> list[str]:
-    """历史新增行的内容规则：学号 / 手机号 / 明文凭据（mock_portal 照旧豁免口令）。"""
+    """历史新增行的内容规则：学号 / 手机号 / 本机用户路径 / 主机标识 / 明文凭据。
+
+    mock_portal 照旧豁免明文凭据；本机私有清单（utils/local_sensitive.txt）在 CI
+    上没有文件、不接进逐提交扫描。dev-process-2：本机用户路径先加后删同样会永久
+    留在公开历史里，必须与当前树 _content_rules 同口径（HOST_IDENTIFIER 一并补上，
+    与 ci.yml 的主机标识步骤一致）。
+    """
     rules = []
     if ACCOUNT_NUMBER.search(text):
         rules.append("疑似学号")
     if PHONE_NUMBER.search(text):
         rules.append("疑似手机号")
+    if LOCAL_USER_PATH.search(text):
+        rules.append("疑似本机用户路径")
+    if HOST_IDENTIFIER.search(text):
+        rules.append("疑似本机 SID/主机名标识")
     if not fixture and (
         QUOTED_CREDENTIAL.search(text)
         or ENV_CREDENTIAL.search(text)
@@ -496,14 +525,22 @@ def main() -> int:
         return 0
     if args.staged is not None:
         root = args.staged.resolve()
+        # dev-process-1：名字/路径规则先于分发面过滤生效——交付文件/、_tmp/、
+        # database/*.db 这类红线文件不在 is_distribution_source 里，但 _name_rules
+        # 会以「敏感文件名」拦下；只按分发面过滤会把 git add -f 的它们当成 0 个
+        # 文件放行，提交直接落进公开历史。
         files = [
-            item for item in staged_files(root) if is_distribution_source(item)
+            item
+            for item in staged_files(root)
+            if is_distribution_source(item) or _name_rules(item)
         ]
         findings = scan_staged(root, files)
     elif args.repo:
         root = args.repo.resolve()
         files = [
-            item for item in repository_files(root) if is_distribution_source(item)
+            item
+            for item in repository_files(root)
+            if is_distribution_source(item) or _name_rules(item)
         ]
         findings = scan(root, files)
     else:

@@ -15,7 +15,6 @@ chcp 65001 >nul
 REM Review ops-platform-7: quoted set - an install path containing & (or spaces)
 REM would otherwise split the value at the & and start.bat fails to launch.
 set "PYTHONIOENCODING=utf-8"
-set "PYTHONPATH=%CD%\project\backend"
 
 if not exist "%CD%\database\campusnet.db" (
   echo [init] first run, creating database...
@@ -38,12 +37,28 @@ if not defined PYCMD (
   exit /b 1
 )
 
+REM Review ops-platform-2: prefer utils\run.py - it inserts project\backend into
+REM sys.path itself, so the backend path never has to travel through an
+REM environment variable (those split on ';', a valid character in a directory
+REM name, which broke `-m campusnet` under e.g. a;b\repo).
 REM Review ops-platform-4: do not hardcode --port 2268 here - serve defaults to
 REM CAMPUSNET_API_PORT (2268 when unset), same as README and bootstart install.
+if exist "%CD%\utils\run.py" goto :run_via_runpy
+REM Legacy / incomplete copy without utils\run.py: change into project\backend
+REM so `-m campusnet` imports the package from the current directory instead of
+REM relying on PYTHONPATH (which gets split on ';').
+set "PYTHONPATH=%CD%\project\backend"
+cd /d "%CD%\project\backend"
 %PYCMD% -m campusnet serve
+set "RC=%ERRORLEVEL%"
+cd /d "%~dp0.."
+goto :after_serve
+:run_via_runpy
+%PYCMD% utils\run.py serve
+set "RC=%ERRORLEVEL%"
+:after_serve
 REM Review ops-platform-7: save the exit code before pause (pause clears
 REM errorlevel to 0) and return it - a failed start must not exit 0.
-set "RC=%ERRORLEVEL%"
 if not "%RC%"=="0" (
   echo.
   echo [FAILED] CampusNet did not start. Likely causes, most likely first:

@@ -1061,6 +1061,13 @@ def cmd_quality(args: argparse.Namespace) -> int:
     stdout_ready()
     import time
 
+    # 审查 review8 cli-api-5：--history 默认值改为 None（parser 同步），这里用
+    # `is not None` 区分「显式给了 --history」与「没给」；0 以前被当假落进采样分支
+    # 发起真实探测并写库，负数被 storage 钳成 1 条。0 与负数都按参数错退 2。
+    history = getattr(args, "history", None)
+    if history is not None and int(history) < 1:
+        print("--history 必须 ≥ 1（只看最近 N 条历史，不重新采样）", file=sys.stderr)
+        return 2
     # 审查 cli-api-9：argparse 的 int 接受负数，旧代码 `if not args.watch: break`
     # 把负数当真值 → 每 5 秒无限采样；0 才是单次。负数按参数错退 2（在建库之前）。
     watch = int(getattr(args, "watch", 0) or 0)
@@ -1068,8 +1075,8 @@ def cmd_quality(args: argparse.Namespace) -> int:
         print("--watch 必须 ≥ 0（0 表示只采样一次）", file=sys.stderr)
         return 2
     store = Store()
-    if args.history:
-        rows = store.list_quality_samples(limit=args.history)
+    if history is not None:
+        rows = store.list_quality_samples(limit=int(history))
         if args.json:
             # 审查 cli-api-9：负载的 ok 与退出码同源——空历史以前给 {"ok": true}
             # 却退 1，脚本按哪个判都会有一边是错的。
@@ -1200,7 +1207,14 @@ def cmd_speedtest(args: argparse.Namespace) -> int:
         else:
             _print_speed_history(rows)
         return 0
-    url = args.url or str(store.get_setting("speedtest_url", "") or "")
+    # 审查 review8 cli-api-2（cli/net.py 侧）：speedtest_url 设置是「下载」地址，
+    # 只在非 --upload 分支合并进来；--upload 只认显式 --url。以前先合并再校验，
+    # 存量坏 speedtest_url 会把 `speedtest --upload` 拦在分支外退 2。
+    explicit_url = str(getattr(args, "url", "") or "")
+    upload_only = bool(getattr(args, "upload", False)) and not bool(getattr(args, "both", False))
+    url = explicit_url if upload_only else (
+        explicit_url or str(store.get_setting("speedtest_url", "") or "")
+    )
     if url.strip():
         # 审查 cli-api-6：畸形 --url（如 http://[bad）会让 speedup 里的 urlsplit
         # 抛 ValueError 直出 traceback；这里转成 stderr 提示 + 退出码 2。
@@ -1510,14 +1524,45 @@ def cmd_repair(args: argparse.Namespace) -> int:
     return 0 if ok == len(results) else 1
 
 
+def _failover_switch_value(args: argparse.Namespace) -> str | None:
+    """--switch 的取值；没给（parser 默认 None）返回 None，给了就 strip（可能为空串）。"""
+    switch = getattr(args, "switch", None)
+    return None if switch is None else str(switch).strip()
+
+
+def _match_switch_adapter(items: list, switch: str):
+    """按 name / ip 精确匹配，再按名称大小写不敏感子串匹配；找不到返回 None。"""
+    return next(
+        (item for item in items if item.name == switch or item.ip == switch), None
+    ) or next((item for item in items if switch.lower() in item.name.lower()), None)
+
+
 def _failover_needs_elevation(args: argparse.Namespace) -> bool:
     if os.name != "nt" or getattr(args, "dry_run", False) or getattr(args, "no_elevate", False):
         return False
-    if not (getattr(args, "switch", "") or getattr(args, "auto", False) or getattr(args, "restore", False)):
+    switch = _failover_switch_value(args)
+    if not (switch or getattr(args, "auto", False) or getattr(args, "restore", False)):
         return False
     from ..powerprep import _is_admin
 
-    return not _is_admin()
+    if _is_admin():
+        return False
+    if switch:
+        # 审查 review8 cli-api-8：真正要弹 UAC 之前先做只读预检——--switch 指定的
+        # 网卡匹配不到（打错名字/网卡不在）就不提权重跑，把匹配结果缓存给
+        # cmd_failover（随后 --switch 分支直接报「找不到出口」退 1，不再枚举一次）。
+        # 预检放在这里而不是 cmd_failover 调用点：_failover_needs_elevation 返回
+        # False 时 cmd_failover 不再走提权分支，效果等价；同时保持既有测试把该函数
+        # 桩成 True 模拟非管理员的路径不变。
+        from .. import failover as failover_mod
+
+        chosen = _match_switch_adapter(
+            failover_mod.adapters(include_virtual=True), switch
+        )
+        args._failover_switch_choice = (switch, chosen)
+        if chosen is None:
+            return False
+    return True
 
 
 def cmd_failover(args: argparse.Namespace) -> int:
@@ -1529,6 +1574,16 @@ def cmd_failover(args: argparse.Namespace) -> int:
         getattr(args, "primary", "") or getattr(args, "backup", "")
     ):
         print("--auto 至少需要 --primary 或 --backup 之一", file=sys.stderr)
+        return 2
+    # 审查 review8 cli-api-7：parser 的 --switch 默认值改为 None；显式给空串/空白
+    # 按参数错退 2，不再与「没给 --switch」一样落进只读 status 分支退 0。
+    switch_given = getattr(args, "switch", None) is not None
+    switch = _failover_switch_value(args) if switch_given else None
+    if switch_given and not switch:
+        message = "--switch 不能为空（需要网卡名或本机 IPv4）"
+        print(message, file=sys.stderr)
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "error": message}, ensure_ascii=False))
         return 2
     from .. import failover as failover_mod
 
@@ -1574,7 +1629,7 @@ def cmd_failover(args: argparse.Namespace) -> int:
                 if not restored and not missing:
                     print(result.get("message") or "没有需要恢复的度量记录")
             return 0
-        if getattr(args, "switch", "") or getattr(args, "auto", False):
+        if switch_given or getattr(args, "auto", False):
             if args.auto:
                 chosen, reason = failover_mod.select(
                     args.primary, args.backup, target=target_spec, include_virtual=include_virtual
@@ -1590,17 +1645,18 @@ def cmd_failover(args: argparse.Namespace) -> int:
                         )
                     return 1
             else:
-                items = failover_mod.adapters(include_virtual=True)
-                chosen = next(
-                    (item for item in items if item.name == args.switch or item.ip == args.switch),
-                    None,
-                ) or next(
-                    (item for item in items if args.switch.lower() in item.name.lower()),
-                    None,
-                )
-                reason = f"指定 {args.switch}"
+                # 审查 review8 cli-api-8：非管理员在 _failover_needs_elevation 里已
+                # 预检并缓存匹配结果，这里复用，避免重复枚举网卡（Windows 上一次
+                # PowerShell 枚举可能要十几秒）。其它路径照旧现场匹配。
+                cached = getattr(args, "_failover_switch_choice", None)
+                if cached is not None and cached[0] == switch:
+                    chosen = cached[1]
+                else:
+                    items = failover_mod.adapters(include_virtual=True)
+                    chosen = _match_switch_adapter(items, switch)
+                reason = f"指定 {switch}"
                 if chosen is None:
-                    message = f"找不到出口 {args.switch!r}（用 failover --status 看列表）"
+                    message = f"找不到出口 {switch!r}（用 failover --status 看列表）"
                     print(message, file=sys.stderr)
                     if args.json:
                         print(json.dumps({"ok": False, "error": message}, ensure_ascii=False))

@@ -31,13 +31,16 @@ from . import (
     stealth,
 )
 from . import bind as bind_mod
+from . import bundle as bundle_mod
 from . import credentials as credentials_mod
+from . import crypto as crypto_mod
 from . import ddns as ddns_mod
 from . import diagnose as diagnose_mod
 from . import egress as egress_mod
 from . import failover as failover_mod
 from . import ipv6 as ipv6_mod
 from . import logout as logout_mod
+from . import notify as notify_mod
 from . import plugins as plugins_mod
 from . import probe as probe_mod
 from . import usage as usage_mod
@@ -821,10 +824,15 @@ class ApiHandler(BaseHTTPRequestHandler):
         except _HeaderTooLarge:
             self.close_connection = True
             try:
-                self.send_error(
+                # 审查 review8 cli-api-3：431 也走 API 契约的 JSON 错误体
+                # {ok:false,error}，不再回 stdlib 的 HTML 错误页（契约里 _BASE_RESPONSES
+                # 同时补上了 408/431）。
+                self._send(
                     HTTPStatus.REQUEST_HEADER_FIELDS_TOO_LARGE,
-                    "Request headers too large",
-                    f"请求头总字节数超过 {MAX_HEADER_BYTES} 字节上限",
+                    {
+                        "ok": False,
+                        "error": f"请求头总字节数超过 {MAX_HEADER_BYTES} 字节上限",
+                    },
                 )
             except (ConnectionError, TimeoutError):
                 pass
@@ -1347,6 +1355,54 @@ def _strict_int_field(payload: dict[str, Any], key: str, default: int) -> int:
     return value
 
 
+def _strict_text_field(payload: dict[str, Any], key: str, default: str = "") -> str:
+    """严格字符串参数（审查 review8 cli-api-9）：只认 JSON 字符串，别的类型 400。
+
+    旧实现 str(payload.get(key) or "") 会把数字 SSID 123 变成 "123" 继续去连、
+    把数组 adapter 变成字符串去匹配；缺省或 null 才用 default。
+    """
+    if key not in payload or payload[key] is None:
+        return default
+    value = payload[key]
+    if not isinstance(value, str):
+        raise ApiError(HTTPStatus.BAD_REQUEST, f"{key} 必须是字符串")
+    return value
+
+
+def _strict_string_list_field(
+    payload: dict[str, Any], key: str, default: list[str] | None = None
+) -> list[str]:
+    """严格字符串数组参数（审查 review8 cli-api-9）：元素必须全是 str。"""
+    if key not in payload or payload[key] is None:
+        return list(default or [])
+    value = payload[key]
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise ApiError(HTTPStatus.BAD_REQUEST, f"{key} 需要字符串数组")
+    return list(value)
+
+
+def _strict_finite_float(
+    payload: dict[str, Any], key: str, default: float
+) -> float:
+    """严格有限数值参数（审查 review8 cli-api-9）：拒 bool / 字符串 / NaN / Inf。
+
+    旧实现 _clamped_float(float(value)) 把 true 当 1.0、'9' 当 9.0；与
+    _strict_int_field / _coerce_setting 的 float 分支同口径，缺省或 null 才用 default。
+    """
+    if key not in payload or payload[key] is None:
+        return default
+    value = payload[key]
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ApiError(HTTPStatus.BAD_REQUEST, f"{key} 必须是数字")
+    try:
+        number = float(value)
+    except OverflowError:
+        raise ApiError(HTTPStatus.BAD_REQUEST, f"{key} 超出允许范围") from None
+    if not math.isfinite(number):
+        raise ApiError(HTTPStatus.BAD_REQUEST, f"{key} 需要有限数字")
+    return number
+
+
 def routes_actions(
     store: Store, manager: MonitorManager
 ) -> dict[tuple[str, str], Handler]:
@@ -1813,21 +1869,47 @@ def _coerce_setting(key: str, value: Any) -> Any:
             except ValueError as exc:
                 raise ApiError(HTTPStatus.BAD_REQUEST, str(exc)) from None
         elif key == "notify_url":
-            # 审查 review7 cli-api-1：notify_url 裸地址（漏写 https://）以前 200
-            # 落库，之后每次测试/通知都静默失败。边界上按 notify.is_http_url
-            # 同一口径校验；空串表示清除，放行。
-            from . import notify as notify_mod
-
+            # 审查 review8 cli-api-1：notify_url 的格式校验按「生效渠道」决定，
+            # 只有 generic 渠道才真的用它（Bark/钉钉等走 notify_key 拼地址）。
+            # 校验放在 settings_update 整批类型校验之后按渠道判，非 generic 渠道
+            # 不再因库里残留的历史坏 notify_url 拒掉整次保存。
+            pass
+        elif key == "speedtest_url":
+            # 审查 review8 cli-api-2：speedtest_url 以前 PUT 任意字符串都 200 落库，
+            # 坏 URL 只在 CLI 上以不一致的报错暴露；与 notify_url 同口径按
+            # notify.is_http_url 校验 http(s) 完整地址，空串表示清除（走内置候选）。
             if value.strip() and not notify_mod.is_http_url(value):
                 raise ApiError(
                     HTTPStatus.BAD_REQUEST,
-                    "notify_url 需要 http:// 或 https:// 开头的完整地址（留空表示清除）",
+                    "speedtest_url 需要 http:// 或 https:// 开头的完整地址（留空表示清除）",
                 )
     elif not isinstance(value, list) or not all(
         isinstance(item, str) for item in value
     ):
         raise ApiError(HTTPStatus.BAD_REQUEST, f"{key} 需要字符串数组")
     return value
+
+
+def _public_settings(store: Store) -> dict[str, Any]:
+    """GET/PUT /api/settings 响应里的设置（审查 review8 storage-config-2 / security-core-2）。
+
+    store.all_settings() 是内部全量视图（bundle 还要拿原值再自己打码），不能直接
+    交给 API 客户端：
+    - ddns_config 里的 token_obf / key_id / zone / source_arg 是 /api/ddns 刻意
+      只报「是否已设置」的凭据材料（bundle._redact_settings 也按白名单打码），
+      这里复用同一份白名单脱敏；
+    - notify_key 已封装落库，明文/密文都不回显，只回空串 + has_notify_key 布尔。
+    """
+    settings = dict(store.all_settings())
+    if "ddns_config" in settings:
+        settings["ddns_config"] = bundle_mod._redact_ddns_config(  # noqa: SLF001
+            settings["ddns_config"]
+        )
+    if "notify_key" in settings:
+        raw_key = settings.get("notify_key")
+        settings["notify_key"] = ""
+        settings["has_notify_key"] = bool(str(raw_key or "").strip())
+    return settings
 
 
 def routes_system(
@@ -1863,6 +1945,34 @@ def routes_system(
         # 先整批校验再落库：一条坏值不该让前面几条写进去、后面几条没写。
         checked = {str(key): _coerce_setting(str(key), value)
                    for key, value in payload.items()}
+        # 审查 review8 cli-api-1：notify_url 只在生效渠道是 generic（或缺省沿用
+        # 库中值）时才要求 http(s) 地址；Bark/钉钉等渠道不用它，库里残留的旧坏值
+        # 不该让整次保存被 400 卡死。
+        channel = str(
+            checked.get("notify_channel", store.get_setting("notify_channel", "generic"))
+            or ""
+        ).strip().lower() or "generic"
+        if channel not in notify_mod.CHANNELS:
+            # 与 Notifier.from_store 同口径：未知渠道名按 generic 处理。
+            channel = "generic"
+        if "notify_url" in checked and channel == "generic":
+            notify_url_value = str(checked["notify_url"]).strip()
+            if notify_url_value and not notify_mod.is_http_url(notify_url_value):
+                raise ApiError(
+                    HTTPStatus.BAD_REQUEST,
+                    "notify_url 需要 http:// 或 https:// 开头的完整地址（留空表示清除）",
+                )
+        # 审查 review8 security-core-2：notify_key 是通知渠道凭据，落库前与同仓
+        # 其他凭据（账号密码 / DDNS token）同口径 crypto.obfuscate 封装，库文件/备份里不再
+        # 有明文 token；空串表示清除；已带封装前缀的值不重复包（便于客户端回写）。
+        if "notify_key" in checked:
+            notify_key_value = str(checked["notify_key"] or "").strip()
+            if not notify_key_value:
+                checked["notify_key"] = ""
+            elif not notify_key_value.startswith(("v2.", "v3.dpapi.")):
+                checked["notify_key"] = crypto_mod.obfuscate(notify_key_value)
+            else:
+                checked["notify_key"] = notify_key_value
         for key, value in checked.items():
             store.set_setting(key, value)
         monitor = manager.monitor
@@ -1883,10 +1993,10 @@ def routes_system(
             if "headless" in checked:
                 monitor.headless = bool(checked["headless"])
         stealth.configure_from_store(store)
-        h._send(HTTPStatus.OK, {"ok": True, "settings": store.all_settings()})
+        h._send(HTTPStatus.OK, {"ok": True, "settings": _public_settings(store)})
 
     def settings_get(_: dict[str, Any], h: ApiHandler) -> None:
-        h._send(HTTPStatus.OK, {"ok": True, "settings": store.all_settings()})
+        h._send(HTTPStatus.OK, {"ok": True, "settings": _public_settings(store)})
 
     def bootstart_status(_: dict[str, Any], h: ApiHandler) -> None:
         h._send(HTTPStatus.OK, {"ok": True, **bootstart.status().as_dict()})
@@ -1923,7 +2033,16 @@ def routes_system(
         if mode == "task" and bootstart.platform_name() != "windows":
             # install() 也会拒绝，但那会走成 500——请求本身就不对，该是 400。
             raise ApiError(HTTPStatus.BAD_REQUEST, "计划任务模式只支持 Windows")
-        if mode == "task" and password:
+        if password:
+            # 审查 review8 security-core-1：门禁从「mode == "task" 且带密码」改到
+            # 所有模式——bootstart.install 的 auto 重注册分支也会把密码交给
+            # register_task，而 auto 模式本身用不到密码。非 task 模式携带非空密码
+            # 一律 400，不给它绕过传输门禁的载体。
+            if mode != "task":
+                raise ApiError(
+                    HTTPStatus.BAD_REQUEST,
+                    "只有计划任务模式（mode=task）可以携带密码；auto 模式不接受密码",
+                )
             # 计划任务模式会把 Windows 登录密码交给系统注册计划任务；明文 HTTP 上
             # 传输等于把它暴露给同网段抓包。只接受 HTTPS（TLS 直连或反代声明）或
             # 本机回环来源，其余按 400 拒绝（审查 P2 复核补充）。
@@ -2545,18 +2664,20 @@ def routes_failover(store: Store) -> dict[tuple[str, str], Handler]:
         dry_run = _bool_field(payload, "dry_run")
         if not _confirm_ok(payload) and not dry_run:
             raise ApiError(HTTPStatus.BAD_REQUEST, "切换默认出口需要 confirm=true")
-        target_spec = str(payload.get("target") or failover_mod.DEFAULT_PROBE_TARGET)
+        # 审查 review8 cli-api-9：target / primary / backup / adapter 只收字符串，
+        # 数字/数组一律 400（旧实现 str() 强转后继续去匹配网卡，回 404 而非 400）。
+        target_spec = _strict_text_field(payload, "target") or failover_mod.DEFAULT_PROBE_TARGET
         include_virtual = _bool_field(payload, "all")
         try:
             if _bool_field(payload, "auto"):
                 chosen, reason = failover_mod.select(
-                    str(payload.get("primary") or ""),
-                    str(payload.get("backup") or ""),
+                    _strict_text_field(payload, "primary"),
+                    _strict_text_field(payload, "backup"),
                     target=target_spec,
                     include_virtual=include_virtual,
                 )
             else:
-                wanted = str(payload.get("adapter") or "").strip()
+                wanted = _strict_text_field(payload, "adapter").strip()
                 items = failover_mod.adapters(include_virtual=True)
                 chosen = next(
                     (item for item in items if item.name == wanted or item.ip == wanted),
@@ -2615,12 +2736,14 @@ def routes_wifi() -> dict[tuple[str, str], Handler]:
 
     def connect(ctx: dict[str, Any], h: ApiHandler) -> None:
         payload = h._read_body()
-        ssid = str(payload.get("ssid") or "").strip()
-        patterns = payload.get("patterns")
+        # 审查 review8 cli-api-9：ssid / patterns 只收字符串类型——旧实现 str() 强转
+        # 会把数字 123 当 SSID「123」去连、把 [1] 当规则「1」匹配。
+        ssid = _strict_text_field(payload, "ssid").strip()
+        patterns = _strict_string_list_field(payload, "patterns")
         if ssid:
             wanted = [ssid]
-        elif isinstance(patterns, list) and patterns:
-            wanted = [str(item).strip() for item in patterns if str(item).strip()]
+        elif patterns:
+            wanted = [item.strip() for item in patterns if item.strip()]
             if not wanted:
                 # 审查 cli-api-10：全空白 patterns 不能伪装成「未配置规则，跳过」的成功。
                 raise ApiError(HTTPStatus.BAD_REQUEST, "ssid 或 patterns 不能为空")
@@ -2708,6 +2831,12 @@ def routes_quality(
         url = payload.get("url", "")
         if not isinstance(url, str):
             raise ApiError(HTTPStatus.BAD_REQUEST, "url 必须是字符串")
+        # 审查 review8 cli-api-2：payload 未给 url（或空串）时回落 settings 里的
+        # speedtest_url（PUT /api/settings 可写、CLI 也读它，README 明确可用），
+        # 并与显式 url 走同一合法性校验。
+        if not url.strip():
+            stored_url = store.get_setting("speedtest_url", "")
+            url = stored_url if isinstance(stored_url, str) else ""
         if url.strip():
             # 审查 cli-api-6：畸形 url（如 http://[bad、端口越界）会让 speedup 里的
             # urlsplit/.port 抛 ValueError，落成 500 并写 error 事件；这里先按 400 拒。
@@ -2718,7 +2847,9 @@ def routes_quality(
         # 审查 cli-api-6：streams 先判类型再夹取——旧实现 int(_clamped_float(...))
         # 把 "8"→8、true→1、8.9→8 静默改写；现在只收 JSON 整数，越界夹到 1–16。
         streams = max(1, min(16, _strict_int_field(payload, "streams", 4)))
-        seconds = _clamped_float(payload.get("seconds", 6), 6.0, 1.0, 30.0)
+        # 审查 review8 cli-api-9：seconds 拒 bool / 字符串 / 非有限值（旧实现
+        # float(true)=1.0、float('9')=9.0 静默改写），合法数值仍夹到 1–30 秒。
+        seconds = max(1.0, min(30.0, _strict_finite_float(payload, "seconds", 6.0)))
         multi = _bool_field(payload, "multi")
         both_flag = _bool_field(payload, "both")
         upload_flag = _bool_field(payload, "upload")
@@ -2726,7 +2857,7 @@ def routes_quality(
         per_interface_flag = _bool_field(payload, "per_interface")
         bufferbloat_flag = _bool_field(payload, "bufferbloat")
         squeeze_flag = _bool_field(payload, "max")
-        bind = str(payload.get("bind") or "").strip()
+        bind = _strict_text_field(payload, "bind").strip()
         if both_flag:
             down_urls = [url.strip()] if url.strip() else None
             if multi:
