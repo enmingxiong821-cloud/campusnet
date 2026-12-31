@@ -29,6 +29,8 @@ import re
 import threading
 import time
 import urllib.parse
+from contextlib import contextmanager
+from pathlib import Path
 from typing import Any, Callable
 
 from . import dot1x as dot1x_mod
@@ -60,6 +62,80 @@ _OK_STATES = (STATE_SUCCESS, STATE_OFFLINE_ALREADY)
 # 暂停表是「读—改—写」，两个并发注销/恢复会互相覆盖（后写的把先写的账号抹掉）。
 # Store 只保证单条 SQL 串行，管不到这个 JSON 字段的复合更新，所以在这里加锁。
 _PAUSE_LOCK = threading.RLock()
+# 审查 storage-config-3：进程内 RLock 挡不住 CLI 与服务端两个进程同时读改写
+# logout_pauses（后写进程拿旧快照覆盖，刚暂停的账号被抹回、或刚恢复的又冒出来）。
+# 照 failover/ddns 的做法，再用 lockfile 的跨进程文件锁（与数据库同目录）串行化。
+# 等锁超时/锁路径不可用时退回进程内锁：暂停是尽力而为，不能把注销拖死。
+PAUSE_LOCK_TIMEOUT = 10.0
+_PAUSE_LOCK_STATE = threading.local()
+
+
+def _pause_lock_path(store: Any) -> Path | None:
+    """跨进程锁文件路径：跟 store 的数据库放一起；无数据库路径时只在进程内加锁。"""
+    db = getattr(store, "db_path", None) if store is not None else None
+    if not db:
+        return None
+    path = Path(str(db))
+    return path.with_name(path.name + ".logout.lock")
+
+
+def _acquire_pause_process_lock(store: Any) -> Any:
+    """拿跨进程暂停表锁；锁路径不可用或等锁超时返回 None（调用方退回进程内锁）。"""
+    path = _pause_lock_path(store)
+    if path is None:
+        return None
+    from .lockfile import SingleInstance
+
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return None
+    if path.is_dir():
+        return None
+    lock = SingleInstance(path)
+    deadline = time.monotonic() + max(0.0, float(PAUSE_LOCK_TIMEOUT))
+    missing = 0
+    while not lock.acquire():
+        if path.exists():
+            missing = 0
+        else:
+            missing += 1
+            if missing >= 4:
+                return None
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(0.05)
+    return lock
+
+
+@contextmanager
+def _pause_guard(store: Any):
+    """暂停表读改写临界区：进程内 RLock + 跨进程文件锁（审查 storage-config-3）。
+
+    同线程重入（例如测试/上层在已持锁时再调 set_pause）直接放行，不重复抢文件锁。
+    """
+    depth = getattr(_PAUSE_LOCK_STATE, "depth", 0)
+    if depth:
+        _PAUSE_LOCK_STATE.depth = depth + 1
+        try:
+            yield
+        finally:
+            _PAUSE_LOCK_STATE.depth = depth
+        return
+    lock = _acquire_pause_process_lock(store)
+    try:
+        with _PAUSE_LOCK:
+            _PAUSE_LOCK_STATE.depth = 1
+            try:
+                yield
+            finally:
+                _PAUSE_LOCK_STATE.depth = 0
+    finally:
+        if lock is not None:
+            try:
+                lock.release()
+            except OSError:
+                pass
 
 
 # ---------------------------------------------------------------- 暂停表
@@ -122,7 +198,7 @@ def set_pause(store: Any, account_id: int, seconds: int) -> float:
         return 0.0
     seconds = max(0, min(MAX_PAUSE_SECONDS, int(seconds or 0)))
     now = time.time()
-    with _PAUSE_LOCK:
+    with _pause_guard(store):
         pauses = {k: v for k, v in _read_pauses(store).items() if v > now}
         if seconds <= 0:
             pauses.pop(key, None)
@@ -141,7 +217,7 @@ def clear_pause(store: Any, account_id: int) -> bool:
         key = str(int(account_id))
     except (TypeError, ValueError):
         return False
-    with _PAUSE_LOCK:
+    with _pause_guard(store):
         pauses = _read_pauses(store)
         if key not in pauses:
             return False

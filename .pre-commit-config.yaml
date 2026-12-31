@@ -1,20 +1,26 @@
 # 可选：装了 pre-commit 框架的话 `pre-commit install` 即可。
 # 没装的话按 CONTRIBUTING.md 的方式把 utils/pre-commit 拷进 .git/hooks。
+#
+# dev-process-8：三条 hook 原来都写死裸 `python`——pre-commit 对 language: system
+# 直接 exec entry、不做解释器探测，Ubuntu 默认只装 python3（无 python 别名），
+# 按 CONTRIBUTING 装完 pre-commit 后三条钩子全因 `python: command not found` 失败。
+# 现在统一走 utils/pre-commit 的子命令：与手写 git hook 共用同一段 python3→python
+# 的 3.10+ 探测，不再写死裸 python。
 repos:
   - repo: local
     hooks:
       - id: campusnet-sensitive-scan
         name: 敏感串与敏感文件名扫描
-        entry: python utils/check_distribution.py --repo .
+        entry: sh utils/pre-commit scan
         language: system
         pass_filenames: false
       - id: campusnet-ruff
         name: ruff 静态检查
-        entry: python -m ruff check project/backend/campusnet utils detection audit
+        entry: sh utils/pre-commit ruff
         language: system
         pass_filenames: false
       - id: campusnet-profiles-validate
         name: 厂商规则校验
-        entry: python utils/run.py profiles --validate
+        entry: sh utils/pre-commit profiles
         language: system
         pass_filenames: false

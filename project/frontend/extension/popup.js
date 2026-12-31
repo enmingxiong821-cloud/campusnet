@@ -62,14 +62,19 @@ function why(resp, fallback) {
 
 /**
  * 审查 extension-mobile-2：与 options.js 的 originPatterns 同口径，把门户/探活地址
- * 转成可选主机权限的源模式。
+ * 转成可选主机权限的源模式。每个 host 同时给出 http 与 https 两种源：探活
+ * redirect:'follow' 跟一跳 http→https 时，跳转目标源也必须已授权，否则 Chrome
+ * 会直接抛 TypeError: Failed to fetch。
  */
 function originPatterns(urls) {
   const out = new Set();
   for (const raw of urls) {
     try {
       const u = new URL(raw);
-      if (u.protocol === 'http:' || u.protocol === 'https:') out.add(`${u.protocol}//${u.host}/*`);
+      if (u.protocol === 'http:' || u.protocol === 'https:') {
+        out.add(`http://${u.host}/*`);
+        out.add(`https://${u.host}/*`);
+      }
     } catch {
       /* 非法地址由设置页校验拦下 */
     }

@@ -132,6 +132,26 @@ def _scrub_kv(text: str) -> tuple[str, bool]:
     return stealth.scrub_kv(text, mask="***")
 
 
+def _mask_sensitive_subtree(value: Any, key: str, masked: list[str]) -> Any:
+    """敏感键（auth/session/credential 等）下的整棵子树一律打码（审查 security-surface-5）。
+
+    容器保留结构、标量叶子换成 "***"；占位符（[[USER]]/[[PW]] 等）与已打码的
+    "***"、空值/None 原样保留——占位符不含明文，回放还要靠它。
+    """
+    if isinstance(value, dict):
+        return {
+            str(k): _mask_sensitive_subtree(v, key, masked) for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [_mask_sensitive_subtree(item, key, masked) for item in value]
+    if value is None:
+        return value
+    if isinstance(value, str) and (value in ("", "***") or _has_placeholder(value)):
+        return value
+    masked.append(key)
+    return "***"
+
+
 def _scrub_mapping(
     value: Any,
     forms: list[tuple[str, str]],
@@ -139,14 +159,13 @@ def _scrub_mapping(
     key: str = "",
 ) -> Any:
     """递归扫模板结构：敏感键的值打码，其余字符串替换已知凭据形态（审查 P2-8）。"""
-    if isinstance(value, dict):
-        return {
-            str(k): _scrub_mapping(v, forms, masked, str(k)) for k, v in value.items()
-        }
-    if isinstance(value, list):
-        return [_scrub_mapping(item, forms, masked, key) for item in value]
     low = key.lower()
     if low and any(hint in low for hint in _SENSITIVE_VALUE_HINTS):
+        # 审查 security-surface-5：敏感键判断必须先于 dict/list 递归——以前先把
+        # 容器递归下去、把子键名当新 key 传入，auth/session 下叫 value/data 的子键
+        # 不含敏感词，整棵子树原样写进抓包模板。命中敏感键时对整棵子树打码。
+        if isinstance(value, (dict, list)):
+            return _mask_sensitive_subtree(value, key, masked)
         # 审查 security-surface-4：敏感键判断要先于类型判断——JSON 里的数字 token /
         # sessionId / 验证码以前在 isinstance(value, str) 处被原样返回，随模板落库；
         # 命中敏感键的非占位符值不论 str/int/float/bool 一律打码（None 保持原样）。
@@ -159,6 +178,12 @@ def _scrub_mapping(
             return value
         masked.append(key)
         return "***"
+    if isinstance(value, dict):
+        return {
+            str(k): _scrub_mapping(v, forms, masked, str(k)) for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [_scrub_mapping(item, forms, masked, key) for item in value]
     if not isinstance(value, str):
         return value
     text = _scrub_text(value, forms)

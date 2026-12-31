@@ -358,6 +358,7 @@ def logout(
     on_progress: ProgressCallback | None = None,
     cookies: CookieJar | None = None,
     js_version: str = DEFAULT_JS_VERSION,
+    stop: Any = None,
 ) -> tuple[str, str, str]:
     """新版 Dr.COM ePortal 注销，返回 (state, message, detail)。
 
@@ -365,6 +366,8 @@ def logout(
     真实 `wlan_user_ip/mac`。第一次带真实账号；门户忽略账号时（很多学校
     只用 IP 定位会话）也应当成功，失败再退回固定的 drcom/123 参数表。
     POST 被 404/405 拒绝时，同一组参数改 GET 再试一次。
+    stop（threading.Event 或 None）置位后不再发下一步请求（审查 review7
+    login-protocols-10）。
     """
     emit = on_progress or (lambda _s, _m: None)
     base = (portal_url or "").strip()
@@ -374,6 +377,31 @@ def logout(
 
     insecure = base.lower().startswith("https")
     opener = _opener(insecure, cookies)
+
+    def send(url: str, method: str) -> tuple[int, str]:
+        """发请求；证书校验失败且还没跳过校验时换 insecure opener 重发一次。
+
+        审查 review7 login-protocols-10：与 drcom.login 同口径——入口 http 而门户
+        302 到 https 自签时，按配置 scheme 判出的 opener 还在校验证书，注销会卡在
+        CERTIFICATE_VERIFY_FAILED（登录已有重试，注销漏了）。
+        """
+        nonlocal insecure, opener
+        body = {} if method == "POST" else None
+        try:
+            return _request(
+                opener, url, method=method, body=body, referer=base, xhr=True, timeout=timeout
+            )
+        except DrcomError as exc:
+            if insecure or not is_tls_verify_error(exc) or (stop is not None and stop.is_set()):
+                raise
+            insecure = True
+            opener = _opener(True, cookies)
+            return _request(
+                opener, url, method=method, body=body, referer=base, xhr=True, timeout=timeout
+            )
+
+    if stop is not None and stop.is_set():
+        return "error", "收到停止指令，已中断 Dr.COM 注销", ""
     client_ip = (ip or local_ip(base)).strip()
     client_mac = re.sub(r"[^0-9A-Fa-f]", "", mac or local_mac()).upper()
     url_root = f"{root}/portal/logout"
@@ -386,9 +414,9 @@ def logout(
         params["user_password"] = password_value
         url = f"{url_root}?{urllib.parse.urlencode(params)}"
         attempts += 1
-        status, text = _request(
-            opener, url, method="POST", body={}, referer=base, xhr=True, timeout=timeout
-        )
+        if stop is not None and stop.is_set():
+            return "error", "收到停止指令，已中断 Dr.COM 注销", ""
+        status, text = send(url, "POST")
         state, message = interpret_logout(parse_json_body(text), text)
         if state in ("success", "offline"):
             emit("done", message)
@@ -397,9 +425,9 @@ def logout(
         # 少数网关只放行 GET 的 portal/logout；404/405 时同参数再试一次
         if status in (400, 404, 405):
             attempts += 1
-            status, text = _request(
-                opener, url, method="GET", referer=base, xhr=True, timeout=timeout
-            )
+            if stop is not None and stop.is_set():
+                return "error", "收到停止指令，已中断 Dr.COM 注销", ""
+            status, text = send(url, "GET")
             state, message = interpret_logout(parse_json_body(text), text)
             if state in ("success", "offline"):
                 emit("done", message)

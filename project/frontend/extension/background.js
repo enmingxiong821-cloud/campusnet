@@ -204,6 +204,15 @@ function probeCanaryMatches(body, url, status) {
  * portal_page，默认探针再核对 canary 正文（空正文只对 204/generate_204 放行）；
  * 自定义探针只做门户页特征判定（与后端一致，不卡正文）。
  *
+ * 审查 extension-mobile-2：redirect:'follow' 由浏览器在 fetch 内部跟跳，而 Chrome
+ * 的 host 权限按 scheme+host+port 授予——跳转目标（典型是默认探针 http→https）
+ * 没有被授权时，fetch 直接抛 TypeError: Failed to fetch，真实 Chrome 里下面这段
+ * 3xx 分支不会被走到（能跟的由浏览器吞掉，不能跟的抛错）。所以：
+ *   - options.js / popup.js 的 originPatterns 对每个 host 同时申请 http 与 https
+ *     两种源，background 的 hostOriginPatterns 同口径核对缺权限；
+ *   - catch 里对 TypeError 的 detail 点明「可能缺少主机权限或重定向目标源未授权」，
+ *     不让人把这句挂到「网络掉线」上。跳转到未授权的第三方源仍是已知限制。
+ *
  * @param {string} url 探测地址
  * @param {number} timeoutMs 单次请求超时
  * @param {number} depth 已跟随的跳转层数
@@ -287,10 +296,18 @@ async function probeOnce(url, timeoutMs = 5000, depth = 0, canary = undefined) {
     return { online: false, status: 'http_error', detail: `HTTP ${resp.status}` };
   } catch (err) {
     const aborted = err && err.name === 'AbortError';
+    const rawMessage = String(err && err.message ? err.message : err);
+    // 审查 extension-mobile-2：TypeError 多半是浏览器侧拦下的——该地址没授权，或
+    // redirect:'follow' 的目标源（如 http→https 的另一 scheme、别的 host）未授权。
+    // 这不是「网络掉线」，detail 里点明，避免用户被 Failed to fetch 带偏。
+    const authHint = err && err.name === 'TypeError'
+      ? '（可能缺少该地址或其重定向目标的主机权限：请在设置页重新保存设置，'
+        + '允许访问 http 与 https 两种源）'
+      : '';
     return {
       online: false,
       status: aborted ? 'timeout' : 'error',
-      detail: aborted ? '探测超时' : String(err && err.message ? err.message : err),
+      detail: aborted ? '探测超时' : `${rawMessage}${authHint}`,
     };
   } finally {
     clearTimeout(timer);
@@ -432,6 +449,127 @@ function isCredentialFailure(message) {
   return CREDENTIAL_FAILURE_HINTS.some((hint) => low.includes(hint.toLowerCase()));
 }
 
+/* ---------------------------------------------------- 可见文本（审查 extension-mobile-1） */
+
+/**
+ * 审查 extension-mobile-1：与后端 portal._page_visible_text 同口径的页面可见文案。
+ * 先剥 HTML 注释、<script>/<style> 整块与普通标签，再还原 HTML 实体。成功页内联
+ * 脚本里的 msgMap / i18n 常同时写着「密码错误」「登录成功」，那只是模板文案，
+ * 不是门户对这次登录的表态——不能拿它判成败。
+ */
+const HTML_COMMENT_RE = /<!--[\s\S]*?-->/g;
+const HTML_SCRIPT_STYLE_RE = /<(script|style)\b[^>]*>[\s\S]*?<\/\1\s*>/gi;
+const HTML_TAG_RE = /<[^>]+>/g;
+const HTML_ENTITY_MAP = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ' };
+
+function decodeHtmlEntities(text) {
+  return String(text).replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (match, code) => {
+    const lower = String(code).toLowerCase();
+    if (lower.startsWith('#x')) {
+      const cp = parseInt(lower.slice(2), 16);
+      return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : match;
+    }
+    if (lower.startsWith('#')) {
+      const cp = parseInt(lower.slice(1), 10);
+      return Number.isFinite(cp) && cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : match;
+    }
+    return Object.prototype.hasOwnProperty.call(HTML_ENTITY_MAP, lower)
+      ? HTML_ENTITY_MAP[lower]
+      : match;
+  });
+}
+
+function pageVisibleText(text) {
+  let out = String(text == null ? '' : text);
+  out = out.replace(HTML_COMMENT_RE, ' ');
+  out = out.replace(HTML_SCRIPT_STYLE_RE, ' ');
+  out = out.replace(HTML_TAG_RE, ' ');
+  return decodeHtmlEntities(out);
+}
+
+/** 审查 extension-mobile-1：与后端 portal.ALREADY_AUTH_URL_MARKERS 对齐。 */
+const ALREADY_AUTH_URL_MARKERS = [
+  'srun_portal_success',
+  'portal_success',
+  'success.html',
+  '/success',
+];
+
+function looksAlreadyAuthenticated(url) {
+  const low = String(url || '').toLowerCase();
+  return ALREADY_AUTH_URL_MARKERS.some((marker) => low.includes(marker));
+}
+
+/** 与后端 portal._SPA_SHELL_TEXTS 对齐：可见文案只剩加载占位的 SPA 空壳页。 */
+const SPA_SHELL_TEXTS = [
+  'loading',
+  'loading...',
+  'loading…',
+  '加载中',
+  '加载中...',
+  '加载中…',
+  '请稍候',
+  '请稍候...',
+  '请稍候…',
+];
+
+/**
+ * 审查 extension-mobile-5：与后端 portal._ALREADY_ONLINE_MARKERS 对齐的短语级词表。
+ * 裸「已在线」会把「已在线时长 02:13:45」「当前已在线设备数」这类普通页面文案
+ * 误判成账号已在线；只认完整短语。
+ */
+const ALREADY_ONLINE_MARKERS = [
+  'already online',
+  'already_online',
+  '已经在线',
+  '您已在线',
+  '账号已在线',
+  '重复登录',
+];
+
+/** 与后端 portal._VISIBLE_SUCCESS_WORDS 对齐：可见文案里已经出现成功措辞。 */
+const VISIBLE_SUCCESS_WORDS = [
+  '登录成功',
+  '登陆成功',
+  '认证成功',
+  'login success',
+  'login_ok',
+  'already_authenticated',
+  ...ALREADY_ONLINE_MARKERS,
+];
+
+/** 与后端 portal._VISIBLE_LOGIN_HINTS 对齐：可见线索表明这仍是登录页/门户页。 */
+const VISIBLE_LOGIN_HINTS = [
+  '登录',
+  '登陆',
+  '密码',
+  '用户名',
+  '账号',
+  'login',
+  'log in',
+  'sign in',
+  'username',
+  'account',
+];
+
+/** 页面上还留着 PASSWORD 输入框 → 看起来仍是登录表单（与后端 classify_response 同口径）。 */
+const LOGIN_PASSWORD_INPUT_RE = /<input\b[^>]*\btype\s*=\s*["']?password/i;
+
+/**
+ * 审查 review7 login-protocols-2（与后端 portal._success_evident 同口径搬进扩展）：
+ * 正文/可见文本/URL 是否已经出现「登录成功」证据。只在看起来像成功页时禁用终态凭据
+ * 标记的原文回退：成功页内联脚本的 msgMap 常同时写着「登录成功」与「密码错误」，
+ * 而老式 ASP/JSP 门户会把错误提示写在 <script>alert('密码错误')</script> 里、可见
+ * DOM 仍是登录表单（非空、不是 SPA 空壳），那种要能按原文判出凭据失败。
+ */
+function classifySuccessEvident(low, rawLow, rawTight, url, eqResult) {
+  if (looksAlreadyAuthenticated(url)) return true;
+  if (/"result":\s*1(?![\d])/.test(rawLow)) return true;
+  if (eqResult && eqResult[1] === '1') return true;
+  if (rawTight.includes('success":true')) return true;
+  return VISIBLE_SUCCESS_WORDS.some((word) => low.includes(word));
+}
+
 /**
  * 从门户响应体里判成败——只能靠文本匹配，没有别的办法。
  *
@@ -439,20 +577,27 @@ function isCredentialFailure(message) {
  * 有的干脆 200 + 空 body。判断顺序与后端 `portal.classify_response` 对齐，
  * 顺序本身是有讲究的：
  *
- * - **凭据失败（密码错误/userdeny）排在最前（审查 extension-mobile-2，对齐后端
- *   P2-19）**：门户常把上一次的 SPA 模板（含 `"success":true` / `result=1`）
+ * - **文案标记（凭据失败、通用失败、已在线、成功标记）只在可见文本上匹配，
+ *   SPA 空壳才回退原文（审查 extension-mobile-1，对齐后端 P2-20/fix-regressions-1）**：
+ *   成功页内联脚本的 msgMap/i18n 常同时写着「密码错误」「登录成功」，按整段原文
+ *   匹配会把真成功判成凭据被拒、写进 600 秒冷却；反过来，SPA 失败页的提示只写在
+ *   `<script>` i18n 里、可见 DOM 是空的（loading/加载中/请稍候占位），这时必须回退
+ *   原文才能认出失败。result 字段规则（`"result":1` / `result=1`）仍看原文。
+ * - **凭据失败（密码错误/userdeny/账号不存在等）排在最前（审查 extension-mobile-2，
+ *   对齐后端 P2-19）**：门户常把上一次的 SPA 模板（含 `"success":true` / `result=1`）
  *   连同「密码错误」一起回显；先看成功标记会把明确的错密码判成 success，
  *   日志记「登录成功」并走「登录成功但探活仍失败」，真实原因被掩盖。
- *   后端 profile 层的 failure_markers 属规则数据，扩展没有规则库，这里只对齐
- *   通用凭据失败 + 通用失败标记。
+ *   「账号或密码错误」「用户名不存在」「账号不存在」「账号被禁用」「ac认证失败」
+ *   这类账号维度的拒绝同属凭据失败（审查 extension-mobile-6），带 terminal: true。
  * - 成功标记紧随其后：某些门户成功页里也夹着「登录失败」的脚本模板或提示文案，
  *   先匹配通用失败标记会把成功判成失败（后端同样把通用失败标记放在成功之后）；
  * - **凭据被拒排在「已在线」之前**：反过来的话，一次明确的密码错误会被「已在线」
  *   盖住，落到用户手里就成了「账号已在线」；后端为了这一点把「已在线」挪到了
  *   凭据失败之后（Dr.COM 的已在线应答长成 `{"result":0,"msg":"您已在线"}`，
  *   又必须排在通用失败标记之前）；
- * - **「已在线」只认完整措辞**：裸的「在线」子串会把「在线客服」「当前在线人数」
- *   「在线时长」这类页面判成已在线；
+ * - **「已在线」只认完整短语**（审查 extension-mobile-5，与后端
+ *   portal._ALREADY_ONLINE_MARKERS 对齐）：裸的「在线」/「已在线」子串会把
+ *   「在线客服」「已在线时长」「当前已在线设备数」这类页面判成已在线；
  * - **`result` 必须带边界**：裸子串 `"result":1` 会命中 `"result":10` / `"result":12`，
  *   那两个是失败；等号写法 `result=1` 同理——不卡边界会把 `result=10` 判成功，
  *   前面不卡边界又会命中 `myresult=1`；`result` 字段存在但不是 1（含 Dr.COM 的 -1）
@@ -464,56 +609,108 @@ function isCredentialFailure(message) {
  * @param {string} text 响应体文本
  * @param {number} status HTTP 状态码
  * @param {string} url 最终响应地址（重定向后），仅失败时带出，方便排查
- * @returns {{state: string, message: string, url?: string}} state ∈
- *   success / already_online / failed / error
+ * @returns {{state: string, message: string, url?: string, terminal: boolean}} state ∈
+ *   success / already_online / failed / error；terminal 为 true 表示凭据被门户
+ *   拒绝、重试不会改结果（checkOnce 据此进 600 秒冷却）
  */
 function classify(text, status, url) {
-  const low = (text || '').toLowerCase();
+  const raw = String(text == null ? '' : text);
+  const visible = pageVisibleText(raw);
+  const low = visible.toLowerCase();
   const tight = low.replace(/\s+/g, '');
+  const rawLow = raw.toLowerCase();
+  const rawTight = rawLow.replace(/\s+/g, '');
+  const visibleStripped = low.trim();
+  // 审查 extension-mobile-1：与后端 portal.classify_response 同口径——文案标记只在
+  // 可见文本上匹配（<script>/<style>/注释/标签里的提示串不算门户表态）；只有可见文本
+  // 为空或只是 SPA 加载占位空壳、且 URL 不是登录成功页时，才回退到原文匹配（SPA
+  // 失败页的提示常常只写在 <script> i18n 文案里，可见 DOM 还是空的）。
+  const allowRawMarkers = (visibleStripped === '' || SPA_SHELL_TEXTS.includes(visibleStripped))
+    && !looksAlreadyAuthenticated(url);
+  const markerHit = (marker) => low.includes(marker) || (allowRawMarkers && rawLow.includes(marker));
   // 等号写法的 result（有的门户回 `result=1` 而不是 JSON）。成功与失败两侧
   // 都从这一条派生，避免两侧各写一份判定又走岔——只卡成功侧的话，
   // `result=10` 会绕过失败判定掉进末尾的 2xx 兜底，照样判成功。
   //
   // 前导必须落在 `^` / `?` / `&` / `{` 上（与 portal.py 的 _RESULT_EQ_RE 一致）：
   // 只写成「前面不是标识符字符」的话，`obj.result=0` 这类页面内联 JS 会被当成
-  // 失败标记，把一次成功登录判成失败。
-  const eqResult = /(?:^|[?&{])result\s*=\s*(-?\d+)/.exec(tight);
+  // 失败标记，把一次成功登录判成失败。result 字段规则仍看原文（与后端一致）。
+  const eqResult = /(?:^|[?&{])result\s*=\s*(-?\d+)/.exec(rawTight);
+
+  // 审查 review7 login-protocols-2（与后端 portal._success_evident 同口径）：
+  // 老式 ASP/JSP 门户把「密码错误」写在 <script>alert('密码错误')</script> 里，返回的
+  // 可见文本却是登录表单（非空、不是 SPA 空壳）。可见文本不是空壳时，终态凭据标记
+  // 仍允许看原文——只在「看起来已是成功页」时禁用，避免成功页内联脚本的 msgMap
+  // （同时含「登录成功」「密码错误」）把正确登录判成凭据失败。
+  const successEvident = classifySuccessEvident(low, rawLow, rawTight, url, eqResult);
+  const credentialRawOk = !allowRawMarkers
+    && !successEvident
+    && (probeIsPortalUrl(url)
+      || VISIBLE_LOGIN_HINTS.some((hint) => low.includes(hint))
+      || LOGIN_PASSWORD_INPUT_RE.test(raw));
+  const credentialHit = (marker) => markerHit(marker)
+    || (credentialRawOk && rawLow.includes(marker));
 
   // 凭据失败必须排在成功标记之前（审查 extension-mobile-2，对齐 portal.py 的 P2-19）。
-  if (['密码错误', '密码不正确', 'passworderror', 'wrongpassword', 'invalidpassword']
-    .some((token) => low.includes(token))) {
-    return { state: 'failed', message: '密码错误或认证失败' };
+  if (['密码错误', '密码不正确', 'passworderror', 'wrongpassword', 'invalidpassword',
+    '账号或密码错误'].some(credentialHit)) {
+    return { state: 'failed', message: '密码错误或认证失败', terminal: true };
   }
-  if (low.includes('userdeny')) {
-    return { state: 'failed', message: '门户拒绝（账号被禁用或凭据无效）' };
+  if (low.includes('userdeny') || credentialHit('userdeny')) {
+    return { state: 'failed', message: '门户拒绝（账号被禁用或凭据无效）', terminal: true };
+  }
+  // 审查 extension-mobile-6：账号维度的凭据失败（账号被禁用、ac 认证失败、用户名/账号
+  // 不存在）重试同样不会改结果，与密码错误同义。原先它们或被改写成通用「门户返回
+  // 登录失败」（原话丢失，isCredentialFailure 匹配不到），或掉进 2xx 兜底判 success；
+  // 现在统一返回凭据被拒的文案并带 terminal: true，checkOnce 据此进 600 秒冷却。
+  if (['账号被禁用', '账号已被禁用'].some(credentialHit)) {
+    return { state: 'failed', message: '门户拒绝（账号被禁用或凭据无效）', terminal: true };
+  }
+  if (credentialHit('ac认证失败')) {
+    return { state: 'failed', message: '凭据被门户拒绝（ac认证失败）', terminal: true };
+  }
+  if (['用户名不存在', '账号不存在'].some(credentialHit)) {
+    return {
+      state: 'failed',
+      message: '凭据被门户拒绝（用户名不存在或账号不存在）',
+      terminal: true,
+    };
   }
 
-  if (/"result":\s*1(?![\d])/.test(low)
+  // 成功标记同样“可见文本为主，SPA 空壳才回退原文”：纯 JSON 响应剥完标签与原文
+  // 一致；失败页内联脚本里的 success 模板串不能盖过页面上明写的失败文案。
+  if (/"result":\s*1(?![\d])/.test(tight)
       || (eqResult && eqResult[1] === '1')
-      || tight.includes('success":true')) {
-    return { state: 'success', message: '门户返回成功' };
+      || tight.includes('success":true')
+      || (allowRawMarkers && (/"result":\s*1(?![\d])/.test(rawTight)
+        || rawTight.includes('success":true')))) {
+    return { state: 'success', message: '门户返回成功', terminal: false };
   }
 
-  if (['already online', 'already_online', '已在线', '已经在线', '重复登录']
-    .some((token) => low.includes(token))) {
-    return { state: 'already_online', message: '账号已在线' };
+  // 审查 extension-mobile-5：与后端 portal._ALREADY_ONLINE_MARKERS 对齐的短语级词表。
+  // 裸「已在线」会把「已在线时长 02:13:45」「当前已在线设备数」这类普通页面文案
+  // 误判成账号已在线；只认完整短语。
+  if (ALREADY_ONLINE_MARKERS.some((token) => markerHit(token))) {
+    return { state: 'already_online', message: '账号已在线', terminal: false };
   }
 
-  if (['"result":0', '"success":false', '登录失败', '认证失败']
-    .some((token) => tight.includes(token))) {
-    return { state: 'failed', message: '门户返回登录失败' };
+  if (rawTight.includes('"result":0') || rawTight.includes('"success":false')) {
+    return { state: 'failed', message: '门户返回登录失败', terminal: false };
   }
-  if (/"result":\s*(?!1\b)[\d-]+/.test(low)) {
-    return { state: 'failed', message: '门户返回登录失败' };
+  if (markerHit('登录失败') || markerHit('认证失败')) {
+    return { state: 'failed', message: '门户返回登录失败', terminal: false };
+  }
+  if (/"result":\s*(?!1\b)[\d-]+/.test(rawLow)) {
+    return { state: 'failed', message: '门户返回登录失败', terminal: false };
   }
   if (eqResult && eqResult[1] !== '1') {
-    return { state: 'failed', message: '门户返回登录失败' };
+    return { state: 'failed', message: '门户返回登录失败', terminal: false };
   }
 
   if (status >= 200 && status < 400) {
-    return { state: 'success', message: `HTTP ${status}，未匹配到失败标记` };
+    return { state: 'success', message: `HTTP ${status}，未匹配到失败标记`, terminal: false };
   }
-  return { state: 'error', message: `门户返回 HTTP ${status}`, url };
+  return { state: 'error', message: `门户返回 HTTP ${status}`, url, terminal: false };
 }
 
 async function openPortalForManual(portal) {
@@ -616,13 +813,24 @@ async function checkViaLocalService(
 }
 
 
-/** 把门户/探活地址转成主机权限源模式（与 options.js 的 originPatterns 同口径）。 */
+/**
+ * 把门户/探活地址转成主机权限源模式（与 options.js / popup.js 的 originPatterns 同口径）。
+ *
+ * 审查 extension-mobile-2：Chrome 的 host 权限按 scheme+host+port 授予；探活又是
+ * redirect:'follow'，默认探针 http://www.msftconnecttest.com/connecttest.txt 常见
+ * 一跳就是 http→https 同主机。只按配置 URL 的 scheme 生成源时，另一个 scheme 没被
+ * 授权，跟跳会被浏览器拦成 TypeError: Failed to fetch（真掉线也长这样）。这里对每个
+ * host 同时给出 http 与 https 两种源，申请与核对都覆盖跳转目标。
+ */
 function hostOriginPatterns(urls) {
   const out = new Set();
   for (const raw of urls) {
     try {
       const u = new URL(raw);
-      if (u.protocol === 'http:' || u.protocol === 'https:') out.add(`${u.protocol}//${u.host}/*`);
+      if (u.protocol === 'http:' || u.protocol === 'https:') {
+        out.add(`http://${u.host}/*`);
+        out.add(`https://${u.host}/*`);
+      }
     } catch {
       /* 非法地址由设置页校验拦下 */
     }
@@ -667,6 +875,29 @@ async function missingHostPermissions(settings) {
   } catch {
     return [];
   }
+}
+
+/**
+ * 审查 extension-mobile-3：本地服务结果的事件去重键（同语义跨轮不变）。
+ *
+ * 后端结果里的 message 常带每轮都变的倒计时——quiet_hours「暂停时段（22:00-07:00）
+ * 内不自动登录，约 597 分钟后恢复」、paused「手动下线暂停中（597 秒后恢复检测）」——
+ * 另有 elapsed / defer_seconds 等每轮必变的数值。旧实现拿 message 拼 summary 当 key，
+ * 静默时段每轮都写一条新事件（8 小时≈480 条 > maxEvents=200），把环形缓冲刷空。
+ * 这里只取「状态/原因/账号集合」这类结构化字段；老版本地服务或测试桩只给 message
+ * 时，把数字（倒计时、时长）统一归一成 # 再入键。
+ */
+function serviceResultKey(item) {
+  if (!item || typeof item !== 'object') return String(item == null ? '' : item);
+  const id = item.account_id === undefined || item.account_id === null
+    ? ''
+    : String(item.account_id);
+  const state = item.state ? String(item.state) : '';
+  const reason = item.reason ? String(item.reason) : '';
+  if (id || state || reason) {
+    return `${id}|${state}|${reason}|${item.skipped ? 1 : 0}`;
+  }
+  return String(item.message || '').replace(/\d+/g, '#');
 }
 
 async function checkOnce(opts) {
@@ -820,7 +1051,7 @@ async function checkOnce(opts) {
           state.online = prevOnline;
           state.lastMessage = `本地服务本轮无明确结论：${summary}`;
           setBadge(prevOnline === true ? 'online' : prevOnline === false ? 'offline' : 'idle');
-          const undecidedKey = `undecided|${summary}`;
+          const undecidedKey = `undecided|${results.map(serviceResultKey).sort().join('~')}`;
           if (state.lastServiceLog !== undecidedKey) {
             await logEvent('info', 'service', `交给本地服务（无明确结论）：${summary}`);
             state.lastServiceLog = undecidedKey;
@@ -834,7 +1065,9 @@ async function checkOnce(opts) {
         setBadge(allOnline ? 'online' : 'offline');
         // 审查 extension-mobile-6：本地服务结果按状态变化写事件——持续 allOnline 只在
         // 从非在线转为在线时记一条；持续 allOnline=false 时同一原因连续相同只记首条。
-        const serviceKey = `${allOnline ? 'online' : 'offline'}|${summary}`;
+        // 审查 extension-mobile-3：键用结构化字段（账号/状态/原因）拼，不用含倒计时的
+        // summary——message 里的剩余分钟/秒数每轮都变，拿它当键等于每轮都写新事件。
+        const serviceKey = `${allOnline ? 'online' : 'offline'}|${decisive.map(serviceResultKey).sort().join('~')}`;
         const serviceChanged = state.lastServiceLog !== serviceKey;
         const transitioned = allOnline ? prevOnline !== true : prevOnline !== false;
         if (serviceChanged || transitioned) {
@@ -932,6 +1165,9 @@ async function checkOnce(opts) {
       state.lastMessage = `${result.message}${permHint}${invalidHint}`;
       // 审查 extension-mobile-3：只有凭据类失败（密码错误/userdeny 等）才进冷却；
       // 超时、HTTP 5xx 这类瞬时失败仍按原节奏重试。
+      // 审查 extension-mobile-6：classify 的账号类凭据文案（ac认证失败/用户名不存在/
+      // 账号不存在/账号被禁用）都命中 CREDENTIAL_FAILURE_HINTS，isCredentialFailure
+      // 能直接认出；classify 同时带 terminal: true 供调用方参考。
       if (result.state === 'failed' && isCredentialFailure(result.message)) {
         state.credentialBackoffUntil = Date.now() + CREDENTIAL_BACKOFF_MS;
         state.lastServiceLog = '';
@@ -1061,6 +1297,26 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
             await saveState();
           }
           reply({ ok: true, state });
+          return;
+        }
+        case 'probeUrls': {
+          // 审查 extension-mobile-4：设置页「测试探测」复用这里的 probeOnce，与后台
+          // 监控同一口径（redirect:'follow'、门户页/canary 判定、逐地址 status/detail），
+          // 不再由 options.js 自己用 redirect:'manual' 另判一套。任一地址放行即停。
+          const urls = Array.isArray(msg && msg.urls)
+            ? msg.urls.filter((u) => typeof u === 'string' && u.trim())
+            : [];
+          if (!urls.length) {
+            reply({ ok: false, error: '缺少探测地址' });
+            return;
+          }
+          const results = [];
+          for (const url of urls) {
+            const probed = await probeOnce(url);
+            results.push({ url, ...probed });
+            if (probed.online) break;
+          }
+          reply({ ok: true, results });
           return;
         }
         default:

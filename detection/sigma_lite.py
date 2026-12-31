@@ -6,8 +6,9 @@
 - 字段条件：等值、`|contains`、`|startswith`、`|endswith`（支持 `*` / `?` 通配）、`|re`、`|all`、
   以及未加修饰符时的 `*` / `?` 通配；
 - 条件表达式：`and` / `or` / `not` / 括号、`1 of x*`、`all of them`；
-- 聚合：`selection | count() by Field > N`（时间窗由回放输入保证，规则里的
-  `timeframe` 只作文档字段）。
+- 聚合：`selection | count() by Field > N`（时间窗由回放输入保证，规则里
+  `detection.timeframe` 只作文档字段：Sigma 规范中它与 selection/condition 同级，
+  写在规则顶层是无效的，validate_rule 按未知顶层字段拒绝）。
 
 判定语义向 Sigma 靠拢：字符串比较大小写不敏感；列表默认是 OR，`|all` 是 AND。
 """
@@ -25,6 +26,14 @@ except ImportError as exc:  # pragma: no cover - 环境检查
 
 LEVELS = ("informational", "low", "medium", "high", "critical")
 REQUIRED_FIELDS = ("id", "title", "description", "logsource", "detection", "level")
+# Sigma 规则顶层允许的键（timeframe 属于 detection 段，不在此列）；含 pySigma
+# 规则的标准可选顶层属性（modified/fields/related/correlation/taxonomy/license），
+# 避免合法 Sigma 规则被「未知顶层字段」误拒。
+TOP_LEVEL_FIELDS = frozenset(REQUIRED_FIELDS) | {
+    "status", "author", "date", "modified", "references", "tags",
+    "falsepositives", "fields", "related", "correlation", "taxonomy", "license",
+}
+DETECTION_META_KEYS = frozenset({"condition", "timeframe"})
 ATTACK_TAG = re.compile(r"^attack\.t\d{4}(\.\d{3})?$")
 CONDITION_TOKEN = re.compile(r"\s*(\(|\)|[A-Za-z_][A-Za-z0-9_*]*|\d+)\s*")
 AGG_RE = re.compile(
@@ -62,10 +71,21 @@ def validate_rule(rule: dict[str, Any]) -> list[str]:
     if not isinstance(rule, dict):
         return ["规则顶层必须是映射"]
     issues: list[str] = []
-    for key in REQUIRED_FIELDS:
-        if key not in rule or rule[key] in (None, "", {}):
-            issues.append(f"缺少 {key}")
-    if issues:
+    # 审查 detection-audit-2：timeframe 是 detection 段的属性；写在顶层会被真实
+    # Sigma 后端忽略（聚合窗口丢失）。顶层未知键一律报错，防止再写错位置。
+    unknown_top = sorted(
+        str(k) for k in rule
+        if k not in TOP_LEVEL_FIELDS and not str(k).startswith("_")
+    )
+    if unknown_top:
+        hint = "（timeframe 属于 detection 段，请缩进到 detection 内）" if "timeframe" in unknown_top else ""
+        issues.append(f"未知顶层字段：{', '.join(unknown_top)}{hint}")
+    missing_required = [
+        key for key in REQUIRED_FIELDS if key not in rule or rule[key] in (None, "", {})
+    ]
+    for key in missing_required:
+        issues.append(f"缺少 {key}")
+    if missing_required:
         return issues
     # 审查 detection-audit-1：id/title/level 必须为字符串——id 会被当 dict key
     #（list/dict 不可哈希，evaluate_all 会抛 TypeError），level 要能查 LEVELS。
@@ -88,7 +108,13 @@ def validate_rule(rule: dict[str, Any]) -> list[str]:
     if not isinstance(detection, dict) or "condition" not in detection:
         issues.append("detection 缺少 condition")
         return issues
-    selections = {k: v for k, v in detection.items() if k != "condition"}
+    # 审查 detection-audit-2：timeframe 与 condition 一样是 detection 段的元数据，
+    # 不是 selection；否则规范写法（detection 下缩进 timeframe）会被当成坏 selection。
+    if "timeframe" in detection:
+        timeframe = detection["timeframe"]
+        if not isinstance(timeframe, str) or not timeframe.strip():
+            issues.append("detection.timeframe 必须是非空字符串")
+    selections = {k: v for k, v in detection.items() if k not in DETECTION_META_KEYS}
     if not selections:
         issues.append("detection 没有任何 selection")
     names = set(selections)
@@ -260,7 +286,12 @@ class _ConditionSyntax:
 
 
 def _validate_selection(name: str, body: Any, issues: list[str]) -> None:
+    # 审查 detection-audit-3：空映射 {} / 空列表 [] / [{}] / [[]] 求值恒真（all([])），
+    # 写坏一条规则就会命中该 logsource 下全部事件，必须在结构校验阶段拦下。
     if isinstance(body, list):
+        if not body:
+            issues.append(f"selection {name} 列表为空（会恒真）")
+            return
         for item in body:
             if isinstance(item, (dict, list)):
                 _validate_selection(name, item, issues)
@@ -268,6 +299,9 @@ def _validate_selection(name: str, body: Any, issues: list[str]) -> None:
                 issues.append(f"selection {name} 列表元素必须是映射")
         return
     if not isinstance(body, dict):
+        return
+    if not body:
+        issues.append(f"selection {name} 为空映射（会恒真）")
         return
     for spec in body:
         spec_str = str(spec)
@@ -411,6 +445,9 @@ def _match_selection(body: Any, fields: dict[str, Any]) -> bool:
     if isinstance(body, list):
         return any(_match_selection(item, fields) for item in body)
     if isinstance(body, dict):
+        # 审查 detection-audit-3：空映射 all([]) 恒真，必须视为不命中（兜底绕过校验的规则）
+        if not body:
+            return False
         return all(_match_field(fields, spec, exp) for spec, exp in body.items())
     raise RuleError("selection 只能是映射或列表")
 
@@ -543,7 +580,8 @@ def evaluate_rule(rule: dict[str, Any], events: list[dict[str, Any]]) -> set[int
     """返回规则命中的事件下标集合；聚合规则按组阈值返回整组。"""
     detection = rule["detection"]
     condition = str(detection["condition"])
-    selections = {k: v for k, v in detection.items() if k != "condition"}
+    # 审查 detection-audit-2：timeframe 是文档字段，不参与 selection 求值
+    selections = {k: v for k, v in detection.items() if k not in DETECTION_META_KEYS}
     candidates = [
         idx for idx, event in enumerate(events) if _logsource_match(rule, event)
     ]

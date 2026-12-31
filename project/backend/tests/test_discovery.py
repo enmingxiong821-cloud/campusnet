@@ -475,7 +475,7 @@ def test_analyze_deep_finds_login_form_through_iframe(portal_server) -> None:  #
     base, handler = portal_server
     handler.pages["/login"] = NESTED_LOGIN_HTML
 
-    candidate = discovery._analyze_deep(f"{base}/shell", IFRAME_SHELL_HTML, timeout=3.0)
+    candidate = discovery._analyze_deep(f"{base}/shell", IFRAME_SHELL_HTML, timeout=15.0)
 
     assert candidate.url == f"{base}/login"
     assert candidate.username_field == "username"
@@ -487,7 +487,7 @@ def test_analyze_deep_follows_meta_refresh(portal_server) -> None:  # noqa: ANN0
     base, handler = portal_server
     handler.pages["/login"] = NESTED_LOGIN_HTML
 
-    candidate = discovery._analyze_deep(f"{base}/shell", META_SHELL_HTML, timeout=3.0)
+    candidate = discovery._analyze_deep(f"{base}/shell", META_SHELL_HTML, timeout=15.0)
 
     assert candidate.url == f"{base}/login"
     assert candidate.username_field == "username"
@@ -499,7 +499,7 @@ def test_analyze_deep_follows_302_to_login_page(portal_server) -> None:  # noqa:
     handler.redirects["/go"] = "/login"
 
     candidate = discovery._analyze_deep(
-        f"{base}/go", REDIRECT_SHELL_HTML, timeout=3.0,
+        f"{base}/go", REDIRECT_SHELL_HTML, timeout=15.0,
         status=302, headers={"location": "/login"},
     )
 
@@ -511,7 +511,7 @@ def test_analyze_deep_keeps_shallow_result_when_no_nested_form(portal_server) ->
     base, handler = portal_server
     handler.pages["/blank"] = PLAIN_HTML
 
-    candidate = discovery._analyze_deep(f"{base}/shell", IFRAME_SHELL_HTML, timeout=3.0)
+    candidate = discovery._analyze_deep(f"{base}/shell", IFRAME_SHELL_HTML, timeout=15.0)
 
     # 找不到内层登录页时原样返回首层结果：没有字段、地址不变，不会更差
     assert candidate.url == f"{base}/shell"
@@ -539,7 +539,7 @@ def test_analyze_deep_iframe_cycle_is_bounded(portal_server, monkeypatch) -> Non
     handler.pages["/b"] = '<html><body><iframe src="/a"></iframe></body></html>'
     calls = _counting_fetch(monkeypatch)
 
-    candidate = discovery._analyze_deep(f"{base}/a", handler.pages["/a"], timeout=3.0)
+    candidate = discovery._analyze_deep(f"{base}/a", handler.pages["/a"], timeout=15.0)
 
     assert candidate.username_field == ""
     assert len(calls) <= 2  # /b 抓一次；/b 指回 /a 被 seen 拦下
@@ -557,7 +557,7 @@ def test_analyze_deep_wide_nesting_respects_global_budget(portal_server, monkeyp
     calls = _counting_fetch(monkeypatch)
 
     candidate = discovery._analyze_deep(
-        f"{base}/p0", handler.pages["/p0"], timeout=3.0, depth=12
+        f"{base}/p0", handler.pages["/p0"], timeout=15.0, depth=12
     )
 
     assert candidate.username_field == ""
@@ -572,11 +572,11 @@ def test_analyze_deep_three_level_nesting_decays_depth(portal_server) -> None:  
     handler.pages["/l2"] = '<html><body><iframe src="/l3"></iframe></body></html>'
     handler.pages["/l3"] = NESTED_LOGIN_HTML
 
-    default_candidate = discovery._analyze_deep(f"{base}/l0", handler.pages["/l0"], timeout=3.0)
+    default_candidate = discovery._analyze_deep(f"{base}/l0", handler.pages["/l0"], timeout=15.0)
     assert default_candidate.username_field == ""
 
     candidate = discovery._analyze_deep(
-        f"{base}/l0", handler.pages["/l0"], timeout=3.0, depth=3
+        f"{base}/l0", handler.pages["/l0"], timeout=15.0, depth=3
     )
     assert candidate.url == f"{base}/l3"
     assert candidate.username_field == "username"
@@ -601,7 +601,7 @@ def test_scan_gateway_uses_candidate_paths(portal_server) -> None:  # noqa: ANN0
     host_port = base.replace("http://", "")
     handler.pages["/eportal/portal/login"] = DRCOM_HTML
 
-    candidates = discovery.scan_gateway(host_port, timeout=3.0, limit=2)
+    candidates = discovery.scan_gateway(host_port, timeout=15.0, limit=2)
     assert any("eportal" in c.url for c in candidates)
     assert all(c.url.startswith("http") for c in candidates)
 
@@ -614,16 +614,37 @@ def test_scan_gateway_on_dead_port_is_empty() -> None:
     assert discovery.scan_gateway("127.0.0.1:9", timeout=0.2) == []
 
 
-def test_scan_all_gateways_stops_after_first_hit(portal_server) -> None:  # noqa: ANN001
-    """命中第一个网关就停，不要在无关网段上空转。"""
-    base, handler = portal_server
-    host_port = base.replace("http://", "")
-    handler.pages["/eportal/portal/login"] = DRCOM_HTML
+def test_scan_all_gateways_stops_after_first_hit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """命中第一个网关就停，不要在无关网段上空转。
+
+    review7 tests-quality-1：只验证「命中即停」的控制流——_tcp_reachable / _fetch 都
+    打成桩，不再对本地服务真发 26 条路径的真请求（全量跑时偶发 ~3s 回环停滞会把
+    timeout 打穿，并且命中失败后会继续扫 127.0.0.1:9 拖满十几秒）。
+    """
+    host_port = "10.110.0.1:8080"
+    touched: list[str] = []
+
+    def fake_tcp(url: str, timeout: float) -> bool:
+        touched.append(f"tcp {url}")
+        return url.startswith(f"http://{host_port}/")
+
+    def fake_fetch(url: str, timeout: float, method: str = "GET", data=None, referer: str = ""):
+        touched.append(f"fetch {url}")
+        if url == f"http://{host_port}/eportal/portal/login":
+            return 200, DRCOM_HTML, url, {"content-type": "text/html; charset=utf-8"}
+        return None
+
+    monkeypatch.setattr(discovery, "_tcp_reachable", fake_tcp)
+    monkeypatch.setattr(discovery, "_fetch", fake_fetch)
 
     found = discovery.scan_all_gateways(
         [host_port, "127.0.0.1:9"], timeout=3.0, per_gateway_limit=1
     )
+
     assert found and host_port in found[0].url
+    assert all("127.0.0.1:9" not in item for item in touched), (
+        f"命中第一个网关后不应再探测后续网关：{touched}"
+    )
 
 
 def test_scan_all_gateways_respects_total_limit(portal_server) -> None:  # noqa: ANN001
@@ -633,7 +654,7 @@ def test_scan_all_gateways_respects_total_limit(portal_server) -> None:  # noqa:
         handler.pages[path] = DRCOM_HTML
 
     found = discovery.scan_all_gateways(
-        [host_port], timeout=3.0, per_gateway_limit=3, total_limit=2
+        [host_port], timeout=15.0, per_gateway_limit=3, total_limit=2
     )
     assert len(found) <= 2
 
@@ -649,7 +670,7 @@ def test_scan_all_gateways_on_dead_ports_is_empty() -> None:
 def test_discover_reports_probe_state(portal_server) -> None:  # noqa: ANN001
     base, handler = portal_server
     handler.pages["/free"] = "<html>ok</html>"
-    report = discovery.discover(seed=f"{base}/free", timeout=3.0, include_gateway_scan=False)
+    report = discovery.discover(seed=f"{base}/free", timeout=15.0, include_gateway_scan=False)
 
     assert report["ok"] is False
     assert report["probe_status"] == "online"
@@ -661,7 +682,7 @@ def test_discover_uses_portal_seed(portal_server) -> None:  # noqa: ANN001
     base, handler = portal_server
     handler.pages["/portal/login"] = HUAWEI_HTML
 
-    report = discovery.discover(seed=f"{base}/portal/login", timeout=3.0, include_gateway_scan=False)
+    report = discovery.discover(seed=f"{base}/portal/login", timeout=15.0, include_gateway_scan=False)
     assert report["ok"] is True
     best = report["candidates"][0]
     assert best["vendor"] == "华为"
@@ -699,7 +720,7 @@ def test_analyze_deep_ignores_file_redirect(portal_server, tmp_path) -> None:  #
     candidate = discovery._analyze_deep(
         f"{base}/go",
         REDIRECT_SHELL_HTML,
-        timeout=3.0,
+        timeout=15.0,
         status=302,
         headers={"location": secret.as_uri()},
     )
@@ -880,7 +901,7 @@ def test_fetch_sniffs_gbk_without_charset_header(raw_server) -> None:  # noqa: A
     base, handler = raw_server
     handler.routes["/portal"] = (200, "text/html", GBK_PORTAL_HTML.encode("gbk"))
 
-    got = discovery._fetch(f"{base}/portal", timeout=3.0)
+    got = discovery._fetch(f"{base}/portal", timeout=15.0)
 
     assert got is not None
     status, body, _final, _hdrs = got
@@ -898,7 +919,7 @@ def test_fetch_honors_gbk_content_type(raw_server) -> None:  # noqa: ANN001
         GBK_PORTAL_HTML.encode("gbk"),
     )
 
-    status, body, _final, _hdrs = discovery._fetch(f"{base}/portal", timeout=3.0)
+    status, body, _final, _hdrs = discovery._fetch(f"{base}/portal", timeout=15.0)
 
     assert status == 200
     assert "校园网认证" in body
@@ -910,7 +931,7 @@ def test_fetch_decodes_http_error_body_by_sniffing(raw_server) -> None:  # noqa:
     base, handler = raw_server
     handler.routes["/portal"] = (404, "text/html", GBK_PORTAL_HTML.encode("gbk"))
 
-    status, body, _final, _hdrs = discovery._fetch(f"{base}/portal", timeout=3.0)
+    status, body, _final, _hdrs = discovery._fetch(f"{base}/portal", timeout=15.0)
 
     assert status == 404
     assert "校园网认证" in body
@@ -943,7 +964,7 @@ def test_analyze_deep_first_level_302_hops_share_budget(portal_server, monkeypat
     calls = _counting_fetch(monkeypatch)
 
     candidate = discovery._analyze_deep(
-        f"{base}/r0", REDIRECT_SHELL_HTML, timeout=3.0, depth=12,
+        f"{base}/r0", REDIRECT_SHELL_HTML, timeout=15.0, depth=12,
         status=302, headers={"location": "/r1"},
     )
 

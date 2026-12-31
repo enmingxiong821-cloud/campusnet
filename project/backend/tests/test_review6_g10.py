@@ -121,7 +121,7 @@ def test_det_s5_03_matches_final_and_atomic_tmp_names() -> None:
 
 
 def test_audit_c5_01_window_covers_2000_retained_events() -> None:
-    """detection-audit-3：最近 50 条只有 probe 时，2000 条保留窗口内同日三阶段仍 PASS。"""
+    """detection-audit-3 / review7 detection-audit-1：2000 条窗口里同日 probe 即 PASS（健康在线只写 probe）。"""
     spec = av.load_spec(AUDIT / "checks.spec.json")
     ck = next(
         c for cat in spec["categories"] for c in cat["checks"] if c["id"] == "C5-01"
@@ -140,9 +140,10 @@ def test_audit_c5_01_window_covers_2000_retained_events() -> None:
         for m in range(60)
     )
     assert av.judge(ck, old_trio + recent_probe, 0)[0] == "PASS"
-    # 只看最近 50 条（全是 probe）确实无法判 PASS —— 旧窗口的假阴性来源
-    assert av.judge(ck, recent_probe, 0)[0] == "INCONCLUSIVE"
-    # 跨天/跨账号仍不得 PASS
+    # review7 detection-audit-1：健康在线账号每轮只写 probe，只有 probe 也必须 PASS
+    # （review6 写死的三阶段要求是假阴性来源：生产库 2000 条里没有 portal_state）
+    assert av.judge(ck, recent_probe, 0)[0] == "PASS"
+    # 跨天/跨账号的 login/portal_state 记录仍不得 PASS（optional_stages 一致性校验）
     mixed = (
         "2026-12-29 22:06:00 [info   ] portal_state 账号A: 门户会话存在\n"
         "2026-12-30 09:55:00 [info   ] login        账号B: 第 1 次登录 -> success\n"

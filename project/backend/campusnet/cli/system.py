@@ -89,17 +89,45 @@ def cmd_bootstart(args: argparse.Namespace) -> int:
 def cmd_notify(args: argparse.Namespace) -> int:
     """发一条测试通知，用来确认 webhook 配置真的能通。"""
     stdout_ready()
-    from ..notify import CHANNELS, Notifier, send_test
+    from ..notify import CHANNELS, Notifier, build_channel_request, is_http_url, send_test
 
     notifier = Notifier.from_store(Store())
     if args.url:
-        notifier.url = args.url.strip()
+        candidate = args.url.strip()
+        # 审查 cli-api-1：裸 notaurl 旧代码把 Request() 抛出的 ValueError 直接甩成
+        # traceback。参数在入口按 http(s) 完整地址校验，非法按用法错退 2。
+        if not is_http_url(candidate):
+            print(
+                f"--url 必须是 http:// 或 https:// 开头的完整地址：{args.url!r}",
+                file=sys.stderr,
+            )
+            return 2
+        notifier.url = candidate
     if not notifier.enabled:
         print(
             "未配置 webhook：请设置 notify_url（Web 控制台设置页），"
             "或用 --url / CAMPUSNET_NOTIFY_URL 临时指定。"
         )
         return 2
+    if notifier.channel == "generic":
+        if not is_http_url(notifier.url):
+            print(
+                f"webhook 地址无效（需 http:// 或 https:// 开头的完整地址）：{notifier.url!r}",
+                file=sys.stderr,
+            )
+            return 2
+    elif notifier.channel != "toast":
+        # 渠道 key 拼不出完整地址（如 gotify 缺 host 或 token）同样是配置错误，
+        # 在发请求之前按参数错退 2，而不是报成「测试通知发送失败」。
+        channel_target, _, _ = build_channel_request(
+            notifier.channel, notifier.key, ""
+        )
+        if not is_http_url(channel_target):
+            print(
+                f"通知渠道 {notifier.channel} 的 key 无法拼出有效地址，请检查配置。",
+                file=sys.stderr,
+            )
+            return 2
     ok = send_test(notifier)
     label = (
         notifier.url

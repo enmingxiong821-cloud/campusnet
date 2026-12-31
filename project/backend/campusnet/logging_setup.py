@@ -145,6 +145,18 @@ class _DailySink:
                 continue
             if stealth.wipe_file(item):
                 removed.append(item)
+                continue
+            # 审查 security-surface-7：被备份/同步工具或用户设成只读的截图会让
+            # wipe_file 的 open('r+b') 抛 PermissionError 直接返回 False；与 dot1x
+            # 的临时 EAP XML 清同一口径——清掉只读位再重试一次，仍失败就写告警，
+            # 不能静默把含页面账号信息的 PNG 永久留在 logs/。
+            stealth.make_writable(item)
+            if stealth.wipe_file(item):
+                removed.append(item)
+                continue
+            logging.getLogger(__name__).warning(
+                "过期登录失败截图清理失败（页面可能含账号信息，请手工删除）：%s", item
+            )
         return removed
 
     def _stream_for_today(self) -> TextIO | None:

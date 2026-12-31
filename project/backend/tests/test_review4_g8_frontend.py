@@ -80,7 +80,9 @@ def test_web3_paused_accounts_not_reported_as_offline() -> None:
     cards = _slice(src, "function renderCards()", "function acctTime(a)")
     assert "const pausedIds = new Set(enabled.filter(a => pauseLeftSec(a) > 0).map(a => a.id));" in cards
     assert "const active = enabled.filter(a => !pausedIds.has(a.id));" in cards
-    assert "Math.round(online.length / active.length * 100)" in cards
+    # 审查 review7 frontend-web-2：可用率分母剔除本轮检测异常账号（rated = active - errIds）；
+    # pausedIds 已先从 active 中剔除，口径仍是「暂停账号不进分子分母」。
+    assert "Math.round(online.length / rated.length * 100)" in cards
     assert "个已下线暂停" in cards
 
 
@@ -125,11 +127,11 @@ def test_web5_pair_claim_4xx_terminal_and_retry_order() -> None:
     pending_at = timer.index("if (authPending) return;")
     pair_at = timer.index("claimPairFromHash()")
     auth_at = timer.index(
-        "if (authRequired && !authAuthenticated && !location.hash.includes('pair=')) return;"
+        "if (authRequired && !authAuthenticated && pairHashCode() === null) return;"
     )
     assert pending_at < pair_at < auth_at
     init = _slice(src, "async function initAuth()", "/* ---------------- 实时进度")
-    assert "if (authRequired && !data.authenticated && !location.hash.includes('pair=')) showAuth();" in init
+    assert "if (authRequired && !data.authenticated && pairHashCode() === null) showAuth();" in init
 
 
 # ---------------------------------------------------------------- frontend-web-6

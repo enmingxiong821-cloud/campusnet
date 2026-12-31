@@ -444,8 +444,10 @@ def test_web5_pair_hash_parse_and_terminal() -> None:
     src = _read()
     assert "location.hash.match(/[#&]pair=([A-Za-z0-9]+)/)" not in src, "旧的宽松码表要删掉"
     pair = _slice(src, "function pairHashCode() {", "async function claimPairFromHash() {")
-    assert "const m = location.hash.match(/[#&]pair=([^&]*)/);" in pair
-    assert "if (!m) return null;" in pair
+    # 审查 review7 frontend-web-5：按参数边界解析（去掉前导 #/? 后按 & 拆键值对），
+    # 识别 #?pair=、不吞 # 后缀、不被 #foopair= 误命中。
+    assert "const raw = String(location.hash || '').replace(/^[#?]+/, '');" in pair
+    assert "return null;" in pair
     assert "return /^[A-Z0-9]{1,32}$/.test(c) ? c : '';" in pair
     claim = _slice(src, "async function claimPairFromHash() {", "$('btnGenPair').onclick = generatePair;")
     assert "const code = pairHashCode();" in claim
@@ -628,8 +630,10 @@ async function runSave(usage) {
   const api = async (path, opts) => { if (path === '/api/settings') { calls.puts.push(opts.body); return {ok: true}; } return {ok: true}; };
   const refresh = () => {};
   const edited = new Set(['setUsageInterval']);
-  const f = new Function('$', 'toast', 'state', 'once', 'api', 'refresh', 'settingsLoaded', '_settingsEdited', saveSrc + '\n; return saveSettings;');
-  await f($, toast, state, once, api, refresh, true, edited)();
+  // 审查 review7 frontend-web-4：saveSettings 新增 _settingsEditSeq/_settingsFieldSeq 用于
+  // PUT 在途编辑判定；这里全部视为无在途编辑（序号 0 未变）。
+  const f = new Function('$', 'toast', 'state', 'once', 'api', 'refresh', 'settingsLoaded', '_settingsEdited', '_settingsEditSeq', '_settingsFieldSeq', saveSrc + '\n; return saveSettings;');
+  await f($, toast, state, once, api, refresh, true, edited, 0, {})();
   return {usage: calls.puts.length ? calls.puts[0].usage_sample_interval : null, toasts: calls.toasts, editedLeft: edited.size, puts: calls.puts.length};
 }
 (async () => {

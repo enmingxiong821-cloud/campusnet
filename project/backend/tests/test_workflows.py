@@ -331,7 +331,17 @@ def test_secrets_history_scan_covers_same_patterns_as_current_check() -> None:
         r"\.db$",
         r"\.db-wal$",
         r"\.db-shm$",
+        r"\.db-journal$",
         r"(^|/)database/backup/",
+        # dev-process-1：.gitignore 声明只留本地的 TLS 私钥目录、*.pem 与门户网络快照。
+        r"(^|/)database/tls/",
+        r"\.pem$",
+        r"(^|/)doc/网络详情-.*\.md$",
+        # dev-process-1：.gitignore:36 的 nul。
+        r"(^|/)nul$",
+        # storage-config-5：db-restore 的整库备份与还原时改名的旧旁挂文件。
+        r"\.pre-restore-.*\.bak$",
+        r"\.db-(wal|shm|journal)\.old-",
         r"\.log$",
         r"(^|/)\.coverage$",
         r"(^|/)key\.properties$",
@@ -601,11 +611,12 @@ def test_release_verify_covers_every_ci_job_gate() -> None:
     )
     gates = {
         "lint": [
-            "python -m ruff check project/backend/campusnet utils detection audit",
+            # dev-process-7：随包分发的 plugins/ 与 packaging/ 也进 ruff。
+            "python -m ruff check project/backend/campusnet utils detection audit plugins packaging",
             "python utils/run.py profiles --validate",
         ],
         "python": [
-            "python -m compileall -q project/backend/campusnet utils",
+            "python -m compileall -q project/backend/campusnet utils plugins packaging",
             "python -m pytest project/backend/tests detection audit -q",
             "--cov-fail-under=90",
         ],
@@ -622,6 +633,17 @@ def test_release_verify_covers_every_ci_job_gate() -> None:
             "(^|/)(_tmp|交付文件|协作记忆)/",
             "legacy_base='9e00518'",
             "python utils/check_distribution.py --repo .",
+            # dev-process-2：内容型规则也要逐提交扫历史新增行。
+            "python utils/check_distribution.py --history",
+            # dev-process-1：database/tls、*.pem、日志快照与 nul 文件名门禁。
+            "(^|/)database/tls/",
+            "(^|/)doc/网络详情-.*\\.md$",
+        ],
+        # dev-process-6：Dockerfile/.dockerignore/compose 改动在 PR/main 真的构建并冒烟。
+        "docker-build": [
+            "docker build -t campusnet-ci .",
+            "docker run --rm campusnet-ci --version",
+            "docker run --rm campusnet-ci profiles --validate",
         ],
     }
     assert set(gates) == set(ci["jobs"]), "ci.yml 新增作业时，release verify 要补上对应门禁并更新本表"
@@ -817,6 +839,7 @@ def test_ci_and_release_secret_scan_steps_do_not_drift() -> None:
         "检查敏感文件是否被提交",
         "检查数据库与密钥是否可恢复",
         "扫描当前树与历史中的主机标识",
+        "扫描历史新增内容中的敏感串",
         "扫描拟分发源码中的敏感内容",
     ]
     for name in shared:
@@ -975,4 +998,104 @@ def test_readme_api_section_does_not_claim_cli_uses_http() -> None:
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     assert "网页控制台、命令行与浏览器扩展都走同一套 HTTP 接口" not in readme
     assert "命令行（`utils/run.py`）直接调用同一套后端" in readme
+
+
+def test_release_verify_package_credential_step_is_guarded(tmp_path: Path) -> None:
+    """dev-process-9：release「校验包内无凭据」步骤要有静态守卫 + 临时 dist 实跑。
+
+    原来这只是 tag 发布的包内凭据最终门禁之一，却只有 matrix if 被断言：删掉
+    check_distribution.py --root 或两段 find 模式循环，全套测试仍然全绿。
+    """
+    steps = _load_workflow("release.yml")["jobs"]["verify"]["steps"]
+    step = next((item for item in steps if item.get("name") == "校验包内无凭据"), None)
+    assert step is not None, "release verify 缺「校验包内无凭据」步骤"
+    run = str(step.get("run", ""))
+    assert 'python utils/check_distribution.py --root "dist/${NAME}"' in run
+    for pattern in ("'*.db'", "'*.db-wal'", "'*.key'", "'config.json'", "'*.log'"):
+        assert pattern in run, f"包内检查缺敏感文件模式 {pattern}"
+    for pattern in ("'*.jks'", "'*.keystore'", "'key.properties'", "'*.apk'", "'*.aab'"):
+        assert pattern in run, f"包内检查缺签名材料/移动端产物模式 {pattern}"
+
+    sh = shutil.which("sh")
+    if sh is None:
+        pytest.skip("没有 sh，跳过临时 dist 树实跑")
+    import sys
+
+    scanner = (ROOT / "utils" / "check_distribution.py").as_posix()
+    script = "export NAME=campusnet-x\n" + run.replace(
+        "python utils/check_distribution.py",
+        f'"{Path(sys.executable).as_posix()}" "{scanner}"',
+    )
+
+    def run_in(case: str) -> subprocess.CompletedProcess:
+        base = tmp_path / case
+        dist = base / "dist" / "campusnet-x"
+        dist.mkdir(parents=True)
+        (dist / "README.md").write_text("干净的发布说明\n", encoding="utf-8")
+        return subprocess.run(
+            [sh, "-c", script],
+            cwd=str(base),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=120,
+        )
+
+    # 干净分发包放行
+    clean = run_in("clean")
+    assert clean.returncode == 0, f"干净 dist 不应失败：{clean.stdout}\n{clean.stderr}"
+
+    # 包内 .coverage 只能靠 check_distribution.py --root 兜底（find 两段循环都不认它）
+    base = tmp_path / "coverage"
+    dist = base / "dist" / "campusnet-x"
+    dist.mkdir(parents=True)
+    (dist / "README.md").write_text("干净的发布说明\n", encoding="utf-8")
+    (dist / ".coverage").write_text("x\n", encoding="utf-8")
+    proc = subprocess.run(
+        [sh, "-c", script],
+        cwd=str(base),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=120,
+    )
+    assert proc.returncode == 1, f".coverage 必须被 --root 扫描拦下：{proc.stdout}"
+    assert ".coverage" in proc.stdout and "敏感文件名" in proc.stdout
+
+    # 包内 .apk 由 find 模式循环直接拦下
+    base = tmp_path / "apk"
+    dist = base / "dist" / "campusnet-x"
+    dist.mkdir(parents=True)
+    (dist / "README.md").write_text("干净的发布说明\n", encoding="utf-8")
+    (dist / "app-release.apk").write_bytes(b"apk")
+    proc = subprocess.run(
+        [sh, "-c", script],
+        cwd=str(base),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=120,
+    )
+    assert proc.returncode == 1, f"包内 .apk 必须被 find 循环拦下：{proc.stdout}"
+    assert "*.apk" in proc.stdout
+
+
+def test_ci_coverage_comment_matches_recorded_measurement_not_stale_snapshot() -> None:
+    """dev-process-10：ci.yml 覆盖率注释不能写死过期快照（90.75% / 14980 语句）。
+
+    旧注释的 14980/1385 是 v2.14 时代的数，实际 .coverage 早已是 20867/1517（92.73%，
+    见存档第六十一节 review6 验证行）。改成不随时间漂的「约 92.7%、以 CI 汇总为准」，
+    并锁住旧数字不再出现。
+    """
+    ci = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
+    for stale in ("90.75%", "14980 语句", "1385 未覆盖", "余量不到 1 个点"):
+        assert stale not in ci, f"ci.yml 覆盖率注释仍留着过期快照：{stale}"
+    assert "--cov-fail-under=90" in ci
+    assert "未开 --cov-branch" in ci, "仍需说明 90% 是行覆盖率"
+    assert "约 92.7%" in ci
+    archive = (ROOT / "doc/工作状态存档.md").read_text(encoding="utf-8")
+    assert "92.73%（20867 语句 / 1517 未覆盖）" in archive, "存档 review6 记录应与注释口径一致"
 

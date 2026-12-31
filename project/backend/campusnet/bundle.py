@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sqlite3
 import stat
 import sys
 import zipfile
@@ -128,6 +129,61 @@ def _deleted_account_mask_map(store: Any) -> dict[str, str]:
         if len(text) >= 2:
             mapping.setdefault(text, _mask_username(text))
     return mapping
+
+
+def _fallback_mask_map_from_db() -> dict[str, str]:
+    """store 不可用（CLI 在数据库打不开时传 store=None）时的只读兜底（审查 security-surface-3）。
+
+    直接从默认库文件以只读 URI 读账号 name/username 与删号 tombstone；打不开 /
+    读不出就返回空表，绝不在排查包路径上新建或改写库文件。
+    """
+    try:
+        from .paths import db_path as default_db_path
+
+        db = Path(default_db_path())
+        if not db.is_file():
+            return {}
+        uri = db.resolve().as_uri() + "?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=2)
+    except Exception:  # noqa: BLE001 - 兜底读不到就按无映射处理
+        return {}
+    try:
+        from .storage import _DELETED_ALIASES_KEY
+
+        mapping: dict[str, str] = {}
+        try:
+            rows = conn.execute("SELECT name, username FROM accounts").fetchall()
+        except sqlite3.Error:
+            rows = []
+        for row in rows:
+            for raw in row:
+                text = str(raw or "")
+                if len(text) >= 2:
+                    mapping.setdefault(text, _mask_username(text))
+        try:
+            alias_row = conn.execute(
+                "SELECT value FROM settings WHERE key = ?", (_DELETED_ALIASES_KEY,)
+            ).fetchone()
+        except sqlite3.Error:
+            alias_row = None
+        if alias_row is not None:
+            try:
+                parsed = json.loads(alias_row[0])
+            except (TypeError, ValueError):
+                parsed = None
+            if isinstance(parsed, list):
+                for item in parsed:
+                    text = str(item or "")
+                    if len(text) >= 2:
+                        mapping.setdefault(text, _mask_username(text))
+        return mapping
+    except Exception:  # noqa: BLE001
+        return {}
+    finally:
+        try:
+            conn.close()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 _URL_RE = re.compile(r"https?://[^\s<>\"']+")
@@ -336,8 +392,13 @@ def build_bundle(
         )
     # 账号名/用户名 → 打码形态；没有 store（或没读成账号）时是空表，日志尾部照常脱敏。
     name_map: dict[str, str] = {}
-    if store is not None:
+    if store is None:
+        # 审查 security-surface-3：CLI 在数据库打不开时传 store=None，仍尝试从默认库
+        # 只读读账号名/tombstone，能读到多少就遮多少。
+        name_map.update(_fallback_mask_map_from_db())
+    else:
         accounts: list[Any] = []
+        accounts_ok = True
         try:
             accounts = list(store.list_accounts())
             entries["accounts.json"] = json.dumps(
@@ -346,13 +407,19 @@ def build_bundle(
                 indent=2,
             )
         except Exception as exc:  # noqa: BLE001
+            accounts_ok = False
             entries["accounts.json"] = json.dumps([{"error": str(exc)}])
+        # 审查 security-surface-3：name_map 的构建移出 events 的 try——list_events
+        # 抛错（库锁住 / 事件表损坏）时账号名与删号 tombstone 映射仍必须生效，日志
+        # 尾部照样打码；accounts 读取失败时 accounts 为空表，也至少先并入 tombstone。
+        name_map = _account_mask_map(accounts)
+        # 审查 security-surface-9：删号后历史日志仍可能带旧姓名/学号，tombstone
+        # 并进全局映射表（事件与日志都遮）。
+        name_map.update(_deleted_account_mask_map(store))
+        if not accounts_ok and not name_map:
+            name_map.update(_fallback_mask_map_from_db())
         try:
             events = list(store.list_events(limit=max(1, int(events_limit))))
-            name_map = _account_mask_map(accounts)
-            # 审查 security-surface-9：删号后历史日志仍可能带旧姓名/学号，tombstone
-            # 并进全局映射表（事件与日志都遮）；events 读取失败时也照样生效。
-            name_map.update(_deleted_account_mask_map(store))
             # security-surface-4 / fix-regressions-3：已删除账号的孤儿事件按正文前缀
             # 补打码，但每张表只作用于该 account_id 自己的事件（不再并进全局 name_map）。
             orphan_maps = _orphan_event_mask_map(events, accounts)

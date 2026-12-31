@@ -174,7 +174,7 @@ def guided_add(ask: Ask, out: Out) -> int:
 
 def configure_notify(ask: Ask, out: Out) -> int:
     """配置失败通知的 webhook，并当场发一条测试。"""
-    from .notify import Notifier, send_test
+    from .notify import Notifier, is_http_url, send_test
     from .storage import Store
 
     # 审查 cli-api-7：与 guided_add 同口径，库坏时打印一行说明并返回失败码。
@@ -189,12 +189,21 @@ def configure_notify(ask: Ask, out: Out) -> int:
     url = ask("粘贴 webhook 地址（回车取消）: ").strip()
     if not url:
         return 0
+    # 审查 cli-api-1：先把裸 notaurl 截在这里——旧代码先落库坏值、再让 Request()
+    # 的 ValueError 从 handler 逃出把整个菜单带崩。非法地址不保存、返回 1。
+    if not is_http_url(url):
+        out("地址无效：webhook 需要以 http:// 或 https:// 开头的完整地址（未保存）。")
+        return 1
     try:
         store.set_setting("notify_url", url)
         out("已保存，正在发测试通知…")
         ok = send_test(Notifier.from_store(store))
     except sqlite3.DatabaseError as exc:
         out(f"数据库文件损坏或无法打开：{exc}")
+        return 1
+    except (ValueError, OSError) as exc:
+        # 审查 cli-api-1：发送路径的意外异常也按一行说明返回 1，不逃出 run_menu。
+        out(f"发送测试通知出错：{type(exc).__name__}: {exc}")
         return 1
     out("测试通知已发送。" if ok else "测试通知发送失败（配置已保存，可稍后重试）。")
     return 0 if ok else 1

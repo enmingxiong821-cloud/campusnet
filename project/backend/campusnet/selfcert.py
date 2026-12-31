@@ -18,6 +18,10 @@ import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+# 审查 security-core-4：剩余有效期不足 30 天的自签证书视为临期，ensure_self_signed
+# 会备份后重新生成，避免 serve --tls 在证书刚过期后突然不可用。
+RENEW_BEFORE_SECONDS = 30 * 24 * 3600
+
 # ---------------------------------------------------------------- DER 基础
 
 
@@ -260,13 +264,40 @@ def generate_self_signed(
     return _pem("CERTIFICATE", cert), _pem("RSA PRIVATE KEY", _pkcs1_private(key))
 
 
+def _cert_time_valid(cert_path: Path) -> bool:
+    """证书有效期是否可用（审查 security-core-4）。
+
+    load_cert_chain 不检查 notBefore/notAfter：过期 825 天的自签证书照样能加载，
+    以前 ensure_self_signed 就原样沿用，serve --tls 一直出示过期证书。这里解码
+    证书读有效期：已过期、剩余不足 RENEW_BEFORE_SECONDS（30 天）或尚未生效
+    （notBefore 在未来）都返回 False，触发重新生成。解码失败按无效处理。
+    """
+    try:
+        import ssl as _ssl
+    except ImportError:  # pragma: no cover - ssl 是标准库
+        return False
+    decoder = getattr(getattr(_ssl, "_ssl", None), "_test_decode_cert", None)
+    if decoder is None:  # pragma: no cover - 非 CPython 无私有解码器时退回仅加载校验
+        return True
+    try:
+        decoded = decoder(str(cert_path))
+        not_before = _ssl.cert_time_to_seconds(decoded["notBefore"])
+        not_after = _ssl.cert_time_to_seconds(decoded["notAfter"])
+    except (OSError, ValueError, KeyError, TypeError, _ssl.SSLError):
+        return False
+    now = time.time()
+    return not_before <= now and not_after - now >= RENEW_BEFORE_SECONDS
+
+
 def _cert_pair_valid(cert_path: Path, key_path: Path) -> bool:
-    """证书与私钥是否成对且可加载（审查 review6 security-core-4）。
+    """证书与私钥是否成对、可加载且在有效期内（审查 review6 security-core-4 /
+    review7 security-core-4）。
 
     只看文件存在会沿用写坏/截断/不匹配的 cert/key，随后 serve --tls 每次都在
     load_cert_chain 失败退出。这里用 OpenSSL 真加载一遍（同时校验配对），失败即
     视为损坏。校验用 SECLEVEL=0：测试/旧配置可能用 1024 位密钥，OpenSSL 3 默认
     安全级别会以 EE_KEY_TOO_SMALL 拒绝，但不影响校验 PEM 结构与配对关系。
+    加载成功后再查有效期（load_cert_chain 本身不看过期）。
     """
     try:
         import ssl as _ssl
@@ -281,7 +312,7 @@ def _cert_pair_valid(cert_path: Path, key_path: Path) -> bool:
         ctx.load_cert_chain(str(cert_path), str(key_path))
     except (OSError, _ssl.SSLError, ValueError):
         return False
-    return True
+    return _cert_time_valid(cert_path)
 
 
 def _backup_corrupt(path: Path) -> Path:
@@ -333,7 +364,7 @@ def ensure_self_signed(
     days: int = 825,
     bits: int = 2048,
 ) -> tuple[Path, Path]:
-    """证书与私钥缺任一、或已存在但损坏/不匹配时重新生成；有效则原样返回。"""
+    """证书与私钥缺任一、或已存在但损坏/不匹配/过期或临期时重新生成；有效则原样返回。"""
     cert_path = Path(cert_path)
     key_path = Path(key_path)
     if cert_path.is_file() and key_path.is_file():

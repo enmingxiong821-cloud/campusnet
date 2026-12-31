@@ -124,9 +124,21 @@ jobs:
         if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
         run: |
           set -e
-          python -m compileall -q project/backend/campusnet utils
-          python -m ruff check project/backend/campusnet utils detection audit
+          python -m compileall -q project/backend/campusnet utils plugins packaging
+          python -m ruff check project/backend/campusnet utils detection audit plugins packaging
           python utils/run.py profiles --validate
+
+      # dev-process-6：Dockerfile/.dockerignore/compose 改动原来只有 tag 的 build-image
+      # 才真正构建；PR/main 只有静态断言，构建/冒烟坏到打 tag 才暴露。这里与 ci.yml 的
+      # docker-build 作业同款，在 verify 阶段先构建并冒烟一遍（不推送）。
+      - name: 镜像构建与冒烟（与 ci.yml 的 docker-build 作业同款）
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
+        run: |
+          set -e
+          docker build -t campusnet-ci .
+          docker run --rm campusnet-ci --version
+          docker run --rm campusnet-ci profiles --validate | tee /tmp/verify-image-profiles.txt
+          grep -q '^\[OK  \]' /tmp/verify-image-profiles.txt
 
       - name: 控制台浏览器交互（与 ci.yml 的 console-browser 作业同款）
         if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
@@ -173,7 +185,7 @@ jobs:
           # 历史扫描同口径的正则（(^|/) 锚定任意深度），当前树与历史不再两套口径。
           # dev-process-3：_tmp/、交付文件/、协作记忆/ 是入库红线目录，.gitignore 只能
           # 挡普通 git add（git add -f 即绕过），当前树与历史里都不许出现。
-          for pattern in '\.db$' '\.db-wal$' '\.db-shm$' '(^|/)\.env$' '\.key$' '\.api-token$' '(^|/)config\.json$' '(^|/)audit/evidence\.json$' '(^|/)audit/workpaper\.md$' '(^|/)database/backup/' '\.log$' '(^|/)\.coverage$' '(^|/)key\.properties$' '\.jks$' '\.keystore$' '\.apk$' '\.aab$' '(^|/)(_tmp|交付文件|协作记忆)/'; do
+          for pattern in '\.db$' '\.db-wal$' '\.db-shm$' '\.db-journal$' '(^|/)\.env$' '\.key$' '\.pem$' '\.api-token$' '(^|/)config\.json$' '(^|/)audit/evidence\.json$' '(^|/)audit/workpaper\.md$' '(^|/)database/backup/' '(^|/)database/tls/' '\.log$' '(^|/)\.coverage$' '(^|/)key\.properties$' '\.jks$' '\.keystore$' '\.apk$' '\.aab$' '\.pre-restore-.*\.bak$' '\.db-(wal|shm|journal)\.old-' '(^|/)doc/网络详情-.*\.md$' '(^|/)nul$' '(^|/)(_tmp|交付文件|协作记忆)/'; do
             if git ls-files | grep -Eq "$pattern"; then
               echo "::error::敏感文件被提交: $pattern"
               fail=1
@@ -211,13 +223,16 @@ jobs:
           leaked=""
           # dev-process-6：与当前树检查同一组口径，补上日志/覆盖率/签名材料/移动端产物。
           # dev-process-3：红线目录 _tmp/、交付文件/、协作记忆/ 同样不许进入历史。
-          for pattern in '(^|/)\.env$' '(^|/)config\.json$' '\.key$' '\.api-token$' '\.db$' '\.db-wal$' '\.db-shm$' '(^|/)database/backup/' '\.log$' '(^|/)\.coverage$' '(^|/)key\.properties$' '\.jks$' '\.keystore$' '\.apk$' '\.aab$' '(^|/)(_tmp|交付文件|协作记忆)/'; do
+          for pattern in '(^|/)\.env$' '(^|/)config\.json$' '\.key$' '\.api-token$' '\.db$' '\.db-wal$' '\.db-shm$' '\.db-journal$' '(^|/)database/backup/' '\.log$' '(^|/)\.coverage$' '(^|/)key\.properties$' '\.jks$' '\.keystore$' '\.apk$' '\.aab$' '\.pre-restore-.*\.bak$' '\.db-(wal|shm|journal)\.old-' '(^|/)doc/网络详情-.*\.md$' '(^|/)nul$' '(^|/)(_tmp|交付文件|协作记忆)/'; do
             if printf '%s\n' "$history" | grep -Eq "$pattern"; then
               echo "::error::历史中存在匹配 $pattern 的敏感文件"
               leaked="$leaked $pattern"
             fi
           done
-          for pattern in '(^|/)audit/evidence\.json$' '(^|/)audit/workpaper\.md$'; do
+          # dev-process-1：database/tls/（TLS 私钥）与 *.pem 在 5b1e09c 曾进入公开历史
+          # （SECURITY.md 已记录并轮换，历史重写待操作者决定），与审计产物同属存量泄漏：
+          # 老提交不追溯，基线之后的提交里再出现就失败。
+          for pattern in '(^|/)audit/evidence\.json$' '(^|/)audit/workpaper\.md$' '(^|/)database/tls/' '\.pem$'; do
             if printf '%s\n' "$recent_names" | grep -Eq "$pattern"; then
               echo "::error::基线之后的提交里出现敏感文件 $pattern"
               leaked="$leaked $pattern"
@@ -268,6 +283,23 @@ jobs:
             exit 1
           fi
           echo "当前树与基线之后的历史未发现疑似本机 SID/主机名标识"
+
+      - name: 扫描历史新增内容中的敏感串
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
+        run: |
+          set -e
+          # dev-process-2：学号/手机号/明文凭据这类内容规则原来只在当前树扫：某条提交
+          # 先把敏感串加进去、后续提交再删掉，当前树看不到、主机标识逐提交扫描又只认
+          # SID/UserId 两种形态，含泄漏的 blob 就永久留在公开历史里。这里对 git log -p
+          # 的 ^+ 行走 check_distribution.py --history 的同一组内容规则（按拟分发路径过滤，
+          # utils/mock_portal.py 照旧只豁免明文口令夹具）。基线沿用 9e00518；历史重写后
+          # 基线不存在时 --history 退到全历史。
+          legacy_base='9e00518'
+          if git rev-parse -q --verify "${legacy_base}^{commit}" >/dev/null 2>&1; then
+            python utils/check_distribution.py --history "${legacy_base}..HEAD"
+          else
+            python utils/check_distribution.py --history
+          fi
 
       - name: 扫描拟分发源码中的敏感内容
         if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
@@ -646,6 +678,11 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
         run: |
           set -e
+          # dev-process-3：workflow_dispatch 干跑时 github.ref_name 是分支全名，可含 '/'
+          # （如 feature/x、release/2.21.0）——docker tag 合法字符只有
+          # [A-Za-z0-9_][A-Za-z0-9_.-]{0,127}，不替换会让 buildx 报 invalid reference
+          # format；与 verify「收集分发文件」、build-binary「收拢产物」同一口径换成 '-'。
+          REF_NAME="${REF_NAME//\//-}"
           tags="ghcr.io/${GITHUB_REPOSITORY}:${REF_NAME}"
           case "$REF_NAME" in
             *-*) ;;

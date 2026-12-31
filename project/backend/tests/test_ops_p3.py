@@ -120,6 +120,29 @@ def test_install_bat_static_exit_code_wiring() -> None:
     )
 
 
+def test_install_bat_stays_gbk_crlf_and_editorconfig_preserves_bytes() -> None:
+    """dev-process-5：install.bat 必须是 GBK(cp936)+CRLF，不能是 UTF-8 或混入 LF。
+
+    旧断言按 gbk(errors="replace") 解码后只查 ASCII 片段，把文件转成 UTF-8 时中文
+    全乱码但断言照样通过，.editorconfig 的全局 charset=utf-8 还会主动把编辑器推向
+    转 UTF-8（cmd.exe 按字节解析会吃掉换行、for/if 块错乱）。这里直接守原字节。
+    """
+    root = Path(__file__).resolve().parents[3]
+    raw = (root / "install.bat").read_bytes()
+    assert raw.count(b"\n") == raw.count(b"\r\n"), "install.bat 必须全为 CRLF，不能混入裸 LF"
+    with pytest.raises(UnicodeDecodeError):
+        raw.decode("utf-8")
+    text = raw.decode("gbk")
+    assert "没找到 Python 3.10 或更高版本" in text, "GBK 解码后应能读到完整中文提示"
+    assert "\ufffd" not in text, "install.bat 不是合法 GBK 文本"
+    # .editorconfig 必须为它单列字节保持例外，否则遵循 EditorConfig 的编辑器会按
+    # 全局 charset=utf-8 打开/保存，把 GBK 中文改写成 UTF-8。
+    editorconfig = (root / ".editorconfig").read_text(encoding="utf-8")
+    assert "[install.bat]" in editorconfig
+    install_block = editorconfig.split("[install.bat]", 1)[1].split("[", 1)[0]
+    assert "charset = latin1" in install_block, "install.bat 在 .editorconfig 里要按原字节（latin1）保持"
+
+
 def test_install_bat_returns_setup_exit_code(tmp_path: Path) -> None:
     """审查 ops-platform-6：pause 会把 errorlevel 重置为 0，旧脚本 setup 失败也以 0 结束。"""
     import os

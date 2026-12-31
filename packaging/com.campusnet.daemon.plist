@@ -28,9 +28,10 @@
   解不开。这里把家目录指到归 campusnet 的 /opt/campusnet，plist 的
   EnvironmentVariables 又显式钉了 CAMPUSNET_KEY_FILE（与 Dockerfile 同一口径）。
 
-  install.sh 的默认落点是 ~/Library/Application Support/campusnet，那是给
-  「登录后自启」用的；LaunchDaemon 跑在独立账号下，读不到用户家目录，
-  所以这里一律用 /opt/campusnet。
+  install.sh 的源码安装默认落点是 ~/Library/Application Support/campusnet-src
+  （旧目录 ~/Library/Application Support/campusnet 里已装着 utils/run.py 时
+  才会沿用旧目录），那是给「登录后自启」用的；LaunchDaemon 跑在独立账号下，
+  读不到用户家目录，所以这里一律用 /opt/campusnet。
 
   chown 那一步不能省：sudo cp 拷出来的文件属主是 root，而 plist 里写的是
   UserName=campusnet。database/ 归 root 时程序连库都建不出来，守护进程

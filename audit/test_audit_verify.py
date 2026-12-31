@@ -269,8 +269,8 @@ def _probe_run(script: str, *args: str) -> tuple[int, str]:
     return proc.returncode, (proc.stdout or "") + (proc.stderr or "")
 
 
-def test_real_spec_c5_01_requires_three_stage_lines():
-    """审查 P2-65 / detection-audit-9：C5-01 要求同一账号、同一天的 probe/portal_state/login。"""
+def test_real_spec_c5_01_requires_probe_and_checks_optional_stages():
+    """detection-audit-1（review7）：C5-01 必需同账号同日 probe；login/portal_state 出现时才要求同组。"""
     ck = _real_checks()["C5-01"]
     lines = (
         "2026-12-22 16:03:33 [info   ] probe        校园网账号: 探活已放行\n"
@@ -278,17 +278,25 @@ def test_real_spec_c5_01_requires_three_stage_lines():
         "2026-12-22 16:03:35 [info   ] login        校园网账号: 第 1 次登录 -> success\n"
     )
     assert av.judge(ck, lines, 0)[0] == "PASS"
-    # events --limit 50 按 id DESC 倒序输出，时间倒序也应按同一组事件判 PASS
+    # events --limit 2000 按 id DESC 倒序输出，时间倒序也应按同一组事件判 PASS
     reversed_lines = (
         "2026-12-22 16:03:35 [info   ] login        校园网账号: 第 1 次登录 -> success\n"
         "2026-12-22 16:03:34 [info   ] portal_state 校园网账号: 门户会话存在\n"
         "2026-12-22 16:03:33 [info   ] probe        校园网账号: 探活已放行\n"
     )
     assert av.judge(ck, reversed_lines, 0)[0] == "PASS"
-    assert av.judge(ck, lines.splitlines(True)[0], 0)[0] == "INCONCLUSIVE"
-    assert av.judge(ck, lines.replace("portal_state", "session"), 0)[0] == "INCONCLUSIVE"
+    # 健康在线账号每轮只写 probe（生产 events 实测形状）：只有 probe 也必须 PASS
+    probe_only = (
+        "2026-12-30 18:55:01 [info   ] probe        校园网账号: 网络已放行（online）\n"
+    )
+    assert av.judge(ck, probe_only, 0)[0] == "PASS"
+    # 未知 stage（session）不是可选阶段，不影响 probe 组通过
+    assert av.judge(ck, lines.replace("portal_state", "session"), 0)[0] == "PASS"
     assert av.judge(ck, lines + "Traceback (most recent call last):\n", 0)[0] == "FAIL"
-    # detection-audit-9：跨天历史残留或分属不同账号的三行不得 PASS
+    # 没有任何 probe（只有 login）不得 PASS
+    login_only = "2026-12-22 16:03:35 [info   ] login        校园网账号: 第 1 次登录 -> success\n"
+    assert av.judge(ck, login_only, 0)[0] == "INCONCLUSIVE"
+    # detection-audit-9 / review7：跨天历史残留或分属不同账号的 login/portal_state 不得 PASS
     stale = (
         "2026-12-01 16:03:33 [info   ] probe        校园网账号: 探活已放行\n"
         "2026-12-05 16:03:34 [info   ] portal_state 校园网账号: 门户会话存在\n"
@@ -301,6 +309,19 @@ def test_real_spec_c5_01_requires_three_stage_lines():
         "2026-12-22 16:03:35 [info   ] login        账号C: 第 1 次登录 -> success\n"
     )
     assert av.judge(ck, other_accounts, 0)[0] == "INCONCLUSIVE"
+    # 生产 events 输出形状回归：2000 条窗口内绝大多数 probe + 2 条 login + 1 条 server（无 portal_state）
+    production_shape = "".join(
+        f"2026-12-30 13:{m:02d}:{(m * 13) % 60:02d} [info   ] probe        校园网账号: 网络已放行（online）\n"
+        for m in range(60)
+    ) + (
+        "2026-12-30 09:00:00 [info   ] login        校园网账号: 第 1 次登录 -> success (ok)\n"
+        "2026-12-30 09:00:05 [info   ] login        校园网账号: 第 1 次登录 -> success (ok)\n"
+        "2026-12-30 18:55:30 [info   ] server        server: 服务已启动\n"
+    )
+    assert av.judge(ck, production_shape, 0)[0] == "PASS"
+    # 可选阶段记录解析不出账号（line_re 不匹配）时不能当无关行忽略：一致性校验判不通过
+    bad_optional = probe_only + "2026-12-30 09:00:00 [info   ] login        : 缺账号名\n"
+    assert av.judge(ck, bad_optional, 0)[0] == "INCONCLUSIVE"
 
 
 def test_real_spec_c4_02_requires_restart_on_failure():
@@ -1174,3 +1195,306 @@ def test_cli_list_forces_utf8_stdout_under_western_codepage():
         capture_output=True, env=env, timeout=120,
     )
     assert proc.returncode == 0, proc.stderr.decode("utf-8", "replace")
+
+
+# ---------------------------------------------------------------- pass_on_groups（review7 tests-quality-6）
+
+
+_GOOD_LINE_RE = r"^(?P<date>\d{4}-\d{2}-\d{2}) (?P<stage>\S+) (?P<account>[^:]+):"
+
+
+def _good_groups(**over):
+    cfg = {
+        "line_re": _GOOD_LINE_RE,
+        "stages": ["probe", "portal_state", "login"],
+        "group_by": ["date", "account"],
+    }
+    cfg.update(over)
+    return cfg
+
+
+@pytest.mark.parametrize(
+    "groups_cfg,needle",
+    [
+        ("not-a-dict", "pass_on_groups 必须是对象"),
+        ([], "pass_on_groups 必须是对象"),
+        ({"line_re": "", "stages": ["probe"]}, "pass_on_groups.line_re 必须是非空字符串"),
+        ({"line_re": 123, "stages": ["probe"]}, "pass_on_groups.line_re 必须是非空字符串"),
+        ({"line_re": "(?P<stage>[a-z]", "stages": ["probe"]}, "pass_on_groups.line_re 正则非法"),
+        (_good_groups(stages=[]), "pass_on_groups.stages 必须是非空字符串数组"),
+        (_good_groups(stages=["probe", "  "]), "pass_on_groups.stages 必须是非空字符串数组"),
+        (_good_groups(stages="probe"), "pass_on_groups.stages 必须是非空字符串数组"),
+        (_good_groups(group_by="account"), "pass_on_groups.group_by 必须是字符串数组"),
+        (_good_groups(group_by=[1]), "pass_on_groups.group_by 必须是字符串数组"),
+        (_good_groups(group_by=["account", "host"]), "pass_on_groups.line_re 缺少命名分组：host"),
+        (
+            _good_groups(line_re=r"^(?P<date>\d{4}-\d{2}-\d{2}) (?P<account>[^:]+):"),
+            "缺少命名分组：stage",
+        ),
+    ],
+)
+def test_load_spec_rejects_bad_pass_on_groups(tmp_path, capsys, groups_cfg, needle):
+    """review7 tests-quality-6：pass_on_groups 的 6 类非法配置都在 load_spec 退出 2，不放行到 run_check。"""
+    with pytest.raises(SystemExit) as exc:
+        av.load_spec(_write(tmp_path, "s.json", _spec(_check(pass_on_groups=groups_cfg))))
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert "pass_on_groups" in err and needle in err
+
+
+def test_load_spec_accepts_valid_pass_on_groups(tmp_path):
+    spec = av.load_spec(
+        _write(tmp_path, "s.json", _spec(_check(pass_on_groups=_good_groups())))
+    )
+    cfg = spec["categories"][0]["checks"][0]["pass_on_groups"]
+    assert cfg["stages"] == ["probe", "portal_state", "login"]
+    assert cfg["group_by"] == ["date", "account"]
+    # 缺省 group_by 视为空数组，也合法
+    spec2 = av.load_spec(
+        _write(
+            tmp_path,
+            "s2.json",
+            _spec(_check(pass_on_groups={"line_re": _GOOD_LINE_RE, "stages": ["probe"]})),
+        )
+    )
+    assert spec2["categories"][0]["checks"][0]["pass_on_groups"].get("group_by", []) == []
+
+
+def test_match_pass_groups_degraded_inputs_return_false():
+    """review7 tests-quality-6：_match_pass_groups 对坏 cfg / 坏正则 / 空 stages 一律 False，不抛异常。"""
+    assert av._match_pass_groups({}, "x") is None
+    assert av._match_pass_groups({"pass_on_groups": None}, "x") is None
+    assert av._match_pass_groups({"pass_on_groups": "nope"}, "x") is False
+    assert av._match_pass_groups({"pass_on_groups": []}, "x") is False
+    assert av._match_pass_groups({"pass_on_groups": {"stages": ["probe"]}}, "x") is False
+    assert (
+        av._match_pass_groups(
+            {"pass_on_groups": {"line_re": "(unclosed", "stages": ["probe"]}}, "x"
+        )
+        is False
+    )
+    assert (
+        av._match_pass_groups(
+            {"pass_on_groups": {"line_re": True, "stages": ["probe"]}}, "x"
+        )
+        is False  # str(True)="True" 不是合法分组；不匹配任何行
+    )
+    assert (
+        av._match_pass_groups(
+            {"pass_on_groups": {"line_re": _GOOD_LINE_RE, "stages": []}}, "x"
+        )
+        is False  # stages 为空列表：没有可判定的阶段
+    )
+
+
+def test_match_pass_groups_ignores_unmatched_lines_and_names_stages():
+    ck = {"pass_on_groups": _good_groups()}
+    base = (
+        "garbage line without pattern\n"
+        "2026-12-22 probe a: x\n"
+        "2026-12-22 portal_state a: x\n"
+    )
+    # 缺 login：不算通过（无关行被 line_re 跳过）
+    assert av._match_pass_groups(ck, base) is False
+    # 补上 login 后同组三阶段齐全：通过
+    assert av._match_pass_groups(ck, base + "2026-12-22 login a: x\n") is True
+    # 不同 account 的行不能拼成一组
+    split = (
+        "2026-12-22 probe a: x\n"
+        "2026-12-22 portal_state b: x\n"
+        "2026-12-22 login c: x\n"
+    )
+    assert av._match_pass_groups(ck, split) is False
+    # 不同日期的行不能拼成一组
+    other_day = (
+        "2026-12-21 probe a: x\n"
+        "2026-12-22 portal_state a: x\n"
+        "2026-12-23 login a: x\n"
+    )
+    assert av._match_pass_groups(ck, other_day) is False
+    # 不在 stages 名单里的 stage 行被忽略
+    assert av._match_pass_groups(ck, "2026-12-22 other a: x\n" * 3) is False
+    # judge 按 pass_on_groups 判定：三阶段齐全才 PASS，缺一条 INCONCLUSIVE
+    full = {"pass_on": "never-matches", "fail_on": "Traceback", "pass_on_groups": _good_groups()}
+    assert av.judge(full, base + "2026-12-22 login a: x\n", 0)[0] == "PASS"
+    assert av.judge(full, base, 0)[0] == "INCONCLUSIVE"
+    # fail_on 仍优先于 pass_on_groups
+    assert av.judge(full, base + "2026-12-22 login a: x\nTraceback (most recent call last):\n", 0)[0] == "FAIL"
+
+
+
+
+# ---------------------------------------------------------------- review7 G10（detection-audit 1/4/5/6）
+
+
+def test_load_spec_validates_optional_stages(tmp_path, capsys):
+    """detection-audit-1：optional_stages 类型校验与和 stages 重叠拒绝。"""
+    for bad in ("login", ["login", " "], [1]):
+        with pytest.raises(SystemExit) as exc:
+            av.load_spec(_write(tmp_path, "s.json", _spec(
+                _check(pass_on_groups=_good_groups(optional_stages=bad))
+            )))
+        assert exc.value.code == 2
+        assert "optional_stages" in capsys.readouterr().err
+    with pytest.raises(SystemExit) as exc:
+        av.load_spec(_write(tmp_path, "s2.json", _spec(
+            _check(pass_on_groups=_good_groups(optional_stages=["probe", "login"]))
+        )))
+    assert exc.value.code == 2
+    assert "不能与 stages 重叠" in capsys.readouterr().err
+    ok = av.load_spec(_write(tmp_path, "s3.json", _spec(
+        _check(pass_on_groups={"line_re": _GOOD_LINE_RE, "stages": ["probe"],
+                               "optional_stages": ["login"], "group_by": ["date", "account"]})
+    )))
+    cfg = ok["categories"][0]["checks"][0]["pass_on_groups"]
+    assert cfg["stages"] == ["probe"] and cfg["optional_stages"] == ["login"]
+
+
+def test_match_pass_groups_optional_stages_consistency():
+    """detection-audit-1：必需 probe 同组；optional 记录出现时必须同账号同日且可解析。"""
+    ck = {"pass_on_groups": {
+        "line_re": _GOOD_LINE_RE,
+        "stages": ["probe"],
+        "optional_stages": ["login", "portal_state"],
+        "group_by": ["date", "account"],
+    }}
+    probe_only = "2026-12-22 probe 校园网账号: 探活已放行\n"
+    assert av._match_pass_groups(ck, probe_only) is True
+    # 同组可选阶段：通过
+    same_group = (
+        probe_only
+        + "2026-12-22 portal_state 校园网账号: 门户会话存在\n"
+        + "2026-12-22 login 校园网账号: 第 1 次登录 -> success\n"
+    )
+    assert av._match_pass_groups(ck, same_group) is True
+    # 可选阶段跨天：不通过
+    cross_day = probe_only + "2026-12-23 login 校园网账号: 第 1 次登录 -> success\n"
+    assert av._match_pass_groups(ck, cross_day) is False
+    # 可选阶段不同账号：不通过
+    cross_account = probe_only + "2026-12-22 login 账号B: 第 1 次登录 -> success\n"
+    assert av._match_pass_groups(ck, cross_account) is False
+    # 可选阶段账号为空（解析不出）：不通过（用带时间的真实 events 行形状触发粗匹配）
+    real_re = (
+        r"^(?P<date>\d{4}-\d{2}-\d{2}) \d{2}:\d{2}:\d{2} \[[^\]]+\]\s+"
+        r"(?P<stage>\S+)\s+(?P<account>[^:\r\n]+):"
+    )
+    ck_real = {"pass_on_groups": dict(ck["pass_on_groups"], line_re=real_re)}
+    probe_line = "2026-12-22 10:00:00 [info   ] probe        校园网账号: 探活已放行\n"
+    empty_line = "2026-12-22 10:00:00 [info   ] login         : 缺账号名\n"
+    assert av._match_pass_groups(ck_real, probe_line) is True
+    assert av._match_pass_groups(ck_real, probe_line + empty_line) is False
+    # 没有任何 probe：不通过
+    assert av._match_pass_groups(ck, "2026-12-22 login a: x\n") is False
+    # 非 events 行的杂行仍被忽略
+    assert av._match_pass_groups(ck, "garbage\n" + probe_only) is True
+    # 可选阶段配置非法（非列表/含空白）返回 False 不抛异常
+    bad_cfg = dict(ck["pass_on_groups"], optional_stages="login")
+    assert av._match_pass_groups({"pass_on_groups": bad_cfg}, probe_only) is False
+    bad_cfg2 = dict(ck["pass_on_groups"], optional_stages=[" "])
+    assert av._match_pass_groups({"pass_on_groups": bad_cfg2}, probe_only) is False
+
+
+def test_redactor_masks_spaced_windows_usernames_in_contexts():
+    """detection-audit-4：DOMAIN\\Alice Smith、/RU 与运行身份 上下文完整脱敏到账号结尾。"""
+    red = av.Redactor({})
+    out = red(r"DOMAIN\Alice Smith")
+    assert out == r"DOMAIN\<user>" and "Smith" not in out
+    out = red(r"运行身份: CORP\Alice Smith")
+    assert out == r"运行身份: CORP\<user>" and "Smith" not in out
+    out = red(r'/RU "HOST\Alice Smith" /TR "cmd"')
+    assert out == r'/RU "HOST\<user>" /TR "cmd"' and "Smith" not in out
+    out = red(r"/RU HOST\Alice Smith /TR x")
+    assert out == r"/RU HOST\<user> /TR x" and "Smith" not in out
+    # 系统路径/注册表仍不误伤
+    for safe in (
+        r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Power",
+        r"C:\Windows\System32\schtasks.exe",
+    ):
+        assert red(safe) == safe
+
+
+def test_redactor_bad_replacement_template_is_config_error(tmp_path, capsys):
+    """detection-audit-5：redact.extra 的 repl 非法（\\9 引用不存在分组）按配置错误退出 2。"""
+    with pytest.raises(SystemExit) as exc:
+        av.Redactor({"redact": {"extra": [["abc", r"\9"]]}})
+    assert exc.value.code == 2
+    assert "redact.extra" in capsys.readouterr().err
+    # 经 main：退出 2，不抛未捕获 PatternError，也不写证据/底稿
+    target = _write(tmp_path, "t.json", {
+        "name": "bad-repl",
+        "workdir": str(tmp_path),
+        "redact": {"extra": [["abc", r"\9"]]},
+    })
+    spec_path = _write(tmp_path, "s.json", _spec(_check()))
+    with pytest.raises(SystemExit) as exc:
+        av.main([
+            "--spec", str(spec_path), "--target", str(target),
+            "--out-dir", str(tmp_path), "--run",
+        ])
+    assert exc.value.code == 2
+    assert "redact.extra" in capsys.readouterr().err
+    assert not (tmp_path / "evidence.json").exists()
+    assert not (tmp_path / "workpaper.md").exists()
+    # 合法模板仍可加载并执行替换
+    red = av.Redactor({"redact": {"extra": [["a(b)c", r"\1!"]]}})
+    assert red("abc") == "b!"
+
+
+def test_substituted_empty_pass_on_is_config_error(tmp_path, capsys):
+    """detection-audit-6：--var P= 把 pass_on 替成空串时按配置错误退出 2，不无条件 PASS。"""
+    ck = _check(
+        id="A-01",
+        command=[sys.executable, "-c", "print('totally unrelated output')"],
+        pass_on="{{P}}",
+        fail_on="NOPE_NEVER",
+    )
+    spec_path = _write(tmp_path, "s.json", _spec(ck))
+    with pytest.raises(SystemExit) as exc:
+        av.main([
+            "--spec", str(spec_path), "--target", str(tmp_path / "none.json"),
+            "--out-dir", str(tmp_path), "--run", "--var", "P=", "--fresh",
+        ])
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert "配置错误" in err and "A-01" in err and "pass_on" in err
+    assert not (tmp_path / "evidence.json").exists()
+    # fail_on 替成空串同样拒绝（否则恒 FAIL）
+    ck_fail = _check(id="A-02", pass_on="ok", fail_on="{{P}}")
+    spec2 = _write(tmp_path, "s2.json", _spec(ck_fail))
+    with pytest.raises(SystemExit) as exc:
+        av.main([
+            "--spec", str(spec2), "--target", str(tmp_path / "none.json"),
+            "--out-dir", str(tmp_path), "--run", "--var", "P=  ",
+        ])
+    assert exc.value.code == 2
+    assert "fail_on" in capsys.readouterr().err
+
+
+def test_substituted_line_re_bad_regex_is_config_error(tmp_path, capsys):
+    """detection-audit-6：line_re 带占位符、替换后正则非法或丢命名分组时退出 2，不伪装成 INCONCLUSIVE。"""
+    groups = {
+        "line_re": r"^(?P<date>\d{4}-\d{2}-\d{2}) (?P<stage>\S+) (?P<account>[^:]+): {{AR}}$",
+        "stages": ["probe"],
+        "group_by": ["date", "account"],
+    }
+    spec_path = _write(tmp_path, "s.json", _spec(_check(pass_on_groups=groups)))
+    with pytest.raises(SystemExit) as exc:
+        av.main([
+            "--spec", str(spec_path), "--target", str(tmp_path / "none.json"),
+            "--out-dir", str(tmp_path), "--run", "--var", "AR=(",
+        ])
+    assert exc.value.code == 2
+    err = capsys.readouterr().err
+    assert "line_re" in err and "配置错误" in err
+    assert not (tmp_path / "evidence.json").exists()
+
+    # 直接构造替换后的 spec：line_re 能编译但缺少命名分组同样拦下
+    bad_spec = _spec(_check(pass_on_groups={
+        "line_re": r"^(?P<date>\d{4}-\d{2}-\d{2}) (?P<account>[^:]+):",
+        "stages": ["probe"],
+        "group_by": ["date", "account"],
+    }))
+    with pytest.raises(SystemExit) as exc:
+        av.validate_substituted_criteria(bad_spec)
+    assert exc.value.code == 2
+    assert "缺少命名分组：stage" in capsys.readouterr().err

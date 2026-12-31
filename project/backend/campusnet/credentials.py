@@ -189,6 +189,10 @@ def read_export(path: Path | str) -> dict[str, Any]:
     source = Path(path)
     try:
         raw = source.read_text(encoding="utf-8")
+    except UnicodeDecodeError as exc:
+        # 审查 security-surface-6：UnicodeDecodeError 是 ValueError 子类而不是 OSError，
+        # GBK/ANSI 或被记事本改坏的导出文件会抛裸解码异常穿透到 CLI traceback。
+        raise CredentialFileError(f"导出文件不是 UTF-8 文本：{exc}") from exc
     except OSError as exc:
         raise CredentialFileError(f"读不到导出文件：{exc}") from exc
     try:

@@ -19,6 +19,7 @@ import os
 import subprocess
 import threading
 import time
+import urllib.parse
 import urllib.request
 from typing import Any
 
@@ -47,12 +48,37 @@ def build_payload(
     }
 
 
+def is_http_url(url: str) -> bool:
+    """webhook / 渠道地址必须是带主机名的 http(s) 完整 URL（审查 cli-api-1）。
+
+    裸的 ``notaurl``（用户粘 webhook 时最常见的漏写 https://）、空串、以及
+    file:// / ftp:// 之类非 http(s) 方案一律判否。CLI、菜单与配置校验共用这一处
+    口径，避免「带不带 scheme」三处各判各的。
+    """
+    text = (url or "").strip()
+    if not text:
+        return False
+    try:
+        parts = urllib.parse.urlsplit(text)
+        # 端口非法（如 :abc）时 .port 会抛 ValueError；显式取一次提前判掉。
+        _ = parts.port
+        host = parts.hostname
+    except ValueError:
+        return False
+    return parts.scheme.lower() in ("http", "https") and bool(host)
+
+
 def _post(url: str, payload: dict[str, Any]) -> bool:
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-    request = urllib.request.Request(
-        url, data=body, headers={"Content-Type": "application/json"}
-    )
+    # 审查 cli-api-1：Request() 在 url 无 scheme / 空串时立刻抛 ValueError，
+    # 以前构造在 try 之外，异常一路冒到菜单 / API（500）；现在连「URL 不合法」
+    # 也算发送失败返回 False（API 契约是 502「测试通知发送失败」）。
+    if not is_http_url(url):
+        return False
     try:
+        request = urllib.request.Request(
+            url, data=body, headers={"Content-Type": "application/json"}
+        )
         with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
             return 200 <= int(response.status) < 300
     except Exception:  # noqa: BLE001 - 通知失败不能影响监控
@@ -62,8 +88,12 @@ def _post(url: str, payload: dict[str, Any]) -> bool:
 def _send(url: str, method: str = "POST", body: bytes | None = None) -> bool:
     """按方法发请求；body 为 None 时走 GET（如 Server酱）。"""
     headers = {"Content-Type": "application/json"} if body is not None else {}
-    request = urllib.request.Request(url, data=body, method=method, headers=headers)
+    # 审查 cli-api-1：渠道 key 拼不出地址（如 gotify 缺 host 或 token）时
+    # channel_url 返回空串，旧代码 Request("") 在 try 之外抛 ValueError。
+    if not is_http_url(url):
+        return False
     try:
+        request = urllib.request.Request(url, data=body, method=method, headers=headers)
         with urllib.request.urlopen(request, timeout=TIMEOUT) as response:
             return 200 <= int(response.status) < 300
     except Exception:  # noqa: BLE001
@@ -270,12 +300,18 @@ class Notifier:
             url = str(store.get_setting("notify_url", "") or "").strip()
         key = str(store.get_setting("notify_key", "") or "").strip()
         raw = store.get_setting("notify_after_failures", DEFAULT_AFTER_FAILURES)
-        try:
-            # 审查 storage-config-3：存量 Infinity/NaN 这类脏值 int() 会抛
-            # OverflowError/ValueError，与类型错误一样退回默认值。
-            after = int(float(raw))
-        except (TypeError, ValueError, OverflowError):
+        if isinstance(raw, bool):
+            # 审查 storage-config-9：bool 是 int 子类，float(True)=1.0 不会抛错，
+            # 旧版白名单前 PUT /api/settings 原样落库的 `true` 会把阈值从默认 3
+            # 变成 1（第一条掉线就通知）。与 monitor/usage 同口径：bool 脏值退回默认。
             after = DEFAULT_AFTER_FAILURES
+        else:
+            try:
+                # 审查 storage-config-3：存量 Infinity/NaN 这类脏值 int() 会抛
+                # OverflowError/ValueError，与类型错误一样退回默认值。
+                after = int(float(raw))
+            except (TypeError, ValueError, OverflowError):
+                after = DEFAULT_AFTER_FAILURES
         raw_events = store.get_setting("notify_events", None)
         events = [str(e) for e in raw_events] if isinstance(raw_events, list) else None
         return cls(url, after, channel, key, events)

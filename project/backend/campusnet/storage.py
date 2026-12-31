@@ -318,8 +318,27 @@ class Store:
         try:
             with conn:
                 yield conn
+                # 审查 storage-config-7：非 WAL（回滚日志）模式下，第一条写语句会让
+                # SQLite 按 umask 建出 db-journal（事务期间含改动页正文）；connect()
+                # 时的收紧发生在 journal 出现之前。提交前再收紧一次，把事务窗口内的
+                # -journal 一并收成 0600。
+                self._restrict_journal_permissions(conn)
         finally:
             conn.close()
+
+    def _restrict_journal_permissions(self, conn: sqlite3.Connection | None = None) -> None:
+        """写事务提交前收紧事务期间才出现的 -journal（审查 storage-config-7）。
+
+        只读连接（没有未提交事务）或非 POSIX 直接跳过；-journal 不存在时也不必把
+        四个旁挂路径都 stat 一遍。
+        """
+        if os.name != "posix":
+            return
+        if conn is not None and not conn.in_transaction:
+            return
+        if not Path(f"{self.db_path}-journal").exists():
+            return
+        self._restrict_permissions()
 
     def init_db(self) -> None:
         # 审查 P3-28：版本已等于当前 schema 时只做读取校验，
@@ -484,7 +503,8 @@ class Store:
         account_id = sqlite_row_id(account_id, field="账号 ID")
         with _WRITE_LOCK, self._connection() as conn:
             old = conn.execute(
-                "SELECT portal_url, username FROM accounts WHERE id = ?", (account_id,)
+                "SELECT name, portal_url, username FROM accounts WHERE id = ?",
+                (account_id,),
             ).fetchone()
             cur = conn.execute(
                 """
@@ -513,17 +533,22 @@ class Store:
                     account_id,
                 ),
             )
-            # 审查 P3-26：门户地址或账号名变了，旧 (portal_url, username) 的会话行
-            # 再也命中不了，留着只是一份没人会读的加密 Cookie。
-            if (
-                cur.rowcount > 0
-                and old is not None
-                and (
-                    old["portal_url"] != account.portal_url
-                    or old["username"] != account.username
-                )
-            ):
-                self._forget_portal_session_for(conn, old["portal_url"], old["username"])
+            if cur.rowcount > 0 and old is not None:
+                old_name = str(old["name"] or "")
+                old_username = str(old["username"] or "")
+                # 审查 P3-26：门户地址或账号名变了，旧 (portal_url, username) 的会话行
+                # 再也命中不了，留着只是一份没人会读的加密 Cookie。
+                if old["portal_url"] != account.portal_url or old_username != account.username:
+                    self._forget_portal_session_for(conn, old["portal_url"], old_username)
+                # 审查 security-surface-2：改名/换学号后旧姓名/学号从 accounts 表消失，
+                # 但历史事件正文与日志尾部仍原样带旧值。与删号（security-surface-4/9）
+                # 同口径：匿名化该账号的历史事件，并把旧 name/username 记进 tombstone，
+                # bundle 的日志尾部打码沿用同一张表。
+                if old_name != str(account.name or "") or old_username != str(
+                    account.username or ""
+                ):
+                    self._anonymize_events_for(conn, account_id, old_name, old_username)
+                    self._remember_deleted_aliases(conn, old_name, old_username)
             return cur.rowcount > 0
 
     def delete_account(self, account_id: int) -> bool:
@@ -1282,7 +1307,23 @@ def _pre_restore_backup(dst_path: Path) -> Path | None:
     except OSError:
         return None
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
-    backup = dst_path.with_name(f"{dst_path.name}.pre-restore-{stamp}.bak")
+    # 审查 storage-config-6：备份文件必须在 sqlite3.connect 写库之前就以 0600 建好
+    # （O_EXCL 预建），否则整库复制窗口内它是按 umask（常见 0644）对同机其他用户可读。
+    backup: Path | None = None
+    for attempt in range(8):
+        suffix = f"-{secrets.token_hex(4)}" if attempt else ""
+        candidate = dst_path.with_name(f"{dst_path.name}.pre-restore-{stamp}{suffix}.bak")
+        try:
+            fd = os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            continue
+        except OSError:
+            return None
+        os.close(fd)
+        backup = candidate
+        break
+    if backup is None:
+        return None
     try:
         _copy_db_via_backup(dst_path, backup)
     except (sqlite3.Error, OSError):
@@ -1302,6 +1343,10 @@ def backup_database(target: Path | str, *, source: Path | str | None = None) -> 
     用 sqlite3 的 backup API 而不是直接复制文件：WAL 里还没 checkpoint 的改动
     也会一起带进备份，备份出来的库自洽可打开。备份里同样有加密凭据与设置，
     POSIX 上以 0600 落盘；目标与源是同一个文件时拒绝。
+
+    审查 storage-config-1：先校验源是完整可用的 campusnet 库，再用「同目录随机名
+    临时文件 → 成功后才 os.replace 到目标」的两阶段写法。任何失败只删临时文件，
+    已存在的旧备份原样保留（旧实现先 unlink 目标，源库损坏时把上一份好备份清成 0 字节）。
     """
     # 审查 storage-config-5：source 与 target 一样做 expanduser，'~/data.db' 不能
     # 在 cwd 下当字面量 ~ 目录处理。
@@ -1311,22 +1356,64 @@ def backup_database(target: Path | str, *, source: Path | str | None = None) -> 
         raise FileNotFoundError(f"数据库不存在：{src_path}")
     if dst_path.exists() and dst_path.resolve() == src_path.resolve():
         raise ValueError("备份目标不能是数据库本身")
+    # 审查 storage-config-1：源库先过完整性 + 结构版本 + 必需表校验，不满足就
+    # 直接报错，一个字节都不碰目标（空 SQLite 库 / 无关库不能产出「成功」的备份）。
+    ok, detail = integrity_check(src_path)
+    if not ok:
+        raise ValueError(f"源数据库不是可用的 SQLite 数据库：{detail}")
+    version = _read_user_version(src_path)
+    if version is None:
+        raise ValueError("源数据库读不出结构版本，不是可用的 campusnet 数据库")
+    if version > SCHEMA_VERSION:
+        raise ValueError(
+            f"源数据库结构版本 {version} 高于当前支持的 {SCHEMA_VERSION}，拒绝备份"
+        )
+    if version < 1:
+        raise ValueError(f"源数据库结构版本为 {version}，不是 campusnet 数据库，拒绝备份")
+    tables = _sqlite_tables(src_path)
+    if tables is None:
+        raise ValueError("源数据库无法读取表结构，拒绝备份")
+    missing = [name for name in _RESTORE_REQUIRED_TABLES if name not in tables]
+    if missing:
+        raise ValueError(
+            "源数据库不是 campusnet 数据库（缺少表：" + "、".join(missing) + "），拒绝备份"
+        )
     dst_path.parent.mkdir(parents=True, exist_ok=True)
-    # 旧备份/损坏的同名文件先删掉：已有的非 SQLite 文件会让 backup 写不进去。
-    if dst_path.exists():
-        dst_path.unlink()
-    if os.name == "posix":
-        fd = os.open(dst_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        os.close(fd)
-    src_conn = sqlite3.connect(src_path, timeout=10)
-    try:
-        dst_conn = sqlite3.connect(dst_path, timeout=10)
+    tmp: Path | None = None
+    for _ in range(8):
+        candidate = dst_path.with_name(
+            f".{dst_path.name}.backup.{secrets.token_hex(6)}.tmp"
+        )
         try:
-            src_conn.backup(dst_conn)
-        finally:
-            dst_conn.close()
+            fd = os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            continue
+        except OSError as exc:
+            raise OSError(f"无法创建备份临时文件：{exc}") from exc
+        os.close(fd)
+        tmp = candidate
+        break
+    if tmp is None:
+        raise RuntimeError("无法创建备份临时文件：连续重名")
+    try:
+        _copy_db_via_backup(src_path, tmp)
+        tmp_ok, tmp_detail = integrity_check(tmp)
+        if not tmp_ok:
+            raise ValueError(f"备份结果校验失败：{tmp_detail}")
+        _restrict_db_file(tmp)
+        os.replace(tmp, dst_path)
     finally:
-        src_conn.close()
+        for leftover in (
+            tmp,
+            Path(f"{tmp}-wal"),
+            Path(f"{tmp}-shm"),
+            Path(f"{tmp}-journal"),
+        ):
+            try:
+                if leftover.exists():
+                    leftover.unlink()
+            except OSError:
+                pass
     _restrict_db_file(dst_path)
     return dst_path
 

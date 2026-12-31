@@ -1,6 +1,7 @@
 @echo off
 REM CampusNet - Windows start script (keep this file ASCII-only, CRLF newlines).
-REM Backend serves port 2268; the web console is served by the same port.
+REM Backend serves on CAMPUSNET_API_PORT (default 2268); the web console is
+REM served by the same port.
 REM
 REM Why ASCII: cmd.exe parses .bat byte by byte. UTF-8 Chinese bytes get read as
 REM GBK pairs, the odd byte eats the newline, and the for/if blocks below break.
@@ -37,16 +38,19 @@ if not defined PYCMD (
   exit /b 1
 )
 
-%PYCMD% -m campusnet serve --port 2268
+REM Review ops-platform-4: do not hardcode --port 2268 here - serve defaults to
+REM CAMPUSNET_API_PORT (2268 when unset), same as README and bootstart install.
+%PYCMD% -m campusnet serve
 REM Review ops-platform-7: save the exit code before pause (pause clears
 REM errorlevel to 0) and return it - a failed start must not exit 0.
 set "RC=%ERRORLEVEL%"
 if not "%RC%"=="0" (
   echo.
   echo [FAILED] CampusNet did not start. Likely causes, most likely first:
-  echo   1. Port 2268 is already in use - usually CampusNet is already running.
-  echo      Just open http://127.0.0.1:2268 in a browser. To run a second
-  echo      instance instead:
+  echo   1. Port 2268, or CAMPUSNET_API_PORT if you set it, is already in use -
+  echo      usually CampusNet is already running. Just open
+  echo      http://127.0.0.1:2268 in a browser, or your CAMPUSNET_API_PORT.
+  echo      To run a second instance instead:
   echo        %PYCMD% utils\run.py serve --port 2288
   echo   2. Python older than 3.10 - upgrade it and retry.
   echo   3. If the error above mentions playwright or chromium, that dependency

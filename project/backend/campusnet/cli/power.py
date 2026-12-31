@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import math
 import os
 import sys
@@ -82,6 +83,27 @@ def cmd_power(args: argparse.Namespace) -> int:
             if not args.mac:
                 print("唤醒需要 --mac，例如 --mac AA:BB:CC:DD:EE:FF", file=sys.stderr)
                 return 2
+            # 审查 cli-api-7：--mac / --broadcast / --port 以前都在 power.wake 里才校验，
+            # 抛出的 PowerError 被下面统一的「操作失败」按运行时错误退 1；--relay 分支
+            # 更是把越界端口/非法广播原样发给中继。参数校验全部提前到入口，非法退 2。
+            try:
+                power_mod.magic_packet(args.mac)
+            except power_mod.PowerError as exc:
+                print(f"--mac 参数无效：{exc}", file=sys.stderr)
+                return 2
+            broadcast = (args.broadcast or "").strip()
+            try:
+                ipaddress.IPv4Address(broadcast)
+            except ValueError:
+                print(
+                    f"--broadcast 必须是 IPv4 广播地址（如 192.168.1.255）：{args.broadcast!r}",
+                    file=sys.stderr,
+                )
+                return 2
+            port = args.port
+            if not 1 <= port <= 65535:
+                print(f"--port 必须在 1–65535 之间：{port}", file=sys.stderr)
+                return 2
             if getattr(args, "relay", ""):
                 from .. import relay as relay_mod
 
@@ -97,8 +119,8 @@ def cmd_power(args: argparse.Namespace) -> int:
                         args.relay,
                         args.mac,
                         token,
-                        broadcast=args.broadcast if args.broadcast != "255.255.255.255" else "",
-                        port=args.port if args.port != 9 else 0,
+                        broadcast=broadcast if broadcast != "255.255.255.255" else "",
+                        port=port if port != 9 else 0,
                         timeout=timeout,
                     )
                 except (relay_mod.RelayError, ValueError) as exc:
@@ -106,7 +128,7 @@ def cmd_power(args: argparse.Namespace) -> int:
                     return 1
                 print(f"中继已发送唤醒包：{result.get('target', '')}（{result.get('mac', '')}）")
                 return 0
-            target = power_mod.wake(args.mac, args.broadcast, args.port)
+            target = power_mod.wake(args.mac, broadcast, port)
             print(f"已向 {target} 发送唤醒包（需同一二层内的设备执行才有效）")
             return 0
         if args.power_action == "off":

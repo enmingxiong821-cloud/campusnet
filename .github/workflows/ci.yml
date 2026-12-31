@@ -43,7 +43,7 @@ jobs:
         run: python -m pip install --upgrade pip -r utils/requirements-dev.txt
 
       - name: ruff check
-        run: python -m ruff check project/backend/campusnet utils detection audit
+        run: python -m ruff check project/backend/campusnet utils detection audit plugins packaging
 
       # 厂商规则是纯数据（profiles/*.json），ruff 管不到它。规则写错一个字符
       # （字段名拼错、match_url 写成数组里套对象）在本地只有手动跑
@@ -79,16 +79,17 @@ jobs:
         run: python -m pip install --upgrade pip -r utils/requirements-dev.txt
 
       - name: 语法检查
-        run: python -m compileall -q project/backend/campusnet utils
+        run: python -m compileall -q project/backend/campusnet utils plugins packaging
 
       - name: 单元与接口测试
         env:
           PYTHONIOENCODING: utf-8
         # 覆盖率只统计 campusnet 包（测试代码本身不计入分母）。
-        # 门禁卡 90%：最近一次全量实测 90.75%（TOTAL 14980 语句 / 1385 未覆盖），
-        # 余量不到 1 个点（审查 P3-64：原注释写「约 92%」会误判安全垫），
-        # 新增模块没带测试就很容易把 Windows 矩阵推红。
-        # 当前未开 --cov-branch：这个 90% 是行覆盖率，不代表分支覆盖也在线上。
+        # 门禁卡 90%（行覆盖率，未开 --cov-branch，不代表分支覆盖也在线上）。
+        # 最近一次全量实测约 92.7%（review6 验证行：20867 语句 / 1517 未覆盖，见
+        # doc/工作状态存档.md 第六十一节），余量约 2.7 个点；语句基数随新提交漂移，
+        # 以 CI 汇总为准，别把某次快照当永久安全垫（审查 dev-process-10：旧注释写死
+        # 的是 v2.14 时代的旧快照，语句基数早已翻倍，数字与事实相反）。
         # --junitxml 是给下一步用的：日志要登录才读得到，失败用例名只能靠注解带出来。
         run: >
           python -m pytest project/backend/tests detection audit -q
@@ -209,7 +210,7 @@ jobs:
           # 历史扫描同口径的正则（(^|/) 锚定任意深度），当前树与历史不再两套口径。
           # dev-process-3：_tmp/、交付文件/、协作记忆/ 是入库红线目录，.gitignore 只能
           # 挡普通 git add（git add -f 即绕过），当前树与历史里都不许出现。
-          for pattern in '\.db$' '\.db-wal$' '\.db-shm$' '(^|/)\.env$' '\.key$' '\.api-token$' '(^|/)config\.json$' '(^|/)audit/evidence\.json$' '(^|/)audit/workpaper\.md$' '(^|/)database/backup/' '\.log$' '(^|/)\.coverage$' '(^|/)key\.properties$' '\.jks$' '\.keystore$' '\.apk$' '\.aab$' '(^|/)(_tmp|交付文件|协作记忆)/'; do
+          for pattern in '\.db$' '\.db-wal$' '\.db-shm$' '\.db-journal$' '(^|/)\.env$' '\.key$' '\.pem$' '\.api-token$' '(^|/)config\.json$' '(^|/)audit/evidence\.json$' '(^|/)audit/workpaper\.md$' '(^|/)database/backup/' '(^|/)database/tls/' '\.log$' '(^|/)\.coverage$' '(^|/)key\.properties$' '\.jks$' '\.keystore$' '\.apk$' '\.aab$' '\.pre-restore-.*\.bak$' '\.db-(wal|shm|journal)\.old-' '(^|/)doc/网络详情-.*\.md$' '(^|/)nul$' '(^|/)(_tmp|交付文件|协作记忆)/'; do
             if git ls-files | grep -Eq "$pattern"; then
               echo "::error::敏感文件被提交: $pattern"
               fail=1
@@ -246,13 +247,16 @@ jobs:
           leaked=""
           # dev-process-6：与当前树检查同一组口径，补上日志/覆盖率/签名材料/移动端产物。
           # dev-process-3：红线目录 _tmp/、交付文件/、协作记忆/ 同样不许进入历史。
-          for pattern in '(^|/)\.env$' '(^|/)config\.json$' '\.key$' '\.api-token$' '\.db$' '\.db-wal$' '\.db-shm$' '(^|/)database/backup/' '\.log$' '(^|/)\.coverage$' '(^|/)key\.properties$' '\.jks$' '\.keystore$' '\.apk$' '\.aab$' '(^|/)(_tmp|交付文件|协作记忆)/'; do
+          for pattern in '(^|/)\.env$' '(^|/)config\.json$' '\.key$' '\.api-token$' '\.db$' '\.db-wal$' '\.db-shm$' '\.db-journal$' '(^|/)database/backup/' '\.log$' '(^|/)\.coverage$' '(^|/)key\.properties$' '\.jks$' '\.keystore$' '\.apk$' '\.aab$' '\.pre-restore-.*\.bak$' '\.db-(wal|shm|journal)\.old-' '(^|/)doc/网络详情-.*\.md$' '(^|/)nul$' '(^|/)(_tmp|交付文件|协作记忆)/'; do
             if printf '%s\n' "$history" | grep -Eq "$pattern"; then
               echo "::error::历史中存在匹配 $pattern 的敏感文件"
               leaked="$leaked $pattern"
             fi
           done
-          for pattern in '(^|/)audit/evidence\.json$' '(^|/)audit/workpaper\.md$'; do
+          # dev-process-1：database/tls/（TLS 私钥）与 *.pem 在 5b1e09c 曾进入公开历史
+          # （SECURITY.md 已记录并轮换，历史重写待操作者决定），与审计产物同属存量泄漏：
+          # 老提交不追溯，基线之后的提交里再出现就失败。
+          for pattern in '(^|/)audit/evidence\.json$' '(^|/)audit/workpaper\.md$' '(^|/)database/tls/' '\.pem$'; do
             if printf '%s\n' "$recent_names" | grep -Eq "$pattern"; then
               echo "::error::基线之后的提交里出现敏感文件 $pattern"
               leaked="$leaked $pattern"
@@ -303,5 +307,39 @@ jobs:
           fi
           echo "当前树与基线之后的历史未发现疑似本机 SID/主机名标识"
 
+      - name: 扫描历史新增内容中的敏感串
+        run: |
+          set -e
+          # dev-process-2：学号/手机号/明文凭据这类内容规则原来只在当前树扫：某条提交
+          # 先把敏感串加进去、后续提交再删掉，当前树看不到、主机标识逐提交扫描又只认
+          # SID/UserId 两种形态，含泄漏的 blob 就永久留在公开历史里。这里对 git log -p
+          # 的 ^+ 行走 check_distribution.py --history 的同一组内容规则（按拟分发路径过滤，
+          # utils/mock_portal.py 照旧只豁免明文口令夹具）。基线沿用 9e00518；历史重写后
+          # 基线不存在时 --history 退到全历史。
+          legacy_base='9e00518'
+          if git rev-parse -q --verify "${legacy_base}^{commit}" >/dev/null 2>&1; then
+            python utils/check_distribution.py --history "${legacy_base}..HEAD"
+          else
+            python utils/check_distribution.py --history
+          fi
+
       - name: 扫描拟分发源码中的敏感内容
         run: python utils/check_distribution.py --repo .
+
+  docker-build:
+    name: 镜像构建与冒烟
+    runs-on: ubuntu-latest
+    # dev-process-6：CI 原来从不构建 Docker 镜像——Dockerfile/.dockerignore/compose
+    # 改动在 PR/main 只有静态断言，真构建/冒烟要等 tag 的 release build-image 才跑。
+    # 这里在每次 PR/main 先构建一遍并没推送（与 release「冒烟验证镜像」同款命令）。
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+
+      - name: 构建镜像并冒烟
+        run: |
+          set -e
+          docker build -t campusnet-ci .
+          docker run --rm campusnet-ci --version
+          docker run --rm campusnet-ci profiles --validate | tee /tmp/ci-image-profiles.txt
+          grep -q '^\[OK  \]' /tmp/ci-image-profiles.txt

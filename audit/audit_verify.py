@@ -41,7 +41,7 @@
 退出码: 0 全部 PASS（或 dry-run / --list）; 1 有 FAIL/INCONCLUSIVE/ERROR;
 2 配置错误（参数、模板/目标档案校验失败、--target 非文件、输出目录不可写、
 --timeout 非正数或非有限值、--only/--skip 前缀未匹配任何检查项、--only/--skip 合并后无可执行项，
-含 --skip 单独排空全部检查项；以及判据占位符替换后正则非法；--run 时没有任何自动检查项真正执行
+含 --skip 单独排空全部检查项；以及判据占位符替换后正则非法或为空/line_re 非法；--run 时没有任何自动检查项真正执行
 ——全部 SKIPPED（平台不匹配 / --skip / side_effects 默认跳过）也按 2 处理，不再报 PASS 0/N 退出 0）。
 """
 
@@ -92,14 +92,21 @@ WINDOWS_ACCOUNT_XML_RE = re.compile(
     r"(?i)(<(?:User_?Id|Author)>[^\s<>\\]+\\)([^<>\\]+?)(?=</)"
 )
 # /RU "DOMAIN\user" 与「运行身份: DOMAIN\user」上下文里的账号名。
+# 审查 detection-audit-4（review7）：账号名允许空格——/RU "DOMAIN\Alice Smith" 的
+# 账号到引号为止，未加引号时到空白/引号/斜杠/行尾分隔符为止（旧实现在空格处截断，
+# 后半段 Smith 原样泄露）。
 WINDOWS_ACCOUNT_CONTEXT_RE = re.compile(
-    r"(?i)((?:/RU\s+|\u8fd0\u884c\u8eab\u4efd[:\uff1a]?\s*)[\"']?[^\s<>\\\"']+\\)([^\s<>\"']+)"
+    r"(?i)((?:/RU\s+|\u8fd0\u884c\u8eab\u4efd[:\uff1a]?\s*)[\"']?[^\s<>\\\"']+\\)"
+    r"([^\s<>\"'\\/]+(?: [^\s<>\"'\\/]+)*)"
 )
 # 通用 DOMAIN\user：全大写域名 + 含小写字母的账号名，仅匹配独立的单段反斜杠对，
 # 不碰注册表/路径（HKLM\SYSTEM 全大写且多段反斜杠、C:\Windows\System32\... 多段）。
+# 审查 detection-audit-4（review7）：账号允许单个空格分段（DOMAIN\Alice Smith 整体
+# 脱敏），结尾 lookahead 放宽到分隔符/行尾。
 WINDOWS_DOMAIN_ACCOUNT_RE = re.compile(
     r"(?<![\\A-Za-z0-9_])([A-Z][A-Z0-9_-]*\\)"
-    r"([A-Za-z](?=[A-Za-z0-9_.-]*[a-z])[A-Za-z0-9_.-]*)(?![\\A-Za-z0-9_-])"
+    r"([A-Za-z](?=[A-Za-z0-9_.-]*(?: [A-Za-z0-9_.-]+)*[a-z])[A-Za-z0-9_.-]*(?: [A-Za-z0-9_.-]+)*)"
+    r"(?=[\\\s\"'<>.,;:!?()\[\]{}，。；：！？）]|$)"
 )
 
 
@@ -238,15 +245,25 @@ class Redactor:
         for item in extra or []:
             try:
                 pattern, repl = item
-                self.patterns.append((re.compile(str(pattern)), str(repl)))
+                compiled = re.compile(str(pattern))
+                repl_text = str(repl)
+                # 审查 detection-audit-5（review7）：替换模板（如 \9 引用不存在的分组）
+                # 只在 sub() 时才抛 re.error，必须在配置加载期试跑一次拦成配置错误退出 2。
+                compiled.sub(repl_text, "")
             except (TypeError, ValueError, re.error) as exc:
                 _config_error(f"目标档案 redact.extra 非法：{item!r} ({exc})")
+            self.patterns.append((compiled, repl_text))
 
     def __call__(self, text: str) -> str:
         if not self.enabled or not text:
             return text
         for pattern, repl in self.patterns:
-            text = pattern.sub(repl, text)
+            try:
+                text = pattern.sub(repl, text)
+            except re.error:
+                # 审查 detection-audit-5（review7）：__init__ 已校验 repl 模板，这里只做
+                # 兜底，不让坏模板在写证据/底稿中途抛 traceback。
+                continue
         return text
 
 
@@ -385,40 +402,7 @@ def load_spec(path: Path) -> dict:
                 # 审查 detection-audit-3：可选的结构化判据 pass_on_groups（多阶段同组判定）
                 groups_cfg = ck.get("pass_on_groups")
                 if groups_cfg is not None:
-                    if not isinstance(groups_cfg, dict):
-                        errors.append(f"{cid}: pass_on_groups 必须是对象")
-                    else:
-                        line_re = groups_cfg.get("line_re")
-                        stages = groups_cfg.get("stages")
-                        group_by = groups_cfg.get("group_by", [])
-                        compiled = None
-                        if not isinstance(line_re, str) or not line_re.strip():
-                            errors.append(f"{cid}: pass_on_groups.line_re 必须是非空字符串")
-                        else:
-                            try:
-                                compiled = re.compile(line_re)
-                            except re.error as exc:
-                                errors.append(f"{cid}: pass_on_groups.line_re 正则非法 ({exc})")
-                        if (
-                            not isinstance(stages, list)
-                            or not stages
-                            or not all(isinstance(s, str) and s.strip() for s in stages)
-                        ):
-                            errors.append(f"{cid}: pass_on_groups.stages 必须是非空字符串数组")
-                        if not isinstance(group_by, list) or not all(
-                            isinstance(g, str) and g for g in group_by
-                        ):
-                            errors.append(f"{cid}: pass_on_groups.group_by 必须是字符串数组")
-                        elif compiled is not None:
-                            missing_groups = [
-                                g for g in group_by + ["stage"]
-                                if g not in compiled.groupindex
-                            ]
-                            if missing_groups:
-                                errors.append(
-                                    f"{cid}: pass_on_groups.line_re 缺少命名分组："
-                                    f"{', '.join(missing_groups)}"
-                                )
+                    _validate_groups_config(cid, groups_cfg, errors)
             platforms = ck.get("platforms")
             if platforms is not None:
                 if not isinstance(platforms, list) or not platforms:
@@ -440,11 +424,70 @@ def load_spec(path: Path) -> dict:
     return spec
 
 
+def _validate_groups_config(
+    cid: str, groups_cfg, errors: list[str], *, suffix: str = ""
+) -> None:
+    """校验 pass_on_groups 配置；load_spec 与 validate_substituted_criteria 共用。
+
+    审查 detection-audit-1（review7）：stages 是必需的同组阶段，optional_stages
+    是可选阶段（窗口内出现时要求与必需阶段同组）。
+    审查 detection-audit-6（review7）：占位符替换后同样复用该函数校验 line_re 与命名分组。
+    """
+    if not isinstance(groups_cfg, dict):
+        errors.append(f"{cid}: pass_on_groups 必须是对象{suffix}")
+        return
+    line_re = groups_cfg.get("line_re")
+    compiled = None
+    if not isinstance(line_re, str) or not line_re.strip():
+        errors.append(f"{cid}: pass_on_groups.line_re 必须是非空字符串{suffix}")
+    else:
+        try:
+            compiled = re.compile(line_re)
+        except re.error as exc:
+            errors.append(f"{cid}: pass_on_groups.line_re 正则非法{suffix} ({exc})")
+    stages = groups_cfg.get("stages")
+    if (
+        not isinstance(stages, list)
+        or not stages
+        or not all(isinstance(s, str) and s.strip() for s in stages)
+    ):
+        errors.append(f"{cid}: pass_on_groups.stages 必须是非空字符串数组{suffix}")
+        stages = []
+    optional_stages = groups_cfg.get("optional_stages")
+    if optional_stages is not None:
+        if not isinstance(optional_stages, list) or not all(
+            isinstance(s, str) and s.strip() for s in optional_stages
+        ):
+            errors.append(
+                f"{cid}: pass_on_groups.optional_stages 必须是非空字符串数组{suffix}"
+            )
+        elif set(optional_stages) & set(stages):
+            errors.append(
+                f"{cid}: pass_on_groups.optional_stages 不能与 stages 重叠{suffix}"
+            )
+    group_by = groups_cfg.get("group_by", [])
+    if not isinstance(group_by, list) or not all(
+        isinstance(g, str) and g for g in group_by
+    ):
+        errors.append(f"{cid}: pass_on_groups.group_by 必须是字符串数组{suffix}")
+    elif compiled is not None:
+        missing_groups = [
+            g for g in group_by + ["stage"]
+            if g not in compiled.groupindex
+        ]
+        if missing_groups:
+            errors.append(
+                f"{cid}: pass_on_groups.line_re 缺少命名分组："
+                f"{', '.join(missing_groups)}{suffix}"
+            )
+
+
 def validate_substituted_criteria(spec: dict) -> None:
-    """审查 detection-audit-6：占位符替换后再编译一次 pass_on/fail_on。
+    """审查 detection-audit-6：占位符替换后再编译一次 pass_on/fail_on/line_re。
 
     load_spec 编译的是含 {{VAR}} 的原样模板；--var / 目标档案的值带正则元字符
-    （如 `(unclosed`、Windows 路径里的 `\\U`）时替换后的判据可能非法，必须在这里
+    （如 `(unclosed`、Windows 路径里的 `\\U`）时替换后的判据可能非法，或者
+    `--var P=` 把 pass_on 变成空串（re.search('') 恒真 → 无条件 PASS），必须在这里
     按配置错误退出 2，不能等 judge 抛 re.PatternError 中途崩溃（无证据/底稿）。
     """
     errors: list[str] = []
@@ -457,12 +500,22 @@ def validate_substituted_criteria(spec: dict) -> None:
                 pattern = ck.get(label)
                 if not isinstance(pattern, str):
                     continue
+                if not pattern.strip():
+                    errors.append(
+                        f"{cid}: {label} 替换占位符后为空（会让判据恒真/恒假）"
+                    )
+                    continue
                 try:
                     re.compile(pattern)
                 except re.error as exc:
                     errors.append(
                         f"{cid}: {label} 替换占位符后正则非法 {pattern!r} ({exc})"
                     )
+            groups_cfg = ck.get("pass_on_groups")
+            if groups_cfg is not None:
+                _validate_groups_config(
+                    cid, groups_cfg, errors, suffix="（占位符替换后）"
+                )
     if errors:
         _config_error("配置校验失败（占位符替换后）:\n- " + "\n- ".join(errors))
 
@@ -523,8 +576,13 @@ def _match_pass_groups(ck: dict, out: str) -> bool | None:
 
     行格式由 line_re 解析出命名分组（date/stage/account 等）；同一 group_by 组合
     下出现 stages 列出的全部 stage 即通过（不看行序、不要求相邻）。C5-01 用它在
-    2000 条保留事件里找「同一账号同一天」的 probe/portal_state/login 三条记录，
-    避免在 15s 探活节奏下只盯最近 50 条造成假阴性。未配置该键时返回 None。
+    2000 条保留事件里找「同一账号同一天」的记录，避免在 15s 探活节奏下只盯最近
+    50 条造成假阴性。未配置该键时返回 None。
+
+    审查 detection-audit-1（review7）：`stages` 降为实际必有的阶段（健康在线账号
+    每轮只写 probe）；可选 `optional_stages` 列出「出现才约束」的阶段——窗口内
+    若出现这些阶段的记录，其账号/日期必须可解析（分组字段非空）且与该 probe 同
+    组（同账号同日），跨天/跨账号/解析不出的可选记录都不算通过。
     """
     cfg = ck.get("pass_on_groups")
     if cfg is None:
@@ -536,22 +594,53 @@ def _match_pass_groups(ck: dict, out: str) -> bool | None:
     except (KeyError, re.error):
         return False
     stages = [str(s) for s in (cfg.get("stages") or [])]
+    optional_raw = cfg.get("optional_stages") or []
+    if not isinstance(optional_raw, list) or not all(
+        isinstance(s, str) and s.strip() for s in optional_raw
+    ):
+        return False
+    optional = {s.strip() for s in optional_raw}
     group_by = [str(name) for name in (cfg.get("group_by") or [])]
     if not stages:
         return False
-    wanted = set(stages)
+    required = set(stages)
+    wanted = required | optional
     seen: dict[tuple[str, ...], set[str]] = {}
+    # 可选的粗匹配：line_re 解析失败的 events 行若 stage 属于 optional_stages，
+    # 说明该可选记录账号/日期不可解析，直接判不一致（不能当无关行忽略）。
+    loose_re = None
+    if optional:
+        loose_re = re.compile(
+            r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} \[[^\]]+\]\s+(?P<stage>\S+)"
+        )
     for line in out.splitlines():
         match = line_re.match(line)
         if not match:
+            if loose_re is not None:
+                loose = loose_re.match(line)
+                if loose and loose.group("stage") in optional:
+                    return False
             continue
         parts = match.groupdict()
         stage = parts.get("stage")
         if stage not in wanted:
             continue
-        key = tuple(str(parts.get(name, "")) for name in group_by)
+        key = tuple(str(parts.get(name) or "") for name in group_by)
+        if any(not value for value in key):
+            # 账号/日期等分组字段解析为空：可选阶段记录不可解析视为不一致
+            if stage in optional:
+                return False
+            continue
         seen.setdefault(key, set()).add(stage)
-    return any(wanted <= found for found in seen.values())
+    passing = {key for key, found in seen.items() if required <= found}
+    if not passing:
+        return False
+    if optional:
+        # 窗口内出现 optional_stages 记录时，要求它落在通过组（同账号同日）里
+        for key, found in seen.items():
+            if found & optional and key not in passing:
+                return False
+    return True
 
 
 def judge(ck: dict, out: str, rc: int | None) -> tuple[str, str]:

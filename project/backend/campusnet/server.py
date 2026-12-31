@@ -854,7 +854,12 @@ class ApiHandler(BaseHTTPRequestHandler):
         elif len(hosts) == 1:
             bad = not _host_header_valid(hosts[0], allow_at=pair_request)
         else:
-            bad = self.request_version == "HTTP/1.1"
+            # 审查 security-core-5：stdlib 接受任意 HTTP/1.x（1.0 ≤ x < 2.0）。
+            # RFC 9110 §2.5 要求把不认识的高次版本按本端最高次版本（1.1）处理，
+            # RFC 9112 §3.2 要求缺 Host 的 HTTP/1.1 请求回 400——所以除了
+            # HTTP/1.0 与 HTTP/0.9，缺 Host 一律拒绝（旧实现只判 == "HTTP/1.1"，
+            # HTTP/1.2 / HTTP/1.9 请求行缺 Host 会被放行）。
+            bad = self.request_version not in ("HTTP/0.9", "HTTP/1.0")
         if not bad:
             return True
         self.close_connection = True
@@ -862,7 +867,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             self.send_error(
                 HTTPStatus.BAD_REQUEST,
                 "Bad Request",
-                "HTTP/1.1 请求必须有且只有一个合法的 Host 头",
+                "HTTP/1.1 及以上版本的请求必须有且只有一个合法的 Host 头",
             )
         except (ConnectionError, TimeoutError):
             pass
@@ -1079,8 +1084,16 @@ class ApiHandler(BaseHTTPRequestHandler):
                         {"ok": False, "error": f"{path} 只支持 {'/'.join(allowed)}"},
                         extra_headers={"Allow": ", ".join(allowed)},
                     )
-                else:
+                elif method in ("GET", "HEAD"):
                     self._serve_static(path)
+                else:
+                    # 审查 fix-regressions-4：静态资源只接受 GET/HEAD；其它方法不能
+                    # 落到 _serve_static 拿到 200 静态文件，统一回 JSON 405 + Allow。
+                    self._send(
+                        HTTPStatus.METHOD_NOT_ALLOWED,
+                        {"ok": False, "error": f"{path} 只支持 GET/HEAD"},
+                        extra_headers={"Allow": "GET, HEAD"},
+                    )
             except (ConnectionError, TimeoutError):
                 # 审查 security-core-1：写出有总时限后，客户端提前断开/慢读超时会在
                 # 写响应或静态文件时抛 ConnectionError/TimeoutError，不是 API 异常。
@@ -1319,6 +1332,21 @@ def _bool_field(payload: dict[str, Any], key: str, default: bool = False) -> boo
     raise ApiError(HTTPStatus.BAD_REQUEST, f"{key} 必须是 true/false")
 
 
+def _strict_int_field(payload: dict[str, Any], key: str, default: int) -> int:
+    """严格整型参数（审查 cli-api-6）：只认 JSON 整数，与 _coerce_setting 同口径。
+
+    旧实现用 int() 松散强转：字符串 "60"、小数 60.9、true 都被静默接受并改写
+    （true→1、60.9→60）；_coerce_setting 对同一字段是严格 400。这里统一：
+    bool（int 子类）、float、str 等非 int 一律 400；缺省才用 default。
+    """
+    if key not in payload:
+        return default
+    value = payload[key]
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ApiError(HTTPStatus.BAD_REQUEST, f"{key} 必须是整数")
+    return value
+
+
 def routes_actions(
     store: Store, manager: MonitorManager
 ) -> dict[tuple[str, str], Handler]:
@@ -1432,10 +1460,11 @@ def routes_actions(
         if account is None:
             raise ApiError(HTTPStatus.NOT_FOUND, f"账号 {account_id} 不存在")
         payload = h._read_body()
-        try:
-            pause = int(payload.get("pause_seconds", logout_mod.DEFAULT_PAUSE_SECONDS))
-        except (TypeError, ValueError, OverflowError):
-            raise ApiError(HTTPStatus.BAD_REQUEST, "pause_seconds 必须是整数") from None
+        # 审查 cli-api-6：与 _coerce_setting 同一严格口径，只收 JSON 整数——
+        # 旧实现 int() 把 true 静默改成 1 秒暂停、1.9→1、"30"→30。
+        pause = _strict_int_field(
+            payload, "pause_seconds", logout_mod.DEFAULT_PAUSE_SECONDS
+        )
         monitor = manager.ensure(store)
         # 与后台检测共用按账号互斥锁（审查 P2-28）：注销期间后台轮次不会对同一
         # 账号并发登录/复检。
@@ -1584,23 +1613,24 @@ def routes_monitor(
         if "interval" in payload:
             from .monitor import Monitor
 
-            raw_interval = payload["interval"]
-            if isinstance(raw_interval, bool):
-                raise ApiError(HTTPStatus.BAD_REQUEST, "interval 必须是整数")
-            try:
-                interval_val = int(raw_interval)
-            except (TypeError, ValueError, OverflowError):
-                # 以前 int() 抛 ValueError 会被兜成 500 并写事件，按 400 才对（审查 P2-32）。
-                # 审查 security-core-6：1e400 解析出的 inf 让 int() 抛 OverflowError，同样 400。
-                raise ApiError(HTTPStatus.BAD_REQUEST, "interval 必须是整数") from None
+            # 审查 cli-api-6：严格整数（拒 bool/float/str，与 _coerce_setting 同口径）；
+            # 以前 int("60")→60、int(60.9)→60 静默接受。范围仍按 Monitor._clamp 夹取。
+            interval_val = _strict_int_field(payload, "interval", 0)
             new_interval = Monitor._clamp(interval_val)
         if "headless" in payload:
             new_headless = _bool_field(payload, "headless")
         if "autostart" in payload:
             new_autostart = _bool_field(payload, "autostart")
         if new_interval is not None:
+            previous_interval = monitor.interval
             monitor.interval = new_interval
             store.set_setting("interval", new_interval)
+            wake = getattr(monitor, "_wake", None)
+            if new_interval != previous_interval and wake is not None:
+                # 审查 storage-config-2：监控线程可能正睡在旧间隔（最长 3600 秒）的
+                # _wake.wait 上，而 start() 对已运行线程直接返回 False 不叫醒它；
+                # 这里 set 现有 _wake 事件，让新间隔立即生效（唤醒后马上跑下一轮）。
+                wake.set()
         if new_headless is not None:
             monitor.headless = new_headless
             store.set_setting("headless", new_headless)
@@ -1782,6 +1812,17 @@ def _coerce_setting(key: str, value: Any) -> Any:
                 quiet_mod.parse(value)
             except ValueError as exc:
                 raise ApiError(HTTPStatus.BAD_REQUEST, str(exc)) from None
+        elif key == "notify_url":
+            # 审查 review7 cli-api-1：notify_url 裸地址（漏写 https://）以前 200
+            # 落库，之后每次测试/通知都静默失败。边界上按 notify.is_http_url
+            # 同一口径校验；空串表示清除，放行。
+            from . import notify as notify_mod
+
+            if value.strip() and not notify_mod.is_http_url(value):
+                raise ApiError(
+                    HTTPStatus.BAD_REQUEST,
+                    "notify_url 需要 http:// 或 https:// 开头的完整地址（留空表示清除）",
+                )
     elif not isinstance(value, list) or not all(
         isinstance(item, str) for item in value
     ):
@@ -1832,7 +1873,13 @@ def routes_system(
             if "interval" in checked:
                 from .monitor import Monitor
 
+                previous_interval = monitor.interval
                 monitor.interval = Monitor._clamp(int(checked["interval"]))
+                wake = getattr(monitor, "_wake", None)
+                if monitor.interval != previous_interval and wake is not None:
+                    # 审查 storage-config-2：热更新缩短/改变间隔后立刻叫醒可能正睡在
+                    # 旧间隔（最长 3600 秒）上的监控线程，不然新间隔要等旧等待睡满。
+                    wake.set()
             if "headless" in checked:
                 monitor.headless = bool(checked["headless"])
         stealth.configure_from_store(store)
@@ -2188,35 +2235,96 @@ def routes_wake(store: Store) -> dict[tuple[str, str], Handler]:
     }
 
 
-_PAIR_SOURCE_FAILURES: dict[str, list[float]] = {}
+_PAIR_GLOBAL_FAILURES: list[float] = []
+# 审查 security-core-6：全局 5 分钟窗口失败总预算。没有它时，轮换来源地址
+# （IPv4 多地址或 IPv6 /64 内自行配置地址）每换一个新地址就又能失败 2 次并写 2 条
+# 事件，配对码尝试上限从「每源 3 次」变成不限。30 次/5 分钟足够正常输错重试，
+# 对 30 位熵的 6 位码仍是不现实的猜解量。
+_PAIR_GLOBAL_MAX = 30
+# 来源表容量上限（审查 security-core-6）：超限按最旧尝试时间淘汰，不被地址轮换撑爆。
+_PAIR_MAX_SOURCES = 1024
 _PAIR_SOURCE_WINDOW = 300.0
 _PAIR_SOURCE_LOCK = threading.Lock()
 
 
+class _PairFailureTable(dict):
+    """来源 → 失败时间戳的字典；clear() 同步清空全局预算。
+
+    既有测试/运维代码只调用 `_PAIR_SOURCE_FAILURES.clear()` 复位来源限速表，
+    子类让全局预算跟着复位，避免测试之间互相串味。
+    """
+
+    def clear(self) -> None:
+        super().clear()
+        _PAIR_GLOBAL_FAILURES.clear()
+
+
+_PAIR_SOURCE_FAILURES: dict[str, list[float]] = _PairFailureTable()
+
+
+def _pair_source_key(address: Any) -> str:
+    """把来源地址归一为限速键（审查 security-core-6）：IPv6 按 /64 前缀聚合。
+
+    同网段 IPv6 /64 内的地址可由客户端自行配置/轮换，按完整地址记键等于每个地址
+    都是新来源；按 network 聚合后同一段共享 3 次上限。IPv4（含 IPv4 映射的 IPv6）
+    原样记。
+    """
+    raw = str(address[0]) if address else "?"
+    try:
+        addr = ipaddress.ip_address(raw)
+    except ValueError:
+        return raw or "?"
+    if isinstance(addr, ipaddress.IPv6Address):
+        mapped = addr.ipv4_mapped
+        if mapped is not None:
+            return str(mapped)
+        return str(ipaddress.IPv6Network((addr, 64), strict=False))
+    return str(addr)
+
+
 def _pair_source_failed(address: Any) -> bool:
-    """按来源记一次「码不存在」的尝试，返回是否已达上限。
+    """按来源 + 全局预算记一次「码不存在」的尝试，返回是否已达上限。
 
     不存在的配对码在 pair_codes 里没有行可加计数，只能记在内存里。窗口取配对码的
     TTL（5 分钟）：猜解本来就只能在这个窗口内完成，重启后清零可以接受。
+
+    审查 security-core-6：来源键按 IPv6 /64 聚合；另有 5 分钟全局失败总预算，
+    超限后对所有新来源也回 True（调用方回 429 且不写 events）；来源表满时淘汰
+    最旧来源，内存有界。
     """
     from . import pair as pair_mod
 
-    source = address[0] if address else "?"
+    source = _pair_source_key(address)
     now = time.monotonic()
+    cutoff = now - _PAIR_SOURCE_WINDOW
     with _PAIR_SOURCE_LOCK:
         for key in [
             k
             for k, hits in _PAIR_SOURCE_FAILURES.items()
-            if not any(now - t < _PAIR_SOURCE_WINDOW for t in hits)
+            if not any(t > cutoff for t in hits)
         ]:
             del _PAIR_SOURCE_FAILURES[key]
-        hits = _PAIR_SOURCE_FAILURES.setdefault(source, [])
+        _PAIR_GLOBAL_FAILURES[:] = [t for t in _PAIR_GLOBAL_FAILURES if t > cutoff]
+        # 全局预算先判：轮换来源地址也绕不过 5 分钟内的总尝试上限。
+        if len(_PAIR_GLOBAL_FAILURES) >= _PAIR_GLOBAL_MAX:
+            return True
+        hits = _PAIR_SOURCE_FAILURES.get(source)
+        if hits is None:
+            if len(_PAIR_SOURCE_FAILURES) >= _PAIR_MAX_SOURCES:
+                oldest = min(
+                    _PAIR_SOURCE_FAILURES,
+                    key=lambda k: min(_PAIR_SOURCE_FAILURES[k]),
+                )
+                _PAIR_SOURCE_FAILURES.pop(oldest, None)
+            hits = []
+            _PAIR_SOURCE_FAILURES[source] = hits
         # 已经锁定的来源不再往列表里追加：窗口是 5 分钟，不设上限的话一个来源
         # 能在这段时间里把列表撑到任意长度，猜码变成一条内存耗尽的路子。
         # 旧时间戳仍会在下一次调用时被上面的清理循环淘汰。
         if len(hits) >= pair_mod.MAX_FAILURES:
             return True
         hits.append(now)
+        _PAIR_GLOBAL_FAILURES.append(now)
         return len(hits) >= pair_mod.MAX_FAILURES
 
 
@@ -2607,7 +2715,9 @@ def routes_quality(
                 _ = safe_urlsplit(url.strip()).port
             except ValueError:
                 raise ApiError(HTTPStatus.BAD_REQUEST, "url 不合法") from None
-        streams = int(_clamped_float(payload.get("streams", 4), 4, 1, 16))
+        # 审查 cli-api-6：streams 先判类型再夹取——旧实现 int(_clamped_float(...))
+        # 把 "8"→8、true→1、8.9→8 静默改写；现在只收 JSON 整数，越界夹到 1–16。
+        streams = max(1, min(16, _strict_int_field(payload, "streams", 4)))
         seconds = _clamped_float(payload.get("seconds", 6), 6.0, 1.0, 30.0)
         multi = _bool_field(payload, "multi")
         both_flag = _bool_field(payload, "both")
@@ -2785,10 +2895,10 @@ def routes_quality(
             results = speedup.apply_fixes(
                 include_dns=include_dns, aggressive=aggressive
             )
-            if include_dns:
-                alias = speedup.dns_target_interface()
-                if alias:
-                    store.set_setting("tune_dns_interface", alias)
+            # 审查 review7 monitor-concurrency-2：tune_dns_interface 只由
+            # speedup.apply_fixes 在 _TUNE_LOCK 临界区内、DNS 命令全部成功后
+            # 一处写入；这里不再无条件补写（锁 busy / unavailable 时写标记会
+            # 让 restore 误发 source=dhcp）。
             label = "一键提速（激进）" if aggressive else "一键提速"
         ok_count = sum(1 for item in results if item.ok)
         store.add_event(
@@ -3176,8 +3286,18 @@ def _install_dispatch(handler: type[ApiHandler]) -> None:
                         {"ok": False, "error": f"{path} 只支持 {'/'.join(allowed)}"},
                         extra_headers={"Allow": ", ".join(allowed)},
                     )
-                else:
+                elif route_method == "GET":
+                    # 审查 fix-regressions-4：只有 GET/HEAD（route_method 已把 HEAD
+                    # 映射到 GET）可以取静态资源；旧实现 fn is None 就无条件走
+                    # _serve_static，PATCH/TRACE/CONNECT 等新绑定的方法也能拿到
+                    # 200 + 静态文件（甚至 TRACE 回 200）。其它方法统一 JSON 405。
                     self._serve_static(path)
+                else:
+                    self._send(
+                        HTTPStatus.METHOD_NOT_ALLOWED,
+                        {"ok": False, "error": f"{path} 只支持 GET/HEAD"},
+                        extra_headers={"Allow": "GET, HEAD"},
+                    )
             except (ConnectionError, TimeoutError):
                 # 审查 security-core-1：写出有总时限后，客户端提前断开/慢读超时会在
                 # 写响应或静态文件时抛 ConnectionError/TimeoutError，不是 API 异常。
@@ -3330,6 +3450,14 @@ def serve(
         print(f"[错误] 校园网自连服务已有实例运行{detail}。", file=sys.stderr)
         raise SystemExit(1)
 
+    # 审查 review7 fix-regressions-6：把进程级停止事件接到真实生命周期——serve()
+    # 启动时登记为 failover / speedup 的默认 stop，停止服务（release / finally /
+    # 异常退出）时置位并清除登记；正在等跨进程锁的请求（一键提速 / 双网卡切换）
+    # 在关闭过程中立刻返回「收到停止指令」，不再等满 CROSS_PROCESS_LOCK_TIMEOUT。
+    stop_event = threading.Event()
+    failover_mod.set_default_stop(stop_event)
+    speedup.set_default_stop(stop_event)
+
     try:
         try:
             store = store or Store()
@@ -3369,6 +3497,11 @@ def serve(
             port = ports.resolve_ports(
                 {port: "服务"}, host=host, auto_shift=auto_shift
             )[port]
+        except ports.PortConfigError as exc:
+            # 审查 cli-api-5：监听地址/端口本身不合法（如 IPv6 监听地址、越界端口），
+            # 换端口或关掉占用者都解决不了——只打印原因，不追加误导性的占用提示。
+            print(f"[错误] {exc}", file=sys.stderr)
+            raise SystemExit(1) from exc
         except OSError as exc:
             print(f"[错误] {exc}", file=sys.stderr)
             hint_port = port + 20 if 0 < port <= 65515 else 2268
@@ -3405,7 +3538,21 @@ def serve(
             else:
                 cert_path = store.db_path.parent / "tls" / "cert.pem"
                 key_path = store.db_path.parent / "tls" / "key.pem"
-                cert_path, key_path = selfcert.ensure_self_signed(cert_path, key_path)
+                try:
+                    cert_path, key_path = selfcert.ensure_self_signed(cert_path, key_path)
+                except (OSError, PermissionError) as exc:
+                    # 审查 security-core-3：tls 目录不可建（同名文件占位）、备份改名、
+                    # 私钥权限收紧或原子写失败都会抛 OSError/PermissionError。以前不接
+                    # 会被 cli.main 的 OSError 兜底误报成「数据库文件损坏或无法打开」，
+                    # 这里给出 TLS 专属的清晰原因（含证书/私钥路径）并退出 1。
+                    print(
+                        f"[错误] TLS 自签证书无法生成或写入：{exc}\n"
+                        f"        证书：{cert_path}\n"
+                        f"        私钥：{key_path}\n"
+                        "        请检查该目录是否被同名文件占用、是否有写权限后重试。",
+                        file=sys.stderr,
+                    )
+                    raise SystemExit(1) from exc
             ctx = _ssl.SSLContext(_ssl.PROTOCOL_TLS_SERVER)
             try:
                 ctx.load_cert_chain(str(cert_path), str(key_path))
@@ -3445,8 +3592,13 @@ def serve(
                 nonlocal released
                 if not released:
                     released = True
-                    manager.stop()
-                    lock.release()
+                    stop_event.set()
+                    try:
+                        manager.stop()
+                    finally:
+                        failover_mod.set_default_stop(None)
+                        speedup.set_default_stop(None)
+                        lock.release()
 
             def shutdown() -> None:
                 try:
@@ -3491,14 +3643,20 @@ def serve(
         except KeyboardInterrupt:
             print("\n正在停止监控与服务…")
         finally:
+            stop_event.set()
             try:
                 manager.stop()
             finally:
                 try:
                     httpd.server_close()
                 finally:
+                    failover_mod.set_default_stop(None)
+                    speedup.set_default_stop(None)
                     lock.release()
         return httpd
     except BaseException:
+        stop_event.set()
+        failover_mod.set_default_stop(None)
+        speedup.set_default_stop(None)
         lock.release()
         raise

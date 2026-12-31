@@ -766,8 +766,9 @@ def _fetch_follow(
         if not _url_scheme_ok(nxt) or nxt in seen:
             break
         seen.add(nxt)
-        from_ref = final_url
-        current = nxt
+        # 审查 review7 login-protocols-6：Referer 应是「来源页」——本跳之前所在的 current，
+        # 不是已经解析出来的目标 final_url（那会让每跳都 Referer 自己）。
+        from_ref, current = current, nxt
         status, body, final_url, hdrs = _fetch(
             opener, current, referer=from_ref, timeout=_hop_timeout(), extra_headers=extra_headers
         )
@@ -803,11 +804,48 @@ def _detail_url(url: str) -> str:
     try:
         parts = safe_urlsplit(raw)
     except ValueError:
-        return raw.split("?", 1)[0].split("#", 1)[0]
+        # 审查 review7 fix-regressions-7：畸形地址（端口越界 / 非法方括号）走回退分支
+        # 时同样先剥 userinfo 再截查询串与片段，口径与 capture.display_url 对齐——
+        # 不能让 user:pass@ 明文凭据随 detail 回给 API / 写进事件。
+        return strip_url_userinfo(raw).split("?", 1)[0].split("#", 1)[0]
     netloc = parts.netloc
     if "@" in netloc:
         netloc = netloc.rsplit("@", 1)[1]
     return urllib.parse.urlunsplit(parts._replace(netloc=netloc, query="", fragment=""))
+
+
+_URL_IN_TEXT_RE = re.compile(r"https?://[^\s'\"<>]+", re.I)
+
+
+def _sanitize_exception(exc: object) -> str:
+    """异常原文里的 URL 统一过 _detail_url（审查 review7 security-surface-1）。
+
+    Playwright 的 page.goto 异常会把完整目标地址（含查询串）写进文本：
+    'Page.goto: net::ERR_UNSAFE_PORT at http://host/login?token=abc\\nCall log: ...'。
+    message 会写进 events 表/通知，stealth.scrub 只认名单里的参数名，挡不住
+    user=学号、foo=token 这类任意参数；这里把文本里的 URL 换成 _detail_url 的结果。
+    """
+    return _URL_IN_TEXT_RE.sub(lambda m: _detail_url(m.group(0)), str(exc))
+
+
+def _landing_host(url: str) -> str:
+    """URL 的主机名（小写，忽略 scheme / 端口 / userinfo）；无效或畸形返回空串。
+
+    审查 review7 login-protocols-1：browser_login 的落点校验只比 hostname——
+    入口写 http 而登录页 302 到同主机 https（自签，校园网关常见）时，按 host:port
+    全等会把同主机 http→https 误判「主机不一致」中止登录；异主机仍拒绝
+    （security-core-1：不把已存密码填给陌生站点）。含反斜杠/空白/控制字符的
+    地址沿用 _endpoint_of 的口径视作无效（Chromium 遇反斜杠会截断 authority）。
+    """
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    if any(ch == "\\" or ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw):
+        return ""
+    try:
+        return (safe_urlsplit(strip_url_userinfo(raw)).hostname or "").lower()
+    except ValueError:
+        return ""
 
 
 def _probe_insecure(account: Account) -> bool:
@@ -859,6 +897,58 @@ _ALREADY_ONLINE_MARKERS = (
 # 只有它们才允许回退到原文匹配失败标记（审查 fix-regressions-1）。
 _SPA_SHELL_TEXTS = ("loading", "loading...", "加载中", "加载中...", "请稍候", "请稍候...")
 
+# 「页面看起来已经登录成功」的可见文案：终态凭据失败标记（密码错误 / userdeny …）
+# 在非空壳页面上回退原文匹配前要确认没有这些（审查 review7 login-protocols-2）。
+_VISIBLE_SUCCESS_WORDS = (
+    "登录成功",
+    "登陆成功",
+    "认证成功",
+    "login success",
+    "login_ok",
+    "already_authenticated",
+    *_ALREADY_ONLINE_MARKERS,
+)
+
+# 「这看起来仍是登录页 / 门户页」的可见线索：内容不是空壳又没命中成功文案时，
+# 允许按原文里的终态凭据提示（<script>alert('密码错误')</script>）判失败
+# （审查 review7 login-protocols-2）。
+_VISIBLE_LOGIN_HINTS = (
+    "登录",
+    "登陆",
+    "密码",
+    "用户名",
+    "账号",
+    "login",
+    "log in",
+    "sign in",
+    "username",
+    "account",
+)
+
+
+def _success_evident(
+    low: str, raw_low: str, final_url: str, profile: object | None, eq_hit: Any
+) -> bool:
+    """正文/可见文本/URL 是否已出现「登录成功」证据（审查 review7 login-protocols-2）。
+
+    只在看起来像成功页时禁用终态凭据标记的原文回退：成功页的内联脚本 msgMap 常同时
+    写着「成功」与「密码错误」，而老式 ASP/JSP 门户把错误提示写在
+    <script>alert('密码错误')</script> 里、可见 DOM 仍是登录表单。
+    """
+    if looks_already_authenticated(final_url):
+        return True
+    if _RESULT_ONE_RE.search(raw_low):
+        return True
+    if eq_hit and eq_hit.group(1) == "1":
+        return True
+    if '"success":true' in raw_low.replace(" ", ""):
+        return True
+    if profile is not None and any(
+        str(marker).lower() in raw_low for marker in getattr(profile, "success_markers", ())
+    ):
+        return True
+    return any(word in low for word in _VISIBLE_SUCCESS_WORDS)
+
 
 def classify_response(body: str, status: int, final_url: str) -> LoginResult:
     """判断门户返回的是成功、已在线还是失败。"""
@@ -882,6 +972,21 @@ def classify_response(body: str, status: int, final_url: str) -> LoginResult:
     from . import profiles as profiles_mod
 
     profile, _ = profiles_mod.identify(raw_text, final_url)
+    # 审查 review7 login-protocols-2：可见文本不是空壳时（老式 ASP/JSP 门户回显
+    # 登录表单，错误提示只在 <script>alert('密码错误')</script> 里），终态凭据失败
+    # 标记仍允许看原文——只在「看起来已是成功页」时禁用，避免成功页内联脚本的
+    # msgMap（同时含「登录成功」「密码错误」）把正确登录判成凭据失败。
+    eq_hit = _RESULT_EQ_RE.search(raw_low)
+    credential_raw_ok = (
+        not allow_raw_markers
+        and not _success_evident(low, raw_low, final_url, profile, eq_hit)
+        and (
+            probe_mod.is_portal_url(final_url)
+            or any(hint in low for hint in _VISIBLE_LOGIN_HINTS)
+            or bool(re.search(r"<input\b[^>]*type\s*=\s*[\"']password", body or "", re.I))
+        )
+    )
+
     # 失败标记优先于成功标记；口径是「可见文本为主，SPA 空壳才看原文」。
     def _marker_hit(marker: str) -> bool:
         m = marker.lower()
@@ -889,22 +994,30 @@ def classify_response(body: str, status: int, final_url: str) -> LoginResult:
             return True
         return allow_raw_markers and m in raw_low
 
+    # 终态凭据标记：非成功页时可回退原文（审查 review7 login-protocols-2）。
+    def _credential_hit(marker: str) -> bool:
+        m = marker.lower()
+        if m in low:
+            return True
+        return (allow_raw_markers or credential_raw_ok) and m in raw_low
+
     # 规则层「失败标记优先于成功标记」：门户失败时常把原登录页连同模板/JS 里的
     # 「登录成功」指导文案一起回显，先看成功标记会把错密码判成成功——又不带
     # terminal，600 秒冷却起不来，程序拿着错密码一轮轮重登（审查 P2-19）。
     if profile is not None:
         for marker in profile.failure_markers:
-            if _marker_hit(marker):
+            hit = _credential_hit(marker) if _is_credential_failure(marker) else _marker_hit(marker)
+            if hit:
                 return LoginResult(
                     "failed", "门户返回登录失败", marker, terminal=_is_credential_failure(marker)
                 )
 
     # 通用终态失败同样排在规则成功标记之前（审查 P2-19）。
     for token in ("passworderror", "密码错误", "密码不正确", "wrongpassword", "invalidpassword"):
-        if _marker_hit(token):
+        if _credential_hit(token):
             return LoginResult("failed", "门户提示密码错误", token, terminal=True)
 
-    if _marker_hit("userdeny"):
+    if _credential_hit("userdeny"):
         return LoginResult("failed", "门户拒绝（账号被禁用或凭据无效）", "userdeny", terminal=True)
 
     if profile is not None:
@@ -920,7 +1033,6 @@ def classify_response(body: str, status: int, final_url: str) -> LoginResult:
     # 冒号与等号两种写法各一条正则，都不能退回裸子串判定。
     if _RESULT_ONE_RE.search(raw_low):
         return LoginResult("success", "门户返回成功", "result=1")
-    eq_hit = _RESULT_EQ_RE.search(raw_low)
     if eq_hit and eq_hit.group(1) == "1":
         return LoginResult("success", "门户返回成功", "result=1")
     for token in ('"success":true', 'success":true'):
@@ -1123,7 +1235,9 @@ def capture_login(
             return _interrupted_login()
         if st0 == 0:
             return LoginResult(
-                "error", f"连不上门户（{hdrs0.get('error', '未知原因')}）", f"url={landing}"
+                "error",
+                f"连不上门户（{hdrs0.get('error', '未知原因')}）",
+                f"url={_detail_url(landing)}",
             )
 
     headers = _capture_headers(capture, account, landing or url)
@@ -1132,7 +1246,19 @@ def capture_login(
     request_url = url
     body_data: bytes | None = None
     if isinstance(capture.get("json"), dict):
-        payload = {str(key): render(value) for key, value in capture["json"].items()}
+        # 审查 review7 login-protocols-4：JSON 模板要保留非字符串类型——整型/布尔/None
+        # 字段原样回放，只把字符串里的 [[USER]] / [[PW]] 占位符渲染掉；以前一律 str()
+        # 会把 1 变 "1"、true 变 "True"，要求整型/布尔字段的 JSON 接口门户直接拒收。
+        def render_json(value: Any) -> Any:
+            if isinstance(value, str):
+                return render(value)
+            if isinstance(value, dict):
+                return {str(key): render_json(item) for key, item in value.items()}
+            if isinstance(value, (list, tuple)):
+                return [render_json(item) for item in value]
+            return value
+
+        payload = {str(key): render_json(value) for key, value in capture["json"].items()}
         body_data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         if content_type and not has_content_type:
             headers["Content-Type"] = content_type
@@ -1249,7 +1375,7 @@ def http_login(
 
     if _stop_requested(stop):
         return _interrupted_login()
-    emit("connect", f"正在连接认证门户 {portal}")
+    emit("connect", f"正在连接认证门户 {_detail_url(portal)}")
     opener = _opener(cookies, insecure=insecure_scheme)
     status, page, final_url, hdrs = _fetch_follow(
         opener, portal, referer="", timeout=timeout, stop=stop
@@ -1275,9 +1401,9 @@ def http_login(
     if status == 0:
         # 连接层失败：门户地址不对、网段没通、或服务没起
         reason = hdrs.get("error", "未知原因")
-        return LoginResult("error", f"连不上门户（{reason}）", f"url={final_url}")
+        return LoginResult("error", f"连不上门户（{reason}）", f"url={_detail_url(final_url)}")
     if (status or 0) >= 400:
-        return LoginResult("error", f"打开门户失败 HTTP {status}", f"url={final_url}")
+        return LoginResult("error", f"打开门户失败 HTTP {status}", f"url={_detail_url(final_url)}")
     # 审查 login-protocols-2：按 IP 判定会话的门户已在线时会直接 302 到成功页，
     # 和 browser_login / auto_login 同口径先认「已认证」，不报没找到登录表单。
     if looks_already_authenticated(final_url):
@@ -1314,7 +1440,7 @@ def http_login(
             return _interrupted_login()
         if nested is not None:
             final_url, page, forms, form, profile = nested
-            emit("parse", f"在嵌套页里找到登录表单（{final_url}）")
+            emit("parse", f"在嵌套页里找到登录表单（{_detail_url(final_url)}）")
     if form is None:
         if looks_already_authenticated(final_url):
             return LoginResult(
@@ -1593,9 +1719,10 @@ def browser_login(
                     if channel:
                         emit("browser", f"未找到系统 {channel}，尝试下一个浏览器")
             if browser is None:
-                emit("fail", f"启动浏览器失败：{launch_error}")
+                launch_reason = _sanitize_exception(launch_error)
+                emit("fail", f"启动浏览器失败：{launch_reason}")
                 return LoginResult(
-                    "error", f"启动浏览器失败: {launch_error}", f"url={portal}"
+                    "error", f"启动浏览器失败: {launch_reason}", f"url={_detail_url(portal)}"
                 )
             try:
                 context_options = dict(stealth.playwright_context_options())
@@ -1611,7 +1738,7 @@ def browser_login(
                 page = ctx.new_page()
                 if _stop_requested(stop):
                     return _interrupted_login()
-                emit("connect", f"正在打开门户 {portal}")
+                emit("connect", f"正在打开门户 {_detail_url(portal)}")
                 page.goto(
                     portal,
                     wait_until="domcontentloaded",
@@ -1619,18 +1746,20 @@ def browser_login(
                 )
                 if _stop_requested(stop):
                     return _interrupted_login()
-                # 审查 review6 security-core-1：goto 之后核对浏览器实际落地的 host:port
-                # 与 _endpoint_of(portal) 一致——门户 302 到异主机（或解析差异导致
-                # Chromium 落到别的 host）时绝不把已存密码填给那个页面；不一致立即
-                # 关闭上下文返回 error。
-                landed_ep = _endpoint_of(getattr(page, "url", "") or "")
-                target_ep = _endpoint_of(portal)
-                if not target_ep or not landed_ep or landed_ep != target_ep:
+                # 审查 review6 security-core-1：goto 之后核对浏览器实际落地的主机与门户
+                # 是否一致——门户 302 到异主机（或解析差异导致 Chromium 落到别的 host）
+                # 时绝不把已存密码填给那个页面；不一致立即关闭上下文返回 error。
+                # 审查 review7 login-protocols-1：只比 hostname（忽略 scheme 与端口）——
+                # 入口写 http 而登录页 302 到同主机 https（自签）是校园网关常见形态，
+                # 按 host:port 全等会把同主机 http→https 误判「主机不一致」中止登录。
+                landed_host = _landing_host(getattr(page, "url", "") or "")
+                target_host = _landing_host(portal)
+                if not target_host or not landed_host or landed_host != target_host:
                     landed_url = getattr(page, "url", "") or ""
                     ctx.close()
                     return LoginResult(
                         "error",
-                        f"浏览器落点与门户主机不一致（{landed_ep or '无法解析'} ≠ {target_ep or '无法解析'}），已中止登录",
+                        f"浏览器落点与门户主机不一致（{landed_host or '无法解析'} ≠ {target_host or '无法解析'}），已中止登录",
                         f"url={_detail_url(landed_url)}",
                     )
 
@@ -1647,13 +1776,13 @@ def browser_login(
                         return LoginResult(
                             "already_online",
                             "门户按 IP 判定会话，这台机器已认证，无需重复登录",
-                            f"url={final_url}",
+                            f"url={_detail_url(final_url)}",
                         )
                     shot = _browser_failure_shot(page)
                     return LoginResult(
                         "error",
                         "登录表单没有渲染出来，门户可能改了页面结构",
-                        f"url={page.url}" + (f" screenshot={shot}" if shot else ""),
+                        f"url={_detail_url(page.url)}" + (f" screenshot={shot}" if shot else ""),
                     )
 
                 selectors = _browser_selectors(page, user_field, pass_field)
@@ -1680,7 +1809,7 @@ def browser_login(
                             shot = _browser_failure_shot(page, scrub=True)
                             return LoginResult(
                                 "error",
-                                f"填写字段失败: {inner}",
+                                f"填写字段失败: {_sanitize_exception(inner)}",
                                 selector + (f" screenshot={shot}" if shot else ""),
                             )
                     if _stop_requested(stop):
@@ -1740,13 +1869,17 @@ def browser_login(
                 final_url = page.url
                 ctx.close()
             except Exception as exc:  # noqa: BLE001 - goto/content/建上下文的 Playwright 异常折成结果（审查 P2-15）
-                emit("fail", f"浏览器打开门户失败：{exc}")
-                return LoginResult("error", f"打开门户失败: {exc}", f"url={portal}")
+                # 审查 review7 security-surface-1：Playwright 异常原文常含 page.goto 的
+                # 完整 URL（带查询串），进 events / 通知前先经 _sanitize_exception 脱敏。
+                reason = _sanitize_exception(exc)
+                emit("fail", f"浏览器打开门户失败：{reason}")
+                return LoginResult("error", f"打开门户失败: {reason}", f"url={_detail_url(portal)}")
             finally:
                 browser.close()
     except Exception as exc:  # noqa: BLE001 - sync_playwright / launch 异常折成结果（审查 login-protocols-3）
-        emit("fail", f"启动浏览器失败：{exc}")
-        return LoginResult("error", f"启动浏览器失败: {exc}", f"url={portal}")
+        reason = _sanitize_exception(exc)
+        emit("fail", f"启动浏览器失败：{reason}")
+        return LoginResult("error", f"启动浏览器失败: {reason}", f"url={_detail_url(portal)}")
 
     if _stop_requested(stop):
         return _interrupted_login()
@@ -2729,7 +2862,9 @@ def ruijie_login(
     login_kwargs: dict[str, Any] = {
         "ip": ip,
         "mac": mac,
-        "query_string": account.extra_fields.get("queryString", ""),
+        # 审查 review7 login-protocols-9：extra_fields 来自 JSON，queryString 可能被写成
+        # 数字/对象/列表；入口统一归一成字符串，parse_qs 不再因非字符串抛 TypeError。
+        "query_string": str(account.extra_fields.get("queryString") or ""),
         "insecure": base.lower().startswith("https"),
         "timeout": 10.0,
         "on_progress": emit,
@@ -2745,8 +2880,9 @@ def ruijie_login(
     except ruijie_mod.RuijieError as exc:
         emit("fail", str(exc))
         return LoginResult("error", str(exc), "")
-    except (http.client.HTTPException, ValueError) as exc:
-        # 非 HTTP 响应 / 畸形地址不能让登录入口抛异常（审查 login-protocols-4）
+    except (http.client.HTTPException, ValueError, TypeError) as exc:
+        # 非 HTTP 响应 / 畸形地址 / 类型不对的附加字段不能让登录入口抛异常
+        # （审查 login-protocols-4 / review7 login-protocols-9）
         emit("fail", f"{type(exc).__name__}: {exc}")
         return LoginResult("error", f"{type(exc).__name__}: {exc}", "")
     if _stop_requested(stop):
@@ -2956,15 +3092,29 @@ def _fetch_portal_page(portal_url: str, timeout: float = 6.0, stop: Any = None) 
     """
     insecure = portal_url.lower().startswith("https")
     opener = _opener(CookieJar(), insecure=insecure)
-    try:
+
+    def _grab() -> tuple[int, str, str, dict[str, str]]:
         if stop is not None:
-            status, body, _final, _hdrs = _fetch_follow(
+            return _fetch_follow(
                 opener, portal_url, referer="", timeout=timeout, max_redirects=3, stop=stop
             )
-        else:
-            status, body, _final, _hdrs = _fetch_follow(
-                opener, portal_url, referer="", timeout=timeout, max_redirects=3
-            )
+        return _fetch_follow(opener, portal_url, referer="", timeout=timeout, max_redirects=3)
+
+    try:
+        status, body, final_url, hdrs = _grab()
+        if (
+            status == 0
+            and _redirected_to_https(final_url, insecure)
+            and _is_tls_verify_error(hdrs)
+            and not _stop_requested(stop)
+        ):
+            # 审查 review7 login-protocols-7：入口 http 而门户 302 到 https 自签（校园
+            # 网关常见）时，只按 portal_url 前缀定的 insecure=False 会卡在证书校验上，
+            # 拿不到页面 CONFIG 的 ip/ac_id/enc 提示。与 http_login / auto_login /
+            # session_state 同口径换跳过校验的 opener 重抓一次。
+            insecure = True
+            opener = _opener(CookieJar(), insecure=True)
+            status, body, _final2, _hdrs2 = _grab()
     except Exception:  # noqa: BLE001 - 读不到就退回猜测，不能因此中断登录
         return ""
     if not status or status >= 400:
@@ -3241,8 +3391,16 @@ def dot1x_login(
     # 命令返回成功只代表「已触发认证」，要等探活确认放行才算登录成功（审查 P2-17）。
     check = _probe_until_released(account, wait=DOT1X_RECHECK_WAIT, stop=stop)
     if check.online:
+        # 审查 review7 security-surface-4：connect_lan / connect_wlan 成功时若临时
+        # EAP XML 没清掉，dot1x 已写 warning 日志；这里把告警段（含残留路径）拼进
+        # detail 并 emit warn，控制台/事件里也能看到。
+        warn_parts = dot1x_mod._temp_xml_warning_parts(out)
+        detail = check.detail
+        if warn_parts:
+            detail = " | ".join([*warn_parts, *([check.detail] if check.detail else [])])
+            emit("warn", "；".join(warn_parts))
         emit("done", "802.1X 已认证，网络已放行")
-        return LoginResult("success", "802.1X 已认证且网络已放行", check.detail)
+        return LoginResult("success", "802.1X 已认证且网络已放行", detail)
     emit("warn", "802.1X 已触发，但复检仍未放行")
     detail = out[:300] + (f" | {check.detail}" if check.detail else "")
     return LoginResult(

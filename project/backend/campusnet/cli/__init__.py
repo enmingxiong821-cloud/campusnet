@@ -182,8 +182,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_wifi = sub.add_parser(
         "wifi", help="有线/无线网卡总览；--scan 扫描 AP；--best/--connect 连信号最好的校园网 AP"
     )
-    p_wifi.add_argument("--connect", default="", help="按 SSID 关键字连接已保存配置（如 CAMPUS；会优先挑信号最好的 AP）")
-    p_wifi.add_argument("--best", default="", help="扫描并按信号选最佳已保存 AP 连接（SSID 关键字，逗号/空格分隔）")
+    p_wifi.add_argument(
+        "--connect",
+        default=None,
+        help="按 SSID 关键字连接已保存配置（如 CAMPUS；会优先挑信号最好的 AP；显式空串视为无效规则）",
+    )
+    p_wifi.add_argument(
+        "--best",
+        default=None,
+        help="扫描并按信号选最佳已保存 AP 连接（SSID 关键字，逗号/空格分隔）",
+    )
     p_wifi.add_argument("--scan", action="store_true", help="扫描附近 AP（SSID / BSSID / 信号 / 频段 / 信道 / 认证）")
     p_wifi.add_argument("--min-signal", type=int, default=0, help="连接/列表的最低信号百分比（默认 0）")
     p_wifi.add_argument("--no-prefer-5g", action="store_true", help="同信号时不优先 5GHz")
@@ -545,7 +553,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--watch",
         type=int,
         default=0,
-        help="每 N 秒持续采样，Ctrl+C 结束；配合 --json 时每行输出一条 JSON（NDJSON）",
+        help="每 N 秒持续采样（最小 5 秒；0=只采样一次，负数报参数错），Ctrl+C 结束；配合 --json 时每行输出一条 JSON（NDJSON）",
     )
     p_quality.set_defaults(func=cmd_quality)
 
@@ -715,6 +723,31 @@ def active_argv() -> list[str]:
     return list(sys.argv[1:])
 
 
+def _db_path_related(exc: BaseException) -> bool:
+    """异常是否发生在数据库路径上（审查 fix-regressions-5）。
+
+    只用来决定要不要补一句「数据库路径」提示，不再把任何 RuntimeError/OSError
+    都说成「数据库文件损坏」。命中条件：异常文本提到数据库（如 init_db 的
+    「数据库版本过高」、restore 的「数据库已还原，但旧 WAL 删不掉」），或
+    OSError 的 filename 就是 CAMPUSNET_DB 路径本身/其上级目录（如 mkdir 失败）。
+    """
+    if "数据库" in str(exc):
+        return True
+    filename = getattr(exc, "filename", None)
+    if not filename:
+        return False
+    try:
+        from pathlib import Path
+
+        from ..paths import db_path
+
+        failed = Path(str(filename)).resolve()
+        db = db_path().resolve()
+    except (OSError, ValueError, RuntimeError):
+        return False
+    return failed == db or failed in db.parents
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     raw = list(sys.argv[1:] if argv is None else argv)
@@ -723,17 +756,30 @@ def main(argv: list[str] | None = None) -> int:
         try:
             args = parser.parse_args(raw)
             return int(args.func(args))
-        except (sqlite3.DatabaseError, RuntimeError, OSError) as exc:
+        except sqlite3.DatabaseError as exc:
             # 审查 storage-config-11：库文件损坏时 Store() 抛裸的 DatabaseError，
             # 以前 CLI 直接甩 traceback。给一句话结论 + 恢复入口，退出码 1。
-            # 审查 review6 storage-config-7：库版本过高时 init_db 抛 RuntimeError、
-            # CAMPUSNET_DB 指向不可建路径时 mkdir 抛 OSError，同样按一行提示退 1。
             print(
                 f"数据库文件损坏或无法打开：{exc}\n"
                 "        若同目录下有 -wal / -shm 文件请一并保留（可能还能恢复）；"
                 "可先跑 doctor 看完整性结论，或用 `python utils/run.py db-restore <备份文件>` 从备份恢复。",
                 file=sys.stderr,
             )
+            return 1
+        except (RuntimeError, OSError) as exc:
+            # 审查 fix-regressions-5：review6 把 RuntimeError/OSError 也并进上面的
+            # 「数据库文件损坏」文案，导致 restore 已成功但清 WAL 失败、密钥权限
+            # 失败（KeyPermissionError）、其它命令的 OSError 全被误诊成库损坏并
+            # 指向 db-restore。现在只如实报异常类型与原文（退出码仍 1），仅当确实
+            # 发生在数据库路径上时补一句路径提示——不说损坏、不指向 db-restore。
+            print(f"错误：{type(exc).__name__}: {exc}", file=sys.stderr)
+            if _db_path_related(exc):
+                print(
+                    "        （这是数据库路径/文件相关错误：请检查 CAMPUSNET_DB 指向的路径"
+                    "是否存在且可写、或数据库版本是否高于当前支持版本；"
+                    "可先跑 doctor 看完整性结论。）",
+                    file=sys.stderr,
+                )
             return 1
     finally:
         _ACTIVE_ARGV[:] = []

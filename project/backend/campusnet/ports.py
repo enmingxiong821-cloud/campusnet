@@ -16,6 +16,15 @@ import socket
 _RESERVED = {0}
 
 
+class PortConfigError(OSError):
+    """监听地址/端口参数本身不合法，不是「端口被占用」（审查 cli-api-5）。
+
+    与端口冲突不同：换端口或关掉占用者都解决不了这类问题。serve 捕获它时只打印
+    错误原因，不再追加「换个端口启动 / 先关掉占用它的程序」的误导提示。
+    继承 OSError 以兼容既有调用方与测试的 `pytest.raises(OSError)`。
+    """
+
+
 def _family_for_host(host: str) -> int:
     """按监听地址选地址族：IPv6 字面量（含冒号）用 AF_INET6。
 
@@ -145,7 +154,7 @@ def resolve_ports(
     地址直接抛清晰的 OSError（serve 打印 [错误] 后退出 1），明确只支持 IPv4。
     """
     if _family_for_host(host) == socket.AF_INET6:
-        raise OSError(
+        raise PortConfigError(
             f"不支持 IPv6 监听地址 {host}：服务目前只支持 IPv4 监听"
             "（本机用 127.0.0.1，局域网用 0.0.0.0）"
         )
@@ -153,7 +162,7 @@ def resolve_ports(
     # 报出「端口 -1 已被占用，建议 --port 19」这种误导信息；入口先按范围拦住。
     for port in requested:
         if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
-            raise OSError(f"端口必须在 1–65535 之间：{port!r}")
+            raise PortConfigError(f"端口必须在 1–65535 之间：{port!r}")
     resolved: dict[int, int] = {}
     conflicts: dict[int, str] = {}
 

@@ -16,6 +16,7 @@ import json
 import os
 import platform
 import re
+import subprocess
 import sys
 import urllib.request
 from pathlib import Path
@@ -134,6 +135,40 @@ def asset_platform_key(asset_name: str) -> str:
     return "other"
 
 
+def _is_arm64(arch: str) -> bool:
+    """只有真正的 64 位 ARM（aarch64 / arm64）才算 arm64 资产候选。
+
+    审查 ops-platform-2：旧判断 `"arm" in arch` 把 armv7l / armv6l / armv8l
+    这类 32 位用户态也归进 arm64，update 会推荐并在树莓派 32 位系统上
+    下载跑不了的 linux-arm64 单文件。
+    """
+    return arch.startswith(("aarch64", "arm64"))
+
+
+def _darwin_on_apple_silicon() -> bool:
+    """x86_64 进程所在的 macOS 是不是 Apple Silicon 硬件（Rosetta 2）。
+
+    审查 ops-platform-6：Apple Silicon 上用 x86_64 解释器经 Rosetta 2 跑时
+    platform.machine() 是 x86_64，只看它会把机器判成 macos-x64，而 Release
+    没有 macos-x64 资产。用 sysctl 看硬件：
+    - sysctl.proc_translated == 1：当前进程正被 Rosetta 转译（硬件是 arm64）；
+    - hw.optional.arm64 == 1：硬件支持 arm64（Apple Silicon）。
+    都读不到（命令缺失 / 非 macOS / 超时）按「不是」处理，保持 macos-x64。
+    """
+    for key in ("sysctl.proc_translated", "hw.optional.arm64"):
+        try:
+            proc = subprocess.run(
+                ["sysctl", "-n", key],
+                capture_output=True,
+                timeout=5,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if proc.returncode == 0 and (proc.stdout or b"").strip() == b"1":
+            return True
+    return False
+
+
 def platform_key(platform_name: str | None = None, machine: str | None = None) -> str:
     """当前机器的平台键（用于从 Release 资产里挑可运行的预编译产物）。
 
@@ -141,19 +176,33 @@ def platform_key(platform_name: str | None = None, machine: str | None = None) -
     macos-arm64，update 会推荐并下载在本机跑不了的 arm64 单文件。现在按真实
     架构给键：没有对应资产的平台会得到 pick_asset -> None，CLI 如实提示
     「没有找到 <key> 的预编译资产」，而不是匹配到不保证能运行的产物。
+    审查 ops-platform-2：arm64 只认 aarch64 / arm64，32 位 ARM 与 32 位
+    Windows 不再映射到 64 位资产；审查 ops-platform-6：darwin 在 x86_64
+    解释器（Rosetta 2）下再查硬件，Apple Silicon 仍映射 macos-arm64。
     """
     system = (platform_name or sys.platform).lower()
     arch = (machine or platform.machine()).lower()
-    is_arm = "arm" in arch or "aarch64" in arch
     if system.startswith("win"):
-        return "windows-arm64" if is_arm else "windows-x64"
+        if _is_arm64(arch):
+            return "windows-arm64"
+        if arch in ("x86", "i386", "i686"):
+            # 32 位 Windows：没有对应的 Release 资产，别映射到 windows-x64。
+            return "windows-x86"
+        if arch.startswith("arm"):
+            # 32 位 ARM Windows（arm / armv7l）同样没有 windows-arm64 之外的资产。
+            return f"windows-{arch}"
+        return "windows-x64"
     if system == "darwin":
-        return "macos-arm64" if is_arm else "macos-x64"
-    if is_arm:
+        if _is_arm64(arch):
+            return "macos-arm64"
+        if arch in ("x86_64", "amd64", "x64") and _darwin_on_apple_silicon():
+            return "macos-arm64"
+        return "macos-x64"
+    if _is_arm64(arch):
         return "linux-arm64"
     if arch in ("x86_64", "amd64", "x64", ""):
         return "linux-x64"
-    # i686 / x86 / 其它 32 位或未知架构不映射到 linux-x64（x64 二进制跑不了）。
+    # i686 / x86 / armv7l 等其它 32 位或未知架构不映射到 64 位资产（跑不了）。
     return f"linux-{arch}"
 
 

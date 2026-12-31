@@ -20,6 +20,7 @@ import math
 import os
 import random
 import re
+import stat
 import threading
 from pathlib import Path
 from typing import Any
@@ -470,6 +471,22 @@ def scrub(text: str, *, secrets: tuple[str, ...] | list[str] = ()) -> str:
     if not config()["redact"]:
         return text
     return redact(text, secrets=secrets)
+
+
+def make_writable(path: Path | str) -> None:
+    """清掉只读位，让 wipe_file / rmtree 能处理只读临时文件（审查 security-surface-7）。
+
+    logging_setup 的过期截图清理与 dot1x 的临时 EAP XML 清理共用；失败只吞掉，
+    调用方按后续 wipe 的返回值决定是否告警。
+    """
+    target = Path(path)
+    try:
+        if os.name == "nt":
+            os.chmod(target, stat.S_IWRITE | stat.S_IREAD)
+        else:
+            os.chmod(target, 0o600)
+    except OSError:
+        pass
 
 
 def wipe_file(path: Path | str) -> bool:

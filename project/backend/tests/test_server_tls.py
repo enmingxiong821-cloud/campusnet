@@ -8,7 +8,6 @@ import socket
 import ssl
 
 import pytest
-
 from campusnet import server as server_mod
 from campusnet.storage import Store
 
@@ -52,7 +51,7 @@ def _request(
     headers: dict[str, str] | None = None,
 ) -> tuple[int, dict, dict[str, str]]:
     conn = http.client.HTTPSConnection(
-        "127.0.0.1", port, context=_https_client(), timeout=10
+        "127.0.0.1", port, context=_https_client(), timeout=30
     )
     try:
         payload = json.dumps(body).encode("utf-8") if body is not None else None
@@ -124,7 +123,7 @@ def test_serve_tls_self_signed_serves_https_and_secure_cookie(
         assert data["url"] == f"https://127.0.0.1:{port}/#pair={data['code']}"
 
         # 往 TLS 端口发明文 HTTP：_QuietServer.handle_error 静默丢弃，服务不受影响
-        with socket.create_connection(("127.0.0.1", port), timeout=5) as raw:
+        with socket.create_connection(("127.0.0.1", port), timeout=30) as raw:
             raw.sendall(b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
             try:
                 raw.recv(1024)

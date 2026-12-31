@@ -23,7 +23,9 @@ detection:
     - connect.rom.miui.com
     method: GET
   condition: selection | count() by host, src_ip > 20
-timeframe: 10m
+  # 审查 detection-audit-2：timeframe 属于 detection 段（与 selection/condition 同级），
+  # 写在规则顶层真实 Sigma 后端不会采用，10 分钟聚合窗口会丢失。
+  timeframe: 10m
 falsepositives:
 - Windows NCSI 在断网时高频重试（通常伴随 svchost，可用 UA 区分）
 - 网络排障期间的手工刷新

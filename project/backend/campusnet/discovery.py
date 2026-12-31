@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
 import socket
@@ -293,6 +294,15 @@ def detect_dns_hijack(hostname: str) -> str | None:
     # 少了这一句，seed 是回环时这里会凭空造出 http://127.0.0.1/ 去扫，
     # 于是调用方的红绿取决于那个端口有没有人应答——本机没有所以绿，CI 上有所以红。
     if host == "localhost" or host == "::1" or host.startswith("127."):
+        return None
+    # 审查 review7 login-protocols-8：IP 字面量（10.0.0.1 / 192.168.1.1 / [::1]）也没有
+    # 域名可被劫持——getaddrinfo 会原样取回自身，再被 _is_private_ipv4 判真，把用户直接
+    # 填 IP 的 seed 报成「DNS 劫持」并多扫一个根地址（与上面注释的口径相反）。
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
         return None
     try:
         infos = socket.getaddrinfo(host, None)

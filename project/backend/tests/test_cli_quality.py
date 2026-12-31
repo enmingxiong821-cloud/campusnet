@@ -177,7 +177,10 @@ def test_tune_fix_dry_run_text_json_and_dns_setting(
     payload = json.loads(capsys.readouterr().out)
     assert rc == 1 and [item["ok"] for item in payload] == [True, False]
 
-    # --dns 且非 dry-run：成功的目标网卡记进 settings，供 --restore 只恢复这个接口
+    # 审查 review7 monitor-concurrency-2：tune_dns_interface 只由 speedup.apply_fixes
+    # 在 tune 锁临界区内、DNS 全部成功后写入；CLI 自己不再无条件补写（锁 busy /
+    # unavailable 时写标记会让 restore 误发 source=dhcp）。这里验证 CLI 只把
+    # --dns 透传下去、不直接落 settings。
     monkeypatch.setattr(speedup, "dns_target_interface", lambda: "以太网")
     monkeypatch.setattr(
         speedup,
@@ -186,7 +189,7 @@ def test_tune_fix_dry_run_text_json_and_dns_setting(
     )
     rc = cli.main(["tune", "--fix", "--dns", "--no-elevate"])
     assert rc == 0
-    assert Store().get_setting("tune_dns_interface") == "以太网"
+    assert Store().get_setting("tune_dns_interface", "") == ""
 
 
 def test_tune_restore_uses_saved_dns_interface_and_json(

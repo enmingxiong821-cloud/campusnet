@@ -121,7 +121,9 @@ def call(
     for key, value in (headers or {}).items():
         req.add_header(key, value)
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        # tests-quality-1：本地 HTTP 请求的壁钟余量放大到 30s（原 10s 在全量跑时
+        # 会被偶发的 ~3s 回环停滞打穿）。
+        with urllib.request.urlopen(req, timeout=30) as resp:
             raw = resp.read().decode("utf-8")
             return resp.status, (json.loads(raw) if raw else {})
     except urllib.error.HTTPError as exc:
@@ -132,21 +134,49 @@ def call(
             return exc.code, {"raw": raw}
 
 
+_RAW_TIMEOUT = 15.0
+
+
 def _raw_response(port: int, request: bytes) -> tuple[bytes, bytes]:
-    with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
-        sock.sendall(request)
-        sock.settimeout(5)
-        data = b""
-        while True:
-            try:
-                chunk = sock.recv(65536)
-            except (TimeoutError, OSError):
-                break
-            if not chunk:
-                break
-            data += chunk
-            if len(data) > 200_000:
-                break
+    """原始 socket 发请求并读响应；超时/连接错误显式 fail，不静默当空响应。
+
+    review7 tests-quality-9：旧实现 ``except (TimeoutError, OSError): break`` 后返回
+    head=b''，慢回环时失败信息只剩 ``assert b" 400 " in b""``，分不清产品回归与本地超时。
+    review7 tests-quality-1：连接/读超时从 5s 放大到 15s，给全量跑时偶发的 ~3s
+    回环停滞留出余量。
+    """
+    started = time.monotonic()
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=_RAW_TIMEOUT) as sock:
+            sock.sendall(request)
+            sock.settimeout(_RAW_TIMEOUT)
+            data = b""
+            while True:
+                try:
+                    chunk = sock.recv(65536)
+                except TimeoutError as exc:
+                    elapsed = time.monotonic() - started
+                    pytest.fail(
+                        f"等待响应超时（{elapsed:.1f}s，已收到 {len(data)} 字节："
+                        f"{data[:200]!r}）: {exc}"
+                    )
+                except OSError as exc:
+                    elapsed = time.monotonic() - started
+                    pytest.fail(
+                        f"读取响应出错（{elapsed:.1f}s，已收到 {len(data)} 字节："
+                        f"{data[:200]!r}）: {exc}"
+                    )
+                if not chunk:
+                    break
+                data += chunk
+                if len(data) > 200_000:
+                    break
+    except (TimeoutError, OSError) as exc:
+        elapsed = time.monotonic() - started
+        pytest.fail(
+            f"连接/发送请求失败（{elapsed:.1f}s，请求 {request[:120]!r}）: "
+            f"{type(exc).__name__}: {exc}"
+        )
     head, _, body = data.partition(b"\r\n\r\n")
     return head, body
 
@@ -337,11 +367,12 @@ def test_non_loopback_first_request_short_timeout(
     port = httpd.server_address[1]
     try:
         started = time.monotonic()
-        with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
-            sock.settimeout(3)
+        with socket.create_connection(("127.0.0.1", port), timeout=30) as sock:
+            sock.settimeout(10)
             assert sock.recv(100) == b"", "静默连接应在首请求短时限后被服务端关闭"
         elapsed = time.monotonic() - started
-        assert elapsed < 2.0, elapsed
+        # tests-quality-1：上限乘 3（0.25s 短时限 + 回环偶发 ~3s 停滞仍有余量）
+        assert elapsed < 6.0, elapsed
     finally:
         httpd.shutdown()
         httpd.server_close()
@@ -557,6 +588,15 @@ def test_serve_tls_failure_message_lists_paths(
         b"Host:\r\n",
         b"Host: evil.example@127.0.0.1\r\n",
         b"Host: evil.example\\@127.0.0.1\r\n",
+        # review7 tests-quality-3：补齐 _host_header_valid 的 5 类拒绝分支
+        b"Host: [zz::1]\r\n",  # 非 IPv6 字符（正则不匹配）
+        b"Host: [1:2:3:4:5:6:7:8:9]\r\n",  # 形似 IPv6 但 ipaddress 解析失败
+        b"Host: " + b"a" * 254 + b"\r\n",  # hostname 超过 253
+        b"Host: a..b\r\n",  # 空 label
+        b"Host: .\r\n",  # 去掉尾点后为空
+        b"Host: 999.999.999.999\r\n",  # 全数字但不是合法 IPv4
+        b"Host: 127.0.0.1:0\r\n",  # 端口 0
+        b"Host: 127.0.0.1:65536\r\n",  # 端口超出 65535
     ],
 )
 def test_http11_invalid_host_header_returns_400(api: _Api, host_block: bytes) -> None:
@@ -575,6 +615,46 @@ def test_http11_valid_host_header_still_works(api: _Api) -> None:
             b"GET /api/health HTTP/1.1\r\n" + host + b"Connection: close\r\n\r\n",
         )
         assert b" 200 " in head.split(b"\r\n", 1)[0], (host, head)
+
+
+def test_account_payload_endpoint_fallback_400_for_empty_host_url(
+    auth_api: _Api, store: Store
+) -> None:
+    """review7 tests-quality-3：validate_account 放行但 _endpoint_of 判空的空主机 URL。
+
+    ``http://:8080/x`` 有 scheme 与 netloc，credentials.validate_account 返回 None；
+    而 _endpoint_of 解析出的端点是空串，server._account_from_payload 必须按 400 兜底
+    拒绝（POST 建号与 PUT 改号都不落库）。
+    """
+    payload = {
+        "name": "空主机",
+        "portal_url": "http://:8080/x",
+        "username": "u",
+        "password": "p",
+    }
+    status, data = call(f"{auth_api}/api/accounts", "POST", payload, token=TOKEN)
+    assert status == 400, data
+    assert "门户地址" in data["error"]
+    assert all(acc.name != "空主机" for acc in store.list_accounts())
+
+    status, created = call(
+        f"{auth_api}/api/accounts",
+        "POST",
+        {**payload, "name": "正常", "portal_url": "http://10.20.30.40:8080/eportal/index.jsp"},
+        token=TOKEN,
+    )
+    assert status == 201, created
+    acc_id = created["id"]
+    status, data = call(
+        f"{auth_api}/api/accounts/{acc_id}",
+        "PUT",
+        {"portal_url": "http://:8080/x"},
+        token=TOKEN,
+    )
+    assert status == 400, data
+    assert "门户地址" in data["error"]
+    saved = store.get_account(acc_id)
+    assert saved is not None and saved.portal_url == "http://10.20.30.40:8080/eportal/index.jsp"
 
 
 # -------------------------------------------- cli-api-4
@@ -641,7 +721,7 @@ def test_progress_latest_honours_account_id(api_env, store: Store) -> None:  # n
 @pytest.mark.parametrize("method", ["PATCH", "TRACE"])
 def test_patch_and_trace_return_json_405(api: _Api, method: str) -> None:
     """审查 cli-api-9：PATCH / TRACE 返回契约定下的 JSON 405 + Allow。"""
-    conn = http.client.HTTPConnection("127.0.0.1", _port_of(api), timeout=10)
+    conn = http.client.HTTPConnection("127.0.0.1", _port_of(api), timeout=30)
     try:
         body = b"{}" if method == "PATCH" else None
         headers = {"Content-Type": "application/json"} if method == "PATCH" else {}

@@ -76,24 +76,28 @@ def test_p2_38_mobile_tables_are_scrollable() -> None:
         "ddnsResult",
         "powerPrepResult",
     ]
-    # 取 @media(max-width:640px) 段里的 overflow-x 声明集合
+    # 审查 review7 frontend-web-1：横向滚动/最小表宽必须对所有宽度生效（641–860px 的
+    # iPad 竖屏/窄窗同样会被 .panel 的 overflow:hidden 裁掉操作列），不能再只写在
+    # @media(max-width:640px) 里。取媒体查询之前的全局 CSS 段检查。
     media = re.search(
         r"@media\(max-width:640px\)\{(.*?)\n  \}", src, re.S
     )
     assert media, "找不到移动端媒体查询段"
-    block = media.group(1)
-    assert "#accountTable,#wakePlanList,#deviceList,#eventList{overflow-x:auto}" in block
+    global_css = src[: media.start()]
+    assert "#accountTable,#wakePlanList,#deviceList,#eventList{overflow-x:auto}" in global_css
     # 审查 tests-quality-11：每个容器必须出现在自己的规则里并带 overflow-x:auto，
     # 不能再拿「块里任意一处有 overflow-x:auto」当全局通过条件。
     for cid in containers:
         assert re.search(
-            rf"#{cid}(?:,[^{{}}]*)?\{{[^}}]*overflow-x:auto", block
+            rf"#{cid}(?:,[^{{}}]*)?\{{[^}}]*overflow-x:auto", global_css
         ), f"缺少 #{cid} 的横向滚动规则"
     # 新表格要有下限宽度，避免被压成换行竖条
     assert re.search(
-        r"#failoverResult table(?:,[^{}]*)?\{[^}]*min-width:480px", block
+        r"#failoverResult table(?:,[^{}]*)?\{[^}]*min-width:480px", global_css
     ), "#failoverResult table 缺少 min-width:480px"
-    assert "min-width:480px" in block
+    assert "min-width:480px" in global_css
+    # 手机专属项仍留在媒体查询里
+    assert "#accountTable th:nth-child(3),#accountTable td:nth-child(3){display:none}" in media.group(1)
 
 
 # ---------------------------------------------------------------- P2-39

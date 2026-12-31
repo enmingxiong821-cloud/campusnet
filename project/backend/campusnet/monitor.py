@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import re
 import threading
 import time
@@ -90,6 +91,44 @@ QUALITY_LOCK_TIMEOUT = 30.0
 # （per-Monitor 内存字段会让告警阈值被拆成两份，审查 monitor-concurrency-6）。
 QUALITY_LOW_STREAK_KEY = "quality_low_streak"
 QUALITY_ALERTED_KEY = "quality_alerted"
+# 审查 monitor-concurrency-7：后台质量采样的节流时刻（epoch 秒）落 settings，
+# 供服务端/CLI 两个进程共享同一「最近一次采样」基准；拿到采样锁后再复查，
+# 未到期返回 skipped=throttled，不重复采样、不双计 streak。
+QUALITY_LAST_KEY = "quality_sample_last"
+
+
+def _accepts_kwarg(fn: Any, name: str) -> bool:
+    """fn 是否接受关键字参数 name（含 **kwargs）；注入的旧测试桩常没新参数。"""
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(
+        p.name == name or p.kind is inspect.Parameter.VAR_KEYWORD for p in params
+    )
+
+
+def _quality_last_sample_at(store: Any) -> float:
+    """读最近一次质量采样时刻（epoch 秒）；缺失 / 脏值按 0（从未采过）。"""
+    try:
+        raw = store.get_setting(QUALITY_LAST_KEY, 0)
+    except Exception:  # noqa: BLE001 - 读不到设置按从未采过处理
+        return 0.0
+    if isinstance(raw, bool):
+        return 0.0
+    try:
+        return float(raw or 0)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+
+
+def _quality_throttled(last: float, gap: int, now: float | None = None) -> bool:
+    """距上次质量采样 last 是否还在 gap 秒的节流窗口内；墙钟回拨按已过期。"""
+    if not last or gap <= 0:
+        return False
+    stamp = time.time() if now is None else now
+    return 0 <= stamp - last < gap
+
 
 # 门户会话查询的超时。比登录短：它只是给「探活失败」补一个判据，
 # 卡太久会拖住整轮检测。
@@ -446,6 +485,10 @@ class Monitor:
         # 冷却 / 每日登录上限期间的事件去重：account_id -> (kind, bucket)。
         # 同一状态同一档位只写一次 warning（审查 monitor-concurrency-3）。
         self._deferred_announced: dict[int, tuple[str, int]] = {}
+        # 门户会话存在但探活失败（portal_session UNKNOWN）的告警去重：
+        # (account_id, 状态指纹, 日期)。该状态可持续多轮（升级后 5 秒一轮），
+        # 同一状态每天只写一条 warning，避免刷满事件表（审查 monitor-concurrency-3）。
+        self._portal_session_announced: set[tuple[int, str, str]] = set()
         # 连续 UNKNOWN 轮数：门户说「有会话」但连通一直没确认时，
         # 超过阈值切到 retry_interval 复核，避免长期停在常规节奏里干等。
         self._unknown_rounds = 0
@@ -709,31 +752,45 @@ class Monitor:
                 watcher.close()
             self.running_loop = False
 
-    def _maybe_sample_quality(self) -> None:
-        """按 quality_interval 节流采样网络质量；关闭时什么都不做。"""
+    def _maybe_sample_quality(self) -> dict[str, Any] | None:
+        """按 quality_interval 节流采样网络质量；关闭时什么都不做。
+
+        审查 monitor-concurrency-7：节流判断与写入都要在采样锁内完成——下面只是
+        锁外快路径（本进程内存里的 monotonic 节流），真正的跨进程复查在
+        sample_quality 的 _quality_sample_guard 临界区里读 settings 的
+        quality_sample_last；另一进程刚采过时返回 skipped=throttled。
+        """
         if not bool(self.store.get_setting("quality_enabled", DEFAULT_QUALITY_ENABLED)):
-            return
+            return None
         # 审查 P3-22：没有启用账号时不做后台质量采样（默认网关/canary 采样
         # 对空配置没有意义，只是定期白耗 ipconfig/HTTP 开销）。
         if not self.store.list_accounts(enabled_only=True):
-            return
+            return None
         gap = max(5, _int_setting(self.store, "quality_interval", DEFAULT_QUALITY_INTERVAL))
         now = time.monotonic()
         if self._quality_last_at and now - self._quality_last_at < gap:
-            return
+            return None
         if self._stop.is_set():
-            return
-        result = self.sample_quality(stop=self._stop)
+            return None
+        kwargs: dict[str, Any] = {"stop": self._stop}
+        # 旧测试桩可能只收 stop：仅当真实方法签名接受 throttle 时才传。
+        if _accepts_kwarg(self.sample_quality, "throttle"):
+            kwargs["throttle"] = True
+        result = self.sample_quality(**kwargs)
         # 审查 monitor-concurrency-2：采样被 stop 打断（返回 None 且停止标志已置位）
         # 时不推进节流时间，否则停止→启动后质量采样会被白挡一个 quality_interval。
         if result is not None or not self._stop.is_set():
             self._quality_last_at = now
+        return result
 
-    def sample_quality(self, stop: Any = None) -> dict[str, Any] | None:
+    def sample_quality(
+        self, stop: Any = None, *, throttle: bool = False
+    ) -> dict[str, Any] | None:
         """采样一次网络质量：入库、更新 last_quality、按阈值写告警事件与通知。
 
         手动调用（POST /api/quality/sample、campusnet quality）不受节流与
-        quality_enabled 限制；后台循环走 _maybe_sample_quality。
+        quality_enabled 限制：throttle 默认 False；后台循环 _maybe_sample_quality
+        传 throttle=True，拿到采样锁后再按共享节流键复查（审查 monitor-concurrency-7）。
         审查 monitor-concurrency-2：与后台定时采样共用一把进程内互斥锁
         （_QUALITY_SAMPLE_LOCK，与 usage._SAMPLE_LOCK 同形）；并发触发时后到者
         直接返回 skipped=busy，不再并行采同一低质量窗口、把 streak 双计与
@@ -747,6 +804,16 @@ class Monitor:
                 return {"ok": True, "skipped": "busy"}
             if status == "stopped":
                 return None
+            # 审查 monitor-concurrency-7：等跨进程锁期间另一进程可能刚采完并写了
+            # 共享节流键——拿到锁后、采样前再复查一次，未到期直接 skipped=throttled。
+            if throttle:
+                gap = max(
+                    5, _int_setting(self.store, "quality_interval", DEFAULT_QUALITY_INTERVAL)
+                )
+                if _quality_throttled(
+                    _quality_last_sample_at(self.store), gap, time.time()
+                ):
+                    return {"ok": True, "skipped": "throttled"}
             try:
                 from . import quality as quality_mod
 
@@ -766,6 +833,7 @@ class Monitor:
                 self.store.add_quality_sample(data)
                 self.last_quality = data
                 self._handle_quality_alert(data)
+                self._mark_quality_sampled()
                 return data
             except Exception as exc:  # noqa: BLE001 - 质量采样失败不能拖垮监控
                 self._safe_add_event(
@@ -773,7 +841,21 @@ class Monitor:
                     level="error",
                     stage="quality",
                 )
+                # 审查 monitor-concurrency-7：失败尝试也记入共享节流时刻，避免
+                # 另一进程/下一轮立刻重试把异常路径变成高频打点。
+                self._mark_quality_sampled()
                 return None
+
+    def _mark_quality_sampled(self) -> None:
+        """记录最近一次质量采样完成时刻（epoch 秒）供两进程共享节流。
+
+        审查 monitor-concurrency-7：写在 _quality_sample_guard 临界区内（由
+        sample_quality 调用），成功与失败都更新；被 stop 打断不更新。
+        """
+        try:
+            self.store.set_setting(QUALITY_LAST_KEY, float(time.time()))
+        except Exception:  # noqa: BLE001 - 写节流键失败不影响本次采样
+            pass
 
     def _load_quality_state(self) -> tuple[int, bool]:
         """读共享的连续低分计数与已告警标志（审查 monitor-concurrency-6）。
@@ -858,15 +940,20 @@ class Monitor:
         窗口内一旦全部放行就退回 interval。
         审查 monitor-concurrency-3：deferred_wait>0 表示本轮有账号在凭据冷却里
         等待（剩余秒数），按常规间隔等待，冷却快到期时提前醒来重试。
+        审查 monitor-concurrency-4：deferred_wait 只在「整轮都放行（含 deferred /
+        未确认 / 暂停）」时按常规节奏等；本轮同时有失败账号（all_ok=False）时
+        仍按 retry_interval（热身期 warmup_interval）尽快重试，deferred_wait 只
+        作为上限（冷却更早到期时提前醒来），不再把掉线重试拉长成整个 interval。
         """
         in_warmup = (time.monotonic() - started_at) < self.warmup_seconds
+        if not all_ok:
+            base = float(self.warmup_interval) if in_warmup else float(self.retry_interval)
+            if deferred_wait > 0:
+                base = min(base, float(deferred_wait))
+            return max(1.0, base)
         if deferred_wait > 0:
             base = float(self.warmup_interval) if in_warmup else float(self.interval)
             return max(1.0, min(base, float(deferred_wait)))
-        if in_warmup and not all_ok:
-            return float(self.warmup_interval)
-        if not all_ok:
-            return float(self.retry_interval)
         return float(self.interval)
 
     def _dispatch_wake_plans(self) -> None:
@@ -1493,6 +1580,34 @@ class Monitor:
         self._deferred_announced[account_id] = key
         return True
 
+    def _portal_session_event_needed(
+        self, account_id: int, check: Any, auth_detail: str
+    ) -> bool:
+        """门户会话存在但探活失败（portal_session UNKNOWN）的 warning 去重。
+
+        审查 monitor-concurrency-3：该状态会持续多轮（连续 UNKNOWN_ESCALATE_AFTER
+        轮后还升级成 retry_interval 轮询），每轮两条 warning 会把 2000 条事件表
+        很快刷满。按 (账号, 探活 status/detail + 门户复核说明组成的指纹, 日期)
+        去重，只在状态变化或每天首次写一条（同 _wifi_announced / _quiet_announced）。
+        """
+        fingerprint = (
+            f"{getattr(check, 'status', '')}|{getattr(check, 'detail', '')}|{auth_detail}"
+        )[:200]
+        key = (int(account_id), fingerprint, time.strftime("%Y-%m-%d"))
+        if key in self._portal_session_announced:
+            return False
+        if len(self._portal_session_announced) > 256:
+            self._portal_session_announced.clear()
+        self._portal_session_announced.add(key)
+        return True
+
+    def _portal_session_clear_announced(self, account_id: int) -> None:
+        """账号恢复在线或门户确认无会话后清掉旧指纹，下次故障重新告警一次。"""
+        if self._portal_session_announced:
+            self._portal_session_announced = {
+                key for key in self._portal_session_announced if key[0] != account_id
+            }
+
     def _probe_account(self, probe_url: str, timeout: float = 5.0) -> Any:
         """按账号配置探活；后台循环里把停止事件传进多目标探活循环。"""
         stop = self._loop_stop_event()
@@ -1678,6 +1793,7 @@ class Monitor:
             if self._is_loop_thread():
                 self._session_keepalive(account)
             self._deferred_announced.pop(account.id, None)
+            self._portal_session_clear_announced(account.id)
             self.emit_progress(account, "done", "网络已放行，无需登录")
             outcome = CheckOutcome(
                 account.id, account.name, True, STATE_ONLINE, "网络已放行", check.detail
@@ -1717,14 +1833,6 @@ class Monitor:
             # 这两类等待状态的事件统一在下面的冷却/上限分支按档位去重写一次。
             deferred_gate = None if forced else self._deferred_gate(account)
             self.store.set_state(account.id, STATE_OFFLINE)
-            if deferred_gate is None:
-                self._safe_add_event(
-                    f"{account.name}: 探活失败 {check.status} - {check.detail}",
-                    level="warning",
-                    stage="probe",
-                    state=STATE_OFFLINE,
-                    account_id=account.id,
-                )
 
             # 探活失败先别急着认定掉线。canary 地址在校园网里常年被墙、被 CDN 拦，
             # 拿门户自己的会话表复核一次，能挡掉绝大多数假掉线 ——
@@ -1753,15 +1861,33 @@ class Monitor:
                     reason=UNKNOWN_REASON_PORTAL_SESSION,
                 )
                 self.store.set_state(account.id, STATE_UNKNOWN)
+                # 审查 monitor-concurrency-3：同一 portal_session 状态可能持续多轮
+                # （连续 3 轮后升级成 5 秒轮询），按 (账号, 状态指纹, 日期) 去重后
+                # 只写一条；探活失败 warning 也延后到确认不是 portal_session 再写，
+                # 避免同一轮连写两条。
+                if self._portal_session_event_needed(account.id, check, auth_detail):
+                    self._safe_add_event(
+                        f"{account.name}: 门户会话存在，跳过重复登录；探活失败（{check.status}）— {auth_detail}",
+                        level="warning",
+                        stage="portal_state",
+                        state=STATE_UNKNOWN,
+                        account_id=account.id,
+                    )
+                return outcome
+            # 审查 monitor-concurrency-3：确定不走 portal_session 分支后，再写
+            # 「探活失败」warning（冷却/日限等待仍由后面的分支按档位去重写一次）。
+            if deferred_gate is None:
                 self._safe_add_event(
-                    f"{account.name}: 门户会话存在，跳过重复登录；探活失败（{check.status}）— {auth_detail}",
+                    f"{account.name}: 探活失败 {check.status} - {check.detail}",
                     level="warning",
-                    stage="portal_state",
-                    state=STATE_UNKNOWN,
+                    stage="probe",
+                    state=STATE_OFFLINE,
                     account_id=account.id,
                 )
-                return outcome
             if auth_ok is False:
+                # 门户确认没有会话：portal_session 状态已结束，清掉旧指纹，
+                # 下次再遭遇「门户有会话但探活失败」重新告警一次。
+                self._portal_session_clear_announced(account.id)
                 self.emit_progress(account, "offline", f"门户确认无会话（{auth_detail}）")
             else:
                 self.emit_progress(
@@ -1996,6 +2122,7 @@ class Monitor:
             with self._cooldown_lock:
                 self._credential_cooldown.pop(account.id, None)
             self._deferred_announced.pop(account.id, None)
+            self._portal_session_clear_announced(account.id)
             state = STATE_LOGGED_IN if network_confirmed else STATE_OFFLINE
             self.store.set_state(account.id, state)
             return CheckOutcome(
@@ -2292,6 +2419,9 @@ class Monitor:
             "headless": self.headless,
             "checking": self.running,
             "last_results": self.last_results,
+            # 审查 review7 frontend-web-3：内容相同的连续轮次靠时间戳区分；
+            # 前端 refresh() 见到它变化就推进结果代数。
+            "last_results_at": self.last_results_at,
             "last_quality": self.last_quality,
         }
 

@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import inspect
 import math
 import threading
 import time
@@ -49,6 +50,43 @@ def _sample_lock_path(store: Any) -> Path | None:
         return None
     path = Path(str(db))
     return path.with_name(path.name + ".usage.lock")
+
+
+def _accepts_kwarg(fn: Any, name: str) -> bool:
+    """fn 是否接受关键字参数 name（含 **kwargs）；注入的旧测试桩常没新参数。"""
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(
+        p.name == name or p.kind is inspect.Parameter.VAR_KEYWORD for p in params
+    )
+
+
+def _last_sample_at(store: Store) -> float:
+    """读后台用量采样的节流键（epoch 秒）；缺失 / 脏值按 0（从未采过）。
+
+    审查 storage-config-7 / monitor-concurrency-9 的口径保持：bool、超大整数
+    （10**400，float() 抛 OverflowError）等脏值一律按 0 处理，不抛异常。
+    """
+    try:
+        raw = store.get_setting(SAMPLE_LAST_KEY, 0)
+    except Exception:  # noqa: BLE001 - 读不到设置按从未采过处理
+        return 0.0
+    if isinstance(raw, bool):
+        return 0.0
+    try:
+        return float(raw or 0)
+    except (TypeError, ValueError, OverflowError):
+        return 0.0
+
+
+def _throttled(last: float, interval: int, now: float | None = None) -> bool:
+    """距上次采样 last 是否还在 interval 秒的节流窗口内；墙钟回拨按已过期。"""
+    if not last or interval <= 0:
+        return False
+    stamp = time.time() if now is None else now
+    return 0 <= stamp - last < interval
 
 
 @contextmanager
@@ -288,10 +326,12 @@ def thresholds(store: Store) -> dict[str, float]:
 
 
 def _previous_int(previous: dict[str, Any] | None, key: str) -> int | None:
-    """上一条采样里某字段的整数值；字段缺失或为 NULL（离线样本）时返回 None。
+    """上一条采样里某字段的整数值；字段缺失或为 NULL 时返回 None。
 
-    审查 storage-config-3：上一条离线样本的 user_balance/sum_bytes 是 NULL，
-    不能当成「首次」重新触发一次告警，也不能参与越界比较——直接跳过本次触发。
+    审查 monitor-concurrency-5：``_finish_sample`` 传进来的基准由
+    ``_previous_baseline`` 回扫最近一条该字段非 NULL 的样本拼出，所以正常
+    落库路径不会再拿到 NULL；这里对显式传入的 NULL 字段仍按「无值」返回 None
+    （evaluate_alerts 不拿它做越界比较）。
     """
     if not isinstance(previous, dict):
         return None
@@ -301,14 +341,45 @@ def _previous_int(previous: dict[str, Any] | None, key: str) -> int | None:
     return value
 
 
+def _previous_baseline(
+    store: Store, account_id: int, limit: int = 2000
+) -> dict[str, Any] | None:
+    """取该账号的告警基准：每个字段各自回扫最近一条非 NULL 的值（审查 monitor-concurrency-5）。
+
+    上一条采样若是离线样本，user_balance / sum_bytes 落的是 NULL：旧实现直接拿
+    这一行当基准，evaluate_alerts 跳过跨阈值判断；而紧接着的下一轮前值已经是
+    当前低值（不再满足跨越条件），「高 → 离线 → 低」这次跨越就永久丢失了。
+    这里逐字段往更早的样本回扫，离线样本不打断基线；账号没有可用基线时返回 None
+    （等同首次采样，照旧触发一次）。存储层的 latest_usage_sample 不在本组可改范围，
+    等价语义落在这里。
+    """
+    try:
+        rows = store.list_usage_samples(account_id=account_id, limit=limit)
+    except Exception:  # noqa: BLE001 - 基准读不到按首次处理
+        return None
+    if not rows:
+        return None
+    baseline: dict[str, Any] = {}
+    for key in ("user_balance", "sum_bytes"):
+        for row in rows:
+            value = row.get(key)
+            if isinstance(value, bool) or not isinstance(value, int):
+                continue
+            baseline[key] = value
+            break
+    return baseline or None
+
+
 def evaluate_alerts(
     store: Store, item: dict[str, Any], previous: dict[str, Any] | None = None
 ) -> list[dict[str, Any]]:
     """阈值告警只在「跨过阈值」时触发一次：上次高于、这次不高于。
 
     没有上一条采样时视为首次，照样触发一次；否则第一次采样永远不告警，
-    用户可能一直不知道余额见底。上一条存在但对应字段为 NULL（例如离线样本）
-    时不触发，等下一次有值的采样再判断（审查 storage-config-3）。
+    用户可能一直不知道余额见底。审查 monitor-concurrency-5：``_finish_sample``
+    用 ``_previous_baseline`` 逐字段回扫最近一条非 NULL 的样本作 previous，
+    离线样本（NULL）不再吞掉「高 → 离线 → 低」这次跨越；直接调用时 previous
+    里显式给 NULL 的字段仍按无基准处理，不触发。
     """
     if not item.get("ok") or not item.get("online"):
         return []
@@ -368,7 +439,9 @@ def _finish_sample(store: Store, items: list[dict[str, Any]]) -> dict[str, Any]:
         if not aid:
             continue
         try:
-            previous[aid] = store.latest_usage_sample(aid)
+            # 审查 monitor-concurrency-5：基准逐字段回扫最近一条非 NULL 的样本，
+            # 上一条是离线样本（NULL）时不再吞掉「高 → 离线 → 低」这次跨越。
+            previous[aid] = _previous_baseline(store, aid)
             store.add_usage_sample(aid, item)
             saved += 1
         except Exception as exc:  # noqa: BLE001 - 单账号坏数据不能拖垮整批
@@ -510,45 +583,58 @@ def maybe_sample(
     再等一个 6 秒超时，检测循环被拖垮，采样也永远等不到「成功」。
     stop（threading.Event 或 None）置位后不再采样、不写节流键和事件
     （审查 monitor-concurrency-3）。
+    审查 monitor-concurrency-7：节流判断原先在跨进程锁之外，两进程同时到期时
+    后到者等锁成功后会再采一次、双写样本并覆写节流键。现在拿锁后再读一次
+    节流键（锁内复查），未到期直接返回 skipped=throttled；节流键也在锁内写。
     """
     interval = sample_interval(store)
     if interval <= 0:
         return {"ok": True, "skipped": "disabled", "items": []}
     if stop is not None and stop.is_set():
         return {"ok": True, "skipped": "stopped", "items": []}
+    # 锁外快路径：绝大多数轮次在这里就被节流挡住，不必进锁。
     now = time.time()
-    try:
-        last = float(store.get_setting(SAMPLE_LAST_KEY, 0) or 0)
-    except (TypeError, ValueError, OverflowError):
-        # 审查 storage-config-7：存量超大整数（10**400）float() 抛 OverflowError，
-        # 与类型错误一样按 0 处理，避免每轮被外层吞掉、自动采样永久停摆。
-        last = 0.0
     # 审查 monitor-concurrency-9：墙钟被 NTP/手动回拨后 now - last 为负，旧写法
     # `< interval` 恒成立，采样会静默停摆到时钟追上。负差值视为已过期立即放行。
-    if last and 0 <= now - last < interval:
+    if _throttled(_last_sample_at(store), interval, now):
         return {"ok": True, "skipped": "throttled", "items": []}
-    if stop is not None:
-        result = sample_enabled(store, timeout=timeout, stop=stop)
-    else:
-        result = sample_enabled(store, timeout=timeout)
-    # 审查 monitor-concurrency-2：节流键等采样真正执行后再写。采样被 stop 打断
-    # （skipped=stopped）或另一个采样正在进行（skipped=busy）时若已记账，停止→启动
-    # 后自动用量采样会被白挡整整一个周期（默认 30 分钟）。
-    if result.get("skipped") not in ("stopped", "busy"):
-        try:
-            store.set_setting(SAMPLE_LAST_KEY, now)
-        except Exception:  # noqa: BLE001 - 写节流时间失败也要继续这一次采样
-            pass
-    if result.get("error"):
-        try:
-            store.add_event(
-                f"定时用量采样失败：{result['error']}",
-                level="warning",
-                stage="usage",
-            )
-        except Exception:  # noqa: BLE001 - 写事件失败不影响检测
-            pass
-    return result
+    with _sample_guard(store, stop) as (status, detail):
+        if status == "stopped":
+            return {"ok": True, "skipped": "stopped", "items": []}
+        if status == "busy":
+            return {"ok": True, "skipped": "busy", "items": []}
+        if status == "unavailable":
+            return {"ok": False, "skipped": "unavailable", "items": [], "error": detail}
+        # 审查 monitor-concurrency-7：等待跨进程锁期间另一进程可能刚好采完并
+        # 写了节流键——拿到锁后必须复查，未到期就不再采一次。
+        now = time.time()
+        if _throttled(_last_sample_at(store), interval, now):
+            return {"ok": True, "skipped": "throttled", "items": []}
+        # 同线程重入 _sample_guard 由 depth 放行；旧测试桩可能没收 stop 关键字。
+        if stop is not None and _accepts_kwarg(sample_enabled, "stop"):
+            result = sample_enabled(store, timeout=timeout, stop=stop)
+        else:
+            result = sample_enabled(store, timeout=timeout)
+        # 审查 monitor-concurrency-2：节流键等采样真正执行后再写。采样被 stop 打断
+        # （skipped=stopped）或另一个采样正在进行（skipped=busy）时若已记账，停止→启动
+        # 后自动用量采样会被白挡整整一个周期（默认 30 分钟）。
+        # 审查 monitor-concurrency-7：写入移到锁内，等锁的另一个进程不会在
+        # 「采样完 → 写节流键」的窗口里抢先再采一次。
+        if result.get("skipped") not in ("stopped", "busy", "throttled"):
+            try:
+                store.set_setting(SAMPLE_LAST_KEY, now)
+            except Exception:  # noqa: BLE001 - 写节流时间失败也要继续这一次采样
+                pass
+        if result.get("error"):
+            try:
+                store.add_event(
+                    f"定时用量采样失败：{result['error']}",
+                    level="warning",
+                    stage="usage",
+                )
+            except Exception:  # noqa: BLE001 - 写事件失败不影响检测
+                pass
+        return result
 
 
 def _today_start(now: float | None = None) -> str:

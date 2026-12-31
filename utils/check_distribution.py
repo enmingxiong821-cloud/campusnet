@@ -1,17 +1,19 @@
-"""检查拟分发源码或实际发布目录中的敏感内容。
+"""检查拟分发源码、暂存区内容或实际发布目录中的敏感内容。
 
---repo 只扫描将进入发布包的源码；--root 扫描已收集的发布目录。
-报告仅打印文件名和规则名，不把命中的凭据值写入 CI 日志。
+--repo 只扫描将进入发布包的源码；--root 扫描已收集的发布目录；--staged 读 git 索引
+（暂存区）里的内容而非工作区（dev-process-4）；--history 逐提交扫描 git 历史新增行
+（dev-process-2）。报告仅打印文件名和规则名，不把命中的凭据值写入 CI 日志。
 """
 
 from __future__ import annotations
 
 import argparse
+import ast
 import re
 import subprocess
 from pathlib import Path
 
-SENSITIVE_NAMES = {"config.json", ".env", ".campusnet_obf.key", ".coverage", "key.properties"}
+SENSITIVE_NAMES = {"config.json", ".env", ".campusnet_obf.key", ".coverage", "key.properties", "nul"}
 #: 入库红线目录（CONTRIBUTING / AGENTS 的清单与 .gitignore 同口径）。.gitignore 只能
 #: 挡住普通 git add，git add -f 或 cp -r 会把它们带进分发树；扫描时按路径分量一律
 #: 当作敏感文件名拦下，不再只靠文档自觉（dev-process-3）。
@@ -20,10 +22,13 @@ SENSITIVE_SUFFIXES = (
     ".db",
     ".db-wal",
     ".db-shm",
+    ".db-journal",
     ".key",
+    ".pem",
     ".api-token",
     ".log",
     ".lock",
+    ".bak",
     # dev-process-6：与 release.yml「校验包内无凭据」及 CONTRIBUTING 入库红线同口径。
     # .jks/.keystore 是签名密钥库本身，key.properties 里是它的口令（已在上面的
     # SENSITIVE_NAMES），*.apk/*.aab 是移动端构建产物——都不该出现在仓库或分发包里。
@@ -32,6 +37,16 @@ SENSITIVE_SUFFIXES = (
     ".apk",
     ".aab",
 )
+#: storage.py restore_database 会把旧旁挂文件改名为 `{side}.old-{token}`（token 为
+#: 随机 hex），token 长度不定，只能用后缀 + 正则认（storage-config-5）。
+DB_SIDECAR_OLD = re.compile(r"\.db-(?:wal|shm|journal)\.old-[0-9a-z]+$")
+#: .gitignore 声明「只能留本地」的敏感路径（dev-process-1）：
+#: - database/tls/：serve --tls 生成的自签证书与私钥（含 key.pem）；
+#: - doc/网络详情-*.md：本机排查快照，含真实 MAC、校园内网地址/网关、门户地址与 SSID。
+#: .gitignore 只挡普通 git add，git add -f 之后必须由扫描器按敏感路径拦下。
+SENSITIVE_TLS_DIR = ("database", "tls")
+SNAPSHOT_DOC_PREFIX = "网络详情-"
+SNAPSHOT_DOC_DIR = "doc"
 #: 依赖锁文件必须入库（.gitignore 那边也是这个口径，所以只忽略 database/*.lock
 #: 而不是 *.lock），可它们的名字又都落在 `.lock` 后缀上。内容是包管理器从公开
 #: 仓库生成的包名、版本与哈希，写不进本机的凭据，所以按名字豁免。
@@ -144,10 +159,28 @@ DISTRIBUTION_DOC = frozenset(
 LOCAL_PATTERN_EXEMPT = frozenset({"CHANGELOG.md"})
 
 
+def _is_sensitive_path(relative: Path) -> bool:
+    """dev-process-1：.gitignore 声明只留本地的敏感路径（git add -f 能绕过忽略）。"""
+    parts = relative.parts
+    if len(parts) >= 2 and parts[:2] == SENSITIVE_TLS_DIR:
+        return True
+    return (
+        len(parts) == 2
+        and parts[0] == SNAPSHOT_DOC_DIR
+        and parts[1].startswith(SNAPSHOT_DOC_PREFIX)
+        and parts[1].endswith(".md")
+    )
+
+
 def is_distribution_source(relative: Path) -> bool:
     parts = relative.parts
     if not parts:
         return False
+    # dev-process-1：git add -f 强制加入的敏感路径（database/tls/、doc/网络详情-*.md）
+    # 与 nul 也要进 --repo 扫描面，否则 is_distribution_source=False 会让它们绕过
+    # scan_file 的敏感文件名规则（扫描时按敏感路径/文件名拦下）。
+    if _is_sensitive_path(relative) or relative.name.lower() in SENSITIVE_NAMES:
+        return True
     if parts[0] == "project":
         return not (parts[:2] == ("project", "backend") and "tests" in parts)
     if parts[0] == "utils":
@@ -196,27 +229,28 @@ def repository_files(root: Path) -> list[Path]:
     ]
 
 
-def scan_file(
-    root: Path,
-    relative: Path,
-    *,
-    fixture: bool = False,
-    local: list[re.Pattern[str]] | None = None,
-) -> list[str]:
+def _name_rules(relative: Path) -> list[str]:
+    """按文件名/路径判定的敏感文件规则（不读内容）。"""
     name = relative.name.lower()
     if name in SENSITIVE_NAMES or any(
         part in RESTRICTED_PATH_DIRS for part in relative.parts
     ):
         return ["敏感文件名"]
-    if name.endswith(SENSITIVE_SUFFIXES) and name not in DEPENDENCY_LOCKFILES:
+    if _is_sensitive_path(relative):
         return ["敏感文件名"]
-    path = root / relative
-    if not path.is_file():
-        return ["文件无法读取"]
-    try:
-        text = path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return ["文件无法读取"]
+    if name not in DEPENDENCY_LOCKFILES and (
+        name.endswith(SENSITIVE_SUFFIXES) or DB_SIDECAR_OLD.search(name)
+    ):
+        return ["敏感文件名"]
+    return []
+
+
+def _content_rules(
+    text: str,
+    *,
+    fixture: bool = False,
+    local: list[re.Pattern[str]] | None = None,
+) -> list[str]:
     rules = []
     if ACCOUNT_NUMBER.search(text):
         rules.append("疑似学号")
@@ -239,7 +273,47 @@ def scan_file(
     return rules
 
 
-def scan(root: Path, files: list[Path]) -> list[tuple[Path, str]]:
+def scan_text(
+    relative: Path,
+    text: str | None,
+    *,
+    fixture: bool = False,
+    local: list[re.Pattern[str]] | None = None,
+) -> list[str]:
+    """对给定文本跑同一套规则；text=None 表示内容读不到。"""
+    name_rules = _name_rules(relative)
+    if name_rules:
+        return name_rules
+    if text is None:
+        return ["文件无法读取"]
+    return _content_rules(text, fixture=fixture, local=local)
+
+
+def scan_file(
+    root: Path,
+    relative: Path,
+    *,
+    fixture: bool = False,
+    local: list[re.Pattern[str]] | None = None,
+) -> list[str]:
+    name_rules = _name_rules(relative)
+    if name_rules:
+        return name_rules
+    path = root / relative
+    if not path.is_file():
+        return ["文件无法读取"]
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ["文件无法读取"]
+    return _content_rules(text, fixture=fixture, local=local)
+
+
+def _scan_entries(
+    root: Path,
+    files: list[Path],
+    reader,  # noqa: ANN001 - 可调用对象：relative -> str | None
+) -> list[tuple[Path, str]]:
     findings = []
     patterns = load_local_patterns(root)
     for relative in files:
@@ -247,7 +321,142 @@ def scan(root: Path, files: list[Path]) -> list[tuple[Path, str]]:
         # mock 门户使用固定夹具口令；豁免这一文件的口令匹配，不豁免真实号码。
         fixture = posix == "utils/mock_portal.py"
         local = None if posix in LOCAL_PATTERN_EXEMPT else patterns
-        for rule in scan_file(root, relative, fixture=fixture, local=local):
+        for rule in scan_text(relative, reader(relative), fixture=fixture, local=local):
+            findings.append((relative, rule))
+    return findings
+
+
+def scan(root: Path, files: list[Path]) -> list[tuple[Path, str]]:
+    return _scan_entries(root, files, lambda relative: _read_worktree(root, relative))
+
+
+def _read_worktree(root: Path, relative: Path) -> str | None:
+    path = root / relative
+    if not path.is_file():
+        return None
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+
+
+def staged_files(root: Path) -> list[Path]:
+    """dev-process-4：暂存区（index）里将被本次提交带走的路径。"""
+    result = subprocess.run(
+        ["git", "diff", "--cached", "--name-only", "--diff-filter=ACMR", "-z"],
+        cwd=root,
+        check=True,
+        capture_output=True,
+    )
+    return [
+        Path(raw.decode("utf-8", errors="surrogateescape"))
+        for raw in result.stdout.split(b"\0")
+        if raw
+    ]
+
+
+def _read_staged(root: Path, relative: Path) -> str | None:
+    """读 index 里的内容（不是工作区文件）：git cat-file -p :path。"""
+    proc = subprocess.run(
+        ["git", "cat-file", "-p", f":{relative.as_posix()}"],
+        cwd=root,
+        capture_output=True,
+    )
+    if proc.returncode != 0:
+        return None
+    return proc.stdout.decode("utf-8", errors="replace")
+
+
+def scan_staged(root: Path, files: list[Path]) -> list[tuple[Path, str]]:
+    return _scan_entries(root, files, lambda relative: _read_staged(root, relative))
+
+
+def _decode_diff_path(value: str) -> str:
+    if value.startswith("b/"):
+        value = value[2:]
+    if len(value) >= 2 and value.startswith('"') and value.endswith('"'):
+        try:
+            decoded = ast.literal_eval(value)
+            if isinstance(decoded, str):
+                return decoded
+        except (ValueError, SyntaxError):
+            pass
+    return value
+
+
+def history_added_lines(root: Path, revision_range: str) -> list[tuple[Path, str]]:
+    """dev-process-2：逐提交取 `git log -p` 的 `+` 行（含后来被删掉的行）。
+
+    只返回「新增行原文」：每行仍单独过内容正则，不做跨行拼接，避免把不相关行拼成
+    假命中。hunk 内的 `+++ ...` 是普通内容行，只有 diff 头部阶段（见到第一个 `@@`
+    之前）的 `+++ ` 才按文件路径解析。
+    """
+    args = ["log", "-p", "--format=", "--no-color", "--no-ext-diff"]
+    if revision_range == "--all":
+        args.append("--all")
+    else:
+        args.append(revision_range)
+    args += ["--", ".", ":!audit/test_audit_verify.py"]
+    proc = subprocess.run(
+        ["git", "-c", "core.quotepath=false", *args],
+        cwd=root,
+        check=True,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    entries: list[tuple[Path, str]] = []
+    current: str | None = None
+    in_hunk = False
+    for line in proc.stdout.splitlines():
+        if line.startswith("diff --git "):
+            current = None
+            in_hunk = False
+            continue
+        if not in_hunk:
+            if line.startswith("+++ "):
+                value = line[4:]
+                current = None if value == "/dev/null" else _decode_diff_path(value)
+            elif line.startswith("@@"):
+                in_hunk = True
+            continue
+        if line.startswith("+") and current is not None:
+            entries.append((Path(current), line[1:]))
+    return entries
+
+
+def _history_line_rules(text: str, *, fixture: bool) -> list[str]:
+    """历史新增行的内容规则：学号 / 手机号 / 明文凭据（mock_portal 照旧豁免口令）。"""
+    rules = []
+    if ACCOUNT_NUMBER.search(text):
+        rules.append("疑似学号")
+    if PHONE_NUMBER.search(text):
+        rules.append("疑似手机号")
+    if not fixture and (
+        QUOTED_CREDENTIAL.search(text)
+        or ENV_CREDENTIAL.search(text)
+        or CHINESE_CREDENTIAL.search(text)
+    ):
+        rules.append("疑似明文凭据")
+    return rules
+
+
+def scan_history(root: Path, revision_range: str) -> list[tuple[Path, str]]:
+    findings: list[tuple[Path, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for relative, text in history_added_lines(root, revision_range):
+        if not is_distribution_source(relative):
+            continue
+        posix = relative.as_posix()
+        if posix == "audit/test_audit_verify.py":
+            continue
+        fixture = posix == "utils/mock_portal.py"
+        for rule in _history_line_rules(text, fixture=fixture):
+            key = (posix, rule)
+            if key in seen:
+                continue
+            seen.add(key)
             findings.append((relative, rule))
     return findings
 
@@ -257,13 +466,48 @@ def main() -> int:
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--repo", type=Path, help="检查当前仓库中拟分发的文件")
     source.add_argument("--root", type=Path, help="检查已收集的分发目录")
+    source.add_argument(
+        "--staged",
+        nargs="?",
+        const=".",
+        type=Path,
+        metavar="REPO",
+        help="检查 git 暂存区（index）内容而非工作区（默认当前目录）",
+    )
+    source.add_argument(
+        "--history",
+        nargs="?",
+        const="--all",
+        metavar="RANGE",
+        help="逐提交扫描 git 历史新增行（默认全历史；可传 base..HEAD）",
+    )
     args = parser.parse_args()
-    root = (args.repo or args.root).resolve()
-    if args.repo:
+    if args.history is not None:
+        root = Path.cwd().resolve()
+        findings = scan_history(root, args.history)
+        for relative, rule in findings:
+            print(f"::error file={relative.as_posix()}::{rule}")
+        if findings:
+            print(
+                f"历史新增行发现 {len(findings)} 项疑似敏感内容；仅报告位置，不打印原文"
+            )
+            return 1
+        print("历史新增行未命中已配置规则")
+        return 0
+    if args.staged is not None:
+        root = args.staged.resolve()
+        files = [
+            item for item in staged_files(root) if is_distribution_source(item)
+        ]
+        findings = scan_staged(root, files)
+    elif args.repo:
+        root = args.repo.resolve()
         files = [
             item for item in repository_files(root) if is_distribution_source(item)
         ]
+        findings = scan(root, files)
     else:
+        root = args.root.resolve()
         # 审查 P3-56：release.yml 用 --root 当「包内无凭据」门禁。路径拼错或
         # 收集步骤产出空目录时 rglob 返回空迭代器，旧代码照样打印「已检查 0 个
         # 文件」并 return 0——门禁静默绿灯，空包/错包当成通过。
@@ -274,7 +518,7 @@ def main() -> int:
         if not files:
             print(f"::error::分发目录里没有可扫描的文件: {root}")
             return 2
-    findings = scan(root, files)
+        findings = scan(root, files)
     for relative, rule in findings:
         print(f"::error file={relative.as_posix()}::{rule}")
     if findings:

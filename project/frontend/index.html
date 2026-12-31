@@ -199,6 +199,20 @@
      灰色表示「已确认无异常」，与真正的进展区分开。 */
   .pg-item.wifi .msg{color:var(--txt-mute)}
 
+  /* 审查 review7 frontend-web-1：横向滚动容器与表格最小宽度必须对所有宽度生效——
+     641–860px（iPad 竖屏/窄窗）同样会被 .panel 的 overflow:hidden 裁掉右侧列与操作
+     按钮；只写在 640px 媒体查询里时，这个区间既不能横向滚动也点不到「编辑/删除」。 */
+  #accountTable,#wakePlanList,#deviceList,#eventList{overflow-x:auto}
+  /* 审查 P2-38：v2.9–v2.13 新增的网络页表格也直接放在 .panel 里，
+     同样会被 overflow:hidden 裁掉右侧列与操作按钮；一并加滚动容器。 */
+  #speedItems,#speedTestDetail,#speedHistory,#ipv6Result,#failoverResult,
+  #wifiScanResult,#egressResult,#usageResult,#usageToday,#usageHistory,
+  #ddnsResult,#powerPrepResult{overflow-x:auto}
+  /* 多列表格给个下限宽度，别为了挤进窄屏把每列压成一条换行竖条。 */
+  #speedItems table,#speedTestDetail table,#speedHistory table,#ipv6Result table,
+  #failoverResult table,#wifiScanResult table,#egressResult table,#usageResult table,
+  #usageToday table,#usageHistory table{min-width:480px}
+
   @media(max-width:640px){
     main{padding:14px} header{padding:12px 14px;gap:10px}
     /* 状态文字加两个按钮在 375px 下挤不下，不换行就会把两侧顶出去。 */
@@ -209,19 +223,6 @@
        和唤醒计划表的「时间表」正巧都在第三列，恰恰是手机上最需要看的。 */
     #accountTable th:nth-child(3),#accountTable td:nth-child(3){display:none}
     .pg-item .who{display:none}
-    /* 这几张表里有 nowrap 的 MAC / 时间表 / 时间戳，窄屏下必然超出可用宽度，
-       而 .panel 是 overflow:hidden——最右边那列「操作」会被整列裁掉，
-       删除按钮根本点不到。让表格自己横向滚动，够不到至少还划得到。 */
-    #accountTable,#wakePlanList,#deviceList,#eventList{overflow-x:auto}
-    /* 审查 P2-38：v2.9–v2.13 新增的网络页表格也直接放在 .panel 里，
-       同样会被 overflow:hidden 裁掉右侧列与操作按钮；一并加滚动容器。 */
-    #speedItems,#speedTestDetail,#speedHistory,#ipv6Result,#failoverResult,
-    #wifiScanResult,#egressResult,#usageResult,#usageToday,#usageHistory,
-    #ddnsResult,#powerPrepResult{overflow-x:auto}
-    /* 多列表格给个下限宽度，别为了挤进窄屏把每列压成一条换行竖条。 */
-    #speedItems table,#speedTestDetail table,#speedHistory table,#ipv6Result table,
-    #failoverResult table,#wifiScanResult table,#egressResult table,#usageResult table,
-    #usageToday table,#usageHistory table{min-width:480px}
     /* 行内小按钮在手机上要够得着，32px 太矮。 */
     .row-actions button{min-height:38px}
     /* 手机上表单改成单列，避免 210px 的两列挤成窄条 */
@@ -867,7 +868,9 @@ async function api(path, opts = {}) {
   }
   // 审查 frontend-web-1：#pair= 还没兑换（配对瞬时失败保留着 hash）时 401 不能弹令牌框
   // ——showAuth 把 authPending 置真后，轮询里的配对补试就被永久挡死了。
-  if (res.status === 401 && authRequired && !authPending && !location.hash.includes('pair=') && !path.startsWith('/api/auth/') && !path.startsWith('/api/pair/')) {
+  // 审查 review7 frontend-web-5：与 pairHashCode() 同口径（#?pair= 等合法形态也算待兑换，
+  // 不会再被误判成「没有配对」而弹框/跳过）。
+  if (res.status === 401 && authRequired && !authPending && pairHashCode() === null && !path.startsWith('/api/auth/') && !path.startsWith('/api/pair/')) {
     showAuth('会话已失效，请重新输入控制台令牌');
   }
   const notOk = !!(data && data.ok === false);
@@ -966,7 +969,8 @@ async function initAuth() {
   // 审查 frontend-web-5：#pair= 待兑换时先不弹令牌框——启动时服务未就绪的场景里
   // 令牌框一弹（authPending=true）就会挡住轮询对配对码的补试；配对失败时由
   // claimPairFromHash 的失败分支负责弹框或提示。
-  if (authRequired && !data.authenticated && !location.hash.includes('pair=')) showAuth();
+  // 审查 review7 frontend-web-5：与 pairHashCode() 同口径，避免 #?pair= 被排除在「待兑换」之外。
+  if (authRequired && !data.authenticated && pairHashCode() === null) showAuth();
   return data;
 }
 
@@ -1097,6 +1101,11 @@ function toast(msg, kind = '', key = msg) {
   if (existing && now - existing.at < 4000) {
     existing.el.textContent = msg;
     existing.el.className = kind;
+    // 审查 review7 frontend-web-7：淡出计时器可能已经把 opacity 置 0（3.4–4.0s 窗口内
+    // 同 key 再报时会命中更新分支）——必须把内联 opacity/transition 复位，否则文本虽更新
+    // 元素却保持透明，用户根本看不到新消息。
+    existing.el.style.opacity = '1';
+    existing.el.style.transition = '';
     existing.at = now;
     clearTimeout(existing.fade);
     clearTimeout(existing.drop);
@@ -1322,12 +1331,17 @@ function renderCards() {
   const skippedIds = new Set(active.filter(a => accountSkipText(a, results)).map(a => a.id));
   // 审查 frontend-web-4：暂停时段 / 检测异常虽然也是 unknown，但不计入「在线未确认」。
   const noteIds = new Set(active.filter(a => accountUnknownNote(a, results)).map(a => a.id));
-  const online = active.filter(a => ['online','logged_in'].includes(a.last_state));
-  const offline = active.filter(a => ['offline','failed'].includes(a.last_state));
+  // 审查 review7 frontend-web-2：本轮检测异常（check_error）的账号即使 last_state 还停在
+  // 上一轮的 online/logged_in，也不能再算「在线」并给出 100% 可用——与 skippedIds/noteIds
+  // 同口径单独计入「检测异常」，在线/掉线与可用率的分子分母都剔除它们。
+  const errIds = new Set(active.filter(a => accountUnknownNote(a, results) === '检测异常').map(a => a.id));
+  const rated = active.filter(a => !errIds.has(a.id));
+  const online = active.filter(a => !errIds.has(a.id) && ['online','logged_in'].includes(a.last_state));
+  const offline = active.filter(a => !errIds.has(a.id) && ['offline','failed'].includes(a.last_state));
   $('cTotal').textContent = list.length;
   $('cEnabled').textContent = '启用 ' + enabled.length;
   $('cOnline').textContent = online.length;
-  $('cOnlineSub').textContent = active.length ? Math.round(online.length / active.length * 100) + '% 可用' : '—';
+  $('cOnlineSub').textContent = rated.length ? Math.round(online.length / rated.length * 100) + '% 可用' : '—';
   $('cOffline').textContent = offline.length;
   const unknown = active.filter(a => a.last_state === 'unknown' && a.last_checked_at && !skippedIds.has(a.id) && !noteIds.has(a.id)).length;
   // 审查 frontend-web-4：从未检测成功过又遇到 check_error 的账号（last_state 仍为
@@ -1335,7 +1349,7 @@ function renderCards() {
   const unchecked = active.filter(a => a.last_state === 'unknown' && !a.last_checked_at && !skippedIds.has(a.id) && !noteIds.has(a.id)).length;
   const skippedN = active.filter(a => a.last_state === 'unknown' && skippedIds.has(a.id)).length;
   const quietN = active.filter(a => accountUnknownNote(a, results) === '暂停时段').length;
-  const errN = active.filter(a => accountUnknownNote(a, results) === '检测异常').length;
+  const errN = errIds.size;
   const parts = [];
   if (unknown) parts.push(`${unknown} 个在线未确认`);
   if (pausedIds.size) parts.push(`${pausedIds.size} 个已下线暂停`);
@@ -1589,6 +1603,9 @@ async function loadEvents(force = false) {
         <td>${esc(e.message)}</td></tr>`).join('')
     }</tbody></table>`;
   } catch (e) {
+    // 审查 review7 frontend-web-6：与成功分支同口径——已被更新请求取代的旧失败直接丢弃，
+    // 否则旧请求晚到报错会在新筛选已成功显示之后再弹「加载日志失败」甚至改坏占位。
+    if (req !== _eventsReq) return;
     toast('加载日志失败: ' + e.message, 'err');
     // 只在还没有内容时补占位：偶发失败不该把已经列出来的事件抹掉。
     const box = $('eventList');
@@ -1607,6 +1624,10 @@ let _evtAccountSig = '';
 let _resultsGen = 0;
 let _lastResultsSig = '';
 let _monitorWasChecking = false;
+// 审查 review7 frontend-web-3：/api/monitor 若下发轮次时间戳 last_results_at，用它的变化
+// 推进结果代数（内容相同的连续轮次也能认出新一轮）；当前 status() 尚未带该字段时退回
+// 下面的内容签名 + checking 边沿判断。
+let _lastResultsAt;
 const _stateWrittenGen = {};
 
 async function refresh() {
@@ -1623,6 +1644,12 @@ async function refresh() {
     if (resultsSig !== _lastResultsSig || (_monitorWasChecking && !state.monitor.checking)) _resultsGen += 1;
     _lastResultsSig = resultsSig;
     _monitorWasChecking = !!state.monitor.checking;
+    // 审查 review7 frontend-web-3：轮次时间戳变化 = 新的一轮，哪怕 last_results 的 JSON
+    // 与上一轮完全相同（check_error 的确定性异常就是这种情形）。首次见到只记基线。
+    if (state.monitor.last_results_at != null && state.monitor.last_results_at !== _lastResultsAt) {
+      if (_lastResultsAt !== undefined) _resultsGen += 1;
+      _lastResultsAt = state.monitor.last_results_at;
+    }
     // 审查 frontend-web-4：线程真正退出后复位「正在停止」状态
     if (!state.monitor.alive) _monitorStopping = false;
     state.link.ok = true;
@@ -1851,6 +1878,10 @@ async function probeNow() {
   try {
     // 关掉默认超时：这里顺序跑完所有账号，浏览器模式下按账号数可能耗上几分钟
     const r = await api('/api/check', { method:'POST', body:{}, timeout:0 });
+    // 审查 review7 frontend-web-3：拿到 checked_at（服务端这一轮的 last_results_at）说明
+    // 本轮已结束并写入了 last_results。check_error 的序列化结果每轮完全相同，靠内容签名
+    // 不会推进代数——这里显式推进，手动登录后再次出现的同一检测异常才不会被当成陈旧结果。
+    _resultsGen += 1;
     const results = r.results || [];
     const bad = results.filter(x => ['offline', 'failed'].includes(x.state));
     // 审查 frontend-web-11：按网络规则跳过（skipped）的账号不是「在线未确认」，
@@ -1908,6 +1939,9 @@ let _settingsEditSeq = 0;
 // 审查 review6 frontend-web-2：用户在本页改过、还没保存的设置字段 id（保存成功后清空）。
 // 首次加载尚未成功时改过的字段要在后续回填里跳过，不能再被服务端旧值静默覆盖。
 const _settingsEdited = new Set();
+// 审查 review7 frontend-web-4：每个字段最后一次被改时的编辑序号。PUT 在途期间用户又改了
+// 字段时，用它区分「本次提交过的旧改动」与「保存期间新改的改动」，只移除前者。
+const _settingsFieldSeq = {};
 
 const SETTINGS_FIELDS = ['setInterval', 'setHeadless', 'setAutostart',
   'setNotifyChannel', 'setNotifyUrl', 'setNotifyKey', 'setNotifyAfter',
@@ -1919,8 +1953,8 @@ for (const id of SETTINGS_FIELDS) {
   const el = $(id);
   if (!el) continue;
   // 下面回填时是程序化赋值，不会触发 input/change，所以标脏不会自己踩自己
-  el.addEventListener('input', () => { settingsDirty = true; _settingsEditSeq += 1; _settingsEdited.add(id); });
-  el.addEventListener('change', () => { settingsDirty = true; _settingsEditSeq += 1; _settingsEdited.add(id); });
+  el.addEventListener('input', () => { settingsDirty = true; _settingsEditSeq += 1; _settingsFieldSeq[id] = _settingsEditSeq; _settingsEdited.add(id); });
+  el.addEventListener('change', () => { settingsDirty = true; _settingsEditSeq += 1; _settingsFieldSeq[id] = _settingsEditSeq; _settingsEdited.add(id); });
 }
 
 // 审查 frontend-web-5：设置页首次加载失败后，轮询按此计数节流补读（每 3 轮一次）。
@@ -2056,6 +2090,11 @@ async function saveSettings() {
   };
   const wasAlive = state.monitor.alive;
   await once($('btnSaveSettings'), async () => {
+    // 审查 review7 frontend-web-4：记下点击保存时的编辑序号与各字段序号。PUT 在途期间
+    // 用户若又改了字段（手机/繁忙服务上往返可达秒级），返回后不能连同新改动一起清脏。
+    const saveSeq = _settingsEditSeq;
+    const submittedEdits = {};
+    for (const fid of _settingsEdited) submittedEdits[fid] = _settingsFieldSeq[fid] || 0;
     try {
       // 这三个键必须跟着 PUT 一起落库。它们原来只挂在 monitor/start 的请求体上，
       // 而那个请求只在「监控正在跑」时才发（下面的 else 分支根本不发），于是
@@ -2096,13 +2135,25 @@ async function saveSettings() {
       await api('/api/settings', { method:'PUT', body: putBody });
       // 审查 frontend-web-6：有字段被取整/钳位时明确提示，不让用户以为原值生效了。
       if (adjusted.length) toast(adjusted.join('；'), '');
-      // PUT 落库成功，表单里的值就是服务端值了，脏标记随之清掉，
-      // 之后再切回设置页可以正常重新读取。
-      settingsDirty = false;
-      // 审查 review6 frontend-web-2：表单里的值已经是服务端值，改过的字段集合也清空，
-      // 并把「有未保存的修改」的页内提示收掉。
-      _settingsEdited.clear();
-      if ($('settingsLoadHint')) $('settingsLoadHint').textContent = '';
+      if (_settingsEditSeq === saveSeq) {
+        // PUT 落库成功，表单里的值就是服务端值了，脏标记随之清掉，
+        // 之后再切回设置页可以正常重新读取。
+        settingsDirty = false;
+        // 审查 review6 frontend-web-2：表单里的值已经是服务端值，改过的字段集合也清空，
+        // 并把「有未保存的修改」的页内提示收掉。
+        _settingsEdited.clear();
+        if ($('settingsLoadHint')) $('settingsLoadHint').textContent = '';
+      } else {
+        // 审查 review7 frontend-web-4：PUT 在途时又有新修改——本次提交的只是点击时的旧值。
+        // 只从脏集合移除「提交后没再动过」的字段；在途新改的字段继续保留并保持 dirty，
+        // 下次进设置页不会被服务端旧值静默回滚，同时明确提示用户再保存一次。
+        for (const fid of Object.keys(submittedEdits)) {
+          if ((_settingsFieldSeq[fid] || 0) === submittedEdits[fid]) _settingsEdited.delete(fid);
+        }
+        settingsDirty = _settingsEdited.size > 0;
+        if ($('settingsLoadHint')) $('settingsLoadHint').textContent = '保存期间有新的修改，请再次保存；未提交的新改动已保留。';
+        toast('保存期间有新的修改，请再次保存', '');
+      }
       // 原来这里无条件调 monitor/start：只想改个通知渠道的人会连带把监控开起来，
       // 而「浏览器登录」在无头关着的时候会当场弹出一个窗口。监控本来就在跑，
       // 才重启它来套用新间隔（PUT 只落库，热更新要靠这一步）；没在跑就只存下来，
@@ -3245,16 +3296,24 @@ async function generatePair() {
 
 // 审查 review6 frontend-web-5：#pair= 的解析只此一处。原来 claimPairFromHash 用
 // /[#&]pair=([A-Za-z0-9]+)/ 不命中就 return false，而 initAuth/api() 401/轮询都用更宽松的
-// location.hash.includes('pair=') 判「待兑换」——#pair=（空码）或 #pair=!!! 这类被截断/
+// 「hash 里含 pair= 字样」判断待兑换——#pair=（空码）或 #pair=!!! 这类被截断/
 // 改坏的链接既不会去 claim、也不会弹令牌框，轮询每轮都直接 return，页面永久停在「连接中…」。
 // 现在统一走 pairHashCode()：null = hash 里没有 pair 参数；'' = 有但格式不对（按终态处理，
 // 清 hash 并弹令牌框/toast）；否则是规范化后的大写码。
 function pairHashCode() {
-  const m = location.hash.match(/[#&]pair=([^&]*)/);
-  if (!m) return null;
-  const c = m[1].toUpperCase();
-  // 与后端 pair.generate_code() 同字符集（Crockford base32）：1–32 位大写字母/数字。
-  return /^[A-Z0-9]{1,32}$/.test(c) ? c : '';
+  // 审查 review7 frontend-web-5：按参数边界解析——去掉前导 '#'/'?' 后按 & 拆键值对，只认
+  // key === 'pair' 的第一个参数，值截到下一个 '#' 为止。这样 #?pair= 与 #foo&pair= 能识别，
+  // #foopair= 不会被误认成配对，也不会把 # 后缀吞进配对码；所有「是否待兑换」的判断
+  // （api 401 守卫 / initAuth / hashchange / 轮询补试）都统一调本函数。
+  const raw = String(location.hash || '').replace(/^[#?]+/, '');
+  for (const part of raw.split('&')) {
+    const eq = part.indexOf('=');
+    if (eq < 0 || part.slice(0, eq) !== 'pair') continue;
+    const c = part.slice(eq + 1).split('#')[0].toUpperCase();
+    // 与后端 pair.generate_code() 同字符集（Crockford base32）：1–32 位大写字母/数字。
+    return /^[A-Z0-9]{1,32}$/.test(c) ? c : '';
+  }
+  return null;
 }
 
 async function claimPairFromHash() {
@@ -3311,7 +3370,9 @@ $('btnGenPair').onclick = generatePair;
 // 守卫），但用户此时扫到的 #pair= 链接（hashchange）仍要能兑换——先收起与配对无关的
 // 令牌框，再立刻试一次；瞬时失败时 hash 保留，由常态轮询继续补试。
 window.addEventListener('hashchange', () => {
-  if (!location.hash.includes('pair=')) return;
+  // 审查 review7 frontend-web-5：统一用 pairHashCode() 判断是否待兑换（识别 #?pair=、
+  // 不吞 # 后缀，也不会被 #foopair= 误触发）。
+  if (pairHashCode() === null) return;
   if (authPending) hideAuth();
   claimPairFromHash();
 });
@@ -3357,13 +3418,15 @@ state.timer = setInterval(async () => {
     // 4xx（含 429 限流/锁定）已在 claimPairFromHash 里按终态清掉 hash；只有网络
     // 错误/5xx 保留 hash，下一轮这里再试。
     if (authPending) return;
-    if (location.hash.includes('pair=') && await claimPairFromHash()) return;
+    // 审查 review7 frontend-web-5：三处待兑换判断统一走 pairHashCode()（认 #?pair= 等合法
+    // 形态、不会因 #foopair= 之类误吞）。
+    if (pairHashCode() !== null && await claimPairFromHash()) return;
     // 审查 frontend-web-1：瞬时失败（5xx/网络错误）仍保留 hash 时这次补试返回 false，
     // 此时不能再往下落进 refresh()/pollProgress()——未认证时它们 401 会把令牌框弹出来
     // （authPending=true），下一轮在上一行守卫就被挡死，配对补试被永久锁死。直接等到
     // 下一轮再试；码失效/限流已是终态，hash 已被清掉，才走下面这条守卫暂停业务轮询。
-    if (location.hash.includes('pair=')) return;
-    if (authRequired && !authAuthenticated && !location.hash.includes('pair=')) return;
+    if (pairHashCode() !== null) return;
+    if (authRequired && !authAuthenticated && pairHashCode() === null) return;
     const jobs = [refresh(), pollProgress()];
     // 审查 frontend-web-4：启动时服务未就绪、靠轮询补 initAuth 恢复的场景也要加载会话用量。
     if (authJustReady) jobs.push(loadUsageHistory());

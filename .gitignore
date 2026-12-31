@@ -18,6 +18,15 @@ htmlcov/
 *.db
 *.db-shm
 *.db-wal
+# storage-config-5：db-restore 会在库旁生成整库备份 `*.pre-restore-*.bak`，还原时
+# 旧旁挂文件改名成 `*.db-wal.old-*` / `*.db-shm.old-*` / `*.db-journal.old-*`，
+# 崩溃还可能留下 `*.db-journal`——它们都是完整旧库/旧 WAL（账号密文、门户会话
+# Cookie、settings 与事件正文），同样只留本地，绝不能随 git add -A 进公开仓库。
+*.pre-restore-*.bak
+*.db-journal
+*.db-wal.old-*
+*.db-shm.old-*
+*.db-journal.old-*
 # 只忽略运行时的服务实例锁。不要写成 *.lock：那会连带忽略
 # uv.lock / poetry.lock / Pipfile.lock 这类必须入库的依赖锁文件。
 database/*.lock

@@ -13,10 +13,10 @@
 from __future__ import annotations
 
 import ctypes
+import logging
 import os
 import re
 import shutil
-import stat
 import subprocess
 import tempfile
 import time
@@ -295,17 +295,49 @@ def _safe_profile_filename(name: str, default: str = "campusnet") -> str:
 
 _DOT1X_TMP_PREFIX = "campusnet_dot1x_"
 _DOT1X_STALE_SECONDS = 86400
+# 审查 security-surface-4：临时 XML 清不掉时 _run_with_temp_xml 会把这条警告拼进返回
+# 消息；connect_lan / connect_wlan 收尾时据此把告警写进 warning 日志，并保证成功
+# 返回的消息里仍带着未清理路径（外层 portal.dot1x_login 成功分支只回报固定文案）。
+TEMP_XML_WARNING_MARK = "警告：含明文凭据的 802.1X 临时文件未能清理"
+
+
+def _temp_xml_warning_parts(message: str) -> list[str]:
+    """从返回消息里拆出「临时 EAP XML 未清理」告警段（审查 security-surface-4）。"""
+    return [
+        part.strip()
+        for part in str(message or "").split(" | ")
+        if TEMP_XML_WARNING_MARK in part
+    ]
+
+
+def _log_temp_xml_warning(message: str) -> bool:
+    """把临时 EAP XML 未清理的告警写进 warning 日志（审查 security-surface-4）。
+
+    成功路径下外层只取 ok 不看 out，含明文凭据的文件留在 %TEMP% 就没有任何
+    用户可见提示；这里统一落一条 warning 日志（经 logging_setup 进日志文件），
+    也供排查包/日志事后发现未清理路径。
+    """
+    parts = _temp_xml_warning_parts(message)
+    for part in parts:
+        logging.getLogger(__name__).warning("%s", part)
+    return bool(parts)
+
+
+def _steps_result(steps: list[str], suffix: str = "") -> str:
+    """拼 connect_lan / connect_wlan 的返回消息，收尾时消费未清理警告。"""
+    message = " | ".join(steps)
+    if suffix:
+        message = f"{message} | {suffix}" if message else suffix
+    _log_temp_xml_warning(message)
+    return message
 
 
 def _make_writable(path: Path) -> None:
-    """清掉只读位，让 wipe_file / rmtree 能处理只读临时文件（审查 security-surface-7）。"""
-    try:
-        if os.name == "nt":
-            os.chmod(path, stat.S_IWRITE | stat.S_IREAD)
-        else:
-            os.chmod(path, 0o600)
-    except OSError:
-        pass
+    """清掉只读位，让 wipe_file / rmtree 能处理只读临时文件（审查 security-surface-7）。
+
+    公共实现收在 stealth.make_writable，与 logging_setup 的过期截图清理共用一份。
+    """
+    stealth.make_writable(path)
 
 
 def _wipe_temp_xml(path: Path) -> bool:
@@ -495,21 +527,21 @@ def connect_lan(
     ok, out = _call_with_stop(add_lan_profile, interface, profile_name, stop=stop)
     steps.append(f"添加配置: {out}")
     if _stop_set(stop):
-        return False, " | ".join(steps) + " | 收到停止指令，已中断 802.1X"
+        return False, _steps_result(steps, "收到停止指令，已中断 802.1X")
     if not ok:
-        return False, " | ".join(steps)
+        return False, _steps_result(steps)
     if username:
         ok, out = _call_with_stop(
             set_lan_userdata, interface, username, password, domain, all_users, stop=stop
         )
         steps.append(f"写入凭据: {out}")
         if _stop_set(stop):
-            return False, " | ".join(steps) + " | 收到停止指令，已中断 802.1X"
+            return False, _steps_result(steps, "收到停止指令，已中断 802.1X")
         if not ok:
-            return False, " | ".join(steps)
+            return False, _steps_result(steps)
     ok, out = _call_with_stop(reconnect_lan, interface, stop=stop)
     steps.append(f"重连: {out or '已触发'}")
-    return ok, " | ".join(steps)
+    return ok, _steps_result(steps)
 
 
 WLAN_SET_EAPHOST_DATA_ALL_USERS = 0x00000001
@@ -713,24 +745,26 @@ def connect_wlan(
         stop=stop,
     )
     if _stop_set(stop):
-        return False, f"添加配置: {out} | 收到停止指令，已中断 802.1X"
+        return False, _steps_result([f"添加配置: {out}", "收到停止指令，已中断 802.1X"])
     if not ok:
-        return False, f"添加配置失败: {out}"
-    steps = ["配置已添加"]
+        return False, _steps_result([f"添加配置失败: {out}"])
+    # 审查 security-surface-4：添加配置成功也消费 out 里可能带的「临时 XML 未清理」
+    # 警告，不能因成功分支丢弃 out 而让含明文凭据的残留路径无声消失。
+    steps = ["配置已添加", *_temp_xml_warning_parts(out)]
     if username:
         ok, out = _call_with_stop(
             set_wlan_userdata, name, username, password, domain, all_users, stop=stop
         )
         steps.append(f"写入凭据: {out}")
         if _stop_set(stop):
-            return False, " | ".join(steps) + " | 收到停止指令，已中断 802.1X"
+            return False, _steps_result(steps, "收到停止指令，已中断 802.1X")
         if not ok:
-            return False, " | ".join(steps)
+            return False, _steps_result(steps)
     ok, out = _call_with_stop(
         _run_netsh, ["netsh", "wlan", "connect", f"name={name}", f"ssid={clean}"], stop=stop
     )
     steps.append(f"连接: {out or '已发起'}")
-    return ok, " | ".join(steps)
+    return ok, _steps_result(steps)
 
 
 def disconnect_wlan(ssid: str = "") -> tuple[bool, str]:

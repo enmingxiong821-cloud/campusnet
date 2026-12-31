@@ -144,3 +144,101 @@ def test_repo_is_clean_under_distribution_scan() -> None:
         f"check_distribution.py --repo 退出码 {proc.returncode}\n"
         f"stdout:\n{proc.stdout[-1500:]}\nstderr:\n{proc.stderr[-1500:]}"
     )
+
+
+def test_hook_blocks_staged_secret_even_when_worktree_is_clean(tmp_path: Path) -> None:
+    """dev-process-4：钩子扫的必须是暂存区（index）内容，不是工作区。
+
+    修复前钩子调 `--repo`，check_distribution 读的是工作区文件：`git add` 含手机号的
+    文件后把工作区改回干净文本，钩子 rc=0 放行，但提交里的 blob 仍含手机号。现在
+    有暂存改动时走 `--staged`（git cat-file -p :path 读 index），这里在临时仓库
+    复现该流程：钩子必须 rc!=0，装上 .git/hooks/pre-commit 后 git commit 要被拦下。
+    """
+    sh = shutil.which("sh")
+    if sh is None:
+        pytest.skip("没有 sh，无法执行钩子（Windows 上装了 Git Bash 才有）")
+
+    repo = tmp_path / "repo"
+    (repo / "utils").mkdir(parents=True)
+    shutil.copy2(SCANNER, repo / "utils" / "check_distribution.py")
+    shutil.copy2(HOOK, repo / "utils" / "pre-commit")
+    (repo / "utils" / "pre-commit").chmod(0o755)
+    (repo / "README.md").write_text("干净的说明\n", encoding="utf-8")
+
+    # 保证钩子探测解释器时一定能找到可用的 python3（Linux CI 可能只有 python3）
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    wrapper = bindir / "python3"
+    wrapper.write_text(
+        '#!/bin/sh\nexec "{}" "$@"\n'.format(Path(sys.executable).as_posix()),
+        encoding="utf-8",
+        newline="\n",
+    )
+    wrapper.chmod(0o755)
+    env = os.environ.copy()
+    env["PATH"] = os.pathsep.join([str(bindir), env.get("PATH", "")])
+    env["PYTHONIOENCODING"] = "utf-8"
+
+    def git(*args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [
+                "git",
+                "-c", "user.name=test",
+                "-c", "user.email=test@example.com",
+                "-c", "commit.gpgsign=false",
+                "-c", "core.autocrlf=false",
+                *args,
+            ],
+            cwd=str(repo),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+            env=env,
+        )
+
+    assert git("init", "-q").returncode == 0
+    assert git("add", "README.md").returncode == 0
+    assert git("commit", "-q", "-m", "base").returncode == 0
+    base_head = git("rev-parse", "HEAD").stdout.strip()
+
+    leak_rel = "project/backend/campusnet/leak.py"
+    leak = repo / leak_rel
+    leak.parent.mkdir(parents=True)
+    leak.write_text("phone=13800000000\n", encoding="utf-8")
+    staged = git("add", leak_rel)
+    assert staged.returncode == 0, staged.stderr
+    # 工作区改回干净文本，但 index（即将提交的内容）仍含手机号
+    leak.write_text("clean text\n", encoding="utf-8")
+
+    in_index = git("cat-file", "-p", f":{leak_rel}")
+    assert in_index.returncode == 0 and "13800000000" in in_index.stdout
+
+    proc = subprocess.run(
+        [sh, "utils/pre-commit"],
+        cwd=str(repo),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=120,
+        env=env,
+    )
+    assert proc.returncode != 0, (
+        f"staged 含手机号时钩子必须拦下（工作区干净不算数），退出码 {proc.returncode}\n"
+        f"stdout:\n{proc.stdout[-1500:]}\nstderr:\n{proc.stderr[-500:]}"
+    )
+    assert "提交被拦截" in proc.stderr
+    assert "疑似手机号" in proc.stdout
+
+    # 装成真正的 git hook：git commit 也必须被拦下，HEAD 不动
+    hook_path = repo / ".git" / "hooks" / "pre-commit"
+    hook_path.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(HOOK, hook_path)
+    hook_path.chmod(0o755)
+    commit = git("commit", "-q", "-m", "should be blocked")
+    assert commit.returncode != 0, f"git commit 应被 pre-commit 钩子拦下：{commit.stdout}{commit.stderr}"
+    assert git("rev-parse", "HEAD").stdout.strip() == base_head
+    tracked = git("ls-tree", "-r", "--name-only", "HEAD").stdout
+    assert leak_rel not in tracked, "被拦下的提交不应把含手机号的文件写进 HEAD"

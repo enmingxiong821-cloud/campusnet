@@ -940,11 +940,15 @@ def install(
             return BootStatus(True, False, None, detail, False, effective=False)
         detail = (
             f"已注册计划任务「{TASK_NAME}」（开机触发，无需登录即运行），"
-            "沿用现有计划任务，不再写启动文件夹载体"
+            "沿用现有计划任务"
         )
         if current is None:
             detail += "（无法读取该计划任务的启动参数，未能核对 host/port 是否与本次一致）"
         if state is True:
+            # 审查 ops-platform-8：只有确认任务启用（真的会运行）时才说「不再写启动
+            # 文件夹载体」；state 为 False/None 的分支下面还会写入/保留 .cmd，
+            # 提前写这句会让同一条 detail 前后矛盾。
+            detail += "，不再写启动文件夹载体"
             if launcher.exists():
                 try:
                     launcher.unlink()
@@ -955,6 +959,7 @@ def install(
         # state 为 False（任务被禁用）或 None（无法确认是否启用）：任务不会/不确定会
         # 运行，不能把启动文件夹载体删掉——保留并按本次 host/port 补写（或改写），
         # 登录后仍能拉起服务（审查 fix-regressions-4）。
+        launcher_ok = True
         try:
             existed = launcher.exists()
             _write_entry(launcher, windows_launcher_text(host, port))
@@ -964,6 +969,10 @@ def install(
                 else "；已补写启动文件夹登录脚本（登录后仍会拉起）"
             )
         except OSError as exc:
+            # 审查 ops-platform-3：任务被禁用/状态未知 + 启动文件夹也写不进去，两个载体
+            # 都不会拉起服务——必须报失败（installed/success=False，CLI 退出码 1），
+            # 不能退回「已写入」。
+            launcher_ok = False
             launcher_note = (
                 f"；启动文件夹脚本写入失败：{type(exc).__name__}: {exc}，"
                 "登录后不会自启，请手动检查该目录权限"
@@ -977,6 +986,10 @@ def install(
             )
         else:
             detail += "；但无法确认该计划任务是否已启用，请在任务计划程序里确认"
+        if not launcher_ok:
+            return BootStatus(
+                True, False, launcher, detail + launcher_note, False, effective=False
+            )
         return BootStatus(True, True, None, detail + launcher_note, True, effective=False)
     systemctl = shutil.which("systemctl") if name == "linux" else None
     desktop_note = ""
@@ -1548,10 +1561,21 @@ def verify() -> tuple[bool, str]:
 
     if name == "linux":
         # 审查 P2-54：README 装的是系统级单元，先认它（不依赖 linger）。
-        if _linux_system_unit_path().exists():
-            return _verify_linux_system_unit()
+        # 审查 ops-platform-5：系统级单元存在但未启用/未运行时不能就此打住——
+        # status() 会继续看用户级单元 / desktop，verify 也必须同优先级：系统单元
+        # 确实生效才提前返回；否则存在用户级单元就继续验证它，别在双载体机器上
+        # 报出与 status 相反、还劝人启用系统单元（会与用户单元抢实例锁）的结论。
+        system_unit_exists = _linux_system_unit_path().exists()
+        system_verify: tuple[bool, str] | None = None
+        if system_unit_exists:
+            system_verify = _verify_linux_system_unit()
+            if system_verify[0]:
+                return system_verify
         unit = _linux_unit_path()
         if not unit.exists():
+            if system_verify is not None:
+                # 只有系统级载体：如实报它的验证结论（与以前一致）。
+                return system_verify
             return False, "未安装 systemd 单元（先跑 bootstart install）"
         # 审查 ops-platform-1：以前只看 linger=yes 就报「已验证生效」，可 unit 被
         # disable（或根本没跑起来）时开机根本不会拉起；同一状态下 status() 会先查

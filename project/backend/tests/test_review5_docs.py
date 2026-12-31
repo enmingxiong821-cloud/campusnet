@@ -15,17 +15,39 @@ def _threat_intel() -> str:
 
 
 def test_threat_intel_doc_counts_match_detection_readme() -> None:
-    """docs-consistency-1：底稿的规则数/夹具数/用例数必须与 detection/README.md 同步。
+    """docs-consistency-1：底稿与 detection/README 的计数必须与仓库真实夹具/规则数一致。
 
-    上次修订停在 18 条 Sigma / 112 条夹具 / 41 passed，DET-S1-05/06 新增后
-    detection/README 已同步到 20 / 118 / 52，底稿仍写旧数字。以 detection/README
-    为规则清单的单一来源：两边数字必须一致，且 S1 规则表补齐 DET-S1-05/06。
+    之前只做「两份文档互锁」：events.jsonl 从 124 增到 132 条后，两份文档一起留着
+    旧数测试仍全绿，给过期数字背书。现在直接数 detection/fixtures/events.jsonl 的
+    非空行数与 detection/rules/*.yml 的规则文件数，再从 README 解析文档里的数字比对。
     """
     text = _threat_intel()
     detection = DETECTION_README.read_text(encoding="utf-8")
+    rule_files = {path.stem for path in (ROOT / "detection" / "rules").glob("*.yml")}
+    rule_names = sorted(rule_files)
+    events_lines = [
+        line
+        for line in (ROOT / "detection" / "fixtures" / "events.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if line.strip()
+    ]
+    actual_rules = str(len(rule_files))
+    actual_fixtures = str(len(events_lines))
+    assert rule_files, "detection/rules 下应有 Sigma 规则文件"
+    assert events_lines, "detection/fixtures/events.jsonl 不应为空"
     match = re.search(r"(\d+) 条 Sigma × (\d+) 条事件夹具", detection)
     assert match, "detection/README.md 应写明规则数与夹具数"
     rule_count, fixture_count = match.group(1), match.group(2)
+    assert rule_count == actual_rules, (
+        f"detection/README.md 写 {rule_count} 条 Sigma，实际规则文件 {actual_rules} 个"
+    )
+    assert fixture_count == actual_fixtures, (
+        f"detection/README.md 写 {fixture_count} 条事件夹具，"
+        f"events.jsonl 实际 {actual_fixtures} 条非空行"
+    )
+    assert f"| `fixtures/events.jsonl` | {actual_fixtures} 条事件夹具" in detection
+    assert f"| `rules/DET-S*.yml` | {actual_rules} 条 Sigma 规则" in detection
     assert f"{rule_count} 条 Sigma" in text
     assert f"（{fixture_count} 条）" in text
     assert f"{rule_count} 条规则 × {fixture_count} 条事件夹具" in text
@@ -39,8 +61,7 @@ def test_threat_intel_doc_counts_match_detection_readme() -> None:
     assert passed, "detection/README.md 应写明自测 passed 数量"
     assert f"{passed.group(1)} passed" in text
     assert f"{passed.group(1)} 条自测" in detection
-    rule_files = {path.stem for path in (ROOT / "detection" / "rules").glob("*.yml")}
-    assert {"DET-S1-05", "DET-S1-06"} <= rule_files
+    assert {"DET-S1-05", "DET-S1-06"} <= set(rule_names)
 
 
 def test_threat_intel_doc_platform_coverage_matches_detection_readme() -> None:

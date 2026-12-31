@@ -105,7 +105,8 @@ def test_p3_37_poll_inflight_and_auth_guards() -> None:
     # 令牌未通过前暂停业务轮询（审查 frontend-web-5 已把令牌框守卫与配对补试拆开）
     assert "let authAuthenticated = false;" in src
     assert "if (authPending) return;" in src
-    assert "if (authRequired && !authAuthenticated && !location.hash.includes('pair=')) return;" in src
+    # 审查 review7 frontend-web-5：待兑换判断统一走 pairHashCode()（识别 #?pair=、不吞 # 后缀）
+    assert "if (authRequired && !authAuthenticated && pairHashCode() === null) return;" in src
     # 令牌弹窗打开时不挂过期错误 toast
     assert "if (authPending) return;" in src
     # 登录/配对成功后置位
@@ -425,19 +426,19 @@ def test_web7_pair_claim_retried_from_poll_and_hash_kept_on_network_error() -> N
     assert "location.hash = '';" in body[: body.index("} catch (e) {")], "成功路径仍要清 hash"
     timer_body = _slice_between(src, "state.timer = setInterval(async () => {", "}, 10000);")
     assert "if (authPending) return;" in timer_body
-    assert "if (location.hash.includes('pair=') && await claimPairFromHash()) return;" in timer_body
+    assert "if (pairHashCode() !== null && await claimPairFromHash()) return;" in timer_body
     init_at = timer_body.index("if (!authReady)")
     pending_at = timer_body.index("if (authPending) return;")
     pair_at = timer_body.index("claimPairFromHash()")
     auth_at = timer_body.index(
-        "if (authRequired && !authAuthenticated && !location.hash.includes('pair=')) return;"
+        "if (authRequired && !authAuthenticated && pairHashCode() === null) return;"
     )
     assert init_at < pending_at < pair_at < auth_at, (
         "配对补试要排在 initAuth 之后、令牌框守卫之后、业务轮询守卫之前"
     )
     # 令牌框弹出时不挡配对：有 #pair= 时 initAuth 不先弹令牌框
     init_body = _slice_between(src, "async function initAuth()", "/* ---------------- 实时进度")
-    assert "if (authRequired && !data.authenticated && !location.hash.includes('pair=')) showAuth();" in init_body
+    assert "if (authRequired && !data.authenticated && pairHashCode() === null) showAuth();" in init_body
 
 
 # ---------------------------------------------------------------- 审查 v2.15.0 frontend-web-8
@@ -486,7 +487,8 @@ def test_web10_disabled_accounts_excluded_from_status_and_counts() -> None:
     assert "const enabled = list.filter(a => a.enabled);" in cards_body
     assert "const online = active.filter(" in cards_body
     assert "const offline = active.filter(" in cards_body
-    assert "Math.round(online.length / active.length * 100)" in cards_body
+    # 审查 review7 frontend-web-2：可用率分母剔除本轮检测异常账号（rated = active - errIds）
+    assert "Math.round(online.length / rated.length * 100)" in cards_body
     assert "active.filter(a => a.last_state === 'unknown' && a.last_checked_at" in cards_body
     sig_body = _slice_between(src, "function accountSig()", "function renderAccounts()")
     assert "a.enabled ? 1 : 0," in sig_body

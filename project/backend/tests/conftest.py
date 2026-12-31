@@ -190,3 +190,22 @@ def install_ps1_dryruns(tmp_path_factory: pytest.TempPathFactory) -> dict | None
         for name, _ in cases
     }
     return {"codes": codes, "outputs": outputs}
+
+
+@pytest.fixture(scope="session")
+def shared_self_signed_cert(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path]:
+    """整个测试会话共享一份 2048 位自签证书（review7 tests-quality-8）。
+
+    以前 test_review6_g2 / test_server 各自在用例里现场 generate_self_signed(bits=2048)，
+    每格 CI 每轮白耗 2–4 秒；这里只生成一次。需要「损坏 / 重生成 / 默认落盘」语义的
+    用例仍自行调用 selfcert（如 test_server_tls 走生产 serve(tls=True)）。
+    """
+    from campusnet import selfcert
+
+    cert_pem, key_pem = selfcert.generate_self_signed(bits=2048)
+    folder = tmp_path_factory.mktemp("campusnet_shared_tls")
+    cert = folder / "cert.pem"
+    key = folder / "key.pem"
+    cert.write_text(cert_pem, encoding="ascii")
+    key.write_text(key_pem, encoding="ascii")
+    return cert, key

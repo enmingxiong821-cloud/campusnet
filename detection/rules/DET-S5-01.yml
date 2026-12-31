@@ -1,9 +1,9 @@
 id: DET-S5-01
-title: python 进程删除临时目录中的文件
+title: python 进程删除临时文件或过期失败截图
 status: experimental
 author: campusnet detection engineering
 date: 2026/12/22
-description: stealth.wipe_file() 用零覆盖后 unlink；当前有两处生产调用点——802.1X 临时 EAP 用户数据 XML 与过期浏览器失败截图清理（database/logs 下 browser-fail-*.png）——日志与失败截图按保留天数删除。Sysmon 23/26 记录删除事件，Image 为 python/冻结 exe 且路径在 \Temp\ 下是擦除动作的最小特征。
+description: stealth.wipe_file() 用零覆盖后 unlink；当前有两处生产调用点——802.1X 临时 EAP 用户数据 XML（dot1x._run_with_temp_xml，%TEMP% 下，删前零覆盖）与过期浏览器失败截图清理（logging_setup._DailySink._prune_screenshots 对日志目录 `*-fail-*.png` 调用 wipe_file，默认 database/logs/browser-fail-*.png，删前覆写）。Sysmon 23/26 记录删除事件，Image 为 python/冻结 exe 且 TargetFilename 含 \Temp\ 是 EAP XML 轨迹的最小特征；失败截图轨迹在日志目录而非 \Temp\，由 selection_screenshot 的 `-fail-` + `.png` 命名（与 logging_setup._SCREENSHOT_GLOB 一致）覆盖。
 references:
 - https://attack.mitre.org/techniques/T1070/004/
 tags:
@@ -13,7 +13,7 @@ logsource:
   product: windows
   category: file_event
 detection:
-  selection:
+  selection_temp:
     EventID:
     - 23
     - 26
@@ -23,7 +23,21 @@ detection:
     - \campusnet.exe
     - \campusnet-*.exe
     TargetFilename|contains: \Temp\
-  condition: selection
+  # 审查 detection-audit-7：失败截图（browser-fail-*.png）落在 database/logs 而非
+  # \Temp\，旧规则只认 \Temp\ 会漏掉第二条 wipe_file 调用点。
+  selection_screenshot:
+    EventID:
+    - 23
+    - 26
+    Image|endswith:
+    - \python.exe
+    - \pythonw.exe
+    - \campusnet.exe
+    - \campusnet-*.exe
+    TargetFilename|contains: "-fail-"
+    TargetFilename|endswith: ".png"
+  condition: selection_temp or selection_screenshot
 falsepositives:
 - pip/pytest/任何 Python 进程清理自身临时文件
+- 其它工具以 *-fail-*.png 命名的失败截图被 Python 清理
 level: low

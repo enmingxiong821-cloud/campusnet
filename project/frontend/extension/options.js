@@ -283,13 +283,22 @@ function showState(resp) {
  * manifest 只固定声明本地服务回环 127.0.0.1:2268，其余 http/https 源放在
  * optional_host_permissions 里，由用户点「保存设置」时按需授权——
  * 安装时不再出现「读取和更改所有网站上的数据」的警告。
+ *
+ * 审查 extension-mobile-2：Chrome 的主机权限按 scheme+host+port 授予，而探活是
+ * redirect:'follow'——默认探针 http://www.msftconnecttest.com/connecttest.txt 常见
+ * 一跳 http→https 同主机。只按配置 URL 的 scheme 申请时，跳转目标源没被授权，
+ * 浏览器会把 fetch 拦成 TypeError: Failed to fetch，正常放行被误判成掉线。
+ * 这里对每个 host 同时申请 http 与 https 两种源（回收旧源也用同一口径）。
  */
 function originPatterns(urls) {
   const out = new Set();
   for (const raw of urls) {
     try {
       const u = new URL(raw);
-      if (u.protocol === 'http:' || u.protocol === 'https:') out.add(`${u.protocol}//${u.host}/*`);
+      if (u.protocol === 'http:' || u.protocol === 'https:') {
+        out.add(`http://${u.host}/*`);
+        out.add(`https://${u.host}/*`);
+      }
     } catch {
       /* 非法地址由保存前的校验拦下 */
     }
@@ -369,6 +378,43 @@ $('btnExport').onclick = async () => {
   }
 };
 
+/**
+ * 审查 extension-mobile-4：把后台 probeOnce 的每地址结果翻成人话，与后台判定一致。
+ * status 取值见 background.js probeOnce：online / redirected_ok / redirected /
+ * portal_page / captive_unknown / redirect_loop / timeout / error / http_error / no_probe。
+ */
+function probeResultLine(item) {
+  const url = item && item.url ? item.url : '';
+  const status = item && item.status ? item.status : '';
+  const detail = item && item.detail ? item.detail : '';
+  if (item && item.online) return `${url} → 已放行（${detail || status || '在线'}）`;
+  switch (status) {
+    case 'redirected':
+      return `${url} → 未放行（被重定向到门户：${detail}）`;
+    case 'portal_page':
+      return `${url} → 未放行（返回了门户页：${detail}）`;
+    case 'captive_unknown':
+      return `${url} → 未放行（正文不是探针预期内容：${detail}）`;
+    case 'redirect_loop':
+      return `${url} → 未放行（${detail || '跳转成环'}）`;
+    case 'timeout':
+      return `${url} → 超时（${detail || '探测超时'}）`;
+    default:
+      return `${url} → 未放行（${detail || status || '探测失败'}）`;
+  }
+}
+
+/**
+ * 后台 probeOnce 是「任一地址放行即停」；放行时只显示命中那一条，全部未放行时
+ * 汇总显示每个地址的结果。未放行/重定向分支不能直接 return，否则第一个地址被
+ * 重定向就收工会把后面本可放行的地址漏掉。
+ */
+function formatProbeResults(results) {
+  const passed = results.find((item) => item && item.online);
+  if (passed) return probeResultLine(passed);
+  return results.map(probeResultLine).join('；');
+}
+
 $('btnProbe').onclick = async () => {
   const urls = $('probeUrls').value.split('\n').map(s => s.trim()).filter(Boolean);
   if (!urls.length) { toast('先填探测地址', 'err'); return; }
@@ -414,9 +460,31 @@ $('btnProbe').onclick = async () => {
     }
   }
   $('probeResult').textContent = '检测中…';
-  // 审查 extension-mobile-4：未放行/重定向分支不能直接 return——后台 probeAll 的口径是
-  // 「任一探测地址放行即在线」，这里第一个地址被重定向就收工，会把明明可放行的配置
-  // 报成未放行。逐个测，命中放行立刻返回；全部未放行时汇总显示每个地址的结果。
+  // 审查 extension-mobile-4：与后台探活同一口径——把地址交给 service worker 的
+  // probeOnce（redirect:'follow'、门户页/空页正文判定、默认探针 canary 校验），按它
+  // 回来的每地址 status/detail 展示。设置页原先自己用 redirect:'manual' 另判一套：
+  // 一切 3xx 都报未放行、200 门户页/空页直接报已放行，与监控的结论正好相反。
+  let resp = null;
+  let probed = false;
+  try {
+    resp = await chrome.runtime.sendMessage({ type: 'probeUrls', urls });
+    probed = !!(resp && resp.ok && Array.isArray(resp.results) && resp.results.length);
+  } catch {
+    $('probeResult').textContent = '后台未响应，无法测试探测：请重新加载扩展后再试';
+    return;
+  }
+  if (probed) {
+    $('probeResult').textContent = formatProbeResults(resp.results);
+    return;
+  }
+  if (resp && resp.ok === false) {
+    $('probeResult').textContent = `无法测试探测：${resp.error || '后台未响应'}`;
+    return;
+  }
+  // 兜底：没拿到后台探测结果（极简测试桩或旧版后台）时才按本地简化逻辑逐地址探测。
+  // 未放行/重定向分支不能直接 return——此后台 probeAll 的口径是「任一探测地址放行
+  // 即在线」，这里第一个地址被重定向就收工，会把明明可放行的配置报成未放行。
+  // 逐个测，命中放行立刻返回；全部未放行时汇总显示每个地址的结果。
   const failures = [];
   for (const url of urls) {
     const controller = new AbortController();

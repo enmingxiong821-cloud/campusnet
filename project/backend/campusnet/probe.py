@@ -315,8 +315,13 @@ def probe(
             # 当文本解成乱码判成 online（掉线报在线）。
             body = _decode_body(resp.read(PROBE_READ_LIMIT), resp.headers)
             final = resp.geturl()
-            # 跟到门户页也算被劫持：某些门户直接 200 吐登录表单
-            if is_portal_url(final) or looks_like_portal_body(body):
+            # 审查 review7 login-protocols-3：opener 挂着 _NoRedirect，final 就是本次请求
+            # 地址——自定义 probe_url 自身带 portal/login/auth 字样时，is_portal_url(final)
+            # 只会把「正常 200 响应」恒判 portal_page。只有 final 与请求地址不同（真的
+            # 发生过重定向，例如外部传入跟跳转的 opener）才按 URL 判门户页；3xx 的
+            # 门户跳转判定在下面 HTTPError 分支按 Location 做。
+            redirected = bool(final) and final != url
+            if (redirected and is_portal_url(final)) or looks_like_portal_body(body):
                 return ProbeResult(
                     False, "portal_page", f"HTTP {resp.status} 但返回了门户页", final
                 )

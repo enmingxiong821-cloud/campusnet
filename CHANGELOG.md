@@ -10,6 +10,23 @@
 
 <!-- 发版前的改动先记在这里；打 tag 时改成对应版本的 `## [x.y.z] - YYYY-MM-DD` 段。 -->
 
+### 修复（v2.20.0 全量审查 review7：P2 18 条 + P3 90 条）
+- **P2 18 条**：browser_login 落点校验只比主机名（同主机 http→https 与 CAS/SSO 跳转不再被误判中止）；
+  classify_response 的凭据失败标记回到原文匹配（script-only「密码错误」重新判终态、进 600 秒冷却）；
+  probe 不再把含 portal/login/auth 的自定义探针地址判成门户；capture_login 回放保留 JSON 数字/布尔
+  类型；speedtest_auto 不再改写调用方 stop（bufferbloat 回退全部候选源）；tune DNS 接管标记只在
+  tune 锁内 DNS 全部成功后写（server/CLI 不再锁外补写，restore 不再误发 source=dhcp）；门户会话探活
+  失败告警去重（不再 5 秒轮询刷事件表）；冷却+失败混排按 retry_interval 重试；用量样本夹着离线(NULL)
+  不再丢跨阈值告警；backup_database 改临时文件 + os.replace（坏源库不再清掉旧好备份）；notify URL 按
+  http(s) 校验（CLI 退 2 / 菜单不保存 / API 400）；窄屏表格横向滚动规则移出 ≤640px 媒体查询；
+  扩展 classify 按可见文本判失败并保留凭据冷却、探活授权双 scheme、事件去重键去倒计时；本地 HTTP
+  测试放大壁钟余量（全量套件不再随机红）；audit C5-01 允许无 portal_state/login 的健康在线账号
+  PASS；DET-S2-03/DET-S4-01 的 timeframe 移进 detection 块（Sigma 后端生效）。
+- **P3 90 条**：回归/残留修复（browser_login 落点、classify_response 可见文本、扩展 classify 顺序、
+  PATCH/TRACE 非 /api 回 405、CLI 宽捕获收窄、stop 接线、_detail_url userinfo）、CLI 参数校验与 JSON
+  契约、前端交互、扩展与移动端、存储权限/日志/凭据、bootstart/updater/shortcuts、检测规则与审计
+  工具、workflow/文档/测试质量等。
+
 ## [2.20.0] - 2026-12-30
 
 ### 修复（v2.19.0 全量审查 review6：P1 1 条 + P2 20 条 + P3 101 条）

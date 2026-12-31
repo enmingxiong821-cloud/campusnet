@@ -342,8 +342,10 @@ def test_speed_fix_string_booleans_rejected(
 
     status, _ = call(f"{api}/api/speed/fix", "POST", {"confirm": True, "dns": True})
     assert status == 200 and calls == ["apply"]
-    assert dns_calls == [1], "include_dns 时应解析目标网卡"
-    assert store.get_setting("tune_dns_interface") == "Eth0"
+    # 审查 review7 monitor-concurrency-2：server 不再在锁外解析目标网卡并写
+    # tune_dns_interface（只由 speedup.apply_fixes 在 tune 锁内、DNS 全部成功后写）。
+    assert dns_calls == []
+    assert store.get_setting("tune_dns_interface", None) is None
 
 
 def test_ddns_and_failover_boolean_fields_strict(

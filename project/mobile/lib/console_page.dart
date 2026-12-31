@@ -47,6 +47,66 @@ String consoleInitialUrl(String baseUrl, String pairCode) {
   return base.replace(fragment: 'pair=$code').toString();
 }
 
+/// 审查 extension-mobile-8：页面加载后持续轮询 /api/power/info，直到成功读到 MAC。
+///
+/// 手机上经 LAN 访问时控制台会要求输入令牌登录（index.html 的令牌登录只发 fetch、
+/// 不 reload 页面，onPageFinished 不会再触发），而旧脚本只在页面加载后的 0/4/12 秒
+/// 试三次——用户抄令牌通常晚于 12 秒，三次 401 都被静默丢弃，MAC 永远记不下来。
+/// 新脚本：成功即停；没成功就带退避继续试直到上限（约 5 分钟）。登录成功后下一次
+/// 轮询自动带上新会话 Cookie，拿到 macs 就 postMessage 回 Dart 侧保存。
+String buildWakeInfoScript(String bridgeChannel, String token) =>
+    _WakeInfoScriptBuilder(bridgeChannel, token).build();
+
+/// 注入脚本的模板持有者：字段名沿用 `_bridgeToken`，与 `_ConsolePageState` 里的
+/// 一次性 token 字段同名——JS 侧回传的键仍是 `nonce: '$_bridgeToken'`，Dart 侧
+/// `_onWakeInfo` 按 `_bridgeToken` 校验。
+class _WakeInfoScriptBuilder {
+  _WakeInfoScriptBuilder(this.bridgeChannel, this._bridgeToken);
+
+  final String bridgeChannel;
+  final String _bridgeToken;
+
+  String build() {
+    return '''
+      (function () {
+        // 页面加载完成与回到前台可能各注入一次；同一页面里只保留一个轮询环。
+        if (window.__campusnetWakeSyncActive) return;
+        window.__campusnetWakeSyncActive = true;
+        var tries = 0;
+        var maxTries = 60;
+        var stopped = false;
+        var ask = function () {
+          if (stopped) return;
+          tries += 1;
+          fetch('/api/power/info', { credentials: 'same-origin' })
+            .then(function (r) { return r.ok ? r.json() : null; })
+            .then(function (d) {
+              if (d && d.macs && d.macs.length) {
+                stopped = true;
+                $bridgeChannel.postMessage(JSON.stringify({
+                  macs: d.macs,
+                  broadcast: d.broadcast || '',
+                  nonce: '$_bridgeToken'
+                }));
+              }
+            })
+            .catch(function () {})
+            .then(function () {
+              if (stopped || tries >= maxTries) {
+                window.__campusnetWakeSyncActive = false;
+                return;
+              }
+              // 前 6 次每 2 秒（覆盖页面加载后立刻兑换配对码的窗口），之后每 5 秒；
+              // 60 次约 4 分 42 秒，足够用户切出去抄令牌再回来完成登录。
+              setTimeout(ask, tries < 6 ? 2000 : 5000);
+            });
+        };
+        ask();
+      })();
+    ''';
+  }
+}
+
 /// 审查 extension-mobile-9 / extension-mobile-1：JS 桥传来的 broadcast 必须是合法
 /// IPv4 广播地址。后端 /api/power/info 按路由表的真实掩码（/1../30）算定向广播，
 /// 算不出时回全局广播 255.255.255.255——校园网常见 /16、/20，Tailscale 是 /10，
@@ -113,9 +173,11 @@ class ConsolePage extends StatefulWidget {
   State<ConsolePage> createState() => _ConsolePageState();
 }
 
-class _ConsolePageState extends State<ConsolePage> {
+class _ConsolePageState extends State<ConsolePage> with WidgetsBindingObserver {
   WebViewController? _controller;
-  bool _probing = true;
+  // 审查 extension-mobile-9：初值 false，由 initState 里的 _probe() 同步置 true；
+  // 这样 _probe 开头才能用 `if (_probing) return;` 做重入保护（初值 true 会把首轮挡掉）。
+  bool _probing = false;
   bool _reachable = false;
   bool _tlsFailure = false;
 
@@ -142,7 +204,24 @@ class _ConsolePageState extends State<ConsolePage> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _probe();
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // 审查 extension-mobile-8：用户切出去抄令牌再切回来时，页面加载完成
+    // （onPageFinished）早已触发过；再注入一次同步脚本，让 /api/power/info 在
+    // 登录后尽快拿到 MAC（脚本自己会持续轮询到成功为止）。
+    if (state == AppLifecycleState.resumed && _reachable && _controller != null) {
+      _syncWakeInfo();
+    }
   }
 
   String get _host => hostOfBaseUrl(widget.baseUrl);
@@ -155,6 +234,10 @@ class _ConsolePageState extends State<ConsolePage> {
   String get _initialUrl => consoleInitialUrl(widget.baseUrl, widget.pairCode);
 
   Future<void> _probe() async {
+    // 审查 extension-mobile-9：重入保护——连点「重新检测」时第二次调用直接忽略，
+    // 避免并发 _probe 把 /api/health 探测翻倍；两个并发 continuation 都可达时，
+    // 后到者的 reload 还可能打断先到者刚发起的 loadRequest（页面停在空白）。
+    if (_probing) return;
     setState(() => _probing = true);
     final result = await _pingDetailed(widget.baseUrl);
     final reachable = result.ok;
@@ -206,28 +289,7 @@ class _ConsolePageState extends State<ConsolePage> {
     // 审查 extension-mobile-9：以前 targets 非空就 return，换了控制台地址后
     // 永远不再同步。现在只有「用户手动填/改过的 MAC」才挡住自动同步。
     if (_hasManualTarget) return;
-    _controller?.runJavaScript('''
-      (function () {
-        var ask = function () {
-          fetch('/api/power/info', { credentials: 'same-origin' })
-            .then(function (r) { return r.ok ? r.json() : null; })
-            .then(function (d) {
-              if (d && d.macs && d.macs.length) {
-                $_bridgeChannel.postMessage(JSON.stringify({
-                  macs: d.macs,
-                  broadcast: d.broadcast || '',
-                  nonce: '$_bridgeToken'
-                }));
-              }
-            })
-            .catch(function () {});
-        };
-        ask();
-        // 配对码是页面加载之后才去兑换的，那时会话还没建好，第一次多半 401。
-        setTimeout(ask, 4000);
-        setTimeout(ask, 12000);
-      })();
-    ''');
+    _controller?.runJavaScript(buildWakeInfoScript(_bridgeChannel, _bridgeToken));
   }
 
   Future<void> _onWakeInfo(JavaScriptMessage message) async {
@@ -293,6 +355,9 @@ class _ConsolePageState extends State<ConsolePage> {
     }
     _tlsFailure = false;
     if (_controller == null) {
+      // 审查 extension-mobile-9：_probe 现在有重入保护，先把本轮刷新占用的 _probing
+      // 放掉（_probe 会同步重新置 true），否则会被当成重入直接返回、永远不建 WebView。
+      _probing = false;
       await _probe();
       return;
     }
@@ -373,6 +438,8 @@ class _ConsolePageState extends State<ConsolePage> {
       // 离线态下 WebView 本来就没在用，绕回配置页不损失什么，还省掉第二套校验。
       onEditRelay: widget.onEditSettings,
       tlsFailure: _tlsFailure,
+      // 审查 extension-mobile-9：父级探活进行中禁用「重新检测」。
+      probing: _probing,
       pingFn: widget.pingDetailedFn == null
           ? null
           : (url) async => (await widget.pingDetailedFn!(url)).ok,

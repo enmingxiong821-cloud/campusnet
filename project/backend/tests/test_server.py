@@ -110,7 +110,7 @@ def call(url: str, method: str = "GET", body: dict | None = None) -> tuple[int, 
     req = urllib.request.Request(url, data=data, method=method)
     req.add_header("Content-Type", "application/json")
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with urllib.request.urlopen(req, timeout=30) as resp:
             return resp.status, json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         raw = exc.read().decode("utf-8")
@@ -146,7 +146,7 @@ def test_write_routes_reject_foreign_origin(api, method, path):
         },
     )
     with pytest.raises(urllib.error.HTTPError) as error:
-        urllib.request.urlopen(request, timeout=5)
+        urllib.request.urlopen(request, timeout=30)
     assert error.value.code == 403
     error.value.close()
 
@@ -172,7 +172,7 @@ def test_write_allows_extension_origin_on_loopback(api) -> None:  # noqa: ANN001
             "Sec-Fetch-Site": "cross-site",
         },
     )
-    with urllib.request.urlopen(request, timeout=5) as response:
+    with urllib.request.urlopen(request, timeout=30) as response:
         assert response.status == 200
 
 
@@ -189,7 +189,7 @@ def test_write_rejects_extension_origin_from_remote_host(api) -> None:  # noqa: 
         },
     )
     with pytest.raises(urllib.error.HTTPError) as error:
-        urllib.request.urlopen(request, timeout=5)
+        urllib.request.urlopen(request, timeout=30)
     assert error.value.code == 403
     error.value.close()
 
@@ -206,7 +206,7 @@ def test_write_allows_valid_token_from_foreign_origin(auth_api) -> None:  # noqa
             "X-CampusNet-Token": "t" * 43,
         },
     )
-    with urllib.request.urlopen(request, timeout=5) as response:
+    with urllib.request.urlopen(request, timeout=30) as response:
         assert response.status == 200
 
 
@@ -227,7 +227,7 @@ def test_invalid_token_is_rejected_before_origin_check(auth_api) -> None:  # noq
         },
     )
     with pytest.raises(urllib.error.HTTPError) as error:
-        urllib.request.urlopen(request, timeout=5)
+        urllib.request.urlopen(request, timeout=30)
     assert error.value.code == 401
     error.value.close()
 
@@ -244,7 +244,7 @@ def test_extension_origin_still_needs_token_when_auth_required(auth_api) -> None
         },
     )
     with pytest.raises(urllib.error.HTTPError) as error:
-        urllib.request.urlopen(request, timeout=5)
+        urllib.request.urlopen(request, timeout=30)
     assert error.value.code == 401
     error.value.close()
 
@@ -263,7 +263,7 @@ def test_write_origin_supports_proxy_scheme(proxy_api, origin):
             "Origin": origin,
         },
     )
-    with urllib.request.urlopen(request, timeout=5) as response:
+    with urllib.request.urlopen(request, timeout=30) as response:
         assert response.status == 200
 
 
@@ -286,7 +286,7 @@ def test_write_rejects_foreign_host_without_proxy_trust(api) -> None:  # noqa: A
         },
     )
     with pytest.raises(urllib.error.HTTPError) as error:
-        urllib.request.urlopen(request, timeout=5)
+        urllib.request.urlopen(request, timeout=30)
     assert error.value.code == 403
     error.value.close()
 
@@ -301,7 +301,7 @@ def test_read_rejects_foreign_host_without_proxy_trust(api) -> None:  # noqa: AN
         headers={"Host": "evil.example:2268"},
     )
     with pytest.raises(urllib.error.HTTPError) as error:
-        urllib.request.urlopen(request, timeout=5)
+        urllib.request.urlopen(request, timeout=30)
     assert error.value.code == 403
     error.value.close()
 
@@ -312,7 +312,7 @@ def test_loopback_hosts_still_pass_without_proxy_trust(api) -> None:  # noqa: AN
         request = urllib.request.Request(
             str(api) + "/api/health", headers={"Host": host}
         )
-        with urllib.request.urlopen(request, timeout=5) as response:
+        with urllib.request.urlopen(request, timeout=30) as response:
             assert response.status == 200, host
 
 
@@ -334,7 +334,7 @@ def test_side_effecting_get_rejects_foreign_origin(api, path):  # noqa: ANN001
         str(api) + path, headers={"Origin": "https://foreign.invalid"}
     )
     with pytest.raises(urllib.error.HTTPError) as error:
-        urllib.request.urlopen(request, timeout=5)
+        urllib.request.urlopen(request, timeout=30)
     assert error.value.code == 403
     error.value.close()
 
@@ -349,7 +349,7 @@ def test_get_rejects_cross_site_marker_without_origin(api) -> None:  # noqa: ANN
         f"{api}/api/discover", headers={"Sec-Fetch-Site": "cross-site"}
     )
     with pytest.raises(urllib.error.HTTPError) as error:
-        urllib.request.urlopen(request, timeout=5)
+        urllib.request.urlopen(request, timeout=30)
     assert error.value.code == 403
     error.value.close()
 
@@ -360,7 +360,7 @@ def test_read_get_rejects_foreign_origin(api) -> None:  # noqa: ANN001
         f"{api}/api/accounts", headers={"Origin": "https://foreign.invalid"}
     )
     with pytest.raises(urllib.error.HTTPError) as error:
-        urllib.request.urlopen(request, timeout=5)
+        urllib.request.urlopen(request, timeout=30)
     assert error.value.code == 403
     error.value.close()
 
@@ -371,7 +371,7 @@ def test_foreign_origin_get_with_valid_token_is_allowed(auth_api) -> None:  # no
         f"{auth_api}/api/accounts",
         headers={"Origin": "https://evil.example", "X-CampusNet-Token": "t" * 43},
     )
-    with urllib.request.urlopen(request, timeout=5) as response:
+    with urllib.request.urlopen(request, timeout=30) as response:
         assert response.status == 200
 
 
@@ -387,7 +387,7 @@ def test_public_get_allowed_cross_site(api, path):  # noqa: ANN001
         str(api) + path,
         headers={"Origin": "https://foreign.invalid", "Sec-Fetch-Site": "cross-site"},
     )
-    with urllib.request.urlopen(request, timeout=5) as response:
+    with urllib.request.urlopen(request, timeout=30) as response:
         assert response.status == 200
 
 
@@ -397,7 +397,7 @@ def test_same_origin_get_still_allowed(api) -> None:  # noqa: ANN001
     request = urllib.request.Request(
         f"{api}/api/accounts", headers={"Origin": str(api)}
     )
-    with urllib.request.urlopen(request, timeout=5) as response:
+    with urllib.request.urlopen(request, timeout=30) as response:
         assert response.status == 200
 
 
@@ -411,7 +411,7 @@ def test_extension_origin_get_allowed_on_loopback(api) -> None:  # noqa: ANN001
         f"{api}/api/accounts",
         headers={"Origin": EXTENSION_ORIGIN, "Sec-Fetch-Site": "cross-site"},
     )
-    with urllib.request.urlopen(request, timeout=5) as response:
+    with urllib.request.urlopen(request, timeout=30) as response:
         assert response.status == 200
 
 
@@ -636,7 +636,7 @@ def test_infinity_and_overflowing_json_numbers_return_400(
         )
         req.add_header("Content-Type", "application/json")
         try:
-            with urllib.request.urlopen(req, timeout=10) as resp:
+            with urllib.request.urlopen(req, timeout=30) as resp:
                 return resp.status, json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             return exc.code, json.loads(exc.read().decode("utf-8"))
@@ -694,7 +694,7 @@ def test_infinity_and_overflowing_json_numbers_return_400(
 def test_html_response_has_csp(api: _Api) -> None:
     import urllib.request
 
-    with urllib.request.urlopen(f"{api}/", timeout=10) as resp:
+    with urllib.request.urlopen(f"{api}/", timeout=30) as resp:
         csp = resp.headers.get("Content-Security-Policy", "")
     assert "default-src 'self'" in csp
     assert "frame-ancestors 'self'" in csp
@@ -1009,7 +1009,7 @@ def test_uninstall_consumes_body_on_persistent_connection(api, monkeypatch):
     monkeypatch.setattr(server_mod.bootstart, "uninstall", lambda: result)
     monkeypatch.setattr(server_mod.bootstart, "status", lambda: result)
     conn = http.client.HTTPConnection(
-        "127.0.0.1", int(api.rsplit(":", 1)[1]), timeout=5
+        "127.0.0.1", int(api.rsplit(":", 1)[1]), timeout=30
     )
     try:
         conn.request(
@@ -1048,7 +1048,7 @@ def test_bootstart_rejects_cross_site(api, monkeypatch, action, headers, expecte
         f"{api}/api/bootstart/{action}", data=b"{}", headers=headers
     )
     with pytest.raises(urllib.error.HTTPError) as error:
-        urllib.request.urlopen(request, timeout=5)
+        urllib.request.urlopen(request, timeout=30)
     assert error.value.code == expected
     error.value.close()
     assert calls == []
@@ -1401,7 +1401,7 @@ def test_invalid_json_body(api: _Api) -> None:
     )
     req.add_header("Content-Type", "application/json")
     try:
-        urllib.request.urlopen(req, timeout=10)
+        urllib.request.urlopen(req, timeout=30)
         raise AssertionError("应当返回 400")
     except urllib.error.HTTPError as exc:
         assert exc.code == 400
@@ -1418,7 +1418,7 @@ def test_rejected_method_consumes_body_on_persistent_connection(api):
     import http.client
 
     conn = http.client.HTTPConnection(
-        "127.0.0.1", int(api.rsplit(":", 1)[1]), timeout=5
+        "127.0.0.1", int(api.rsplit(":", 1)[1]), timeout=30
     )
     try:
         for _ in range(3):
@@ -1449,7 +1449,7 @@ def test_request_body_rejects_invalid_framing(api, headers, status):
     import http.client
 
     conn = http.client.HTTPConnection(
-        "127.0.0.1", int(api.rsplit(":", 1)[1]), timeout=5
+        "127.0.0.1", int(api.rsplit(":", 1)[1]), timeout=30
     )
     try:
         conn.request("POST", "/api/health", headers=headers)
@@ -1465,7 +1465,7 @@ def test_request_body_timeout_is_bounded(api, monkeypatch):
 
     monkeypatch.setattr(server_mod, "BODY_READ_TIMEOUT", 0.1)
     conn = http.client.HTTPConnection(
-        "127.0.0.1", int(api.rsplit(":", 1)[1]), timeout=5
+        "127.0.0.1", int(api.rsplit(":", 1)[1]), timeout=30
     )
     try:
         conn.request("POST", "/api/health", headers={"Content-Length": "10"})
@@ -1481,7 +1481,7 @@ def test_request_body_truncated_is_rejected(api):
     import socket
 
     conn = http.client.HTTPConnection(
-        "127.0.0.1", int(api.rsplit(":", 1)[1]), timeout=5
+        "127.0.0.1", int(api.rsplit(":", 1)[1]), timeout=30
     )
     try:
         conn.request("POST", "/api/health", body=b"{", headers={"Content-Length": "10"})
@@ -1736,7 +1736,7 @@ def test_settings_usage_keys_and_float_validation(api: _Api, store: Store) -> No
     )
     req.add_header("Content-Type", "application/json")
     with pytest.raises(urllib.error.HTTPError) as error:
-        urllib.request.urlopen(req, timeout=10)
+        urllib.request.urlopen(req, timeout=30)
     assert error.value.code == 400
     error.value.close()
     # 边界值仍可写
@@ -1748,7 +1748,7 @@ def test_settings_usage_keys_and_float_validation(api: _Api, store: Store) -> No
 def test_settings_get_sanitizes_legacy_non_finite_float(api: _Api, store: Store) -> None:
     """审查 storage-config-4：存量脏库里的 NaN 不能让响应输出非法 JSON。"""
     store.set_setting("usage_alert_used_gb", float("nan"))
-    with urllib.request.urlopen(f"{api}/api/settings", timeout=10) as resp:
+    with urllib.request.urlopen(f"{api}/api/settings", timeout=30) as resp:
         raw = resp.read().decode("utf-8")
         assert resp.status == 200
     assert "NaN" not in raw and "Infinity" not in raw
@@ -1895,7 +1895,7 @@ def test_rejected_setting_never_reaches_the_store(api: _Api, store: Store) -> No
 
 
 def test_static_index_is_served(api: _Api) -> None:
-    with urllib.request.urlopen(f"{api}/", timeout=10) as resp:
+    with urllib.request.urlopen(f"{api}/", timeout=30) as resp:
         html = resp.read().decode("utf-8")
     assert resp.status == 200
     assert "校园网自连" in html
@@ -1907,21 +1907,21 @@ def test_static_missing_file_404(api: _Api) -> None:
 
 
 def test_pwa_assets_served(api: _Api) -> None:
-    with urllib.request.urlopen(f"{api}/manifest.webmanifest", timeout=10) as resp:
+    with urllib.request.urlopen(f"{api}/manifest.webmanifest", timeout=30) as resp:
         manifest = resp.read().decode("utf-8")
         manifest_ctype = resp.headers.get("Content-Type", "")
     assert resp.status == 200
     assert "application/manifest+json" in manifest_ctype
     assert '"display": "standalone"' in manifest
 
-    with urllib.request.urlopen(f"{api}/service-worker.js", timeout=10) as resp:
+    with urllib.request.urlopen(f"{api}/service-worker.js", timeout=30) as resp:
         sw = resp.read().decode("utf-8")
         sw_ctype = resp.headers.get("Content-Type", "")
     assert resp.status == 200
     assert "javascript" in sw_ctype
     assert "campusnet-shell" in sw
 
-    with urllib.request.urlopen(f"{api}/icons/icon192.png", timeout=10) as resp:
+    with urllib.request.urlopen(f"{api}/icons/icon192.png", timeout=30) as resp:
         raw = resp.read()
         png_ctype = resp.headers.get("Content-Type", "")
     assert resp.status == 200
@@ -1963,7 +1963,7 @@ def test_pair_claim_sets_session_cookie(auth_api: _Api) -> None:
         method="POST",
         headers={"Content-Type": "application/json", "X-CampusNet-Token": "t" * 43},
     )
-    with urllib.request.urlopen(req, timeout=10) as resp:
+    with urllib.request.urlopen(req, timeout=30) as resp:
         code = json.loads(resp.read().decode("utf-8"))["code"]
 
     # claim 是公开接口，凭码换会话 Cookie
@@ -1973,7 +1973,7 @@ def test_pair_claim_sets_session_cookie(auth_api: _Api) -> None:
         method="POST",
         headers={"Content-Type": "application/json"},
     )
-    with urllib.request.urlopen(req, timeout=10) as resp:
+    with urllib.request.urlopen(req, timeout=30) as resp:
         cookie = resp.headers.get("Set-Cookie", "")
 
     assert "campusnet_session=" in cookie
@@ -2218,7 +2218,7 @@ def test_non_object_json_body_is_rejected(api: _Api) -> None:
     )
     req.add_header("Content-Type", "application/json")
     with pytest.raises(urllib.error.HTTPError) as error:
-        urllib.request.urlopen(req, timeout=10)
+        urllib.request.urlopen(req, timeout=30)
     assert error.value.code == 400
     assert "JSON 对象" in error.value.read().decode("utf-8")
     error.value.close()
@@ -2229,7 +2229,7 @@ def test_duplicate_content_length_is_rejected(api: _Api) -> None:
     import socket
 
     host, port = "127.0.0.1", int(api.rsplit(":", 1)[1])
-    with socket.create_connection((host, port), timeout=5) as sock:
+    with socket.create_connection((host, port), timeout=30) as sock:
         sock.sendall(
             b"POST /api/health HTTP/1.1\r\n"
             b"Host: 127.0.0.1\r\n"
@@ -2257,7 +2257,7 @@ def test_request_target_without_leading_slash_cannot_skip_auth(
         host, port = "127.0.0.1", int(auth_api.rsplit(":", 1)[1])
         auth = f"Authorization: Bearer {token}\r\n" if token else ""
         request = f"GET {target} HTTP/1.1\r\nHost: 127.0.0.1\r\n{auth}Connection: close\r\n\r\n"
-        with socket.create_connection((host, port), timeout=5) as sock:
+        with socket.create_connection((host, port), timeout=30) as sock:
             sock.sendall(request.encode("ascii"))
             return sock.recv(4096).split(b"\r\n", 1)[0]
 
@@ -2566,7 +2566,7 @@ def test_extension_origin_from_bracketed_loopback_host(api: _Api) -> None:
             "Origin": EXTENSION_ORIGIN,
         },
     )
-    with urllib.request.urlopen(request, timeout=5) as response:
+    with urllib.request.urlopen(request, timeout=30) as response:
         assert response.status == 200
 
 
@@ -2579,7 +2579,7 @@ def test_malformed_origin_is_rejected(api: _Api) -> None:
         headers={"Content-Type": "application/json", "Origin": "http://[::1"},
     )
     with pytest.raises(urllib.error.HTTPError) as error:
-        urllib.request.urlopen(request, timeout=5)
+        urllib.request.urlopen(request, timeout=30)
     assert error.value.code == 403
     error.value.close()
 
@@ -2589,7 +2589,7 @@ def test_malformed_origin_is_rejected(api: _Api) -> None:
 
 def test_options_preflight_is_handled(api: _Api) -> None:
     request = urllib.request.Request(f"{api}/api/health", method="OPTIONS")
-    with urllib.request.urlopen(request, timeout=5) as response:
+    with urllib.request.urlopen(request, timeout=30) as response:
         assert response.status == 204
         assert "GET" in response.headers.get("Allow", "")
         assert response.headers.get("Access-Control-Allow-Methods")
@@ -2947,9 +2947,9 @@ def test_idle_connection_is_closed_by_header_read_timeout(store: Store) -> None:
     thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thread.start()
     base = f"http://127.0.0.1:{httpd.server_address[1]}"
-    sock = socket.create_connection(httpd.server_address, timeout=5)
+    sock = socket.create_connection(httpd.server_address, timeout=30)
     try:
-        sock.settimeout(5)
+        sock.settimeout(30)
         # 一个字节都不发，等服务端自己超时收摊
         assert sock.recv(100) == b"", "空连接应被读超时关闭"
         # 服务不该被这条连接拖住：新请求照常响应
@@ -3232,11 +3232,14 @@ def test_speed_fix_requires_confirm_and_records_event(api: _Api, monkeypatch: py
     status, data = call(f"{api}/api/speed/fix", "POST", {"confirm": True, "dns": True})
     assert status == 200 and data["ok"] is True
     assert calls[-1] == {"include_dns": True, "aggressive": False}
+    # 审查 review7 monitor-concurrency-2：server 不再在锁外补写 tune_dns_interface
+    # （只由 speedup.apply_fixes 在 tune 锁内、DNS 全部成功后写入）。
+    assert store.get_setting("tune_dns_interface", None) is None
 
     status, data = call(f"{api}/api/speed/fix", "POST", {"confirm": True, "restore": True})
     assert status == 200 and data["ok"] is False
-    # 第一次 --dns 后记录了接口，restore 只恢复那张网卡
-    assert calls[-1] == {"restore": True, "dns_interface": "以太网", "aggressive": False}
+    # apply_fixes 被打桩时不会真实写接口标记，restore 拿到的 saved 为空
+    assert calls[-1] == {"restore": True, "dns_interface": "", "aggressive": False}
     assert data["results"][0]["detail"] == "需要管理员权限"
 
     tune_events = [e for e in store.list_events(limit=10) if e["stage"] == "tune"]
@@ -3290,16 +3293,18 @@ def test_plugins_list_and_run(api, monkeypatch):  # noqa: ANN001
     assert status == 400
 
 
-def test_tls_server_marks_cookie_secure(store: Store, tmp_path: Path) -> None:  # noqa: ANN001
-    """HTTPS 直连时 Set-Cookie 带 Secure；明文时不带。"""
+def test_tls_server_marks_cookie_secure(
+    store: Store, shared_self_signed_cert: tuple[Path, Path]
+) -> None:  # noqa: ANN001
+    """HTTPS 直连时 Set-Cookie 带 Secure；明文时不带。
+
+    review7 tests-quality-8：改用会话级共享自签证书，不再每条用例现场生成 2048 位 RSA。
+    """
     import ssl as _ssl
 
-    from campusnet import selfcert
     from campusnet.auth import ApiAuth
 
-    cert, key = selfcert.ensure_self_signed(
-        tmp_path / "tls" / "cert.pem", tmp_path / "tls" / "key.pem", bits=2048
-    )
+    cert, key = shared_self_signed_cert
     manager = MonitorManager()
     auth = ApiAuth(token="t" * 43)
     handler = server_mod.build_handler(store, manager, auth=auth, auth_required=True)
@@ -3324,7 +3329,7 @@ def test_tls_server_marks_cookie_secure(store: Store, tmp_path: Path) -> None:  
     try:
         client = _ssl._create_unverified_context()
         client.minimum_version = _ssl.TLSVersion.TLSv1_2
-        with socket.create_connection(("127.0.0.1", httpd.server_address[1]), timeout=5) as raw:
+        with socket.create_connection(("127.0.0.1", httpd.server_address[1]), timeout=30) as raw:
             with client.wrap_socket(raw, server_hostname="127.0.0.1") as tls:
                 tls.sendall(request)
                 data = b""
@@ -3851,7 +3856,7 @@ def test_slow_header_trickle_hits_total_deadline(
     port = int(str(api).rsplit(":", 1)[1])
     start = time.monotonic()
     closed = False
-    with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+    with socket.create_connection(("127.0.0.1", port), timeout=30) as sock:
         sock.sendall(b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pad: ")
         while time.monotonic() - start < 1.2:
             try:
@@ -3889,7 +3894,7 @@ def test_slow_body_trickle_hits_total_deadline(
     port = int(str(api).rsplit(":", 1)[1])
     data = b""
     closed_or_timeout = False
-    with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+    with socket.create_connection(("127.0.0.1", port), timeout=30) as sock:
         sock.sendall(
             b"POST /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n"
             b"Content-Type: application/json\r\nContent-Length: 8\r\n\r\n"
@@ -3932,11 +3937,11 @@ def test_quiet_server_caps_concurrent_connections(store: Store) -> None:
     thread.start()
     port = httpd.server_address[1]
     try:
-        first = socket.create_connection(("127.0.0.1", port), timeout=5)
+        first = socket.create_connection(("127.0.0.1", port), timeout=30)
         try:
             first.sendall(b"G")  # 占住唯一槽位（慢请求头）
             time.sleep(0.15)
-            with socket.create_connection(("127.0.0.1", port), timeout=5) as second:
+            with socket.create_connection(("127.0.0.1", port), timeout=30) as second:
                 second.sendall(
                     b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n"
                     b"Connection: close\r\n\r\n"
@@ -3953,7 +3958,7 @@ def test_quiet_server_caps_concurrent_connections(store: Store) -> None:
         recovered = False
         while time.monotonic() < deadline:
             try:
-                with socket.create_connection(("127.0.0.1", port), timeout=5) as third:
+                with socket.create_connection(("127.0.0.1", port), timeout=30) as third:
                     third.sendall(
                         b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n"
                         b"Connection: close\r\n\r\n"

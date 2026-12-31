@@ -447,7 +447,10 @@ def _read_passphrase(path: str, prompt: str, *, confirm: bool = False) -> str:
             print(f"读不到口令文件 {path}：{exc}", file=sys.stderr)
             raise SystemExit(2) from exc
         try:
-            value = _decode_passphrase_bytes(raw).strip()
+            # 审查 cli-api-3：只去掉文件末尾的换行（编辑器/echo 自动加的），
+            # 不能 .strip()——交互 getpass 分支原样使用输入，带首尾空格的口令
+            # 在文件与终端两条路径会被归一化成不同值，导出/导入互不兼容。
+            value = _decode_passphrase_bytes(raw).rstrip("\r\n")
         except UnicodeDecodeError as exc:
             # decode_bytes 兜底 latin-1 理论上不会抛；仍按「编码不支持」给可读错误。
             print(f"口令文件 {path} 的编码不支持：{exc}", file=sys.stderr)

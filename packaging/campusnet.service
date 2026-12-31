@@ -14,9 +14,11 @@
 #   sudo systemctl daemon-reload
 #   sudo systemctl enable --now campusnet
 #
-# 注意 install.sh 的默认落点是当前用户的 ~/.local/share/campusnet，
-# 那是给「登录后自启」用的；系统级服务跑在独立的 campusnet 账号下，
-# 读不到别的用户的家目录，所以这里一律用 /opt/campusnet。
+# 注意 install.sh 的源码安装默认落点是当前用户的
+# ~/.local/share/campusnet-src（旧目录 ~/.local/share/campusnet 里已装着
+# utils/run.py 时才会沿用旧目录），那是给「登录后自启」用的；
+# 系统级服务跑在独立的 campusnet 账号下，读不到别的用户的家目录，
+# 所以这里一律用 /opt/campusnet。
 #
 # chown 那一步不能省：sudo cp 拷出来的文件属主是 root，而单元以 User=campusnet
 # 运行。database/ 归 root 时程序连库都建不出来（SQLite 也写不了 -wal/-shm），

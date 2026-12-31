@@ -181,6 +181,9 @@ def validate_all(directory: Path | None = None) -> tuple[list[Profile], list[str
 
     审查 storage-config-6：同时显式校验用户目录，把每个坏文件的错误放进
     errors（profiles --validate 据此退出非 0），不再静默跳过。
+    审查 review7 storage-config-4：CAMPUSNET_PROFILES_DIR 指到不存在/不是目录的
+    路径同样记 error（以前静默通过、自检全绿）；用户目录内两个文件同 id 也报重复
+    （以前先被 dict 折叠成一条，--validate 看不到前一条被悄悄覆盖）。
     """
     errors: list[str] = []
     if directory is not None:
@@ -192,13 +195,24 @@ def validate_all(directory: Path | None = None) -> tuple[list[Profile], list[str
             return [], [str(exc)]
         extra = user_dir()
         if extra is not None:
-            user_items, user_errors = _read_dir_report(extra)
-            errors.extend(user_errors)
-            overrides = {item.id: item for item in user_items}
-            if overrides:
-                items = [overrides.pop(item.id, item) for item in items] + list(
-                    overrides.values()
-                )
+            if not extra.is_dir():
+                errors.append(f"用户规则目录不存在或不是目录：{extra}")
+            else:
+                user_items, user_errors = _read_dir_report(extra)
+                errors.extend(user_errors)
+                counts: dict[str, int] = {}
+                for item in user_items:
+                    counts[item.id] = counts.get(item.id, 0) + 1
+                for identifier, count in counts.items():
+                    if count > 1:
+                        errors.append(
+                            f"规则 id 重复：{identifier}（用户规则目录内有 {count} 条同 id 规则）"
+                        )
+                overrides = {item.id: item for item in user_items}
+                if overrides:
+                    items = [overrides.pop(item.id, item) for item in items] + list(
+                        overrides.values()
+                    )
     seen: set[str] = set()
     for item in items:
         if item.id in seen:

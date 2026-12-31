@@ -89,7 +89,7 @@ def call(url: str, method: str = "GET", body: dict | None = None) -> tuple[int, 
     req = urllib.request.Request(url, data=data, method=method)
     req.add_header("Content-Type", "application/json")
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
+        with urllib.request.urlopen(req, timeout=30) as resp:
             return resp.status, json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         raw = exc.read().decode("utf-8")
@@ -105,7 +105,7 @@ def _port_of(base: str) -> int:
 
 def _read_response(sock: socket.socket) -> tuple[int, dict[str, str], bytes]:
     """从原始 socket 读一条 HTTP 响应（按 Content-Length 读满正文）。"""
-    sock.settimeout(5)
+    sock.settimeout(30)
     data = b""
     while b"\r\n\r\n" not in data:
         chunk = sock.recv(65536)
@@ -136,7 +136,7 @@ def _http(
     token: str = "",
     body: object = None,
 ) -> tuple[int, dict[str, str], dict]:
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
     try:
         headers: dict[str, str] = {}
         raw = None
@@ -202,8 +202,8 @@ def test_expect_100_continue_does_not_start_write_budget(
         b"Connection: close\r\n\r\n"
     )
     try:
-        with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
-            sock.settimeout(5)
+        with socket.create_connection(("127.0.0.1", port), timeout=30) as sock:
+            sock.settimeout(30)
             sock.sendall(request)
             head = b""
             while b"\r\n\r\n" not in head:
@@ -242,12 +242,12 @@ def test_unauthenticated_non_loopback_connection_closes_after_one_request(
     """审查 security-core-2：未认证的非回环连接只服务一个请求就关连接。"""
     monkeypatch.setattr(server_mod, "_is_loopback_ip", lambda ip: False)
     port = _port_of(auth_api)
-    with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+    with socket.create_connection(("127.0.0.1", port), timeout=30) as sock:
         sock.sendall(b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
         status, headers, _body = _read_response(sock)
         assert status == 200
         assert headers.get("connection", "").lower() == "close"
-        sock.settimeout(3)
+        sock.settimeout(10)
         assert sock.recv(100) == b"", "未认证的非回环连接应在响应后关闭"
 
 
@@ -257,9 +257,9 @@ def test_unauthenticated_non_loopback_options_closes_connection(
     """OPTIONS 也走同一条 keep-alive 策略，不能成为占槽的后门。"""
     monkeypatch.setattr(server_mod, "_is_loopback_ip", lambda ip: False)
     port = _port_of(auth_api)
-    with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+    with socket.create_connection(("127.0.0.1", port), timeout=30) as sock:
         sock.sendall(b"OPTIONS /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
-        sock.settimeout(5)
+        sock.settimeout(30)
         data = b""
         while True:
             chunk = sock.recv(65536)
@@ -277,7 +277,7 @@ def test_authenticated_non_loopback_connection_keeps_alive(
     monkeypatch.setattr(server_mod, "_is_loopback_ip", lambda ip: False)
     port = _port_of(auth_api)
     auth_header = f"Authorization: Bearer {TOKEN}\r\n".encode("ascii")
-    with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+    with socket.create_connection(("127.0.0.1", port), timeout=30) as sock:
         sock.sendall(
             b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n" + auth_header + b"\r\n"
         )
@@ -295,7 +295,7 @@ def test_authenticated_non_loopback_connection_keeps_alive(
 def test_loopback_unauthenticated_connection_keeps_alive(auth_api: _Api) -> None:
     """本机回环不受限制：同一连接连续两个请求仍正常。"""
     port = _port_of(auth_api)
-    with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+    with socket.create_connection(("127.0.0.1", port), timeout=30) as sock:
         sock.sendall(b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
         status, headers, _body = _read_response(sock)
         assert status == 200
@@ -379,9 +379,9 @@ def test_relay_rejects_conflicting_framing_headers(
         b"POST /wake HTTP/1.1\r\nHost: x\r\n"
         + f"Authorization: Bearer {RELAY_TOKEN}\r\n{framing}\r\n\r\n".encode("ascii")
     )
-    with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+    with socket.create_connection(("127.0.0.1", port), timeout=30) as sock:
         sock.sendall(request)
-        sock.settimeout(5)
+        sock.settimeout(30)
         data = b""
         while True:
             chunk = sock.recv(4096)
@@ -397,7 +397,7 @@ def test_relay_normal_wake_still_succeeds(relay_server) -> None:  # noqa: ANN001
     """同口径校验不能误伤正常请求。"""
     _httpd, port = relay_server
     body = json.dumps({"mac": MAC}).encode("utf-8")
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
     try:
         conn.request(
             "POST",
@@ -514,7 +514,7 @@ def test_send_passes_response_size_to_deadline_writer(
 
     monkeypatch.setattr(server_mod._DeadlineWriter, "start_response", spy)
     index_size = len((server_mod.FRONTEND_DIR / "index.html").read_bytes())
-    with urllib.request.urlopen(f"{api}/", timeout=10) as resp:
+    with urllib.request.urlopen(f"{api}/", timeout=30) as resp:
         assert resp.status == 200
         assert len(resp.read()) == index_size
     assert index_size in seen and index_size > 100_000

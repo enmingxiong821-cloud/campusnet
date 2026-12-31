@@ -427,9 +427,11 @@ def cmd_wifi(args: argparse.Namespace) -> int:
             )
         return 0
 
-    best = getattr(args, "best", "") or ""
-    connect = getattr(args, "connect", "") or ""
-    if best or connect:
+    # 审查 cli-api-8：--connect / --best 的 parser 默认值改为 None，显式传入空串
+    # （脚本里 `wifi --connect "$SSID"` 变量为空）与「没给连接选项」不再不可区分。
+    best = getattr(args, "best", None)
+    connect = getattr(args, "connect", None)
+    if best is not None or connect is not None:
         # 审查 cli-api-3：argparse 的 float 接受 inf / nan。inf 让 wifi.py 里的
         # deadline 也变成 inf（轮询永不退出），nan 被 max(0, nan) 折成 0 静默不等。
         # 与 discover 同口径只接受 (0, 600]，非法值给一行参数错误退 2。
@@ -437,7 +439,7 @@ def cmd_wifi(args: argparse.Namespace) -> int:
         if not math.isfinite(wait) or not 0 < wait <= 600:
             print(f"--wait 必须是 0–600 秒之间的正数：{wait}", file=sys.stderr)
             return 2
-        patterns = [p for p in re.split(r"[,\s]+", best or connect) if p]
+        patterns = [p for p in re.split(r"[,\s]+", best or connect or "") if p]
         if not patterns:
             # 审查 cli-api-6：--connect '   ' 以前切出空规则，默认参数下走
             # connect_campus_wifi 的「未配置 SSID 规则，跳过无线连接」返回 ok:true、
@@ -1059,6 +1061,12 @@ def cmd_quality(args: argparse.Namespace) -> int:
     stdout_ready()
     import time
 
+    # 审查 cli-api-9：argparse 的 int 接受负数，旧代码 `if not args.watch: break`
+    # 把负数当真值 → 每 5 秒无限采样；0 才是单次。负数按参数错退 2（在建库之前）。
+    watch = int(getattr(args, "watch", 0) or 0)
+    if watch < 0:
+        print("--watch 必须 ≥ 0（0 表示只采样一次）", file=sys.stderr)
+        return 2
     store = Store()
     if args.history:
         rows = store.list_quality_samples(limit=args.history)
@@ -1098,10 +1106,35 @@ def cmd_quality(args: argparse.Namespace) -> int:
                     )
                 )
             return 1
+        if isinstance(sample, dict) and sample.get("skipped"):
+            # 审查 monitor-concurrency-6：sample_quality 拿不到互斥锁时返回
+            # {"ok": True, "skipped": "busy"}，旧代码直接读 sample['grade'] 抛
+            # KeyError；--json 则把 busy 字典当样本打 ok:true 退 0。按「稍后重试、
+            # 退出 1」处理（--watch 下等一轮再试）。
+            skipped = str(sample.get("skipped") or "")
+            if skipped == "busy":
+                message = "另一个质量采样正在进行，请稍后重试"
+            else:
+                message = f"质量采样已跳过（{skipped or '未知原因'}），请稍后重试"
+            print(message, file=sys.stderr)
+            if args.json:
+                print(
+                    json.dumps(
+                        {"ok": False, "skipped": skipped}, ensure_ascii=False
+                    ),
+                    flush=bool(watch),
+                )
+            if not watch:
+                return 1
+            try:
+                time.sleep(max(5, watch))
+            except KeyboardInterrupt:
+                break
+            continue
         if args.json:
             # 审查 cli-api-12：--watch 时每行一条独立 JSON（NDJSON，逐条 flush），
             # 解析方按行 json.loads 即可；单次模式就是一行普通 JSON。
-            print(json.dumps(sample, ensure_ascii=False), flush=bool(args.watch))
+            print(json.dumps(sample, ensure_ascii=False), flush=bool(watch))
         else:
             print(
                 f"[{sample['grade']}] 评分 {sample['score']}/100  "
@@ -1110,10 +1143,10 @@ def cmd_quality(args: argparse.Namespace) -> int:
                 f"门户 {_num(sample.get('portal_ms'))} ms  外网 {_num(sample.get('canary_ms'))} ms"
                 f"{'' if sample.get('online') else '（未放行）'}"
             )
-        if not args.watch:
+        if not watch:
             break
         try:
-            time.sleep(max(5, int(args.watch)))
+            time.sleep(max(5, watch))
         except KeyboardInterrupt:
             break
     return 0
@@ -1403,13 +1436,9 @@ def cmd_tune(args: argparse.Namespace) -> int:
         results = speedup_mod.apply_fixes(
             include_dns=args.dns, dry_run=args.dry_run, aggressive=bool(args.max)
         )
-        if args.dns and not args.dry_run:
-            alias = speedup_mod.dns_target_interface()
-            if alias:
-                try:
-                    Store().set_setting("tune_dns_interface", alias)
-                except Exception:  # noqa: BLE001 - 记不住也不影响本次调优
-                    pass
+        # 审查 review7 monitor-concurrency-2：tune_dns_interface 只由
+        # speedup.apply_fixes 在 _TUNE_LOCK 临界区内、DNS 命令全部成功后写入；
+        # 这里不再无条件补写（锁忙/不可用时会让 restore 误发 source=dhcp）。
         return _render_fix_results(results, args.json)
 
     items = speedup_mod.diagnose()
@@ -1529,10 +1558,20 @@ def cmd_failover(args: argparse.Namespace) -> int:
             if args.json:
                 print(json.dumps(result, ensure_ascii=False, indent=2))
             else:
-                if result.get("restored"):
-                    for command in result["restored"]:
-                        print(("[dry-run] " if args.dry_run else "") + command)
-                else:
+                restored = result.get("restored") or []
+                missing = result.get("missing") or []
+                for command in restored:
+                    print(("[dry-run] " if args.dry_run else "") + command)
+                if missing:
+                    # 审查 cli-api-10：当前不在出口列表的已存网卡（重启后索引变化 /
+                    # 网卡被禁用）仍保留着原始度量；旧代码只判 restored，把它们
+                    # 误报成「没有需要恢复的度量记录」，只有 --json 才看得到 missing。
+                    print(
+                        "以下网卡的度量记录仍保留（当前不在出口列表）："
+                        + ", ".join(map(str, missing))
+                        + "；网卡恢复后请重新执行 failover --restore"
+                    )
+                if not restored and not missing:
                     print(result.get("message") or "没有需要恢复的度量记录")
             return 0
         if getattr(args, "switch", "") or getattr(args, "auto", False):
@@ -1708,7 +1747,14 @@ def cmd_capport(args: argparse.Namespace) -> int:
     stdout_ready()
     from .. import capport as capport_mod
 
-    result = capport_mod.fetch(args.url, timeout=args.timeout, insecure=args.insecure)
+    # 审查 cli-api-4：--timeout 的 nan/负数/超大值以前直接进 urlopen，被报成
+    # 「Captive Portal API 不可用：ValueError」。与 discover/egress/usage 同口径
+    # 只接受 (0, 600] 的正数，非法按参数错退 2。
+    timeout = args.timeout
+    if not math.isfinite(timeout) or not 0 < timeout <= 600:
+        print(f"--timeout 必须是 0–600 秒之间的正数：{timeout}", file=sys.stderr)
+        return 2
+    result = capport_mod.fetch(args.url, timeout=timeout, insecure=args.insecure)
     if args.json:
         print(json.dumps(result.as_dict(), ensure_ascii=False))
     elif not result.ok:
@@ -1953,8 +1999,15 @@ def cmd_update(args: argparse.Namespace) -> int:
     from .. import doctor as doctor_mod
     from .. import updater as updater_mod
 
+    # 审查 cli-api-4：nan / 负数 / 超大 --timeout 会被报成「获取最新 Release 失败：
+    # ValueError」，--download 时还把超时放大成 max(30, t*4) 长时间挂住。同 discover
+    # /egress/usage 口径只接受 (0, 600]，非法按参数错退 2。
+    timeout = args.timeout
+    if not math.isfinite(timeout) or not 0 < timeout <= 600:
+        print(f"--timeout 必须是 0–600 秒之间的正数：{timeout}", file=sys.stderr)
+        return 2
     try:
-        release = updater_mod.fetch_latest(timeout=args.timeout)
+        release = updater_mod.fetch_latest(timeout=timeout)
     except updater_mod.UpdateError as exc:
         print(str(exc), file=sys.stderr)
         if args.json:
@@ -2001,7 +2054,7 @@ def cmd_update(args: argparse.Namespace) -> int:
             result = updater_mod.download_asset(
                 target,
                 args.download,
-                timeout=max(30.0, args.timeout * 4),
+                timeout=max(30.0, timeout * 4),
                 assets=assets,
             )
         except (updater_mod.UpdateError, OSError) as exc:

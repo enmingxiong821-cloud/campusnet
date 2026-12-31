@@ -34,6 +34,20 @@ _FAILOVER_LOCK = threading.RLock()
 # 审查 monitor-concurrency-8：CLI 与 HTTP 服务是两个进程，进程内 RLock 挡不住
 # 跨进程交错。再用 lockfile 的跨进程文件锁（锁文件与数据库同目录）串行 switch/restore。
 CROSS_PROCESS_LOCK_TIMEOUT = 30.0
+# 审查 fix-regressions-6：等锁循环的 stop 此前只有测试传，生产入口（server/CLI）
+# 无人传入。调用方未显式给 stop 时可用 set_default_stop() 登记进程级停止事件
+# （server 关闭流程 / 信号处理用）。
+_DEFAULT_STOP: Any = None
+
+
+def set_default_stop(event: Any) -> None:
+    """登记（传 None 清除）进程级停止事件；未显式传 stop 的调用使用它。"""
+    global _DEFAULT_STOP
+    _DEFAULT_STOP = event
+
+
+def _effective_stop(stop: Any) -> Any:
+    return stop if stop is not None else _DEFAULT_STOP
 
 
 def _process_lock_path(store: Any) -> Path | None:
@@ -90,6 +104,22 @@ def _failover_process_lock(store: Any, stop: Any = None):
         yield
     finally:
         lock.release()
+
+
+@contextmanager
+def _failover_locked(store: Any, stop: Any = None):
+    """先拿跨进程文件锁，再进进程内 _FAILOVER_LOCK（审查 monitor-concurrency-8）。
+
+    照 ddns._ddns_lock 的锁序：旧写法先 with _FAILOVER_LOCK 再轮询文件锁，同进程
+    第二个线程在 RLock 上被无超时挂住、调用方的 stop 也感知不到。拿到文件锁后、
+    进入临界区前再复查一次 stop。
+    """
+    stop = _effective_stop(stop)
+    with _failover_process_lock(store, stop):
+        with _FAILOVER_LOCK:
+            if stop is not None and stop.is_set():
+                raise FailoverError("收到停止指令，放弃等待双网卡切换锁")
+            yield
 
 
 class FailoverError(Exception):
@@ -442,8 +472,9 @@ def switch_to(
     include_virtual=True（或目标本身是虚拟网卡）才纳入。
     """
     # 审查 P3-19：switch/restore 全程串行，防止并发切换互相覆盖原始度量、
-    # 让两条 netsh 序列交错。审查 monitor-concurrency-8：跨进程再加文件锁。
-    with _FAILOVER_LOCK, _failover_process_lock(store, stop):
+    # 让两条 netsh 序列交错。审查 monitor-concurrency-8：跨进程再加文件锁，
+    # 且先拿文件锁再进 RLock（_failover_locked），等锁期间不占进程锁、可被 stop 打断。
+    with _failover_locked(store, stop):
         # 先拒后写：不支持切换的平台不要先把原度量写进 settings，否则一份
         # 永远没法 restore 的脏记录会留在库里。
         if not dry_run and not _is_windows():
@@ -487,8 +518,9 @@ def restore(store: Any, dry_run: bool = False, *, stop: Any = None) -> dict[str,
     审查 monitor-concurrency-7：只清除本次实际恢复成功的网卡记录。当前不在
     adapters 列表里的已保存网卡（被拔线/禁用，或重启后 InterfaceIndex 变化）
     在结果里列为 missing，其原始度量记录继续保留，等网卡回来还能恢复。
+    审查 monitor-concurrency-8：锁序改为先跨进程文件锁后 _FAILOVER_LOCK。
     """
-    with _FAILOVER_LOCK, _failover_process_lock(store, stop):
+    with _failover_locked(store, stop):
         saved = _load_saved(store)
         if not saved:
             return {"ok": True, "restored": [], "missing": [], "dry_run": dry_run, "message": "没有保存的度量记录"}

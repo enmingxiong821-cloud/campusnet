@@ -257,7 +257,9 @@ def login(
 
     if stop is not None and stop.is_set():
         return "error", "收到停止指令，已中断锐捷登录", ""
-    qs = query_string or query_string_from_portal(base)
+    # 审查 review7 login-protocols-9：queryString 来自 JSON 额外字段，可能被写成数字/对象/
+    # 列表；入口先归一成字符串，parse_qs 不再因非字符串抛 TypeError 穿出登录入口。
+    qs = str(query_string or "").strip() or query_string_from_portal(base)
     if not qs:
         qs = (
             probe_query_string(base, timeout=timeout, stop=stop)
@@ -350,12 +352,15 @@ def logout(
     timeout: float = _TIMEOUT,
     on_progress: ProgressCallback | None = None,
     cookies: CookieJar | None = None,
+    stop: Any = None,
 ) -> tuple[str, str, str]:
     """锐捷 ePortal 注销：`InterFace.do?method=logout`。
 
     queryString 和登录时是同一份（门户用它定位本次会话）；地址里带查询串
     可直接用，否则重新走一次拦截页取。取不到也照样提交空表单——部分门户
     只按 IP 注销，能成。
+    stop（threading.Event 或 None）置位后不再发下一步请求（审查 review7
+    login-protocols-10）。
     """
     emit = on_progress or (lambda _s, _m: None)
     base = (portal_url or "").strip()
@@ -366,11 +371,43 @@ def logout(
     if insecure is False:
         insecure = base.lower().startswith("https")
     opener = _opener(insecure, follow=True, cookies=cookies)
-    qs = query_string or query_string_from_portal(base) or probe_query_string(base, timeout=timeout)
+
+    def send(url: str, **kwargs: Any) -> tuple[int, str, dict[str, str]]:
+        """发请求；证书校验失败且还没跳过校验时换 insecure opener 重发一次。
+
+        审查 review7 login-protocols-10：与 ruijie.login 的 send 同口径——入口 http
+        而门户 302 到 https 自签时，按配置 scheme 判出的 opener 还在校验证书，
+        注销会卡在 CERTIFICATE_VERIFY_FAILED（登录已能重试，注销漏了）。
+        """
+        nonlocal insecure, opener
+        try:
+            return _request(opener, url, **kwargs)
+        except RuijieError as exc:
+            if (
+                insecure
+                or not is_tls_verify_error(exc)
+                or (stop is not None and stop.is_set())
+            ):
+                raise
+            insecure = True
+            opener = _opener(True, follow=True, cookies=cookies)
+            return _request(opener, url, **kwargs)
+
+    if stop is not None and stop.is_set():
+        return "error", "收到停止指令，已中断锐捷注销", ""
+    qs = str(query_string or "").strip() or query_string_from_portal(base)
+    if not qs:
+        if stop is not None and stop.is_set():
+            return "error", "收到停止指令，已中断锐捷注销", ""
+        if stop is not None:
+            qs = probe_query_string(base, timeout=timeout, stop=stop)
+        else:
+            qs = probe_query_string(base, timeout=timeout)
+    if stop is not None and stop.is_set():
+        return "error", "收到停止指令，已中断锐捷注销", ""
     referer = base if "?" in base else (f"{root}/index.jsp?{qs}" if qs else base)
     emit("connect", f"提交注销请求（{root}/InterFace.do?method=logout）")
-    status, text, _ = _request(
-        opener,
+    status, text, _ = send(
         f"{root}/InterFace.do?method=logout",
         method="POST",
         form=({"queryString": qs} if qs else {}),
@@ -381,11 +418,13 @@ def logout(
     data = parse_json(text)
     state, message = interpret_logout(data, status, text)
     if state not in ("success", "offline") and qs:
+        if stop is not None and stop.is_set():
+            return "error", "收到停止指令，已中断锐捷注销", ""
         # 有些网关只认 GET 的 InterFace.do?method=logout&queryString=...
         emit("submit", "POST 注销未成功，改 GET 重试")
         url = f"{root}/InterFace.do?method=logout&{urllib.parse.urlencode({'queryString': qs})}"
-        status, text, _ = _request(
-            opener, url, method="GET", referer=referer, xhr=True, timeout=timeout
+        status, text, _ = send(
+            url, method="GET", referer=referer, xhr=True, timeout=timeout
         )
         state, message = interpret_logout(parse_json(text), status, text)
     emit("done" if state in ("success", "offline") else "fail", message)

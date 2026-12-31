@@ -346,7 +346,7 @@ def test_http_login_nested_iframe_follows_302_and_302_login_response(
             "probe",
             lambda url, **_k: ProbeResult(True, "online", "ok", url),
         )
-        result = portal.http_login(acc, timeout=3.0)
+        result = portal.http_login(acc, timeout=15.0)
     assert result.ok, result
     assert handler.posted["username"] == "u1" and handler.posted["password"] == "pw1"
     assert ("GET", "/frame") in handler.seen
@@ -407,7 +407,7 @@ def test_http_login_probe_uses_insecure_scheme_for_https_portal(
         return ProbeResult(True, "online", "ok", raw)
 
     monkeypatch.setattr(portal.probe_mod, "probe_configured", fake_probe_configured)
-    result = portal.http_login(acc, timeout=2.0, insecure=False)
+    result = portal.http_login(acc, timeout=15.0, insecure=False)
     assert result.ok
     assert captured["raw"] == "http://probe.example/ok"
     assert captured["insecure"] is True
@@ -485,7 +485,7 @@ def test_http_login_probe_overrides_nonterminal_failed(monkeypatch: pytest.Monke
         "probe_configured",
         lambda *a, **k: ProbeResult(True, "online", "ok", "x"),
     )
-    result = portal.http_login(acc, timeout=2.0)
+    result = portal.http_login(acc, timeout=15.0)
     assert result.state == "success" and "探活通过" in result.message
 
 
@@ -515,7 +515,7 @@ def test_http_login_credential_failure_does_not_probe(monkeypatch: pytest.Monkey
         raise AssertionError("凭据错误不应再探活")
 
     monkeypatch.setattr(portal.probe_mod, "probe_configured", boom)
-    result = portal.http_login(acc, timeout=2.0)
+    result = portal.http_login(acc, timeout=15.0)
     assert result.state == "failed" and result.terminal
 
 
@@ -688,7 +688,7 @@ def test_http_login_success_without_probe_saves_session(
         portal.session_mod, "save", lambda *a, **k: saves.append(a) or True
     )
     store = object()
-    result = portal.http_login(_http_acc(), timeout=2.0, store=store)
+    result = portal.http_login(_http_acc(), timeout=15.0, store=store)
     assert result.state == "success" and "探活未放行" in result.message
     assert saves and saves[0][0] is store
 
@@ -720,11 +720,11 @@ def test_fetch_preserves_explicit_method_on_the_wire() -> None:
     with _server(_VerbHandler) as base:
         opener = portal_mod._opener(CookieJar())
         status, *_ = portal_mod._fetch(
-            opener, base + "/put", data=b"x=1", method="PUT", timeout=2.0
+            opener, base + "/put", data=b"x=1", method="PUT", timeout=15.0
         )
         assert status == 200
         status, *_ = portal_mod._fetch(
-            opener, base + "/post", data=b"", method="POST", timeout=2.0
+            opener, base + "/post", data=b"", method="POST", timeout=15.0
         )
         assert status == 200
     assert methods == ["PUT", "POST"]
@@ -756,7 +756,7 @@ def test_capture_login_probe_overrides_nonterminal_failed(monkeypatch: pytest.Mo
         "probe_configured",
         lambda *a, **k: ProbeResult(True, "online", "ok", "x"),
     )
-    result = portal.capture_login(acc, capture, timeout=2.0)
+    result = portal.capture_login(acc, capture, timeout=15.0)
     assert result.state == "success" and "探活通过" in result.message
 
 
@@ -814,7 +814,7 @@ def test_fetch_follow_relative_multisegment_location(start: str, expect_path: st
     handler = type("H", (_RedirectHandler,), {"seen": []})
     with _server(handler) as base:
         status, body, final_url, _hdrs = portal._fetch_follow(
-            portal._opener(CookieJar()), base + start, timeout=3.0
+            portal._opener(CookieJar()), base + start, timeout=15.0
         )
     parts = urllib.parse.urlsplit(final_url)
     assert status == 200, (status, body, final_url)
@@ -833,7 +833,7 @@ def test_fetch_rejects_non_http_scheme(tmp_path) -> None:
     secret.write_text("<html>local file content</html>", encoding="utf-8")
     url = secret.as_uri()
     status, body, final_url, hdrs = portal._fetch(
-        portal._opener(CookieJar()), url, timeout=2.0
+        portal._opener(CookieJar()), url, timeout=15.0
     )
     assert status == 0 and body == "" and final_url == url
     assert hdrs.get("error") == "unsupported scheme"
@@ -860,7 +860,7 @@ def test_fetch_follow_does_not_follow_file_location(tmp_path) -> None:
 
     with _server(_ToFileHandler) as base:
         status, body, final_url, hdrs = portal._fetch_follow(
-            portal._opener(CookieJar()), base + "/", timeout=3.0
+            portal._opener(CookieJar()), base + "/", timeout=15.0
         )
     assert "local file content" not in body
     assert final_url == base + "/"
@@ -892,7 +892,7 @@ def test_http_login_file_location_does_not_raise_typeerror(tmp_path) -> None:
             password="p",
             login_mode="http",
         )
-        result = portal.http_login(acc, timeout=3.0)
+        result = portal.http_login(acc, timeout=15.0)
     assert result.state == "error"
     assert "local file content" not in result.detail
 
@@ -913,7 +913,7 @@ def test_http_login_rejects_file_scheme_form_action(tmp_path, monkeypatch) -> No
     monkeypatch.setattr(
         portal, "_fetch", lambda *a, **k: called.append(1) or (200, "", "", {})
     )
-    result = portal.http_login(_http_acc(), timeout=2.0)
+    result = portal.http_login(_http_acc(), timeout=15.0)
     assert result.state == "error" and "http/https" in result.message
     assert called == []
 
@@ -998,7 +998,7 @@ def test_http_login_search_form_falls_through_to_nested_login(
             "probe",
             lambda url, **_k: ProbeResult(True, "online", "ok", url),
         )
-        result = portal.http_login(acc, timeout=3.0)
+        result = portal.http_login(acc, timeout=15.0)
     assert result.ok, result
     assert handler.posted["username"] == "u1" and handler.posted["password"] == "pw1"
     assert ("GET", "/login") in handler.seen

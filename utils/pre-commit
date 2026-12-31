@@ -5,12 +5,21 @@
 #   1) 单仓库：cp utils/pre-commit .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit
 #   2) 全局钩子目录：git config core.hooksPath .githooks，再把本文件放 .githooks/pre-commit
 #
+# 也作为 .pre-commit-config.yaml 的统一入口（dev-process-8）：三条 hook 都用
+# `sh utils/pre-commit <子命令>`，在这里统一做 python3→python 的 3.10+ 探测，
+# 不再写死裸 `python`（Ubuntu 默认只有 python3，裸 python 会 command not found）：
+#   utils/pre-commit            git hook：敏感内容扫描 + 空白检查
+#   utils/pre-commit scan       pre-commit：只做敏感内容扫描（读暂存区）
+#   utils/pre-commit ruff       pre-commit：ruff 静态检查
+#   utils/pre-commit profiles   pre-commit：厂商规则校验
+#
 # 为什么复用 check_distribution.py：发布与提交守同一套敏感串规则，
 # 避免「本地放过、CI 才炸」。命中只报文件名与规则名，不打印凭据原文。
 
+mode="${1:-hook}"
 repo_root=$(git rev-parse --show-toplevel) || exit 0
 
-# 1) 敏感内容扫描：凭据 / 学号 / 手机号 / 密钥文件名，任何命中都拦下。
+# 解释器探测：凭据扫描 / ruff / profiles 三条入口共用。
 # 审查 ops-platform-10：Linux/macOS 常见只有 python3（Ubuntu 默认无 python 别名，
 # install.sh 也是按 python3 → python → py 探测的），只认 python 会让敏感扫描整段跳过。
 # ops-platform-4：只查 `command -v` 存在不够——Windows 上 WindowsApps 里的 Microsoft
@@ -27,20 +36,68 @@ for candidate in python3 python; do
         break
     fi
 done
+
+run_sensitive_scan() {
+    if [ "$mode" = "hook" ]; then
+        # dev-process-4：暂存区有内容时必须读 index（git cat-file :path），不能读工作区。
+        # 先 git add 再把工作区改回干净的常见流程里，读工作区会放行已 staged 的敏感串。
+        # 没有暂存改动（例如手工执行钩子）时退回扫描工作区里的拟分发文件。
+        if git diff --cached --quiet -- 2>/dev/null; then
+            "$python_bin" "$repo_root/utils/check_distribution.py" --repo "$repo_root"
+        else
+            "$python_bin" "$repo_root/utils/check_distribution.py" --staged "$repo_root"
+        fi
+    else
+        # pre-commit 框架的 scan 钩子：同样是提交内容，以暂存区（index）为准。
+        "$python_bin" "$repo_root/utils/check_distribution.py" --staged "$repo_root"
+    fi
+}
+
+case "$mode" in
+    ruff)
+        if [ -z "$python_bin" ]; then
+            echo "❌ 未找到 python3 / python（3.10+），无法运行 ruff 静态检查。" >&2
+            exit 1
+        fi
+        cd "$repo_root" || exit 1
+        exec "$python_bin" -m ruff check project/backend/campusnet utils detection audit plugins packaging
+        ;;
+    profiles)
+        if [ -z "$python_bin" ]; then
+            echo "❌ 未找到 python3 / python（3.10+），无法校验厂商规则。" >&2
+            exit 1
+        fi
+        cd "$repo_root" || exit 1
+        exec "$python_bin" "$repo_root/utils/run.py" profiles --validate
+        ;;
+    hook|scan) ;;
+    *)
+        echo "未知子命令: $mode（可用：scan / ruff / profiles）" >&2
+        exit 2
+        ;;
+esac
+
+# 1) 敏感内容扫描：凭据 / 学号 / 手机号 / 密钥文件名，任何命中都拦下。
 if [ -n "$python_bin" ]; then
-    if ! "$python_bin" "$repo_root/utils/check_distribution.py" --repo "$repo_root"; then
+    if ! run_sensitive_scan; then
         echo "❌ 提交被拦截：检测到疑似敏感内容（凭据 / 学号 / 密钥等）。" >&2
         echo "   请先移除或脱敏；确属误报可在 utils/local_sensitive.txt 里调整规则。" >&2
         exit 1
     fi
 else
+    if [ "$mode" = "scan" ]; then
+        echo "❌ 未找到 python3 / python（3.10+），无法执行敏感内容扫描。" >&2
+        exit 1
+    fi
     echo "⚠️  未找到 python3 / python，跳过敏感内容扫描；请勿在无法扫描时提交凭据。" >&2
 fi
 
-# 2) 空白错误：尾随空格 / 冲突标记（<<<<<<< ======= >>>>>>>）。
-if ! git diff --cached --check; then
-    echo "❌ 提交被拦截：存在尾随空格或冲突标记。" >&2
-    exit 1
+# 2) 空白错误：尾随空格 / 冲突标记（<<<<<<< ======= >>>>>>>）。只给 git hook 用。
+if [ "$mode" = "hook" ]; then
+    if ! git diff --cached --check; then
+        echo "❌ 提交被拦截：存在尾随空格或冲突标记。" >&2
+        exit 1
+    fi
 fi
 
 exit 0

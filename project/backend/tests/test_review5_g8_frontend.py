@@ -47,23 +47,23 @@ def test_web1_pair_retry_never_falls_into_401_auth_modal() -> None:
     src = _read(INDEX)
     api_body = _slice(src, "async function api(path, opts = {})", "let authRequired = false;")
     assert (
-        "if (res.status === 401 && authRequired && !authPending && !location.hash.includes('pair=')"
+        "if (res.status === 401 && authRequired && !authPending && pairHashCode() === null"
         in api_body
     ), "401 弹令牌框前要排除 #pair= 待兑换"
-    assert api_body.index("!location.hash.includes('pair=')") < api_body.index("showAuth('会话已失效")
+    assert api_body.index("pairHashCode() === null") < api_body.index("showAuth('会话已失效")
 
     timer = _slice(src, "state.timer = setInterval(async () => {", "}, 10000);")
-    pair_at = timer.index("if (location.hash.includes('pair=') && await claimPairFromHash()) return;")
-    still_at = timer.index("if (location.hash.includes('pair=')) return;", pair_at + 1)
+    pair_at = timer.index("if (pairHashCode() !== null && await claimPairFromHash()) return;")
+    still_at = timer.index("if (pairHashCode() !== null) return;", pair_at + 1)
     auth_at = timer.index(
-        "if (authRequired && !authAuthenticated && !location.hash.includes('pair=')) return;"
+        "if (authRequired && !authAuthenticated && pairHashCode() === null) return;"
     )
     assert pair_at < still_at < auth_at, "瞬时失败保留 hash 时要在 refresh()/业务守卫之前返回"
 
     # authPending 期间用户扫到 #pair= 链接时仍能兑换：hashchange 收框后立刻补试
     assert "window.addEventListener('hashchange', () => {" in src
     hc = _slice(src, "window.addEventListener('hashchange', () => {", "renderInstallHint();")
-    assert "if (!location.hash.includes('pair=')) return;" in hc
+    assert "if (pairHashCode() === null) return;" in hc
     assert "if (authPending) hideAuth();" in hc
     assert "claimPairFromHash();" in hc
     assert hc.index("if (authPending) hideAuth();") < hc.index("claimPairFromHash();")

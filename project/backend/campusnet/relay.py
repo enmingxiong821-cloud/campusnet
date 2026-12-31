@@ -18,6 +18,7 @@ UU 远程这类产品的「远程开机」不是云端直接发魔术包——�
 from __future__ import annotations
 
 import hmac
+import http.client
 import ipaddress
 import json
 import os
@@ -402,8 +403,21 @@ def wake_via_relay(
     port: int = 0,
     timeout: float = 8.0,
 ) -> dict[str, Any]:
-    """调用远端中继发 WOL；返回中继的 JSON 响应。"""
+    """调用远端中继发 WOL；返回中继的 JSON 响应。
+
+    审查 security-core-1：只抛 RelayError——畸形 URL、中继回非 HTTP 响应
+    （http.client.HTTPException：InvalidURL / BadStatusLine / IncompleteRead）
+    以及读取错误响应体时的超时/断连，都在这里折成 RelayError，不再让
+    InvalidURL/BadStatusLine/TimeoutError 逃到 CLI 变成 traceback 或被误报成
+    数据库损坏。
+    """
     target = (url or "").strip().rstrip("/")
+    # 与 capport._safe_url 同口径：空白/控制字符与无法按 ASCII 编码的字符
+    # （http.client 会抛 InvalidURL / UnicodeEncodeError）在入口直接拒绝。
+    if not target or not target.isascii() or any(
+        ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in target
+    ):
+        raise RelayError("中继地址必须是 http(s):// 开头的完整地址（不能含空白或控制字符）")
     try:
         parsed = safe_urlsplit(target)
     except ValueError as exc:
@@ -417,16 +431,19 @@ def wake_via_relay(
         payload["broadcast"] = broadcast
     if port:
         payload["port"] = int(port)
-    request = urllib.request.Request(
-        target + "/wake",
-        data=json.dumps(payload).encode("utf-8"),
-        method="POST",
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {token}",
-            "User-Agent": "campusnet-relay-client",
-        },
-    )
+    try:
+        request = urllib.request.Request(
+            target + "/wake",
+            data=json.dumps(payload).encode("utf-8"),
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {token}",
+                "User-Agent": "campusnet-relay-client",
+            },
+        )
+    except ValueError as exc:
+        raise RelayError(f"中继地址不合法（{type(exc).__name__}）") from exc
     # 审查 review6 security-core-3：拒绝自动重定向（默认 handler 会把
     # Authorization: Bearer 令牌原样转发给 302 目标）；3xx 折成 RelayError。
     opener = urllib.request.build_opener(
@@ -445,14 +462,24 @@ def wake_via_relay(
             raise RelayError(
                 f"中继返回 HTTP {exc.code} 重定向，已拒绝跟随（避免把令牌发往其它地址）"
             ) from exc
-        raw = exc.read(8192) if exc.fp else b""
+        # 审查 security-core-1：exc.read 位于 except 块内，外层 except 盖不到它
+        # 抛出的超时/断连/截断；单独兜住，绝不把裸异常漏给调用方。
+        try:
+            raw = exc.read(8192) if exc.fp else b""
+        except (http.client.HTTPException, TimeoutError, OSError, ValueError) as read_exc:
+            raise RelayError(
+                f"中继返回 HTTP {exc.code}，读取错误响应失败（{type(read_exc).__name__}）"
+            ) from exc
         try:
             detail = _parse_json(raw)
             message = str(detail.get("error") or detail)
         except RelayError:
             message = raw.decode("utf-8", "replace")[:200] or f"HTTP {exc.code}"
         raise RelayError(f"中继拒绝：{message}") from exc
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+    except http.client.HTTPException as exc:
+        # 非 HTTP 响应（BadStatusLine / 截断的 IncompleteRead / InvalidURL 等）。
+        raise RelayError(f"中继响应不是合法的 HTTP（{type(exc).__name__}）") from exc
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
         raise RelayError(f"连不上中继（{type(exc).__name__}）") from exc
     try:
         data = _parse_json(raw)

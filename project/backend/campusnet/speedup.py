@@ -122,6 +122,20 @@ class FixResult:
 # 路径的跨进程文件锁。拿不到跨进程锁不抛异常，按本模块惯例返回一条失败结果。
 _TUNE_LOCK = threading.RLock()
 CROSS_PROCESS_LOCK_TIMEOUT = 30.0
+# 审查 fix-regressions-6：等 tune 锁的 stop 参数 review6 加了，但生产入口（server /
+# CLI）没人传，停止信号接不到等锁循环。调用方未显式给 stop 时可用
+# set_default_stop() 登记一个进程级停止事件（server 关闭流程 / 信号处理用）。
+_DEFAULT_STOP: Any = None
+
+
+def set_default_stop(event: Any) -> None:
+    """登记（传 None 清除）进程级停止事件；未显式传 stop 的调用使用它。"""
+    global _DEFAULT_STOP
+    _DEFAULT_STOP = event
+
+
+def _effective_stop(stop: Any) -> Any:
+    return stop if stop is not None else _DEFAULT_STOP
 
 
 def _tune_lock_path() -> Path | None:
@@ -586,6 +600,11 @@ def _dns_is_auto(alias: str) -> bool:
 DNS_BACKUP_SETTING = "tune_dns_backup"
 #: 审查 monitor-concurrency-1：改过 DNS 的接口名，只在 DNS 修改成功时写入。
 DNS_INTERFACE_SETTING = "tune_dns_interface"
+#: 审查 monitor-concurrency-2：新版本 apply_fixes 一以 include_dns 启动就写这个
+#: 标记（哪怕本次等 tune 锁失败 / 锁路径不可用 / 被停止提前返回）。restore 据此
+#: 不再走旧版「只记了接口名就恢复自动获取」的 source=dhcp 迁移兜底：旧版存量
+#: （升级前就写了 tune_dns_interface）没有这个标记，迁移兜底仍可用一次。
+DNS_MANAGED_SETTING = "tune_dns_managed"
 _IPV4_RE = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])")
 
 
@@ -618,6 +637,29 @@ def _dns_backup_recorded() -> bool:
     except Exception:  # noqa: BLE001 - 读不到按从未写过处理
         return False
     return isinstance(raw, dict)
+
+
+def _mark_dns_managed() -> None:
+    """审查 monitor-concurrency-2：新版本 apply_fixes 启动（include_dns、非 dry-run）
+    就落标记，等 tune 锁失败/锁路径不可用/被停止提前返回时也落，restore 见到
+    标记就不再走旧版 source=dhcp 兜底。写失败不影响主流程。"""
+    try:
+        from .storage import Store
+
+        Store().set_setting(DNS_MANAGED_SETTING, True)
+    except Exception:  # noqa: BLE001 - 标记写不下也不拦调优
+        pass
+
+
+def _dns_managed_recorded() -> bool:
+    """tune_dns_managed 标记是否存在（新版本接管过 DNS 回滚）。"""
+    try:
+        from .storage import Store
+
+        raw = Store().get_setting(DNS_MANAGED_SETTING, None)
+    except Exception:  # noqa: BLE001 - 读不到按旧版（未接管）处理
+        return False
+    return bool(raw)
 
 
 def _dns_snapshot(alias: str) -> dict[str, Any] | None:
@@ -1145,14 +1187,24 @@ def apply_fixes(
     审查 monitor-concurrency-9：与 restore_defaults/CLI 串行执行。
     审查 monitor-concurrency-1：tune_dns_interface 的记录收敛到锁内、只在 DNS
     实际修改成功后才写（不再由 server/CLI 在门禁拦下时也无条件写）。
+    审查 monitor-concurrency-8：先在进程锁外用可感知 stop 的跨进程文件锁排队，
+    拿到文件锁后才进 _TUNE_LOCK 临界区（照 ddns._ddns_lock）；旧写法先持 RLock
+    再等文件锁，同进程第二个线程会无超时地堵在 RLock 上、stop 也失效。
+    审查 monitor-concurrency-2：include_dns 一启动就落「新版本接管」标记，锁忙 /
+    不可用 / 停止提前返回时 restore 也不会掉进旧版 source=dhcp 兜底。
     """
-    with _TUNE_LOCK:
-        with _tune_process_lock(stop) as (status, detail):
-            if status == "busy":
-                return [_tune_busy_result("tune_busy")]
-            if status == "unavailable":
-                return [_tune_unavailable_result("tune_busy", detail)]
-            if status == "stopped":
+    stop = _effective_stop(stop)
+    if include_dns and not dry_run:
+        _mark_dns_managed()
+    with _tune_process_lock(stop) as (status, detail):
+        if status == "busy":
+            return [_tune_busy_result("tune_busy")]
+        if status == "unavailable":
+            return [_tune_unavailable_result("tune_busy", detail)]
+        if status == "stopped":
+            return [_tune_stopped_result("tune_busy")]
+        with _TUNE_LOCK:
+            if stop is not None and stop.is_set():
                 return [_tune_stopped_result("tune_busy")]
             return _apply_fixes_locked(
                 include_dns=include_dns,
@@ -1289,14 +1341,20 @@ def restore_defaults(
     审查 monitor-concurrency-1/5：有 dns_interface 但备份里没有该接口时不再
     执行 source=dhcp（旧版本迁移兜底另行限定）；成功恢复的接口条目从备份删除，
     备份清空且 DNS 命令全成功时清掉 tune_dns_interface。
+    审查 monitor-concurrency-8：先拿跨进程文件锁再进 _TUNE_LOCK（同 apply_fixes）。
+    审查 monitor-concurrency-2：source=dhcp 迁移兜底只认「新版本从未接管过」的
+    旧版存量记录（tune_dns_managed 标记不存在）。
     """
-    with _TUNE_LOCK:
-        with _tune_process_lock(stop) as (status, detail):
-            if status == "busy":
-                return [_tune_busy_result("tune_busy")]
-            if status == "unavailable":
-                return [_tune_unavailable_result("tune_busy", detail)]
-            if status == "stopped":
+    stop = _effective_stop(stop)
+    with _tune_process_lock(stop) as (status, detail):
+        if status == "busy":
+            return [_tune_busy_result("tune_busy")]
+        if status == "unavailable":
+            return [_tune_unavailable_result("tune_busy", detail)]
+        if status == "stopped":
+            return [_tune_stopped_result("tune_busy")]
+        with _TUNE_LOCK:
+            if stop is not None and stop.is_set():
                 return [_tune_stopped_result("tune_busy")]
             return _restore_defaults_locked(
                 dry_run=dry_run, dns_interface=dns_interface, aggressive=aggressive
@@ -1375,6 +1433,7 @@ def _restore_defaults_locked(
     # 审查 P2-57：DNS 恢复优先按改前备份回滚原始静态列表 / 自动获取。
     backup = _load_dns_backup()
     backup_recorded = _dns_backup_recorded()
+    managed = _dns_managed_recorded()
     aliases: list[str] = []
     if dns_interface:
         aliases.append(dns_interface)
@@ -1423,10 +1482,13 @@ def _restore_defaults_locked(
                 backup_changed = True
             elif not alias_ok:
                 dns_ok_all = False
-        elif dns_interface and alias == dns_interface and not backup_recorded:
+        elif dns_interface and alias == dns_interface and not backup_recorded and not managed:
             # 旧版本只记了接口名、没存原始配置：保留「恢复自动获取」的迁移兜底。
             # 审查 monitor-concurrency-1：新版本备份表存在（哪怕 {}）时不再兜底，
             # 防止「静态 DNS 被门禁拦下 → 仍记了接口名 → restore 误发 source=dhcp」。
+            # 审查 monitor-concurrency-2：这个兜底只对真正旧版存量生效——新版本
+            # apply_fixes 一以 include_dns 启动就写 tune_dns_managed（哪怕锁忙 /
+            # 不可用 / 被停止提前返回）；迁移兜底不再以「备份表不存在」为条件。
             ok = run_cmd("dns", f"DNS 恢复自动获取（{alias}）",
                     ["netsh", "interface", "ipv4", "set", "dnsservers", "name=" + alias, "source=dhcp"])
             if ok:
@@ -1557,12 +1619,18 @@ def _speedtest_targets(
 
     流到源的分配是轮询：N 条流分给 M 个源，每个源分到 ceil/floor(N/M) 条。
     每条流独立计数，单条流挂了只在 errors 里记一笔，不影响其它流与总和。
-    stop：调用方（bufferbloat）传入的外部停止事件；不传时内部新建。
+    stop：调用方传入的外部停止事件（只读，本函数**不改动**它）；计时结束只
+    置位内部另建的 read_stop（审查 monitor-concurrency-1：旧写法直接把调用方
+    的事件 set 掉，speedtest_auto 的候选回退在首候选结束瞬间就被自己的 stop
+    打断，bufferbloat 永远只试第一个源）。
     """
     streams = max(1, min(int(streams), 16))
     seconds = max(1.0, min(float(seconds), 60.0))
-    if stop is None:
-        stop = threading.Event()
+    read_stop = threading.Event()
+
+    def halted() -> bool:
+        return read_stop.is_set() or (stop is not None and stop.is_set())
+
     counts = [0] * streams
     errors: list[str] = []
 
@@ -1571,11 +1639,11 @@ def _speedtest_targets(
         try:
             opener = _opener(source_ip, ipv6) if (source_ip or ipv6) else _opener()
             with opener.open(target, timeout=timeout) as resp:
-                while not stop.is_set():
+                while not halted():
                     chunk = resp.read(SPEEDTEST_CHUNK)
                     # 审查 monitor-concurrency-7：stop 之后才读完的整块不能再计入
                     # 分子（elapsed 在 stop 时刻就截断了，慢链路会虚高数倍）。
-                    if not chunk or stop.is_set():
+                    if not chunk or halted():
                         break
                     counts[idx] += len(chunk)
         except Exception as exc:  # noqa: BLE001 - 单个流失败只记录
@@ -1586,7 +1654,7 @@ def _speedtest_targets(
     for t in threads:
         t.start()
     _wait_speedtest_seconds(seconds, threads)
-    stop.set()
+    read_stop.set()
     # 计时到「停止」为止：join 等待卡住的流可能多出十几秒，算进去会低估吞吐。
     # 审查 monitor-concurrency-7：分子在 stop 时刻立刻快照，与 elapsed 同一时刻，
     # 不再等 join 之后才 sum（那时 stop 后才读完的块已被计入）。

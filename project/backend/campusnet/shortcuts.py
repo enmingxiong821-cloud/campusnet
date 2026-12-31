@@ -175,11 +175,19 @@ def _escape_cmd_command_line(command: str) -> str:
       必须先闭合引号、写 ^%，再重新打开引号。
     实测 cmd.exe：`"C:\\100"^%"TEMP"^%` 到达子进程的正是字面量 `C:\\100%TEMP%`；
     配合 _cmd_command 外层再包的一对引号（cmd /? 规则 2 会先剥掉它们）成立。
-    引号外的 & | > < 不在这里转义：调用方（cli/net.py 的提权）本来就靠这些
-    重定向符把输出写入日志文件。
+
+    审查 ops-platform-1：引号外的 & 也必须转义成 ^&。仓库放在含 &（无空格）的
+    路径下（如 C:\\a&b\\repo）时，list2cmdline 不会给它加引号；外层引号被
+    cmd /? 规则 2 剥掉后，& 变成命令分隔符，路径被截成半截命令
+    （C:\\...\\python.exe: can't open file ...\\a）。引号内的 & 是字面量，保持原样。
+    `2>&1` / `>&2` 这类句柄复制里的 & 紧跟 >，属于重定向语法，也要原样保留，
+    否则 stderr 会被重定向到名为「&1」的文件。
+    引号外的 | > < 不在这里转义：调用方（cli/net.py 的提权）本来就靠这些
+    重定向符把输出写入日志文件（Windows 文件名也不允许 | < >）。
     """
     escaped: list[str] = []
     in_quotes = False
+    previous = ""
     for char in str(command):
         if char == '"':
             in_quotes = not in_quotes
@@ -188,8 +196,13 @@ def _escape_cmd_command_line(command: str) -> str:
             escaped.append('"^%"' if in_quotes else "^%")
         elif char == "^" and not in_quotes:
             escaped.append("^^")
+        elif char == "&" and not in_quotes:
+            # 紧跟 > 的 & 是句柄复制（2>&1），不转义；其余引号外的 &（路径里的
+            # 目录名、或被当命令分隔符的 &）一律 ^& 转成字面量。
+            escaped.append(char if previous == ">" else "^&")
         else:
             escaped.append(char)
+        previous = char
     return "".join(escaped)
 
 

@@ -218,13 +218,15 @@
             "--limit",
             "2000"
           ],
-          "pass_on": "(?ms)\\A(?:[^\\n]*\\n)*?^(?P<d>\\d{4}-\\d{2}-\\d{2}) \\d{2}:\\d{2}:\\d{2} \\[[^\\]]+\\]\\s+(?:(?P<probe>probe)\\s+(?P<a1>[^:\\r\\n]+):(?=.*^(?P=d) \\d{2}:\\d{2}:\\d{2} \\[[^\\]]+\\]\\s+portal_state\\s+(?P=a1):)(?=.*^(?P=d) \\d{2}:\\d{2}:\\d{2} \\[[^\\]]+\\]\\s+login\\s+(?P=a1):)|(?P<portal_state>portal_state)\\s+(?P<a2>[^:\\r\\n]+):(?=.*^(?P=d) \\d{2}:\\d{2}:\\d{2} \\[[^\\]]+\\]\\s+probe\\s+(?P=a2):)(?=.*^(?P=d) \\d{2}:\\d{2}:\\d{2} \\[[^\\]]+\\]\\s+login\\s+(?P=a2):)|(?P<login>login)\\s+(?P<a3>[^:\\r\\n]+):(?=.*^(?P=d) \\d{2}:\\d{2}:\\d{2} \\[[^\\]]+\\]\\s+probe\\s+(?P=a3):)(?=.*^(?P=d) \\d{2}:\\d{2}:\\d{2} \\[[^\\]]+\\]\\s+portal_state\\s+(?P=a3):))",
+          "pass_on": "(?m)^\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2} \\[[^\\]]+\\]\\s+probe\\s+[^:\\r\\n]+:",
           "pass_on_groups": {
             "line_re": "^(?P<date>\\d{4}-\\d{2}-\\d{2}) \\d{2}:\\d{2}:\\d{2} \\[[^\\]]+\\]\\s+(?P<stage>\\S+)\\s+(?P<account>[^:\\r\\n]+):",
             "stages": [
-              "probe",
-              "portal_state",
-              "login"
+              "probe"
+            ],
+            "optional_stages": [
+              "login",
+              "portal_state"
             ],
             "group_by": [
               "date",
@@ -232,8 +234,8 @@
             ]
           },
           "fail_on": "(?i)Traceback|^\\s*$",
-          "pass_criteria": "最近 2000 条事件（events 表保留上限；15s 探活节奏下约覆盖 8.3 小时，不再只看最近 50 条约 12.5 分钟）中，同一账号在同一天内各出现至少 1 条 probe/portal_state/login 三类 stage 记录（一次检测周期，时间戳同日期前缀；三行不要求相邻或挤在最近 50 条内）",
-          "fail_criteria": "事件缺失、三类记录分属不同日期/不同账号，或只有一条笼统『失败』记录",
+          "pass_criteria": "最近 2000 条事件（events 表保留上限；15s 探活节奏下约覆盖 8.3 小时，不再只看最近 50 条约 12.5 分钟）中，同一账号在同一天内至少出现 1 条 stage=probe 的记录（健康在线账号每轮探活只写 probe；一次检测周期，时间戳同日期前缀）；窗口内若出现 login/portal_state 记录，其账号/日期必须可解析且与通过组同账号同日（optional_stages 一致性校验，跨天/跨账号/解析不出的可选记录不通过）",
+          "fail_criteria": "事件缺失、窗口内没有任何 probe 记录、login/portal_state 记录账号/日期不可解析或与 probe 分属不同日期/不同账号，或只有一条笼统『失败』记录",
           "side_effects": [
             "production-db"
           ]

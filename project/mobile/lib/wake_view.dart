@@ -32,6 +32,7 @@ class WakeView extends StatefulWidget {
     required this.onEditRelay,
     this.tlsFailure = false,
     this.onWaitingChanged,
+    this.probing = false,
     this.pingFn,
     this.wakeSender,
   });
@@ -51,6 +52,11 @@ class WakeView extends StatefulWidget {
 
   /// 最近一次探活是否失败在 TLS 证书校验上（审查 extension-mobile-12）。
   final bool tlsFailure;
+
+  /// 父级（ConsolePage）是否正在探活（审查 extension-mobile-9）：探活进行中禁用
+  /// 「重新检测」，避免连点并发 _probe 把每轮 /api/health 翻倍、并发 reload 打断
+  /// 刚发起的 loadRequest。
+  final bool probing;
 
   /// 审查 extension-mobile-9：等待开机状态变化回调。外层（ConsolePage）据此在
   /// 等待期间禁用 AppBar 刷新——否则刷新会把 WakeView 换下树，dispose 里的
@@ -202,6 +208,14 @@ class _WakeViewState extends State<WakeView> {
       setState(() => _waited = DateTime.now().difference(start).inSeconds);
       if (await pingCheck(widget.baseUrl)) {
         if (!mounted || generation != _generation) return;
+        // 审查 extension-mobile-7：等待循环已经退出，先复位等待态再交给 onAwoke
+        // 复核。onAwoke 就是 ConsolePage._probe，会再 ping 一次；若这次复核失败，
+        // 父级不会把本组件换下树——不复位 _waiting 的话界面永久停在「等它开机」
+        // 转圈，「重新检测」也被 _waiting 禁用，只能点「停止等待」才能退出。
+        setState(() {
+          _waiting = false;
+          _waited = 0;
+        });
         widget.onWaitingChanged?.call(false);
         await widget.onAwoke();
         return;
@@ -326,7 +340,9 @@ class _WakeViewState extends State<WakeView> {
             ],
             const SizedBox(height: 24),
             OutlinedButton.icon(
-              onPressed: _waiting ? null : widget.onRetry,
+              // 审查 extension-mobile-9：父级探活进行中同样禁用，避免连点并发
+              // _probe（每轮 /api/health 翻倍、并发 reload 可能打断新 loadRequest）。
+              onPressed: (_waiting || widget.probing) ? null : widget.onRetry,
               icon: const Icon(Icons.refresh),
               label: const Text('重新检测'),
             ),

@@ -574,8 +574,11 @@ def test_portal_rules_content_matches_signatures() -> None:
                 "body_contains_all", "body_contains_any",
             ):
                 constraint_values.extend(str(v) for v in (s["match"].get(key) or []))
+        # 审查 detection-audit-8：路径约束改写到 pcre 里（\/ 与 \. 转义），对齐比较按
+        # 反转义后的文本查值；content 子串只用于 query/body。
+        normalized_text = text.replace("\\/", "/").replace("\\.", ".").casefold()
         for value in constraint_values:
-            assert value.casefold() in text.casefold(), (fam, value)
+            assert value.casefold() in normalized_text, (fam, value)
         # 反向：规则里每个 content（除 method）都必须由签名约束覆盖，防规则偷偷多要字段
         for content in re.findall(r'content:"([^"]+)"', text):
             if content in ("GET", "POST"):
@@ -1371,3 +1374,180 @@ def test_cli_entrypoints_force_utf8_stdout_under_western_codepage() -> None:
             capture_output=True, env=env, timeout=120,
         )
         assert proc.returncode == 0, proc.stderr.decode("utf-8", "replace")
+
+
+# ---------------------------------------------------------------- review7 G10
+
+
+def test_rule_timeframe_lives_in_detection_section() -> None:
+    """detection-audit-2：timeframe 缩进到 detection 段（Sigma 规范），离线回放仍生效。"""
+    rules = {r["id"]: r for r in sigma_lite.load_rules(sig.DEFAULT_RULES)}
+    for rid in ("DET-S2-03", "DET-S4-01"):
+        rule = rules[rid]
+        assert rule["detection"]["timeframe"] == "10m", rid
+        assert "timeframe" not in rule, rid
+        assert sigma_lite.validate_rule(rule) == [], rid
+    events = [
+        {"logsource": {"category": "web", "product": "proxy"},
+         "fields": {"src_ip": "10.0.0.5", "method": "GET", "host": "www.msftconnecttest.com"}}
+        for _ in range(21)
+    ]
+    assert sigma_lite.evaluate_rule(rules["DET-S2-03"], events) == set(range(21))
+
+
+def test_validate_rule_rejects_top_level_timeframe_and_unknown_keys() -> None:
+    """detection-audit-2：顶层 timeframe/未知键在校验阶段报错，detection.timeframe 合法。"""
+    bad_top = _base_rule(timeframe="10m")
+    issues = sigma_lite.validate_rule(bad_top)
+    assert any("未知顶层字段" in m and "timeframe" in m for m in issues), issues
+    unknown = _base_rule(not_a_sigma_field="x")
+    assert any("未知顶层字段" in m and "not_a_sigma_field" in m for m in sigma_lite.validate_rule(unknown))
+    # 标准 Sigma 可选顶层字段（modified/fields/related 等）仍被接受，不误伤合法规则
+    standard = _base_rule(
+        modified="2026/12/30",
+        fields=["method"],
+        related=[{"id": "x", "type": "derived"}],
+    )
+    assert sigma_lite.validate_rule(standard) == []
+    ok = _base_rule(detection={
+        "selection": {"method": "GET"},
+        "condition": "selection",
+        "timeframe": "10m",
+    })
+    assert sigma_lite.validate_rule(ok) == []
+    assert sigma_lite.evaluate_rule(ok, [{
+        "logsource": {"category": "web", "product": "proxy"},
+        "fields": {"method": "GET"},
+    }]) == {0}
+    bad_tf = _base_rule(detection={
+        "selection": {"method": "GET"}, "condition": "selection", "timeframe": "  ",
+    })
+    assert any("detection.timeframe" in m for m in sigma_lite.validate_rule(bad_tf))
+    bad_tf_type = _base_rule(detection={
+        "selection": {"method": "GET"}, "condition": "selection", "timeframe": 10,
+    })
+    assert any("detection.timeframe" in m for m in sigma_lite.validate_rule(bad_tf_type))
+
+
+def test_validate_and_evaluate_reject_empty_selection_maps() -> None:
+    """detection-audit-3：空映射 {} / 空列表 [] / [{}] / [[]] 不通过校验，求值不恒真。"""
+    events = [{"logsource": {"category": "web", "product": "proxy"},
+               "fields": {"method": "POST"}}]
+    for body in ({}, [], [{}], [[]]):
+        rule = _base_rule(detection={"selection": body, "condition": "selection"})
+        issues = sigma_lite.validate_rule(rule)
+        assert issues, body
+        assert any("空" in m for m in issues), (body, issues)
+        assert sigma_lite.evaluate_rule(rule, events) == set(), body
+    mixed = _base_rule(detection={"selection": [{}, {"method": "GET"}], "condition": "selection"})
+    assert any("空映射" in m for m in sigma_lite.validate_rule(mixed))
+    assert sigma_lite.evaluate_rule(mixed, events) == set()
+    # 绕过 validate_rule 直接求值：空 dict 不能再走 all([])=True 的恒真分支
+    assert sigma_lite._match_selection({}, {"method": "GET"}) is False
+    assert sigma_lite._match_selection([{}], {"method": "GET"}) is False
+    assert sigma_lite.evaluate_rule(
+        _base_rule(detection={"selection": {}, "condition": "selection"}), events
+    ) == set()
+
+
+def test_det_s5_01_covers_screenshot_wipe_in_logs_dir() -> None:
+    """detection-audit-7：database/logs/browser-fail-*.png 的 wipe_file 删除轨迹命中 DET-S5-01。"""
+    rule = next(r for r in sigma_lite.load_rules(sig.DEFAULT_RULES) if r["id"] == "DET-S5-01")
+    base = {"logsource": {"product": "windows", "category": "file_event"}}
+
+    def ev(image: str, target: str, event_id: int = 23) -> dict:
+        return dict(base, fields={"EventID": event_id, "Image": image, "TargetFilename": target})
+
+    py = r"C:\Python313\python.exe"
+    frozen = r"C:\Tools\campusnet-2.16.0-windows-x64.exe"
+    shot = r"C:\Users\bob\Desktop\campusnet\database\logs\browser-fail-20261220-101010.png"
+    temp = r"C:\Users\bob\AppData\Local\Temp\campusnet_tmp.log"
+    assert sigma_lite.evaluate_rule(rule, [ev(py, shot)]) == {0}
+    assert sigma_lite.evaluate_rule(rule, [ev(frozen, shot, 26)]) == {0}
+    assert sigma_lite.evaluate_rule(rule, [ev(py, temp)]) == {0}
+    # 负例：扩展名不是 .png / 名字不带 -fail- / 删除者不是 python 或冻结 exe
+    assert sigma_lite.evaluate_rule(rule, [ev(py, shot + ".bak")]) == set()
+    assert sigma_lite.evaluate_rule(rule, [ev(py, shot.replace("-fail-", "-"))]) == set()
+    assert sigma_lite.evaluate_rule(rule, [ev(r"C:\Windows\explorer.exe", shot)]) == set()
+
+
+_PCRE_RULE_RE = r'pcre:"/(.*?)/([a-z]*)"'
+
+
+def _portal_rule_lines() -> list[str]:
+    text = (net.HERE / "portal.rules").read_text(encoding="utf-8")
+    return [ln for ln in text.splitlines() if ln.startswith("alert ")]
+
+
+def _pcres_after(line: str, keyword: str) -> list[re.Pattern[str]]:
+    out = []
+    for match in re.finditer(re.escape(keyword) + r";\s*" + _PCRE_RULE_RE, line):
+        expr = match.group(1).replace(r"\/", "/")
+        flags = re.I if "i" in match.group(2) else 0
+        out.append(re.compile(expr, flags))
+    return out
+
+
+def test_portal_rules_anchor_host_and_path_boundaries() -> None:
+    """detection-audit-8：host 精确锚定 + 路径按 (?|$) 边界锚定，与 Python 签名同判定。"""
+    signatures = json.loads(net.SIGNATURES.read_text(encoding="utf-8"))["signatures"]
+    by_id = {s["id"]: s for s in signatures}
+    by_family: dict[str, list[str]] = {}
+    for line in _portal_rule_lines():
+        match = re.search(r'msg:"DET (NET-S\d-\d+)', line)
+        assert match, line
+        by_family.setdefault(match.group(1), []).append(line)
+
+    # 1) NET-S2-01 的 host pcre 精确锚定：正例（含大小写变体）命中，后缀近似域名不命中
+    host_pcres = [p for ln in by_family["NET-S2-01"] for p in _pcres_after(ln, "http.host")]
+    assert host_pcres
+    hosts = by_id["NET-S2-01"]["match"]["host"]
+    for host in hosts:
+        assert any(p.search(host) for p in host_pcres), host
+        assert any(p.search(host.upper()) for p in host_pcres), host
+        for approx in ("x" + host, "prefix." + host, host + ".evil.example"):
+            assert not any(p.search(approx) for p in host_pcres), (host, approx)
+            assert not net.match_request({"host": hosts}, {"host": approx})
+    assert net.match_request({"host": hosts}, {"host": hosts[0].upper()})
+
+    # 2) NET-S3-* 的路径 pcre 与 Python path_suffix endswith 同判定（边界 (?|$) + 不跨查询串）
+    for fam in ("NET-S3-01", "NET-S3-02", "NET-S3-03", "NET-S3-04", "NET-S3-05"):
+        lines = by_family[fam]
+        uri_pcres = [p for ln in lines for p in _pcres_after(ln, "http.uri")]
+        assert uri_pcres, fam
+        suffixes = sorted({
+            str(value)
+            for item in signatures
+            if re.sub(r"[A-Z]$", "", item["id"]) == fam
+            for value in (item["match"].get("path_suffix") or [])
+        })
+        assert suffixes, fam
+        # 路径不再由无边界 content 子串匹配
+        for ln in lines:
+            for suffix in suffixes:
+                assert f'content:"{suffix}"' not in ln, (fam, suffix)
+        for suffix in suffixes:
+            paths = [
+                suffix,
+                suffix + "X",
+                suffix + "/extra",
+                "/prefix" + suffix,
+                "/prefix" + suffix + "X",
+                suffix.upper(),  # path_suffix 大小写敏感，两侧都不命中
+            ]
+            for path in paths:
+                py_match = any(path.endswith(s) for s in suffixes)
+                assert net.match_request({"path_suffix": suffixes}, {"path": path}) == py_match
+                for uri in (path, path + "?callback=dr1003&login_method=1"):
+                    su_match = any(p.search(uri) for p in uri_pcres)
+                    assert py_match == su_match, (fam, uri, py_match, su_match)
+            # 查询串里出现路径文本不得让规则命中（Python 只看 ? 之前的 path）
+            for uri in (
+                "/other?next=" + suffix + "?x",
+                "/other?u=" + suffix,
+                "/other?path=" + suffix + "&x=1",
+            ):
+                assert not any(p.search(uri) for p in uri_pcres), (fam, suffix, uri)
+                assert not net.match_request(
+                    {"path_suffix": suffixes}, {"path": uri.split("?", 1)[0]}
+                )

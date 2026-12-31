@@ -8,7 +8,6 @@ import json
 import socket
 import ssl
 import sys
-import tempfile
 import threading
 import time
 import types
@@ -27,7 +26,6 @@ from campusnet import (
     probe,
     profiles,
     ruijie,
-    selfcert,
     srun,
     usage,
 )
@@ -109,26 +107,27 @@ def test_lp1_ftp_redirect_is_blocked_without_real_connection() -> None:
     httpd, thread = _serve(RedirectHandler)
     base = f"http://127.0.0.1:{httpd.server_address[1]}"
     try:
-        assert eportal._request(eportal._opener(False), base + "/eportal/", timeout=2)[0] == 302
+        # tests-quality-1：本地回环请求偶发 ~3s 停滞，2s 死线会随机打穿
+        assert eportal._request(eportal._opener(False), base + "/eportal/", timeout=10)[0] == 302
         assert (
             ruijie._request(
                 ruijie._opener(False, follow=True),
                 base + "/eportal/InterFace.do",
-                timeout=2,
+                timeout=10,
             )[0]
             == 302
         )
         assert (
-            drcom._request(drcom._opener(False), base + "/eportal/portal/login", timeout=2)[0]
+            drcom._request(drcom._opener(False), base + "/eportal/portal/login", timeout=10)[0]
             == 302
         )
         with pytest.raises(srun.SrunError):
-            srun._get(srun._opener(False), base + "/cgi-bin/get_challenge", {}, "", 2)
+            srun._get(srun._opener(False), base + "/cgi-bin/get_challenge", {}, "", 10)
     finally:
         _stop(httpd, thread)
         closed.set()
         ftp.close()
-        ftp_thread.join(timeout=2)
+        ftp_thread.join(timeout=10)
     assert hits == [], "302 Location: ftp:// 不应该让本机真的连接 FTP 端口"
 
 
@@ -345,7 +344,7 @@ def test_lp5_probe_large_gzip_portal_page_is_detected_as_portal() -> None:
     httpd, thread = _serve(GzipHandler)
     try:
         result = probe.probe(
-            f"http://127.0.0.1:{httpd.server_address[1]}/status.html", timeout=3.0
+            f"http://127.0.0.1:{httpd.server_address[1]}/status.html", timeout=15.0
         )
     finally:
         _stop(httpd, thread)
@@ -369,8 +368,12 @@ def test_lp5_charset_decompress_returns_prefix_for_truncated_gzip() -> None:
 # ================================================================ login-protocols-6
 
 
-def _make_tls_servers():
-    """HTTP 302 → 自签 HTTPS 的门户环境（审查 login-protocols-6）。"""
+def _make_tls_servers(cert_file: Path, key_file: Path):
+    """HTTP 302 → 自签 HTTPS 的门户环境（审查 login-protocols-6）。
+
+    review7 tests-quality-8：证书由会话级 ``shared_self_signed_cert`` 提供，不再每次
+    调用现场 generate_self_signed(bits=2048)。
+    """
 
     class HttpsHandler(_Quiet):
         def _send(self, code: int, body: bytes = b"", ctype: str = "text/html; charset=utf-8") -> None:
@@ -424,17 +427,11 @@ def _make_tls_servers():
                 self.rfile.read(length)
             self._route()
 
-    cert_pem, key_pem = selfcert.generate_self_signed(bits=2048)
-    tmp = tempfile.mkdtemp(prefix="campusnet_review6_tls_")
-    cert = Path(tmp) / "cert.pem"
-    key = Path(tmp) / "key.pem"
-    cert.write_text(cert_pem, encoding="ascii")
-    key.write_text(key_pem, encoding="ascii")
     httpsd = ThreadingHTTPServer(("127.0.0.1", 0), HttpsHandler)
     httpsd.daemon_threads = True
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
-    ctx.load_cert_chain(str(cert), str(key))
+    ctx.load_cert_chain(str(cert_file), str(key_file))
     httpsd.socket = ctx.wrap_socket(httpsd.socket, server_side=True)
     https_port = httpsd.server_address[1]
     https_thread = threading.Thread(
@@ -459,27 +456,28 @@ def _make_tls_servers():
             self._redirect()
 
     httpd, thread = _serve(RedirectHandler)
-    return httpd, thread, httpsd, https_thread, tmp
+    return httpd, thread, httpsd, https_thread
 
 
-def test_lp6_protocol_logins_follow_http_to_self_signed_https() -> None:
-    import shutil
-
-    httpd, thread, httpsd, https_thread, tmp = _make_tls_servers()
+def test_lp6_protocol_logins_follow_http_to_self_signed_https(
+    shared_self_signed_cert: tuple[Path, Path],
+) -> None:
+    httpd, thread, httpsd, https_thread = _make_tls_servers(*shared_self_signed_cert)
     hp = httpd.server_address[1]
     try:
+        # tests-quality-1：各次协议登录对本地 HTTP/HTTPS 服务的壁钟余量从 3s 放大到 15s
         state, message, _detail = eportal.login(
             f"http://127.0.0.1:{hp}/eportal/",
             "u",
             "p",
             ip="1.2.3.4",
             mac="aabbccddeeff",
-            timeout=3.0,
+            timeout=15.0,
         )
         assert state == "success", message
 
         state, message, _detail = drcom.login(
-            f"http://127.0.0.1:{hp}/eportal/portal/login", "u", "p", timeout=3.0
+            f"http://127.0.0.1:{hp}/eportal/portal/login", "u", "p", timeout=15.0
         )
         assert state == "success", message
 
@@ -488,7 +486,7 @@ def test_lp6_protocol_logins_follow_http_to_self_signed_https() -> None:
             "u",
             "p",
             query_string="wlanuserip=1.2.3.4",
-            timeout=3.0,
+            timeout=15.0,
         )
         assert state == "success", message
 
@@ -497,19 +495,18 @@ def test_lp6_protocol_logins_follow_http_to_self_signed_https() -> None:
             username="u",
             password="p",
             ip="1.2.3.4",
-            timeout=3.0,
+            timeout=15.0,
         )
         assert config.insecure is False
         assert srun.get_challenge(config) == "abcdef0123456789"
         ok, reason = srun.srun_login(config)
         assert ok is True, reason
 
-        html_text = fixtures.fetch_page(f"http://127.0.0.1:{hp}/portal", timeout=3.0)
+        html_text = fixtures.fetch_page(f"http://127.0.0.1:{hp}/portal", timeout=15.0)
         assert "<form" in html_text
     finally:
         _stop(httpd, thread)
         _stop(httpsd, https_thread)
-        shutil.rmtree(tmp, ignore_errors=True)
 
 
 # ================================================================ login-protocols-7
@@ -542,17 +539,20 @@ def test_lp7_probe_plugin_stop_cancels_slow_plugin(tmp_path: Path, monkeypatch) 
     thread.start()
     time.sleep(0.5)
     stop.set()
-    thread.join(timeout=3.0)
+    # tests-quality-1：join 与 elapsed 上限乘 3（插件子进程启动在慢机上可能 >1s）
+    thread.join(timeout=15.0)
     assert not thread.is_alive(), "stop 置位后 probe 插件应被杀掉并立即返回"
     assert holder["result"].status == "stopped"
-    assert holder["elapsed"] < 3.0
+    assert holder["elapsed"] < 9.0, holder["elapsed"]
 
 
 def test_lp7_probe_redirect_chain_checks_stop_each_hop(monkeypatch, tmp_path: Path) -> None:  # noqa: ANN001
     monkeypatch.setenv(plugins.ENV_DIR, str(tmp_path / "no_plugins"))
+    hits: list[str] = []
 
     class ChainHandler(_Quiet):
         def do_GET(self) -> None:  # noqa: N802
+            hits.append(self.path)
             try:
                 idx = int(self.path.strip("/").split("/")[-1])
             except ValueError:
@@ -578,7 +578,7 @@ def test_lp7_probe_redirect_chain_checks_stop_each_hop(monkeypatch, tmp_path: Pa
     try:
         result = probe.probe_configured(
             f"http://127.0.0.1:{httpd.server_address[1]}/hop/0",
-            timeout=5.0,
+            timeout=15.0,
             stop=stop,
         )
         elapsed = time.monotonic() - started
@@ -586,7 +586,10 @@ def test_lp7_probe_redirect_chain_checks_stop_each_hop(monkeypatch, tmp_path: Pa
         timer.cancel()
         _stop(httpd, thread)
     assert result.online is False and result.status == "stopped"
-    assert elapsed < 1.5, f"停止后不应继续跑完整条重定向链（耗时 {elapsed:.2f}s）"
+    # tests-quality-1：不再只靠壁钟判定——数实际打过来的跳数（停止后至多再跑 1 跳），
+    # 壁钟上限乘 3 只作兜底（0.2s 置位 + 首跳 0.3s + 偶发回环停滞）。
+    assert len(hits) <= 2, f"停止后不应继续跑完整条重定向链（实际请求 {len(hits)} 跳）"
+    assert elapsed < 4.5, f"停止后不应继续跑完整条重定向链（耗时 {elapsed:.2f}s）"
 
 
 # ================================================================ login-protocols-8

@@ -2,6 +2,7 @@
 /// （审查 v2.17.0 extension-mobile-9）
 library;
 
+import 'dart:async';
 import 'dart:io' show InternetAddress;
 import 'dart:typed_data';
 
@@ -111,6 +112,36 @@ void main() {
     });
   });
 
+  group('MAC 同步脚本（审查 extension-mobile-8）', () {
+    test('脚本在登录前持续轮询、成功后停止，不再只试 0/4/12 秒三次', () {
+      final script = buildWakeInfoScript('CampusNetBridge', 'tok123');
+      expect(script.contains('/api/power/info'), isTrue);
+      expect(script.contains("credentials: 'same-origin'"), isTrue);
+      expect(script.contains('CampusNetBridge.postMessage'), isTrue);
+      expect(script.contains("nonce: 'tok123'"), isTrue);
+      // 成功即停：拿到 macs 置 stopped=true，后续 then 不再排定时器。
+      expect(script.contains('stopped = true'), isTrue);
+      expect(script.contains('if (stopped) return;'), isTrue);
+      // 带上限的持续轮询：tries 递增并在 maxTries 处收口。
+      expect(script.contains('tries < maxTries') || script.contains('tries >= maxTries'), isTrue);
+      expect(script.contains('tries += 1'), isTrue);
+      // 同页重复注入（onPageFinished 之后切回前台）不会叠出第二条轮询环。
+      expect(script.contains('window.__campusnetWakeSyncActive'), isTrue);
+      // 旧实现的两次固定补试（4s/12s）已移除。
+      expect(script.contains('4000'), isFalse);
+      expect(script.contains('12000'), isFalse);
+    });
+
+    test('轮询上限足够覆盖抄令牌的耗时，间隔带退避且不超 10 秒', () {
+      final script = buildWakeInfoScript('B', 't');
+      final match = RegExp(r'var maxTries = (\d+);').firstMatch(script);
+      expect(match, isNotNull, reason: '脚本必须声明 maxTries 上限');
+      final maxTries = int.parse(match!.group(1)!);
+      expect(maxTries, greaterThanOrEqualTo(30));
+      expect(script.contains('setTimeout(ask, tries < 6 ? 2000 : 5000)'), isTrue);
+    });
+  });
+
   group('等待开机与 AppBar 刷新（审查 extension-mobile-9）', () {
     Future<AppStore> storeWithTarget() async {
       SharedPreferences.setMockInitialValues({});
@@ -166,6 +197,104 @@ void main() {
       await tester.pump(const Duration(seconds: 3));
       await tester.pump();
       expect(pings, 3, reason: '刷新后等待循环仍要探到 ping 成功并回调 onAwoke');
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('等待循环 ping 成功后 onAwoke 复核失败，不卡在等待态（审查 extension-mobile-7）',
+        (tester) async {
+      final store = await storeWithTarget();
+      var pings = 0;
+      Future<PingResult> fakePing(String baseUrl) async {
+        pings += 1;
+        // 第 1 次：首轮探活离线 → 进 WakeView；第 2 次：等待循环探到开机；
+        // 第 3 次：onAwoke 的复核又按离线返回（模拟复核失败，不建 WebView）。
+        if (pings == 2) return const PingResult(ok: true);
+        return const PingResult(ok: false);
+      }
+
+      await tester.pumpWidget(MaterialApp(
+        home: ConsolePage(
+          baseUrl: 'http://10.0.0.5:2268',
+          store: store,
+          onEditSettings: () {},
+          pingDetailedFn: fakePing,
+          wakeSender: (Uint8List packet, InternetAddress address, int port) async =>
+              packet.length,
+        ),
+      ));
+      await tester.pumpAndSettle();
+      expect(find.text('唤醒这台电脑'), findsOneWidget);
+
+      await tester.tap(find.text('唤醒这台电脑'));
+      await tester.pump();
+      expect(find.text('停止等待'), findsOneWidget);
+
+      await tester.pump(const Duration(seconds: 3));
+      await tester.pump();
+      await tester.pump();
+
+      expect(pings, 3);
+      // 旧实现：等待循环直接 return、不复位 _waiting，界面永久停在「等它开机」
+      // 转圈且「重新检测」被 _waiting 禁用；修复后应回到可操作的离线态。
+      expect(find.text('停止等待'), findsNothing);
+      expect(find.textContaining('等它开机'), findsNothing);
+      expect(find.text('唤醒这台电脑'), findsOneWidget);
+      final retry = find.ancestor(
+        of: find.text('重新检测'),
+        matching: find.byWidgetPredicate((w) => w is OutlinedButton),
+      );
+      expect(tester.widget<OutlinedButton>(retry).onPressed, isNotNull,
+          reason: '等待态已复位，重新检测应恢复可点');
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('「重新检测」在父级探活进行中禁用，连点不会并发 _probe（审查 extension-mobile-9）',
+        (tester) async {
+      final store = await storeWithTarget();
+      var pings = 0;
+      Completer<PingResult>? pending;
+      Future<PingResult> fakePing(String baseUrl) {
+        pings += 1;
+        if (pings == 1) return Future<PingResult>.value(const PingResult(ok: false));
+        pending = Completer<PingResult>();
+        return pending!.future;
+      }
+
+      await tester.pumpWidget(MaterialApp(
+        home: ConsolePage(
+          baseUrl: 'http://10.0.0.5:2268',
+          store: store,
+          onEditSettings: () {},
+          pingDetailedFn: fakePing,
+          wakeSender: (Uint8List packet, InternetAddress address, int port) async =>
+              packet.length,
+        ),
+      ));
+      await tester.pumpAndSettle();
+      expect(pings, 1);
+      final retry = find.ancestor(
+        of: find.text('重新检测'),
+        matching: find.byWidgetPredicate((w) => w is OutlinedButton),
+      );
+      expect(tester.widget<OutlinedButton>(retry).onPressed, isNotNull);
+
+      // 离线页内容较长，「重新检测」在 800×600 测试视口下可能落在折叠线以下。
+      await tester.ensureVisible(find.text('重新检测'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('重新检测'));
+      await tester.pump();
+      expect(pings, 2, reason: '第一次点击发起一轮探活');
+      expect(tester.widget<OutlinedButton>(retry).onPressed, isNull,
+          reason: '父级探活进行中应禁用重新检测');
+
+      await tester.tap(find.text('重新检测'), warnIfMissed: false);
+      await tester.pump();
+      expect(pings, 2, reason: '连点不产生并发 _probe');
+
+      pending!.complete(const PingResult(ok: false));
+      await tester.pumpAndSettle();
+      expect(tester.widget<OutlinedButton>(retry).onPressed, isNotNull,
+          reason: '探活结束后重新检测恢复可点');
       expect(tester.takeException(), isNull);
     });
   });

@@ -1578,7 +1578,11 @@ function probeWith(fetchImpl) {
         eq(storage.data.probeUrls, ['http://probe.test/x', 'https://probe2.test/y'], 'probeUrls');
         const req = ui.chrome.__permissions.find(c => c.type === 'request');
         truthy(req, '调用了 permissions.request');
-        eq(req.origins, ['http://portal.example/*', 'http://probe.test/*', 'https://probe2.test/*'], '申请源');
+        eq(req.origins, [
+          'http://portal.example/*', 'https://portal.example/*',
+          'http://probe.test/*', 'https://probe.test/*',
+          'http://probe2.test/*', 'https://probe2.test/*',
+        ], '申请源（审查 extension-mobile-2：每个 host 同时覆盖 http 与 https）');
         eq(ui.dom.$('toast').textContent, '设置已保存', 'toast');
       });
     }
@@ -1659,7 +1663,10 @@ function probeWith(fetchImpl) {
       check('点「重新授权」按已存地址申请权限，成功后隐藏提示', () => {
         const req = ui.chrome.__permissions.find(c => c.type === 'request');
         truthy(req, '调用了 permissions.request');
-        eq(req.origins, ['http://portal.example/*', 'http://probe.test/*'], '申请源');
+        eq(req.origins, [
+          'http://portal.example/*', 'https://portal.example/*',
+          'http://probe.test/*', 'https://probe.test/*',
+        ], '申请源（审查 extension-mobile-2：双向 scheme）');
         eq(ui.dom.$('permNotice').hidden, true, '提示已隐藏');
       });
     }
@@ -2050,8 +2057,10 @@ function probeWith(fetchImpl) {
         truthy(req, '调用了 permissions.request');
         eq(req.origins, [
           'http://www.msftconnecttest.com/*',
+          'https://www.msftconnecttest.com/*',
+          'http://connectivitycheck.gstatic.com/*',
           'https://connectivitycheck.gstatic.com/*',
-        ], '申请源');
+        ], '申请源（审查 extension-mobile-2：默认探针 http→https 跳转目标也要授权）');
         eq(enabled, true, '监控已开启');
       });
     }
@@ -2246,7 +2255,10 @@ function probeWith(fetchImpl) {
       check('saveSettings 换地址后按差集回收旧源的可选主机权限', () => {
         const rem = ui.chrome.__permissions.find(c => c.type === 'remove');
         truthy(rem, '调用了 permissions.remove');
-        eq(rem.origins, ['http://old.example/*', 'http://oldprobe.test/*'], '回收旧源');
+        eq(rem.origins, [
+          'http://old.example/*', 'https://old.example/*',
+          'http://oldprobe.test/*', 'https://oldprobe.test/*',
+        ], '回收旧源（双向 scheme 一并回收）');
       });
     }
     {
@@ -2264,7 +2276,10 @@ function probeWith(fetchImpl) {
       check('btnReset 恢复默认后回收旧配置的可选主机权限', () => {
         const rem = ui.chrome.__permissions.find(c => c.type === 'remove');
         truthy(rem, '调用了 permissions.remove');
-        eq(rem.origins, ['http://old.example/*', 'http://oldprobe.test/*'], '回收旧源');
+        eq(rem.origins, [
+          'http://old.example/*', 'https://old.example/*',
+          'http://oldprobe.test/*', 'https://oldprobe.test/*',
+        ], '回收旧源（双向 scheme 一并回收）');
       });
     }
 
@@ -2719,6 +2734,371 @@ function probeWith(fetchImpl) {
         eq(st.state.online, null, 'state.online 归 null');
         eq(st.state.lastMessage, '', 'state.lastMessage 清空');
         eq(Object.hasOwn(storage.data, '__state'), false, '__state 已从存储删除');
+      });
+    }
+
+    /* ==================================================================
+       review7 G9_ext_mobile 回归用例（extension-mobile-1..6）
+       ================================================================== */
+
+    describe('⑯ review7 G9_ext_mobile：可见文本判定、双 scheme 授权、去重键、测试探测复用后台、短语已在线、账号类凭据终端');
+
+    console.log('\n[extension-mobile-1：classify 只在可见文本上匹配，SPA 空壳才回退原文]');
+    {
+      const inlineSuccess = '{"result":1,"msg":"登录成功"}<script>var i18n={"err":"密码错误","ok":"登录成功"};</script>';
+      check('成功 JSON + 内联 i18n「密码错误」判 success（不再误判 failed）', () => {
+        const r = probeApi.classify(inlineSuccess, 200, '/');
+        eq(r.state, 'success', 'state');
+        eq(r.terminal, false, 'terminal');
+      });
+      check('可见文本为空 + script 里的「密码错误」回退原文判 failed terminal', () => {
+        const r = probeApi.classify(
+          '<html><head><script>var i18n={"err":"密码错误"}</script></head><body></body></html>', 200, '/');
+        eq(r.state, 'failed', 'state');
+        eq(r.terminal, true, 'terminal');
+      });
+      check('SPA 加载占位空壳 + script「密码错误」回退原文判 failed terminal', () => {
+        const r = probeApi.classify(
+          '<html><body><div id="app">加载中...</div><script>var i18n={"err":"密码错误"}</script></body></html>',
+          200, '/');
+        eq(r.state, 'failed', 'state');
+        eq(r.terminal, true, 'terminal');
+      });
+      check('可见登录表单 + <script>alert("密码错误")</script> 仍判 failed terminal（对齐后端 login-protocols-2）', () => {
+        const r = probeApi.classify(
+          '<html><body>用户名 密码 登录<script>alert("密码错误");</script></body></html>',
+          200, 'http://10.0.0.1/login');
+        eq(r.state, 'failed', 'state');
+        eq(r.terminal, true, 'terminal');
+      });
+      check('可见文本「登录成功」+ script 密码错误模板判 success', () => {
+        eq(probeApi.classify('<div>登录成功</div><script>var t={"err":"密码错误"}</script>', 200, '/').state,
+          'success', 'state');
+      });
+    }
+    {
+      // 完整 checkOnce：探活 302 到门户 → 登录返回「result:1 + 内联 i18n 密码错误」成功串
+      // → 复检放行。旧实现把这一轮判 failed 并写 600 秒冷却，第二轮不再 POST。
+      const storage = {
+        data: {
+          enabled: true,
+          portalUrl: 'http://portal.test/login',
+          username: 'u',
+          password: 'right',
+          fields: {},
+          probeUrls: ['http://probe.test/x'],
+          useLocalService: false,
+        },
+      };
+      const inlineSuccess = '{"result":1,"msg":"登录成功"}<script>var i18n={"err":"密码错误","ok":"登录成功"};</script>';
+      let posted = 0;
+      const { api } = loadBackground(storage, async (url, init) => {
+        if (url === 'http://portal.test/login' && init && init.method === 'POST') {
+          posted += 1;
+          return { ok: true, status: 200, text: async () => inlineSuccess };
+        }
+        if (url === 'http://probe.test/x' && posted > 0) {
+          return { ok: true, status: 200, text: async () => 'OK' };
+        }
+        return { status: 302, headers: { get: () => 'http://portal.test/login' } };
+      });
+      const r1 = await api.checkOnce();
+      const r2 = await api.checkOnce();
+      check('checkOnce 首轮判登录成功并复检放行，不写凭据冷却', () => {
+        eq(r1.result && r1.result.state, 'success', '首轮 result.state');
+        eq(r1.online, true, '首轮 online');
+        eq(posted, 1, 'POST 次数');
+        eq(storage.data.__state.credentialBackoffUntil || 0, 0, '没有冷却截止时刻');
+        const msgs = (storage.data.events || []).map(e => e.message).join('\n');
+        eq(msgs.includes('进入 600 秒冷却'), false, '不应写进入冷却事件');
+      });
+      check('checkOnce 次轮探活直通（非 credential_cooldown），不再 POST', () => {
+        eq(r2.online, true, '次轮 online');
+        eq(r2.reason, undefined, '次轮没有冷却 reason');
+        eq(posted, 1, '合计只 POST 一次');
+      });
+    }
+
+    console.log('\n[extension-mobile-2：探针源同时覆盖 http/https，TypeError 点明权限/跳转目标]');
+    {
+      check('hostOriginPatterns 对每个 host 同时给出 http 与 https 源', () => {
+        eq(probeApi.hostOriginPatterns(['http://probe.test/x', 'https://portal.example/login']), [
+          'http://probe.test/*', 'https://probe.test/*',
+          'http://portal.example/*', 'https://portal.example/*',
+        ], 'origins');
+      });
+      const { api, chrome } = loadBackground({ data: {} }, async () => ({}));
+      chrome.permissions.__granted = new Set();
+      const missing = await api.missingHostPermissions({ portalUrl: '', probeUrls: ['http://probe.test/x'] });
+      const containsCall = chrome.__permissions.filter(c => c.type === 'contains').pop();
+      check('missingHostPermissions 核对权限时同时检查 http 与 https 两种源', () => {
+        truthy(containsCall, '调用了 permissions.contains');
+        eq(containsCall.origins, ['http://probe.test/*', 'https://probe.test/*'], 'contains 源');
+        eq(missing, ['http://probe.test/*', 'https://probe.test/*'], '都未授权时两个源都报缺失');
+      });
+      const { api: probeApi2 } = loadBackground({ data: {} }, async () => {
+        throw new TypeError('Failed to fetch');
+      });
+      const typeErr = await probeApi2.probeOnce('http://probe.test/x');
+      check('TypeError 的 detail 点明可能缺少主机权限或重定向目标源未授权', () => {
+        eq(typeErr.status, 'error', 'status');
+        truthy(typeErr.detail.includes('Failed to fetch'), typeErr.detail);
+        truthy(typeErr.detail.includes('主机权限'), typeErr.detail);
+        truthy(typeErr.detail.includes('重定向目标'), typeErr.detail);
+      });
+      const ui = loadUiScript('options.js', { data: {} });
+      await flushUi();
+      check('options.originPatterns 对单条 http 地址也同时给出 http/https 两种源', () => {
+        eq(ui.api.originPatterns(['http://probe.test/x']),
+          ['http://probe.test/*', 'https://probe.test/*'], 'originPatterns');
+      });
+    }
+
+    console.log('\n[extension-mobile-3：倒计时变化的 quiet_hours / paused 结果只写一条事件]');
+    {
+      check('serviceResultKey 对 message 里的倒计时数字归一（只有 message 的老服务桩也稳定）', () => {
+        const a = probeApi.serviceResultKey({ message: '手动下线暂停中（597 秒后恢复检测）' });
+        const b = probeApi.serviceResultKey({ message: '手动下线暂停中（598 秒后恢复检测）' });
+        eq(a, b, '归一化后的键一致');
+        eq(probeApi.serviceResultKey({ account_id: 1, state: 'unknown', reason: 'quiet_hours' }),
+          probeApi.serviceResultKey({ account_id: 1, state: 'unknown', reason: 'quiet_hours', message: '约 599 分钟后恢复' }),
+          '结构化字段优先、不含 message');
+      });
+      const quietStorage = { data: { enabled: true, portalUrl: '', probeUrls: ['http://probe.test/x'] } };
+      let minutes = 596;
+      const quiet = loadBackground(quietStorage, async (url) => {
+        if (url.endsWith('/api/health')) {
+          return { ok: true, status: 200, json: async () => ({ ok: true }) };
+        }
+        if (url.endsWith('/api/check')) {
+          minutes += 1; // 597 / 598 / 599
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true,
+              results: [{
+                account_id: 1,
+                account_name: 'a',
+                online: false,
+                state: 'unknown',
+                message: `暂停时段（22:00-07:00）内不自动登录，约 ${minutes} 分钟后恢复`,
+                reason: 'quiet_hours',
+                skipped: false,
+                deferred: false,
+                defer_seconds: 0,
+              }],
+            }),
+          };
+        }
+        throw new TypeError('Failed to fetch');
+      });
+      await quiet.api.checkOnce();
+      await quiet.api.checkOnce();
+      await quiet.api.checkOnce();
+      check('quiet_hours 的「约 N 分钟后恢复」逐轮变化，三轮只写 1 条 service 事件', () => {
+        const msgs = (quietStorage.data.events || []).filter(e => e.stage === 'service').map(e => e.message);
+        eq(msgs.length, 1, 'service 事件条数');
+        truthy(msgs[0].includes('暂停时段'), msgs[0]);
+      });
+
+      const pausedStorage = { data: { enabled: true, portalUrl: '', probeUrls: ['http://probe.test/x'] } };
+      let seconds = 596;
+      const paused = loadBackground(pausedStorage, async (url) => {
+        if (url.endsWith('/api/health')) {
+          return { ok: true, status: 200, json: async () => ({ ok: true }) };
+        }
+        if (url.endsWith('/api/check')) {
+          seconds += 1; // 597 / 598 / 599
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true,
+              results: [{
+                account_id: 2,
+                account_name: 'b',
+                online: false,
+                state: 'paused',
+                message: `手动下线暂停中（${seconds} 秒后恢复检测）`,
+                reason: '',
+                skipped: false,
+                deferred: false,
+                defer_seconds: 0,
+              }],
+            }),
+          };
+        }
+        throw new TypeError('Failed to fetch');
+      });
+      await paused.api.checkOnce();
+      await paused.api.checkOnce();
+      await paused.api.checkOnce();
+      check('paused 的「N 秒后恢复检测」逐轮变化，三轮只写 1 条 service 事件', () => {
+        const msgs = (pausedStorage.data.events || []).filter(e => e.stage === 'service').map(e => e.message);
+        eq(msgs.length, 1, 'service 事件条数');
+        truthy(msgs[0].includes('手动下线暂停中'), msgs[0]);
+      });
+    }
+
+    console.log('\n[extension-mobile-4：设置页测试探测复用后台 probeOnce]');
+    {
+      const { chrome } = loadBackground({ data: {} }, async (url) => {
+        if (url === 'http://portal.test/a') {
+          return {
+            ok: true, status: 200, url: 'http://portal.test/login', text: async () => '<html>请登录</html>',
+          };
+        }
+        return { ok: true, status: 200, text: async () => 'OK' };
+      });
+      const call = msg => new Promise(resolve => chrome.__listeners.message(msg, {}, resolve));
+      const resp = await call({ type: 'probeUrls', urls: ['http://portal.test/a', 'http://probe.test/b'] });
+      check('后台 probeUrls 返回逐地址 probeOnce 结果（门户页未放行、后续放行）', () => {
+        eq(resp.ok, true, 'ok');
+        eq(resp.results.length, 2, '地址数');
+        eq(resp.results[0].online, false, '第一地址 online');
+        eq(resp.results[0].status, 'portal_page', '第一地址 status');
+        eq(resp.results[1].online, true, '第二地址 online');
+        eq(resp.results[1].status, 'online', '第二地址 status');
+      });
+      const empty = await call({ type: 'probeUrls', urls: [] });
+      check('probeUrls 空地址列表回 ok:false 提示', () => {
+        eq(empty.ok, false, 'ok');
+        truthy(String(empty.error).includes('缺少探测地址'), empty.error);
+      });
+      let calls = 0;
+      const stop = loadBackground({ data: {} }, async () => {
+        calls += 1;
+        return { ok: true, status: 200, text: async () => 'OK' };
+      });
+      const stopCall = msg => new Promise(resolve => stop.chrome.__listeners.message(msg, {}, resolve));
+      const stopResp = await stopCall({ type: 'probeUrls', urls: ['http://a.test/x', 'http://b.test/y'] });
+      check('probeUrls 任一地址放行即停，不再探测后面的地址', () => {
+        eq(calls, 1, '只探测 1 次');
+        eq(stopResp.results.length, 1, '结果只有首条');
+      });
+    }
+    {
+      const storage = { data: { probeUrls: ['http://portal.test/a', 'http://probe.test/b'] } };
+      const ui = loadUiScript('options.js', storage);
+      await flushUi();
+      ui.chrome.__sendHandler = (msg) => {
+        if (msg && msg.type === 'probeUrls') {
+          return {
+            ok: true,
+            results: [
+              { url: 'http://portal.test/a', online: false, status: 'portal_page', detail: 'HTTP 200 但返回了门户页' },
+              { url: 'http://probe.test/b', online: true, status: 'redirected_ok', detail: 'HTTP 302 -> https://probe.test/ok' },
+            ],
+          };
+        }
+        return { ok: true };
+      };
+      ui.dom.$('probeUrls').value = 'http://portal.test/a\nhttp://probe.test/b';
+      await ui.dom.$('btnProbe').onclick();
+      check('btnProbe 走后台 probeUrls，放行地址显示后台的 status/detail', () => {
+        truthy(ui.chrome.__sendCalls.some(m => m && m.type === 'probeUrls'), '发送了 probeUrls');
+        eq(ui.dom.$('probeResult').textContent,
+          'http://probe.test/b → 已放行（HTTP 302 -> https://probe.test/ok）', 'probeResult');
+      });
+    }
+    {
+      const storage = { data: { probeUrls: ['http://portal.test/a', 'http://empty.test/c'] } };
+      const ui = loadUiScript('options.js', storage);
+      await flushUi();
+      ui.chrome.__sendHandler = (msg) => (msg && msg.type === 'probeUrls' ? {
+        ok: true,
+        results: [
+          { url: 'http://portal.test/a', online: false, status: 'portal_page', detail: 'HTTP 200 但返回了门户页' },
+          { url: 'http://empty.test/c', online: false, status: 'captive_unknown', detail: 'HTTP 200 但正文不是探针预期内容' },
+        ],
+      } : { ok: true });
+      ui.dom.$('probeUrls').value = 'http://portal.test/a\nhttp://empty.test/c';
+      await ui.dom.$('btnProbe').onclick();
+      check('全部未放行时按后台 status 逐条翻译（门户页/空页都不再报已放行）', () => {
+        const text = ui.dom.$('probeResult').textContent;
+        truthy(text.includes('http://portal.test/a → 未放行（返回了门户页'), text);
+        truthy(text.includes('http://empty.test/c → 未放行（正文不是探针预期内容'), text);
+      });
+    }
+    {
+      const storage = { data: { probeUrls: ['http://portal.test/a'] } };
+      const ui = loadUiScript('options.js', storage);
+      await flushUi();
+      ui.chrome.__sendHandler = () => ({ ok: false, error: '缺少探测地址' });
+      ui.dom.$('probeUrls').value = 'http://portal.test/a';
+      await ui.dom.$('btnProbe').onclick();
+      check('后台明确回 ok:false 时显示错误而不是回落到旧的本地判定', () => {
+        truthy(ui.dom.$('probeResult').textContent.includes('无法测试探测：缺少探测地址'),
+          ui.dom.$('probeResult').textContent);
+      });
+    }
+
+    console.log('\n[extension-mobile-5：已在线只认短语，已在线时长/设备数不判 already_online]');
+    {
+      for (const text of ['已在线时长 02:13:45', '当前已在线设备数：3', '当前已在线用户 5 人']) {
+        check(`「${text}」不判 already_online`, () => {
+          const r = probeApi.classify(`<div>${text}</div>`, 200, '/');
+          truthy(r.state !== 'already_online', `state=${r.state}`);
+        });
+      }
+      for (const [text, expected] of [
+        ['您已在线，请勿重复登录', 'already_online'],
+        ['您的账号已经在线', 'already_online'],
+        ['already_online', 'already_online'],
+        ['该账号已在线', 'already_online'],
+      ]) {
+        check(`「${text}」仍判 already_online`, () => {
+          eq(probeApi.classify(text, 200, '/').state, expected, 'state');
+        });
+      }
+    }
+
+    console.log('\n[extension-mobile-6：账号类凭据失败（ac认证失败/用户名不存在/账号不存在/账号被禁用）判 failed + terminal]');
+    {
+      const cases6 = [
+        ['ac认证失败', '凭据被门户拒绝（ac认证失败）'],
+        ['用户名不存在', '凭据被门户拒绝（用户名不存在或账号不存在）'],
+        ['账号不存在', '凭据被门户拒绝（用户名不存在或账号不存在）'],
+        ['账号被禁用', '门户拒绝（账号被禁用或凭据无效）'],
+      ];
+      for (const [text, expectedMessage] of cases6) {
+        check(`「${text}」判 failed + terminal 且文案是凭据被拒`, () => {
+          const r = probeApi.classify(`<div>${text}</div>`, 200, '/');
+          eq(r.state, 'failed', 'state');
+          eq(r.terminal, true, 'terminal');
+          eq(r.message, expectedMessage, 'message');
+          truthy(probeApi.isCredentialFailure(r.message), 'isCredentialFailure 能认出该文案');
+        });
+      }
+      const storage = {
+        data: {
+          enabled: true,
+          portalUrl: 'http://portal.test/login',
+          username: 'u',
+          password: 'p',
+          fields: {},
+          probeUrls: ['http://probe.test/x'],
+          useLocalService: false,
+        },
+      };
+      let posted = 0;
+      const { api } = loadBackground(storage, async (url, init) => {
+        if (url === 'http://portal.test/login' && init && init.method === 'POST') {
+          posted += 1;
+          return { ok: true, status: 200, text: async () => '<div>ac认证失败</div>' };
+        }
+        return { status: 302, headers: { get: () => 'http://portal.test/login' } };
+      });
+      const r1 = await api.checkOnce();
+      const r2 = await api.checkOnce();
+      check('账号类凭据失败（ac认证失败）进 600 秒冷却，冷却期内只 POST 一次', () => {
+        eq(r1.result && r1.result.state, 'failed', '第一轮 state');
+        eq(r1.result && r1.result.terminal, true, '第一轮 terminal');
+        eq(posted, 1, 'POST 次数');
+        truthy(storage.data.__state.credentialBackoffUntil > Date.now(), '已写入冷却截止时刻');
+        eq(r2.reason, 'credential_cooldown', '第二轮 reason');
+        eq(posted, 1, '冷却期内不再 POST');
       });
     }
 
