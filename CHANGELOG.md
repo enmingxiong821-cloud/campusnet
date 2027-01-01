@@ -10,6 +10,8 @@
 
 <!-- 发版前的改动先记在这里；打 tag 时改成对应版本的 `## [x.y.z] - YYYY-MM-DD` 段。 -->
 
+## [2.23.0] - 2027-01-01
+
 ### 修复（v2.22.0 全量审查 review9：P1 1 条 + P2 5 条 + P3 27 条）
 - **P1 1 条**：http_login 落点校验收紧为与 browser_login 同口径——http→https 只在默认端口升降
   （http:80↔https:443）时放行，同主机换非默认端口不再把已存学号与密码提交给另一服务。
@@ -1425,6 +1427,7 @@ GHCR 多架构镜像、四平台单文件分发）、**远程开关机**（前�
 - 开源发布准备（README / LICENSE / CI / Release）、自测指南、
   端口冲突应对说明，以及「提交目标为 `origin/main`」的入库约定。
 
+[2.23.0]: https://github.com/enmingxiong821-cloud/campusnet/compare/v2.22.0...v2.23.0
 [2.22.0]: https://github.com/enmingxiong821-cloud/campusnet/compare/v2.21.0...v2.22.0
 [2.21.0]: https://github.com/enmingxiong821-cloud/campusnet/compare/v2.20.0...v2.21.0
 [2.20.0]: https://github.com/enmingxiong821-cloud/campusnet/compare/v2.19.0...v2.20.0
