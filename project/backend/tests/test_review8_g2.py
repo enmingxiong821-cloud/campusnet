@@ -365,9 +365,20 @@ def test_ss6_probe_redirected_detail_and_final_url_strip_query() -> None:
 
 
 def test_lp1_landing_helpers_ports() -> None:
-    """http_login 口径：同主机 http→https 升级放行；同 scheme 换端口/异主机拒绝。"""
-    assert portal._landing_http_allowed("http://127.0.0.1:1800/login", "https://127.0.0.1:1801/login")
+    """http_login 口径（review9 login-protocols-1 收紧）：只忽略 http:80 ↔ https:443
+    默认端口升降；显式非默认端口必须同端口（同主机换端口也是另一个服务），异主机拒绝。"""
+    # review9：127.0.0.1:1800 → 1801 的旧「放行」断言改为拒绝
+    assert not portal._landing_http_allowed(
+        "http://127.0.0.1:1800/login", "https://127.0.0.1:1801/login"
+    )
+    assert not portal._landing_http_allowed(
+        "http://10.0.0.1:801/eportal/", "https://10.0.0.1:9999/login"
+    )
+    # 同端口 http↔https 替身放行；默认端口升降放行
+    assert portal._landing_http_allowed("http://127.0.0.1:1800/login", "https://127.0.0.1:1800/login")
     assert portal._landing_http_allowed("http://10.0.0.1/login", "https://10.0.0.1/login")
+    assert portal._landing_http_allowed("http://10.0.0.1/login", "https://10.0.0.1:443/login")
+    assert portal._landing_http_allowed("http://10.0.0.1:80/login", "https://10.0.0.1/login")
     assert portal._landing_http_allowed("http://10.0.0.1/login", "http://10.0.0.1/x")
     assert not portal._landing_http_allowed(
         "http://127.0.0.1:1800/login", "http://127.0.0.1:1801/portal/login"
@@ -573,6 +584,23 @@ def test_lp2_script_error_map_on_non_credential_failure_page_is_not_terminal() -
         assert result.terminal is False, body
 
 
+def test_lp2_visible_static_labels_do_not_mask_alert_wrong_pass_terminal() -> None:
+    """审查 review9 login-protocols-2：表单静态标签「验证码：」与页脚里的「跳转/刷新/
+    稍后重试」只是整页常见词，不能否决 script alert('密码错误')；错密码必须判终态，
+    monitor 才会进入 600 秒凭据冷却、不再逐轮重发错密码。"""
+    body = (
+        "<html><body><form>"
+        "<div>验证码：<input name='code'></div>"
+        "<div>若页面未跳转请刷新</div>"
+        "<input type='text' name='username'>"
+        '<input type="password" name="upass">'
+        "</form><script>alert('密码错误');history.back();</script></body></html>"
+    )
+    result = portal.classify_response(body, 200, "http://10.0.0.1/login.asp")
+    assert result.state == "failed"
+    assert result.terminal is True
+
+
 def test_lp2_success_page_msgmap_only_success_and_wrong_password_not_terminal() -> None:
     body = (
         '<html><body><div>成功</div>'
@@ -718,6 +746,28 @@ def test_lp5_http_login_nested_meta_refresh_to_self_signed_https(
 
     httpd, thread = _serve(ShellHandler)
     _stub_probe_online(monkeypatch)
+    # review9 login-protocols-1：本用例用 127.0.0.1 随机端口模拟「http 入口嵌套到同主机
+    # https」——本地无法绑定 80/443 默认端口，这里只对本用例自己的 loopback P→Q 这一对
+    # 放行落点校验；严格端口规则由 test_review9_g1 覆盖。
+    real_allowed = portal._landing_http_allowed
+    local_http_port = httpd.server_address[1]
+
+    def _allow_local_upgrade(portal_url: str, landed_url: str) -> bool:
+        if real_allowed(portal_url, landed_url):
+            return True
+        left = portal._landing_endpoint(portal_url)
+        right = portal._landing_endpoint(landed_url)
+        return bool(
+            left
+            and right
+            and left[0] == right[0]
+            and left[1] == local_http_port
+            and right[1] == https_port
+            and str(portal_url).lower().startswith("http://")
+            and str(landed_url).lower().startswith("https://")
+        )
+
+    monkeypatch.setattr(portal, "_landing_http_allowed", _allow_local_upgrade)
     try:
         acc = _account(
             portal_url=f"http://127.0.0.1:{httpd.server_address[1]}/", login_mode="http"

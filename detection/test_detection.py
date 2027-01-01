@@ -1110,6 +1110,43 @@ def test_verify_signatures_bad_regex_rule_exits_2(tmp_path, capsys) -> None:
     assert "规则错误" in err and "|re 正则非法" in err
 
 
+def test_non_string_selection_names_are_contract_errors_not_typeerror(tmp_path, capsys) -> None:
+    """detection-audit-1：YAML 整数/布尔/日期键当 selection 名按契约报错，不抛 TypeError。
+
+    旧实现 validate_rule 对非字符串键在 fnmatch（引用普通名）或 sorted/join
+    （1 of them）处抛裸 TypeError，load_rule 穿透，verify_signatures 误报成 [输入错误]。
+    """
+    from datetime import date
+
+    for key, cond in (
+        (1, "1 of them"),
+        (True, "selection"),
+        (date(2026, 12, 22), "selection"),
+    ):
+        rule = _base_rule(detection={
+            key: {"Image|endswith": "\\x.exe"},
+            "selection": {"Host": "ok.example"},
+            "condition": cond,
+        })
+        issues = sigma_lite.validate_rule(rule)
+        assert any("selection 名必须是字符串" in m for m in issues), (key, issues)
+
+    bad_dir = tmp_path / "int_key_rules"
+    bad_dir.mkdir()
+    (bad_dir / "bad.yml").write_text(
+        "id: T-3\ntitle: t\ndescription: d\nlogsource:\n  category: web\n"
+        "detection:\n  1:\n    Host: ok.example\n  condition: 1 of them\n"
+        "level: low\ntags: [attack.t1071.001]\nfalsepositives: [none]\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(sigma_lite.RuleError, match="selection 名必须是字符串"):
+        sigma_lite.load_rule(bad_dir / "bad.yml")
+    assert sig.main(["--rules", str(bad_dir)]) == 2
+    err = capsys.readouterr().err
+    assert "规则错误" in err and "selection 名必须是字符串" in err
+    assert "输入错误" not in err
+
+
 def test_load_events_rejects_bad_logsource_fields_and_expect(tmp_path) -> None:
     """detection-audit-2：logsource/fields 非对象、expect 非字符串数组抛 ValueError。"""
     bad_events = [

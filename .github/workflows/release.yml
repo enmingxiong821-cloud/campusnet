@@ -188,7 +188,7 @@ jobs:
           # dev-process-3：_tmp/、交付文件/、协作记忆/ 是入库红线目录，.gitignore 只能
           # 挡普通 git add（git add -f 即绕过），当前树与历史里都不许出现。
           for pattern in '\.db$' '\.db-wal$' '\.db-shm$' '\.db-journal$' '(^|/)\.env$' '\.key$' '\.pem$' '\.api-token$' '(^|/)config\.json$' '(^|/)audit/evidence\.json$' '(^|/)audit/workpaper\.md$' '(^|/)database/backup/' '(^|/)database/tls/' '\.log$' '(^|/)\.coverage$' '(^|/)key\.properties$' '\.jks$' '\.keystore$' '\.apk$' '\.aab$' '\.pre-restore-.*\.bak$' '\.db-(wal|shm|journal)\.old-' '(^|/)doc/网络详情-.*\.md$' '(^|/)nul$' '(^|/)(_tmp|交付文件|协作记忆)/' '(^|/)utils/local_sensitive\.txt$' '(^|/)database/logs/' '-fail-.*\.png$'; do
-            if git ls-files | grep -Eq "$pattern"; then
+            if git ls-files | grep -Eq -- "$pattern"; then
               echo "::error::敏感文件被提交: $pattern"
               fail=1
             fi
@@ -226,7 +226,7 @@ jobs:
           # dev-process-6：与当前树检查同一组口径，补上日志/覆盖率/签名材料/移动端产物。
           # dev-process-3：红线目录 _tmp/、交付文件/、协作记忆/ 同样不许进入历史。
           for pattern in '(^|/)\.env$' '(^|/)config\.json$' '\.key$' '\.api-token$' '\.db$' '\.db-wal$' '\.db-shm$' '\.db-journal$' '(^|/)database/backup/' '\.log$' '(^|/)\.coverage$' '(^|/)key\.properties$' '\.jks$' '\.keystore$' '\.apk$' '\.aab$' '\.pre-restore-.*\.bak$' '\.db-(wal|shm|journal)\.old-' '(^|/)doc/网络详情-.*\.md$' '(^|/)nul$' '(^|/)(_tmp|交付文件|协作记忆)/' '(^|/)utils/local_sensitive\.txt$' '(^|/)database/logs/' '-fail-.*\.png$'; do
-            if printf '%s\n' "$history" | grep -Eq "$pattern"; then
+            if printf '%s\n' "$history" | grep -Eq -- "$pattern"; then
               echo "::error::历史中存在匹配 $pattern 的敏感文件"
               leaked="$leaked $pattern"
             fi

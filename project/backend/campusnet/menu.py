@@ -195,7 +195,11 @@ def configure_notify(ask: Ask, out: Out) -> int:
         out("地址无效：webhook 需要以 http:// 或 https:// 开头的完整地址（未保存）。")
         return 1
     try:
-        store.set_setting("notify_url", url)
+        # 审查 review9 security-core-1：notify_url 内嵌 bearer 凭据，与 API 侧
+        # notify_key 同口径封装落库（读取端 Notifier.from_store 会还原）。
+        from .crypto import obfuscate
+
+        store.set_setting("notify_url", obfuscate(url))
         out("已保存，正在发测试通知…")
         ok = send_test(Notifier.from_store(store))
     except sqlite3.DatabaseError as exc:

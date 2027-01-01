@@ -11,12 +11,15 @@
 
 ## 入库红线
 
-以下内容保持本地，绝不 `git add`：
+以下内容保持本地，绝不 `git add`（`git add -f` 也不行：CI 的 secrets 作业会按文件名
+扫当前树与历史，命中即红；清单与 `.gitignore`、`.github/workflows/ci.yml` 的敏感文件名
+门禁同口径）：
 
-- `config.json`、`*.api-token`、`*.key`、`.campusnet_obf.key`
-- `database/*.db`、`database/backup/`
-- `_tmp/`、`交付文件/`、`协作记忆/`
-- `.coverage`、`*.log`、`nul`
+- 凭据与本地配置：`config.json`、`*.api-token`、`*.key`、`*.pem`、`.env`、`.campusnet_obf.key`
+- 数据库与 TLS：`database/*.db`、`database/backup/`、`database/tls/`
+- 签名材料与移动端产物：`key.properties`、`*.jks`、`*.keystore`、`*.apk`、`*.aab`
+- 运行日志与失败截图：`.coverage`、`*.log`、`database/logs/`、`*-fail-*.png`、`nul`
+- 红线目录与内部资料：`_tmp/`、`交付文件/`、`协作记忆/`、`doc/网络详情-*.md`
 
 ## 测试
 

@@ -3260,6 +3260,85 @@ function probeWith(fetchImpl) {
       });
     }
 
+    /* ==================================================================
+       review9 G6_ext_mobile 回归用例（extension-mobile-1/2）
+       ================================================================== */
+
+    describe('⑱ review9 G6_ext_mobile：classify 非凭据失败词门与提示语上下文、probeOnce URL 规范化比较');
+
+    console.log('\n[extension-mobile-1：classify 同步 review8 login-protocols-2 三条]');
+    {
+      const portalUrl = 'http://10.0.0.1/eportal/portal/login';
+      const captchaPage = '<html><body>验证码错误，请重新输入… 登录'
+        + '<script>var msgMap={1:"成功",2:"密码错误"};</script></body></html>';
+      const captcha = probeApi.classify(captchaPage, 200, portalUrl);
+      check('验证码错误回显登录页 + 内联 msgMap「密码错误」→ failed 非 terminal', () => {
+        eq(captcha.state, 'failed', 'state');
+        eq(captcha.terminal, false, 'terminal');
+        eq(captcha.message, '提交后仍停留在登录页', 'message');
+      });
+
+      const busyPage = '<html><body>系统繁忙，请稍后重试 登录'
+        + '<script>var errMap={1:"成功",2:"密码错误"};</script></body></html>';
+      const busy = probeApi.classify(busyPage, 200, portalUrl);
+      check('系统繁忙回显登录页 + 内联 errMap「密码错误」→ failed 非 terminal', () => {
+        eq(busy.state, 'failed', 'state');
+        eq(busy.terminal, false, 'terminal');
+      });
+
+      const okOnly = '<html><body>操作成功</body>'
+        + '<script>var msgMap={1:"成功",2:"密码错误"};</script></html>';
+      const okResp = probeApi.classify(okOnly, 200, portalUrl);
+      check('可见文案仅「操作成功」+ 内联 msgMap「密码错误」→ 裸「成功」算成功证据，不判 terminal', () => {
+        eq(okResp.terminal, false, 'terminal');
+      });
+
+      // 对照：提示语上下文里的「密码错误」（alert）仍要能判终态失败。
+      const alertPage = '<html><body>用户名 密码 登录'
+        + '<script>alert("密码错误");</script></body></html>';
+      const alertResp = probeApi.classify(alertPage, 200, 'http://10.0.0.1/login');
+      check('对照：提示语上下文 alert("密码错误") 仍判 failed terminal', () => {
+        eq(alertResp.state, 'failed', 'state');
+        eq(alertResp.terminal, true, 'terminal');
+      });
+    }
+
+    console.log('\n[extension-mobile-2：probeOnce 规范化比较 URL（大写主机名 / 显式默认端口）]');
+    {
+      const probeNormalized = (configuredUrl) => {
+        const { api } = loadBackground({ data: {} }, async (u) => ({
+          ok: true, status: 200, redirected: false, url: new URL(u).href,
+          text: async () => 'OK',
+        }));
+        return api.probeOnce(configuredUrl);
+      };
+      const upper = await probeNormalized('http://Probe.Test/portal/ok');
+      check('大写主机名自定义探针 200 无重定向 → online true（resp.url 规范化后相等）', () => {
+        eq(upper.online, true, 'online');
+        eq(upper.status, 'online', 'status');
+      });
+      const port80 = await probeNormalized('http://probe.test:80/portal/ok');
+      check('显式 :80 + portal 路径自定义探针 200 无重定向 → online true', () => {
+        eq(port80.online, true, 'online');
+        eq(port80.status, 'online', 'status');
+      });
+      const https443 = await probeNormalized('HTTPS://Probe.Test:443/auth/login');
+      check('大写 scheme/主机名 + 显式 :443 + auth/login 路径 → online true', () => {
+        eq(https443.online, true, 'online');
+        eq(https443.status, 'online', 'status');
+      });
+      // 对照：规范化后确实跳到了别的门户地址（resp.url 不同）仍判 portal_page。
+      const { api: apiMoved } = loadBackground({ data: {} }, async () => ({
+        ok: true, status: 200, redirected: false, url: 'http://portal.example/login',
+        text: async () => 'welcome',
+      }));
+      const moved = await apiMoved.probeOnce('http://Probe.Test/portal/ok');
+      check('对照：规范化后 resp.url 仍是不同的门户地址 → portal_page', () => {
+        eq(moved.online, false, 'online');
+        eq(moved.status, 'portal_page', 'status');
+      });
+    }
+
     console.log(`\n=== 结果：${passed} 通过，${failures.length} 失败 ===\n`);
     for (const [name, s] of groupStats) {
       const mark = s.failed === 0 ? 'OK  ' : 'FAIL';

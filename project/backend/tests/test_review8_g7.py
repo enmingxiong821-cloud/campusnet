@@ -6,8 +6,13 @@ frontend-web-4（.row 内长串可折行）、frontend-web-5（事件筛选/电�
 cli-api-4（restoreFailover 读 missing 给出组合提示）、cli-api-1 前端侧（非 generic 渠道不提交
 隐藏的 notify_url）。
 
-两条腿：1) 静态断言钉住代码特征；2) 把 index.html 里的函数切出来在 node 里用最小桩驱动
-（无 node 时 skip，静态断言仍生效）。
+两条腿：1) 静态断言只钉稳定契约（DOM id、可访问名称、用户可见文案）；
+2) 把 index.html 里的函数按「function 声明 + 花括号配对」切出来在 node 里用最小桩
+驱动（无 node 时 skip，静态断言仍生效）。
+
+审查 fix-regressions-2：旧版静态断言按整句 JS 源码/局部变量名/语句顺序/精确 CSS
+字面量切片，语义等价重构即失败，而且与同文件 node 行为用例重复；现在只在行为用例
+之外保留 DOM/文案契约，函数切片用 _fn 的解析式花括号配对，不再依赖相邻函数名。
 """
 
 from __future__ import annotations
@@ -29,11 +34,65 @@ def _read() -> str:
     return INDEX.read_text(encoding="utf-8")
 
 
-def _slice(src: str, start: str, end: str) -> str:
-    assert start in src, f"找不到起点 {start!r}"
-    i = src.index(start)
-    assert end in src[i:], f"找不到终点 {end!r}（起点 {start!r} 之后）"
-    return src[i : i + src[i:].index(end)]
+def _match_brace(src: str, i: int) -> int:
+    """从 '{' 之后的位置 i 开始，返回配对 '}' 之后的下标；跳过字符串/模板/注释。"""
+    n = len(src)
+
+    def scan(k: int, depth: int) -> int:
+        while k < n:
+            ch = src[k]
+            if ch in "'\"":
+                quote = ch
+                k += 1
+                while k < n and src[k] != quote:
+                    if src[k] == "\\":
+                        k += 1
+                    k += 1
+                k += 1
+                continue
+            if ch == "`":
+                k = template(k + 1)
+                continue
+            if ch == "/" and k + 1 < n and src[k + 1] == "/":
+                nl = src.find("\n", k)
+                k = n if nl < 0 else nl
+                continue
+            if ch == "/" and k + 1 < n and src[k + 1] == "*":
+                close = src.find("*/", k + 2)
+                k = n if close < 0 else close + 2
+                continue
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return k + 1
+            k += 1
+        raise AssertionError("函数花括号不配对")
+
+    def template(k: int) -> int:
+        while k < n:
+            ch = src[k]
+            if ch == "\\":
+                k += 2
+                continue
+            if ch == "`":
+                return k + 1
+            if ch == "$" and k + 1 < n and src[k + 1] == "{":
+                k = scan(k + 2, 1)
+                continue
+            k += 1
+        raise AssertionError("模板字符串未闭合")
+
+    return scan(i, 1)
+
+
+def _fn(src: str, name: str) -> str:
+    """按「function 声明 + 花括号配对」切出函数源码，不依赖相邻函数名或语句字面量。"""
+    m = re.search(rf"(?:async\s+)?function\s+{re.escape(name)}\s*\(", src)
+    assert m, f"找不到函数 {name} 的声明"
+    i = src.index("{", m.end())
+    return src[m.start() : _match_brace(src, i + 1)]
 
 
 def _node(js: str) -> dict:
@@ -72,33 +131,30 @@ def _global_css(src: str) -> str:
 
 
 def test_web1_netstate_excludes_check_error_from_offline_static() -> None:
-    """netState 先按 errIds（与 renderCards 同口径）剔除检测异常账号，再判 offline。"""
+    """稳定契约：netState 与 renderCards 都按函数边界可切出、都认识「检测异常」文案。
+
+    「检测异常账号从掉线数里剔除」的行为由下面的 node 用例
+    test_web1_netstate_and_cards_agree_on_check_error 锁定；这里不再钉局部变量名
+    与语句顺序（审查 fix-regressions-2）。
+    """
     src = _read()
-    net = _slice(src, "function netState()", "function lastCheckedAt()")
-    results_at = net.index("const results = lastResultMap();")
-    errs_at = net.index(
-        "const errs = new Set(active.filter(a => accountUnknownNote(a, results) === '检测异常').map(a => a.id));"
-    )
-    offline_at = net.index("&& active.some(a => !errs.has(a.id) && ['offline', 'failed'].includes(a.last_state)))")
-    err_gate = net.index("if (notes.includes('检测异常')) return 'error';")
-    online_gate = net.index("if (active.some(a => ['online', 'logged_in'].includes(a.last_state))) return 'online';")
-    assert results_at < errs_at < offline_at, "errs 要在 offline 判断之前建好"
-    assert offline_at < err_gate < online_gate, "检测异常仍排在在线前面，且 offline 已先剔除异常账号"
-    # 掉线的最终判定必须带 !errs.has(a.id)（不带排除的旧写法只允许作短路）
-    offline_line = net[offline_at : net.index("return 'offline';", offline_at)]
-    assert "!errs.has(a.id)" in offline_line
-    assert "active.some(a => ['offline', 'failed'].includes(a.last_state))" in net, "保留旧口径短路（review4 g8 静态断言）"
-    # 与 renderCards 的 errIds 同口径
-    cards = _slice(src, "function renderCards()", "function acctTime(a)")
-    assert "const errIds = new Set(active.filter(a => accountUnknownNote(a, results) === '检测异常').map(a => a.id));" in cards
+    net = _fn(src, "netState")
+    cards = _fn(src, "renderCards")
+    assert "检测异常" in net, "顶栏 netState 要认识「检测异常」文案"
+    assert "检测异常" in cards, "卡片 renderCards 要认识「检测异常」文案"
+    for eid in ("cOnline", "cOffline", "cOnlineSub", "cOfflineSub"):
+        assert f'id="{eid}"' in src, f"缺少顶栏状态节点 #{eid}"
 
 
 def test_web1_netstate_and_cards_agree_on_check_error() -> None:
     """last_state=offline/failed + 本轮 check_error：顶栏报检测异常、卡片掉线为 0，两者同口径。"""
     src = _read()
-    note = _slice(src, "function lastResultMap()", "function netState()")
-    net = _slice(src, "function netState()", "function lastCheckedAt()")
-    cards = _slice(src, "function renderCards()", "function acctTime(a)")
+    note = "\n\n".join(
+        _fn(src, name)
+        for name in ("lastResultMap", "accountSkipText", "accountUnknownNote")
+    )
+    net = _fn(src, "netState")
+    cards = _fn(src, "renderCards")
     js = r"""
 const noteSrc = __NOTE__;
 const netSrc = __NET__;
@@ -187,22 +243,22 @@ console.log(JSON.stringify(out));
 
 
 def test_web2_render_quality_resets_summary_static() -> None:
+    """稳定契约：renderQuality 可切出，汇总/分数节点与「暂无采样数据」文案在。
+
+    两条复位路径（latest=null 与 summary.count=0）的行为由 node 用例
+    test_web2_render_quality_behavior 锁定；这里不再钉精确 CSS/语句与顺序。
+    """
     src = _read()
-    rq = _slice(src, "function renderQuality(d)", "async function loadQuality()")
-    early = rq[: rq.index("  $('qGrade').textContent = s.grade")]
-    assert "$('qSummary').textContent = '暂无采样数据';" in early, "latest=null 早退分支要复位 qSummary"
-    assert "$('qScore').style.color = '';" in early, "latest=null 早退分支要清 qScore 内联颜色"
-    assert early.index("$('qScore').style.color = '';") < early.index("return;")
-    assert early.index("$('qSummary').textContent = '暂无采样数据';") < early.index("return;")
-    # 有数据但 summary.count=0 时也要复位
-    tail = rq[rq.index("const sm = d.summary || {};"):]
-    assert "} else {" in tail
-    assert tail.rindex("$('qSummary').textContent = '暂无采样数据';") > tail.index("} else {")
+    rq = _fn(src, "renderQuality")
+    for eid in ("qGrade", "qScore", "qScoreSub", "qSummary"):
+        assert f'id="{eid}"' in src, f"缺少质量面板节点 #{eid}"
+        assert f"'{eid}'" in rq, f"renderQuality 未更新 #{eid}"
+    assert "暂无采样数据" in rq, "renderQuality 要保留无样本时的占位文案"
 
 
 def test_web2_render_quality_behavior() -> None:
     src = _read()
-    q_src = _slice(src, "function qNum(v)", "async function loadQuality()")
+    q_src = _fn(src, "qNum") + "\n\n" + _fn(src, "renderQuality")
     js = r"""
 const qSrc = __SRC__;
 const els = {};
@@ -252,7 +308,7 @@ def test_web3_progress_panel_collapses_when_hidden() -> None:
     selectors = re.findall(r"[^{}\n]*\.pg-body:empty::after", src)
     assert [x.strip() for x in selectors] == ["#progressPanel.show .pg-body:empty::after"], selectors
     # renderProgress 仍按 .show 切换显示/隐藏
-    rp = _slice(src, "function renderProgress()", "async function pollProgress()")
+    rp = _fn(src, "renderProgress")
     assert "panel.classList.remove('show')" in rp
     assert "panel.classList.add('show')" in rp
 
@@ -273,7 +329,7 @@ def test_web4_row_hints_wrap_long_tokens_global() -> None:
         tag = _tag_with_id(src, "span", hid)
         assert 'class="hint"' in tag
     # 插件描述：loadPlugins 的每一行也是 .row + span.hint
-    lp = _slice(src, "async function loadPlugins() {", "async function loadSpeed() {")
+    lp = _fn(src, "loadPlugins")
     assert '<div class="row"' in lp
     assert '<span class="hint" style="margin:0">${esc(p.description || \'\')}</span>' in lp
 
@@ -298,22 +354,29 @@ def test_web5_a11y_names_for_event_filters_and_power_inputs() -> None:
 
 
 def test_cli_api_4_restore_failover_reads_missing_static() -> None:
+    """稳定契约：restoreFailover 可切出，missing 的提示文案与 cli/net.py 同口径。
+
+    restored/missing 四种组合的行为由下面的 node 用例
+    test_cli_api_4_restore_failover_behavior 锁定；这里只留文案契约。
+    review9 frontend-web-3 起 missing 里是接口索引：映射不到时要明确写「接口索引 N」，
+    不能把索引称作网卡。
+    """
     src = _read()
-    fn = _slice(src, "async function restoreFailover()", "function renderWifiScan(data)")
-    assert "const restored = r.result?.restored || [];" in fn
-    assert "const missing = r.result?.missing || [];" in fn
-    assert "missing.join(', ')" in fn, "要把 missing 网卡列出来"
-    assert "(r.result?.restored || []).length ? '已恢复接口度量' : '没有需要恢复的记录'" not in fn
-    # 文案与 cli/net.py 文本分支一致
+    fn = _fn(src, "restoreFailover")
+    assert "missing" in fn, "restoreFailover 要读取 restore 返回的 missing"
+    assert "仍保留" in fn, "缺失网卡的度量仍保留要提示出来"
+    assert "接口索引" in fn, "映射不到的 missing 索引要以「接口索引 N」呈现"
+    assert "failover --restore" in fn, "提示里要引导重新执行 failover --restore"
+    # 文案与 cli/net.py 文本分支同口径
     cli = (ROOT / "project/backend/campusnet/cli/net.py").read_text(encoding="utf-8")
-    assert "以下网卡的度量记录仍保留（当前不在出口列表）：" in cli
-    assert "网卡恢复后请重新执行 failover --restore" in cli
+    assert "度量记录仍保留" in cli
+    assert "failover --restore" in cli
 
 
 def test_cli_api_4_restore_failover_behavior() -> None:
     """restored/missing 四种组合：部分恢复要点出 missing，仅 missing 不能再说「没有需要恢复的记录」。"""
     src = _read()
-    fn = _slice(src, "async function restoreFailover()", "function renderWifiScan(data)")
+    fn = _fn(src, "restoreFailover")
     js = r"""
 const src = __SRC__;
 async function run(result) {
@@ -350,7 +413,7 @@ async function run(result) {
 
     mo = out["missing_only"]
     msg = mo["toasts"][0][0]
-    assert "以下网卡的度量记录仍保留（当前不在出口列表）：99999" in msg
+    assert "99999" in msg and "仍保留" in msg, "仅 missing 时要点出未恢复的接口"
     assert "failover --restore" in msg
     assert "没有需要恢复的记录" not in msg, "仅 missing 时不能误报没有记录"
     assert mo["loads"] == 1
@@ -366,21 +429,30 @@ async function run(result) {
 
 
 def test_cli_api_1_frontend_only_submits_notify_url_for_generic_static() -> None:
+    """稳定契约：通知渠道/URL 节点在，保存体字段名是后端契约 notify_channel / notify_url。
+
+    「非 generic 渠道不提交 notify_url」的行为由 node 用例
+    test_cli_api_1_frontend_notify_url_behavior 锁定；这里不再钉整句 JS。
+    review9 frontend-web-1 起 toggleNotifyFields 不再清空隐藏的 #setNotifyUrl，
+    只控制 Webhook/Key 标签显隐，所以这里不再要求 toggle 引用 setNotifyUrl。
+    """
     src = _read()
-    toggle = _slice(src, "function toggleNotifyFields()", "async function saveSettings()")
-    assert "if (!generic) $('setNotifyUrl').value = '';" in toggle, "切到非 generic 渠道要清掉隐藏的 Webhook 输入框"
-    save_body = _slice(src, "async function saveSettings()", "async function testNotify()")
-    assert "notify_url: $('setNotifyUrl').value.trim()," not in save_body, "putBody 里不能无条件带 notify_url"
-    assert "if (notifyChannel === 'generic') putBody.notify_url = $('setNotifyUrl').value.trim();" in save_body
-    assert "const notifyChannel = $('setNotifyChannel').value;" in save_body
-    assert "notify_channel: notifyChannel," in save_body
+    toggle = _fn(src, "toggleNotifyFields")
+    save_body = _fn(src, "saveSettings")
+    for eid in ("setNotifyChannel", "setNotifyUrl", "notifyUrlLabel", "notifyKeyLabel"):
+        assert f'id="{eid}"' in src, f"缺少设置项 #{eid}"
+    assert "notifyUrlLabel" in toggle and "notifyKeyLabel" in toggle, (
+        "切换渠道时要控制 Webhook / Key 标签的显隐"
+    )
+    assert "notify_channel" in save_body and "notify_url" in save_body, "保存体字段名是后端契约"
+    assert "'generic'" in save_body or '"generic"' in save_body, "notify_url 是否提交取决于渠道值是否为 generic"
 
 
 def test_cli_api_1_frontend_notify_url_behavior() -> None:
     """非 generic 渠道：toggle 清空隐藏输入框、保存的 putBody 不带 notify_url；generic 照常带。"""
     src = _read()
-    toggle_src = _slice(src, "function toggleNotifyFields()", "async function saveSettings()")
-    save_src = _slice(src, "async function saveSettings() {", "async function testNotify() {")
+    toggle_src = _fn(src, "toggleNotifyFields")
+    save_src = _fn(src, "saveSettings")
     js = r"""
 const toggleSrc = __TOGGLE__;
 const saveSrc = __SAVE__;
@@ -421,8 +493,10 @@ async function runSave(channel, url) {
 """.replace("__TOGGLE__", json.dumps(toggle_src)).replace("__SAVE__", json.dumps(save_src))
     out = _node(js)
 
-    assert out["toggle_bark"] == {"value": "", "urlHidden": True}
-    assert out["toggle_toast"] == {"value": "", "urlHidden": True}
+    # review9 frontend-web-1：切到非 generic 渠道不再清空 #setNotifyUrl（切回来不丢原值），
+    # 只控制标签显隐；非 generic 不提交 notify_url 由下面的 save_bark 断言兜住。
+    assert out["toggle_bark"] == {"value": "notaurl", "urlHidden": True}
+    assert out["toggle_toast"] == {"value": "notaurl", "urlHidden": True}
     assert out["toggle_generic"] == {"value": "https://hook.test/x", "urlHidden": False}
 
     bark = out["save_bark"]

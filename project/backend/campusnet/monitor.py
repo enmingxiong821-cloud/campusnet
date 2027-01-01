@@ -1180,12 +1180,24 @@ class Monitor:
             30,
             _int_setting(self.store, "session_keepalive_interval", DEFAULT_SESSION_KEEPALIVE_INTERVAL),
         )
+        # 审查 monitor-concurrency-1：停止指令置位时直接返回、不推进节流时间戳——与
+        # _maybe_sample_quality（stop 置位不推进节流）同口径。后台循环在途请求返回
+        # online / capport captive=false 时 stop() 可能已经置位；若先写时间戳，
+        # 停止→启动后首个 session_keepalive_interval 内的会话保活会被白挡。
+        if self._loop_stop_requested():
+            return None
         now = time.monotonic()
         last = self._last_session_check.get(account.id)
         if last is not None and now - last < interval:
             return None
-        self._last_session_check[account.id] = now
         ok, detail = self._portal_recheck(account)
+        # 审查 monitor-concurrency-1：时间戳只在复核真正发起（没有被停止指令提前
+        # 跳过）后才写。_portal_recheck 入口的停止短路返回 (None, "收到停止指令，
+        # 跳过门户复核")，portal.session_state 被 stop 中断也是同前缀的
+        # (None, "收到停止指令，已中断门户复核")；这两种情况不推进节流，清 stop 后
+        # 再调能立即真正发起复核。
+        if not (ok is None and detail and "收到停止指令" in detail):
+            self._last_session_check[account.id] = now
         if ok is False:
             # 审查 monitor-concurrency-6：这里原先直接 store.add_event，它在
             # 在线放行分支里先于 set_state/构造 outcome 执行，一次 DB 写失败

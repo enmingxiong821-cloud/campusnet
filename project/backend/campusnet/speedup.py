@@ -644,8 +644,9 @@ def _dns_backup_recorded() -> bool:
 
 def _mark_dns_managed() -> None:
     """审查 monitor-concurrency-2 / fix-regressions-1：新版本真正准备改 DNS 时
-    （_apply_fixes_locked 的 include_dns 分支、改前备份之前）落标记；锁忙 / 锁路径
-    不可用 / 被停止 / rank_dns 拿不到候选等提前返回路径不改 DNS，也不落这个标记，
+    （_apply_fixes_locked 的 include_dns 分支：_prepare_dns_change 已备份并通过门禁、
+    即将发 netsh 之前）落标记；锁忙 / 锁路径不可用 / 被停止 / rank_dns 拿不到候选 /
+    静态 DNS 门禁拦下 / 读不到快照 / 备份保存失败等不改 DNS 的路径都不落这个标记，
     旧版只留 tune_dns_interface 的存量仍能走 restore 的 source=dhcp 迁移兜底。
     写失败不影响主流程。"""
     try:
@@ -1299,18 +1300,6 @@ def _apply_fixes_locked(
             if not alias:
                 results.append(FixResult("dns", "切换 DNS", "", False, "读不到网卡名"))
             else:
-                # 审查 fix-regressions-1：tune_dns_managed 标记移到这里——只有走到
-                # 真正要改 DNS 的分支（有候选、有网卡名，即将备份与提交）才落；
-                # 锁忙 / 不可用 / 停止 / 没有 DNS 候选等提前返回路径不改 DNS，也不
-                # 留永久标记，旧版存量仍能靠 source=dhcp 迁移兜底恢复。
-                if not dry_run:
-                    _mark_dns_managed()
-                # 审查 monitor-concurrency-1：先落一个空备份表作为「新版本已接管 DNS
-                # 回滚」的标记：即使本次被静态 DNS 门禁拦下（server/CLI 仍可能无条件
-                # 写 tune_dns_interface），restore 见到备份表存在就不再走旧版的
-                # source=dhcp 迁移兜底。
-                if not dry_run and not _dns_backup_recorded():
-                    _save_dns_backup({})
                 # 审查 P2-57：先备份原 DNS 配置；静态 DNS 要显式确认才覆盖。
                 blocked = (
                     None if dry_run else _prepare_dns_change(alias, allow_static_dns_overwrite)
@@ -1318,6 +1307,16 @@ def _apply_fixes_locked(
                 if blocked is not None:
                     results.append(blocked)
                 else:
+                    # 审查 fix-regressions-1：tune_dns_managed 只在 _prepare_dns_change
+                    # 通过（确实要改 DNS）之后、发 netsh 之前才落。静态 DNS 门禁拦下 /
+                    # 读不到快照 / 备份保存失败时走上面 blocked 分支，一条 netsh 都不发，
+                    # 也不留 tune_dns_managed 或空备份表——旧版存量（只有
+                    # tune_dns_interface）仍能靠 restore 的 source=dhcp 迁移兜底恢复。
+                    # 走到这里说明 _prepare_dns_change 已把接口快照写进备份表
+                    # （_dns_backup_recorded() 必为 True），原先在门禁前写的
+                    # _save_dns_backup({}) 标记不再需要。
+                    if not dry_run:
+                        _mark_dns_managed()
                     dns_mark = len(results)
                     run_cmd("dns", f"首选 DNS → {servers[0]}（{alias}）",
                             ["netsh", "interface", "ipv4", "set", "dnsservers", "name=" + alias, "static", servers[0], "primary"])
@@ -1499,9 +1498,9 @@ def _restore_defaults_locked(
             # 防止「静态 DNS 被门禁拦下 → 仍记了接口名 → restore 误发 source=dhcp」。
             # 审查 monitor-concurrency-2 / fix-regressions-1：这个兜底只对真正旧版
             # 存量生效——新版本 apply_fixes 只有在 _apply_fixes_locked 的 include_dns
-            # 分支真正准备改 DNS 之前才写 tune_dns_managed（与空备份表一起落）；锁忙 /
-            # 不可用 / 被停止 / 无 DNS 候选等提前返回不改 DNS、也不留标记，旧版存量
-            # 仍可走这里恢复。
+            # 分支 _prepare_dns_change 通过后（备份表已写入、即将发 netsh）才写
+            # tune_dns_managed；锁忙 / 不可用 / 被停止 / 无 DNS 候选 / 静态 DNS 门禁
+            # 拦下等不改 DNS 的路径都不留标记，旧版存量仍可走这里恢复。
             ok = run_cmd("dns", f"DNS 恢复自动获取（{alias}）",
                     ["netsh", "interface", "ipv4", "set", "dnsservers", "name=" + alias, "source=dhcp"])
             if ok:

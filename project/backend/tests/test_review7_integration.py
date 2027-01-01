@@ -193,11 +193,16 @@ def test_settings_reject_invalid_notify_url(api_env, bad: str) -> None:  # noqa:
 
 
 def test_settings_accept_valid_or_empty_notify_url(api_env, store: Store) -> None:  # noqa: ANN001
+    from campusnet import notify as notify_mod
+
     status, _ = call(
         f"{api_env.base}/api/settings", "PUT", {"notify_url": "https://example.com/hook"}
     )
     assert status == 200
-    assert store.get_setting("notify_url") == "https://example.com/hook"
+    stored = store.get_setting("notify_url")
+    # 审查 review9 security-core-1：notify_url 与 notify_key 同口径封装落库
+    assert stored.startswith(("v2.", "v3.dpapi.")), stored
+    assert notify_mod.Notifier.from_store(store).url == "https://example.com/hook"
     status, _ = call(f"{api_env.base}/api/settings", "PUT", {"notify_url": ""})
     assert status == 200
     assert store.get_setting("notify_url") == ""

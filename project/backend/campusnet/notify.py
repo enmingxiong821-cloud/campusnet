@@ -336,12 +336,17 @@ class Notifier:
         url = os.environ.get("CAMPUSNET_NOTIFY_URL", "").strip()
         if not url:
             url = str(store.get_setting("notify_url", "") or "").strip()
+            # 审查 review9 security-core-1：notify_url 与 notify_key 同口径封装落库，
+            # 读出后先 deobfuscate 再 strip；旧版存量明文（无封装前缀）原样兼容。
+            if url.startswith(("v2.", "v3.dpapi.")):
+                url = crypto.deobfuscate(url).strip() or url
         key = str(store.get_setting("notify_key", "") or "").strip()
         # 审查 review8 security-core-2：notify_key 落库前经 crypto.obfuscate 封装
         # （v2. 本机密钥 / v3.dpapi. Windows DPAPI），读出后还原；旧版存量明文
-        # （无封装前缀）原样兼容。
+        # （无封装前缀）原样兼容。审查 review9 security-surface-2：deobfuscate 解不出
+        # 非空明文时按旧版明文处理（曾以 v2. 开头的 key 仍可用），不再静默清空。
         if key.startswith(("v2.", "v3.dpapi.")):
-            key = crypto.deobfuscate(key).strip()
+            key = crypto.deobfuscate(key).strip() or key
         raw = store.get_setting("notify_after_failures", DEFAULT_AFTER_FAILURES)
         if isinstance(raw, bool):
             # 审查 storage-config-9：bool 是 int 子类，float(True)=1.0 不会抛错，

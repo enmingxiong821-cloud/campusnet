@@ -487,8 +487,8 @@ def test_docs_consistency_4_readme_upload_url_semantics_matches_server() -> None
     assert "elif upload_flag:" in server
     upload_branch = server.split("elif upload_flag:", 1)[1].split("elif ", 1)[0]
     assert "speedtest_upload(" in upload_branch
-    assert "urls=[url.strip()] if url.strip() else None" in upload_branch, (
-        "server.py 的 upload 分支应把非空 url 作为上传端点（与 README 口径一致）"
+    assert "urls=[explicit_url] if explicit_url else None" in upload_branch, (
+        "server.py 的 upload 分支应把非空显式 url 作为上传端点（与 README 口径一致）"
     )
 
 

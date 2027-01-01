@@ -711,6 +711,25 @@ def test_http_login_follows_https_self_signed_redirect(
             target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
         )
         rthread.start()
+        # review9 login-protocols-1：本用例用 loopback 随机端口模拟「http 302→同主机 https 自签」；
+        # 新口径要求端口一致/默认端口升降，本地绑不了 80/443，故只对本用例的 P→Q 这一对放行。
+        real_allowed = portal._landing_http_allowed
+        _lp = httpd.server_address[1]
+        _tp = httpsd.server_address[1]
+
+        def _allow_local_upgrade(portal_url: str, landed_url: str) -> bool:
+            if real_allowed(portal_url, landed_url):
+                return True
+            left = portal._landing_endpoint(portal_url)
+            right = portal._landing_endpoint(landed_url)
+            return bool(
+                left and right and left[0] == right[0] == "127.0.0.1"
+                and left[1] == _lp and right[1] == _tp
+                and str(portal_url).lower().startswith("http://")
+                and str(landed_url).lower().startswith("https://")
+            )
+
+        monkeypatch.setattr(portal, "_landing_http_allowed", _allow_local_upgrade)
         acc = _acc(
             portal_url=f"http://127.0.0.1:{httpd.server_address[1]}/",
             probe_url="http://probe.invalid/ok",
@@ -745,6 +764,23 @@ def test_http_login_submits_to_https_action_without_cert_check(
     httpsd, thread, tmp, shutil = _start_https_server(https_cls, *shared_https_cert)
     try:
         port = httpsd.server_address[1]
+        # review9 login-protocols-1：门户默认端口 80 → https 随机端口，本地绑不了 80/443；
+        # 只对本用例这一对放行（新口径的严格端口规则由 test_review9_g1 覆盖）。
+        real_allowed = portal._landing_http_allowed
+
+        def _allow_local_upgrade(portal_url: str, landed_url: str) -> bool:
+            if real_allowed(portal_url, landed_url):
+                return True
+            left = portal._landing_endpoint(portal_url)
+            right = portal._landing_endpoint(landed_url)
+            return bool(
+                left and right and left[0] == right[0] == "127.0.0.1"
+                and left[1] == 80 and right[1] == port
+                and str(portal_url).lower().startswith("http://")
+                and str(landed_url).lower().startswith("https://")
+            )
+
+        monkeypatch.setattr(portal, "_landing_http_allowed", _allow_local_upgrade)
         page = (
             f'<form action="https://127.0.0.1:{port}/do" method="post">'
             '<input name="DDDDD" type="text">'

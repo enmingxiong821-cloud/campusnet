@@ -260,6 +260,7 @@
   .install-bar button{flex:0 0 auto;padding:7px 12px;font-size:13px}
   /* 同上：.row 也是 display:flex，hidden 压不住它，得自己写一条。 */
   #bootTaskRow[hidden]{display:none}
+  #notifyClearRow[hidden]{display:none}
   #bootTaskRow input{flex:0 1 auto;padding:6px 8px;font-size:13px}
 </style>
 </head>
@@ -512,6 +513,12 @@
             <!-- 审查 P2-39：渠道密钥用 password 输入框，不回显明文 -->
             <input id="setNotifyKey" type="password" autocomplete="off" placeholder="Bark 填设备 key；Telegram 填 bot_token/chat_id；Gotify 填 host/app_token">
           </label>
+          <!-- 审查 review9 frontend-web-2 / security-core-1（前端侧）：notify_key 与 notify_url 都是
+               「留空=不改」，已保存的值必须能从控制台显式清除（PUT 显式发送空串）。 -->
+          <div class="row" id="notifyClearRow" hidden style="grid-column:1/-1;margin-bottom:14px">
+            <button class="ghost danger" id="btnClearNotifyKey" hidden>清除已保存的 Key</button>
+            <button class="ghost danger" id="btnClearNotifyUrl" hidden>清除已保存的 Webhook 地址</button>
+          </div>
           <label><span class="lbl">连续失败几次后通知</span>
             <input type="number" id="setNotifyAfter" min="1" max="99" placeholder="3">
           </label>
@@ -2000,15 +2007,34 @@ async function loadSettings(opts = {}) {
     if (!keepField('setHeadless')) $('setHeadless').value = (settings.headless === false) ? '0' : '1';
     if (!keepField('setAutostart')) $('setAutostart').value = (settings.autostart === false) ? '0' : '1';
     if (!keepField('setNotifyChannel')) $('setNotifyChannel').value = settings.notify_channel ?? 'generic';
-    if (!keepField('setNotifyUrl')) $('setNotifyUrl').value = settings.notify_url ?? '';
+    if (!keepField('setNotifyUrl')) {
+      $('setNotifyUrl').value = settings.notify_url ?? '';
+      // 审查 review9 security-core-1（前端侧）：服务端不再回显 notify_url（只回 has_notify_url 布尔），
+      // 与 notify_key 同口径「留空=不改」：已保存时用 placeholder 提示；清空输入框提交不会清除，
+      // 要清除只能点「清除已保存的 Webhook 地址」按钮（显式 PUT 空串）。
+      $('setNotifyUrl').placeholder = settings.has_notify_url
+        ? '已保存（留空=不改；填写新地址才覆盖）'
+        : '通用渠道填完整 webhook URL';
+    }
     if (!keepField('setNotifyKey')) {
       $('setNotifyKey').value = settings.notify_key ?? '';
       // 审查 review8 security-core-2：服务端不再回显 notify_key（只回 has_notify_key 布尔）；
-      // 留空提交会被当成「清除」——已保存时用 placeholder 提示留空=不改。
+      // 留空提交会被当成「不改」——已保存时用 placeholder 提示留空=不改。
       $('setNotifyKey').placeholder = settings.has_notify_key
         ? '已保存（留空=不改；填写新值才覆盖）'
         : 'Bark 填设备 key；Telegram 填 bot_token/chat_id；Gotify 填 host/app_token';
     }
+    // 审查 review9 frontend-web-2 / security-core-1（前端侧）：已保存的 Key / Webhook 地址
+    // 只能靠显式 PUT 空串清除（留空提交=不改），按服务端的 has_* 布尔显示 / 启用「清除」按钮。
+    const hasSavedNotifyKey = settings.has_notify_key === true;
+    const hasSavedNotifyUrl = settings.has_notify_url === undefined
+      ? !!(settings.notify_url || '').trim()
+      : settings.has_notify_url === true;
+    $('btnClearNotifyKey').hidden = !hasSavedNotifyKey;
+    $('btnClearNotifyKey').disabled = !hasSavedNotifyKey;
+    $('btnClearNotifyUrl').hidden = !hasSavedNotifyUrl;
+    $('btnClearNotifyUrl').disabled = !hasSavedNotifyUrl;
+    if ($('notifyClearRow')) $('notifyClearRow').hidden = !(hasSavedNotifyKey || hasSavedNotifyUrl);
     if (!keepField('setNotifyAfter')) $('setNotifyAfter').value = settings.notify_after_failures ?? 3;
     const ev = Array.isArray(settings.notify_events) ? settings.notify_events : ['recovered', 'failing'];
     state.notifyEvents = ev;
@@ -2054,9 +2080,9 @@ function toggleNotifyFields() {
   const toast = channel === 'toast';
   $('notifyUrlLabel').hidden = !generic;
   $('notifyKeyLabel').hidden = generic || toast;
-  // 审查 review8 cli-api-1（前端侧）：切到非 generic 渠道时清掉隐藏的 Webhook 输入框——
-  // 残留的坏 notify_url 不仅用户看不见、改不了，还会随保存一起 PUT 被后端 400 拒掉整份设置。
-  if (!generic) $('setNotifyUrl').value = '';
+  // 审查 review9 frontend-web-1：切到非 generic 渠道时不再清空 #setNotifyUrl——原做法切回
+  // generic 不恢复原值，用户来回切一次再点保存就把已保存的 Webhook 地址静默清成空串。
+  // 隐藏期间的风险由 saveSettings 兜住：只有 generic 渠道才提交 notify_url。
 }
 
 async function saveSettings() {
@@ -2124,6 +2150,8 @@ async function saveSettings() {
       // 审查 frontend-web-6：各整数字段按 server._SETTING_RANGES 取整 + 钳位。
       // 审查 review8 cli-api-1（前端侧）：非 generic 渠道的 Webhook 字段是隐藏的，隐藏输入框里
       // 残留的坏 notify_url 会随保存一起 PUT 被后端 400 拒掉整份设置；只在 generic 渠道提交它。
+      // 审查 review9 security-core-1（前端侧）：notify_url 与 notify_key 同口径「留空=不改」，
+      // 服务端不再回显已保存地址，只有用户填了新地址才放进 PUT；显式清除走设置页的「清除」按钮。
       const notifyChannel = $('setNotifyChannel').value;
       // 审查 review8 security-core-2：notify_key 留空=不改（不放进 PUT）；服务端空串=清除。
       const notifyKeyInput = $('setNotifyKey').value.trim();
@@ -2150,7 +2178,12 @@ async function saveSettings() {
         stealth_mask_network: $('setStealthMask').value === '1',
       };
       // 审查 review8 cli-api-1（前端侧）：只有通用 Webhook 渠道才带 notify_url。
-      if (notifyChannel === 'generic') putBody.notify_url = $('setNotifyUrl').value.trim();
+      // 审查 review9 security-core-1（前端侧）：留空=不改——空输入框不提交 notify_url，
+      // 显式清除由「清除已保存的 Webhook 地址」按钮 PUT {notify_url: ''} 完成。
+      if (notifyChannel === 'generic') {
+        const notifyUrlInput = $('setNotifyUrl').value.trim();
+        if (notifyUrlInput) putBody.notify_url = notifyUrlInput;
+      }
       // 审查 review8 security-core-2：只有输入了新 key 才提交；留空=不改库里的已存 key。
       if (notifyKeyInput) putBody.notify_key = notifyKeyInput;
       // 审查 review6 frontend-web-7：后端 usage.sample_interval() 对任何非 0 值取
@@ -2194,6 +2227,45 @@ async function saveSettings() {
       }
       refresh();
     } catch (e) { toast('保存失败: ' + e.message, 'err'); }
+  });
+}
+
+// 审查 review9 frontend-web-2 / security-core-1（前端侧）：服务端对 notify_key / notify_url 都是
+// 「留空=不改」，已保存的值必须靠显式 PUT 空串才能清除——给设置页的「清除」按钮用。
+// 成功后用 PUT 返回的 settings（has_* 布尔）复位输入框 / placeholder / 按钮，再在表单没有
+// 未保存修改时重新 loadSettings 与服务端对齐。
+async function clearSavedNotifySecret(which) {
+  const isKey = which === 'key';
+  const label = isKey ? '已保存的渠道 Key' : '已保存的 Webhook 地址';
+  if (!confirm(`清除${label}？清除后对应通知渠道在重新填写前将无法发送。`)) return;
+  const btn = $(isKey ? 'btnClearNotifyKey' : 'btnClearNotifyUrl');
+  await once(btn, async () => {
+    try {
+      const r = await api('/api/settings', { method:'PUT', body: isKey ? { notify_key: '' } : { notify_url: '' } });
+      const s = r?.settings || {};
+      if (isKey) {
+        const has = s.has_notify_key === true;
+        $('setNotifyKey').value = '';
+        $('setNotifyKey').placeholder = has
+          ? '已保存（留空=不改；填写新值才覆盖）'
+          : 'Bark 填设备 key；Telegram 填 bot_token/chat_id；Gotify 填 host/app_token';
+        $('btnClearNotifyKey').hidden = !has;
+        $('btnClearNotifyKey').disabled = !has;
+      } else {
+        const has = s.has_notify_url === true;
+        $('setNotifyUrl').value = '';
+        $('setNotifyUrl').placeholder = has
+          ? '已保存（留空=不改；填写新地址才覆盖）'
+          : '通用渠道填完整 webhook URL';
+        $('btnClearNotifyUrl').hidden = !has;
+        $('btnClearNotifyUrl').disabled = !has;
+      }
+      if ($('notifyClearRow')) {
+        $('notifyClearRow').hidden = $('btnClearNotifyKey').hidden && $('btnClearNotifyUrl').hidden;
+      }
+      toast(`${label}已清除`, 'ok');
+      if (!(settingsLoaded && settingsDirty)) await loadSettings();
+    } catch (e) { toast('清除失败：' + e.message, 'err'); }
   });
 }
 
@@ -2615,8 +2687,13 @@ function renderEgress(st) {
   $('egressResult').innerHTML = html;
 }
 
+// 审查 review9 frontend-web-3：最近一次 /api/failover 拿到的出口列表，restoreFailover 用它把
+// restore 返回的 missing（InterfaceIndex 数字字符串，不是网卡名）映射成网卡名展示。
+let _failoverAdapters = [];
+
 function renderFailover(data) {
   const adapters = data.adapters || [];
+  _failoverAdapters = adapters;
   if (!adapters.length) {
     $('failoverResult').innerHTML = '<div class="hint">没有可用的 IPv4 出口。</div>';
     return;
@@ -2668,14 +2745,35 @@ async function restoreFailover() {
       const r = await api('/api/failover/restore', { method:'POST', body:{ confirm:true }, timeout:0 });
       // 审查 review8 cli-api-4：restore 返回 {restored, missing}——当前不在出口列表的已存网卡
       // （重启后索引变化 / 网卡被禁用）保留着原始度量，只看 restored 会把它们误报成
-      // 「没有需要恢复的记录」或把部分恢复说成全部完成；文案与 cli/net.py 文本分支一致。
+      // 「没有需要恢复的记录」或把部分恢复说成全部完成。
       const restored = r.result?.restored || [];
       const missing = r.result?.missing || [];
+      let missingLabels = [];
+      if (missing.length) {
+        // 审查 review9 frontend-web-3：missing 里是 InterfaceIndex（如 "12"/"7"），不是网卡名。
+        // 按出口列表把索引映射为网卡名；此前没点过「检测出口」时列表为空，补读一次（失败不挡提示）；
+        // 映射不到就明确写「接口索引 N」，不把索引称作网卡。
+        let adapters = (typeof _failoverAdapters !== 'undefined' && Array.isArray(_failoverAdapters)) ? _failoverAdapters : [];
+        if (!adapters.length) {
+          try {
+            const st = await api('/api/failover');
+            const fresh = st?.failover?.adapters || [];
+            adapters = Array.isArray(fresh) ? fresh : [];
+            if (typeof _failoverAdapters !== 'undefined' && Array.isArray(fresh)) _failoverAdapters = adapters;
+          } catch (e) { /* 读不到出口列表就全部按「接口索引 N」展示 */ }
+        }
+        missingLabels = missing.map(x => {
+          const text = String(x);
+          if (!/^\d+$/.test(text)) return text;
+          const hit = adapters.find(a => String(a.index) === text);
+          return hit && hit.name ? hit.name : `接口索引 ${text}`;
+        });
+      }
       let msg;
       if (restored.length && missing.length) {
-        msg = `已恢复 ${restored.length} 项；以下网卡当前不在出口列表、度量仍保留：${missing.join(', ')}；网卡恢复后请重新执行 failover --restore`;
+        msg = `已恢复 ${restored.length} 项；以下接口不在出口列表、度量仍保留：${missingLabels.join('、')}；网卡恢复后请重新执行 failover --restore`;
       } else if (missing.length) {
-        msg = `以下网卡的度量记录仍保留（当前不在出口列表）：${missing.join(', ')}；网卡恢复后请重新执行 failover --restore`;
+        msg = `以下接口的度量记录仍保留（当前不在出口列表）：${missingLabels.join('、')}；网卡恢复后请重新执行 failover --restore`;
       } else if (restored.length) {
         msg = '已恢复接口度量';
       } else {
@@ -2788,9 +2886,15 @@ function renderUsageHistory(items) {
   $('usageHistory').innerHTML = `<table><thead><tr><th>时间</th><th>账号</th><th>已用</th><th>在线</th><th>余额</th></tr></thead><tbody>${rows}</tbody></table>`;
 }
 
-function renderUsageSummary(items, since) {
+function renderUsageSummary(items, since, meta) {
+  // 审查 review9 cli-api-9（前端侧）：daily_usage 样本撞到保留上限时会带 truncated / note，
+  // 今日增量只按保留的样本累加、数值偏低——按服务端给的 note 渲染一行警示，别让数字看着像全量。
+  const noteText = (meta && meta.note) ? String(meta.note) : '';
+  const warning = ((meta && meta.truncated) || noteText)
+    ? `<div class="hint" style="color:var(--warn);margin-bottom:4px">${esc(noteText || '采样记录超过保留上限，今日用量仅按保留的样本计算，实际数值可能偏低')}</div>`
+    : '';
   if (!items || !items.length) {
-    $('usageToday').innerHTML = `<div class="hint">今天（${esc(since || '')} 起）还没有采样；监控开着时会按「用量自动采样间隔」自动累积。</div>`;
+    $('usageToday').innerHTML = `<div class="hint">今天（${esc(since || '')} 起）还没有采样；监控开着时会按「用量自动采样间隔」自动累积。</div>${warning}`;
     return;
   }
   const rows = items.map(r => `<tr>
@@ -2800,14 +2904,14 @@ function renderUsageSummary(items, since) {
     <td>${esc(String(r.samples || 0))}</td>
     <td class="mono">${esc(String(r.last_ts || '—'))}</td>
   </tr>`).join('');
-  $('usageToday').innerHTML = `<div class="hint" style="margin-bottom:4px">今日增量（自 ${esc(since || '')}，按相邻采样正差值累加；重连归零不算负）</div>
+  $('usageToday').innerHTML = `<div class="hint" style="margin-bottom:4px">今日增量（自 ${esc(since || '')}，按相邻采样正差值累加；重连归零不算负）</div>${warning}
     <table><thead><tr><th>账号</th><th>今日流量</th><th>今日时长</th><th>采样数</th><th>最近采样</th></tr></thead><tbody>${rows}</tbody></table>`;
 }
 
 async function loadUsageSummary() {
   try {
     const r = await api('/api/usage/summary', { timeout: 10000 });
-    renderUsageSummary(r.summary || [], r.since || '');
+    renderUsageSummary(r.summary || [], r.since || '', { truncated: !!r.truncated, note: r.note || '' });
   } catch (e) {
     $('usageToday').innerHTML = `<div class="hint">今日用量读取失败：${esc(e.message)}</div>`;
   }
@@ -3258,6 +3362,8 @@ $('btnInstallLater').onclick = () => {
   $('installBar').hidden = true;
 };
 $('btnSaveSettings').onclick = saveSettings;
+$('btnClearNotifyKey').onclick = () => clearSavedNotifySecret('key');
+$('btnClearNotifyUrl').onclick = () => clearSavedNotifySecret('url');
 // 审查 frontend-web-8：/api/notify/test 同步发一次外部请求（默认超时 120 秒），
 // 与其它长耗时按钮一样用 once() 锁住，连点不会并发多条测试通知。
 $('btnTestNotify').onclick = () => once($('btnTestNotify'), testNotify);

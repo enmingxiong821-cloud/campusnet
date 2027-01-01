@@ -7,7 +7,7 @@ import json
 import sys
 from pathlib import Path
 
-from ..paths import stdout_ready
+from ..paths import db_path, stdout_ready
 from ..storage import Account, Store
 from ..urlsafe import safe_urlsplit
 
@@ -532,10 +532,21 @@ def cmd_cred(args: argparse.Namespace) -> int:
         print(f"导入失败：{exc}", file=sys.stderr)
         return 2
     passphrase = _read_passphrase(args.passphrase_file, "输入导出时设置的口令：")
+    # 审查 review9 storage-config-2：先解密校验口令/明文，再决定要不要打开数据库。
+    # 旧实现 import_accounts(Store(), ...) 先构造 Store（mkdir + init_db，旧库还会
+    # 迁移），--dry-run 和错误口令都会在磁盘上建库 / 改 user_version，与 help
+    # 「只报告会做什么，不写数据库」相反。
     try:
-        report = cred_mod.import_accounts(
-            Store(), envelope, passphrase, dry_run=args.dry_run
-        )
+        records = cred_mod.decrypt_export(envelope, passphrase)
+        if args.dry_run:
+            # --dry-run 全程只读：库不存在 → 空映射比较（不建库）；库存在 → 只读
+            # 查询 accounts 表（不迁移、不改 user_version、不切 WAL）。
+            existing = cred_mod.existing_accounts(db_path())
+            report = cred_mod.import_records(
+                None, records, dry_run=True, existing=existing
+            )
+        else:
+            report = cred_mod.import_records(Store(), records)
     except (cred_mod.ExportError, OSError, OverflowError) as exc:
         # 审查 security-core-6：导出里 max_retries 为 Infinity 时 int(inf) 抛
         # OverflowError（credentials 内部漏接），不能让 CLI 甩 traceback。

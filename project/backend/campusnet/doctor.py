@@ -81,24 +81,24 @@ def _read_schema_version(path: Path) -> int | None:
 
     审查 P3-89：Store() 构造就会 init_db（建表/迁移/写 user_version），
     直接用它会把手检变成就地迁移，也让「结构版本旧」的提示成死代码。
+    审查 review9 storage-config-1：与 storage._read_user_version 共用同一只读打开
+    口径（无 -wal 的 WAL 库用 immutable=1，有 -wal 复制到临时目录），只读介质上
+    也能读出版本，且不在数据目录留下 -shm/-wal。
     """
-    if not path.exists():
-        return None
-    try:
-        uri = path.resolve().as_uri() + "?mode=ro"
-    except ValueError:
-        return None
-    try:
-        conn = sqlite3.connect(uri, uri=True, timeout=5)
-    except sqlite3.Error:
-        return None
-    try:
-        row = conn.execute("PRAGMA user_version").fetchone()
-        return int(row[0]) if row else None
-    except (sqlite3.Error, TypeError, ValueError):
-        return None
-    finally:
-        conn.close()
+    from .storage import _read_user_version
+
+    return _read_user_version(path)
+
+
+def _is_readonly_db_error(exc: BaseException) -> bool:
+    """Store 建写连接失败是否因为数据库/目录只读（审查 review9 storage-config-1）。"""
+    text = str(exc).lower()
+    return (
+        "readonly" in text
+        or "read-only" in text
+        or "unable to open database file" in text
+        or "permission denied" in text
+    )
 
 
 def _storage_check() -> tuple[Check, Any | None]:
@@ -131,6 +131,21 @@ def _storage_check() -> tuple[Check, Any | None]:
         return Check("数据库", WARN, f"{detail}，下次启动会执行迁移（自检不改库）"), None
     try:
         store = Store(path)
+    except sqlite3.OperationalError as exc:
+        # 审查 review9 storage-config-1：只读介质 / 只读目录上的完好 WAL 库已通过
+        # integrity_check 与版本读取，但 Store() 需要可写连接（WAL 要建 -shm）。
+        # 不再报「无法打开」FAIL 误导排障，降为 WARN 说明读不了账号/通知配置。
+        if _is_readonly_db_error(exc):
+            return (
+                Check(
+                    "数据库",
+                    WARN,
+                    f"{path}（结构版本 {before}/{SCHEMA_VERSION}）："
+                    "数据库只读或所在目录不可写，无法建立写连接读取账号与通知配置",
+                ),
+                None,
+            )
+        return Check("数据库", FAIL, f"无法打开 {path}：{type(exc).__name__}: {exc}"), None
     except Exception as exc:  # noqa: BLE001 - 打不开就如实报，不带崩整个自检
         return Check("数据库", FAIL, f"无法打开 {path}：{type(exc).__name__}: {exc}"), None
     conn = store.connect()

@@ -482,7 +482,9 @@ def test_capport_fetch_caps_redirect_hops() -> None:
         result = capport_mod.fetch(
             f"http://127.0.0.1:{httpd.server_address[1]}/start", timeout=3.0
         )
-        assert result.ok is False and "302" in result.detail
+        # 审查 tests-quality-2：最后一轮（hop == MAX_REDIRECTS）仍收到 302 时走循环旁
+        # 的「跳转超过上限」分支（不再是永远执行不到的 return）。
+        assert result.ok is False and "跳转超过上限" in result.detail
         assert handler.hits == capport_mod.MAX_REDIRECTS + 1  # 起始 1 次 + 最多跟 5 跳
     finally:
         _stop(httpd, thread)

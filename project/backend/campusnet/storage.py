@@ -7,7 +7,9 @@ import logging
 import math
 import os
 import secrets
+import shutil
 import sqlite3
+import tempfile
 import threading
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -1204,53 +1206,103 @@ def accounts_to_rows(accounts: Iterable[Account]) -> list[dict[str, Any]]:
 # ---------- 数据库完整性检查 / 备份 / 还原（审查 storage-config-11）
 
 
+def _wal_sidecar(path: Path) -> Path:
+    """同目录的 `<db>-wal` 旁挂文件路径。"""
+    return path.with_name(path.name + "-wal")
+
+
+def _sqlite_is_wal(path: Path) -> bool:
+    """读文件头 18/19 字节判断是否 WAL 模式（2 = WAL，1 = 传统回滚日志）。
+
+    不打开 SQLite 连接，纯只读文件读：不依赖目录写权限，也不产生任何旁挂文件。
+    """
+    try:
+        with open(path, "rb") as handle:
+            header = handle.read(100)
+    except OSError:
+        return False
+    return (
+        len(header) >= 20
+        and header[:16] == b"SQLite format 3\x00"
+        and header[18] == 2
+        and header[19] == 2
+    )
+
+
+@contextmanager
+def _open_readonly(path: Path) -> Iterator[sqlite3.Connection]:
+    """只读打开 SQLite 供校验/备份使用（审查 review9 storage-config-1）。
+
+    WAL 模式的库即使没有 -wal 文件，`mode=ro` 连接也要在库所在目录建 -shm/-wal
+    才能打开：只读目录 / 只读介质上直接 `unable to open database file`，可写目录
+    则平白留下两个旁挂文件。因此：
+    - 无 -wal 的 WAL 库用 `mode=ro&immutable=1`（无需锁与旁挂，quick_check 可用）；
+    - 无 -wal 的传统（DELETE）库用 `mode=ro`；
+    - 有 -wal（含尚未 checkpoint 的改动）时把主文件连同 -wal 复制到临时目录再
+      打开，源目录即使只读也能校验包含 WAL 内容的完整状态，且不在源目录落盘。
+    """
+    resolved = path.resolve()
+    temp_dir: Path | None = None
+    try:
+        if _wal_sidecar(resolved).exists():
+            temp_dir = Path(tempfile.mkdtemp(prefix="campusnet-dbcheck-"))
+            temp_db = temp_dir / resolved.name
+            shutil.copyfile(resolved, temp_db)
+            shutil.copyfile(_wal_sidecar(resolved), _wal_sidecar(temp_db))
+            conn = sqlite3.connect(temp_db, timeout=5)
+        elif _sqlite_is_wal(resolved):
+            conn = sqlite3.connect(
+                resolved.as_uri() + "?mode=ro&immutable=1", uri=True, timeout=5
+            )
+        else:
+            conn = sqlite3.connect(
+                resolved.as_uri() + "?mode=ro", uri=True, timeout=5
+            )
+        try:
+            yield conn
+        finally:
+            conn.close()
+    finally:
+        if temp_dir is not None:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+
 def integrity_check(path: Path | str | None = None) -> tuple[bool, str]:
     """只读打开数据库跑 PRAGMA quick_check，返回 (是否完整, 说明)。
 
     库文件损坏（断电、WAL 未落、磁盘故障）时 Store() 会抛裸的
     sqlite3.DatabaseError；doctor、db-backup、db-restore 先用这里给出可读结论，
     不直接甩 traceback。文件不存在视为通过（首次启动时才创建）。
+
+    审查 review9 storage-config-1：WAL 库走 `_open_readonly`（无 -wal 用
+    immutable=1，有 -wal 复制到临时目录），只读介质上也能校验，且不在可写目录
+    里留下 -shm/-wal。
     """
     target = Path(path) if path is not None else db_path_default()
     if not target.exists():
         return True, "数据库尚未创建"
     try:
-        uri = target.resolve().as_uri() + "?mode=ro"
-    except ValueError:
-        return False, "数据库路径无法解析"
-    try:
-        conn = sqlite3.connect(uri, uri=True, timeout=5)
-    except sqlite3.Error as exc:
+        with _open_readonly(target) as conn:
+            row = conn.execute("PRAGMA quick_check").fetchone()
+            result = str(row[0]) if row and row[0] is not None else ""
+    except (sqlite3.Error, OSError, ValueError) as exc:
         return False, f"{type(exc).__name__}: {exc}"
-    try:
-        row = conn.execute("PRAGMA quick_check").fetchone()
-        result = str(row[0]) if row and row[0] is not None else ""
-    except sqlite3.Error as exc:
-        return False, f"{type(exc).__name__}: {exc}"
-    finally:
-        conn.close()
     if result.lower() == "ok":
         return True, "ok"
     return False, result or "PRAGMA quick_check 未返回 ok"
 
 
 def _read_user_version(path: Path) -> int | None:
-    """只读连接读 PRAGMA user_version；打不开/读不出返回 None。"""
+    """只读连接读 PRAGMA user_version；打不开/读不出返回 None（review9 storage-config-1）。"""
     try:
-        uri = path.resolve().as_uri() + "?mode=ro"
-    except ValueError:
+        with _open_readonly(path) as conn:
+            row = conn.execute("PRAGMA user_version").fetchone()
+    except (sqlite3.Error, OSError, ValueError):
         return None
     try:
-        conn = sqlite3.connect(uri, uri=True, timeout=5)
-    except sqlite3.Error:
-        return None
-    try:
-        row = conn.execute("PRAGMA user_version").fetchone()
         return int(row[0]) if row and row[0] is not None else None
-    except (sqlite3.Error, TypeError, ValueError):
+    except (TypeError, ValueError):
         return None
-    finally:
-        conn.close()
 
 
 def _restrict_db_file(path: Path) -> None:
@@ -1267,33 +1319,34 @@ _RESTORE_REQUIRED_TABLES = ("accounts", "settings", "events")
 
 
 def _sqlite_tables(path: Path) -> set[str] | None:
-    """读一个 SQLite 文件的表名集合；打不开/不是库返回 None（审查 storage-config-1）。"""
+    """读一个 SQLite 文件的表名集合；打不开/不是库返回 None（审查 storage-config-1）。
+
+    审查 review9 storage-config-1：与 integrity_check 同一只读打开口径——不再用
+    可写的 sqlite3.connect(path) 打开源备份（只读介质上的 WAL 库会失败，可写目录
+    还会留下 -shm/-wal）。
+    """
     try:
-        conn = sqlite3.connect(path, timeout=5)
-    except sqlite3.Error:
+        with _open_readonly(path) as conn:
+            rows = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+    except (sqlite3.Error, OSError, ValueError):
         return None
-    try:
-        rows = conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table'"
-        ).fetchall()
-    except sqlite3.Error:
-        return None
-    finally:
-        conn.close()
     return {str(row[0]) for row in rows if row and row[0] is not None}
 
 
 def _copy_db_via_backup(src_path: Path, dst_path: Path) -> None:
-    """用 sqlite3 backup API 把 src 落成自洽单文件 dst，含未 checkpoint 的 WAL 改动。"""
-    src_conn = sqlite3.connect(src_path, timeout=10)
-    try:
+    """用 sqlite3 backup API 把 src 落成自洽单文件 dst，含未 checkpoint 的 WAL 改动。
+
+    审查 review9 storage-config-1：源库经 `_open_readonly` 只读打开——只读介质 /
+    只读目录上的 WAL 库（可写 connect 要与目录/锁文件打交道）也能完整备份/还原。
+    """
+    with _open_readonly(src_path) as src_conn:
         dst_conn = sqlite3.connect(dst_path, timeout=10)
         try:
             src_conn.backup(dst_conn)
         finally:
             dst_conn.close()
-    finally:
-        src_conn.close()
 
 
 def _pre_restore_backup(dst_path: Path) -> Path | None:

@@ -213,6 +213,26 @@ def cmd_logout(args: argparse.Namespace) -> int:
     from .. import bind as bind_mod
     from .. import logout as logout_mod
 
+    # 审查 review9 cli-api-8：--pause 越界（<0 或 >MAX_PAUSE_SECONDS）不再静默夹取。
+    # 旧实现 max(0, min(MAX, int(...))) 把 --pause -5 当成 0（不暂停，监控下一轮
+    # 就登回在线）、把 9999999999 静默变成 7 天且无任何提示；与同仓 power --delay /
+    # quality --history 的参数错口径统一：stderr 一行 + 退 2，且在建 Store / 选账号
+    # 之前拦下，不产生任何副作用。
+    raw_pause = getattr(args, "pause", logout_mod.DEFAULT_PAUSE_SECONDS)
+    try:
+        pause = int(raw_pause)
+    except (TypeError, ValueError):
+        pause = -1
+    if not 0 <= pause <= logout_mod.MAX_PAUSE_SECONDS:
+        message = (
+            f"--pause 必须在 0–{logout_mod.MAX_PAUSE_SECONDS} 秒之间"
+            f"（0 表示不暂停）：{raw_pause}"
+        )
+        print(message, file=sys.stderr)
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": False, "error": message}, ensure_ascii=False))
+        return 2
+
     store = Store()
     targets, code = _logout_targets(args, store)
     if code:
@@ -258,7 +278,6 @@ def cmd_logout(args: argparse.Namespace) -> int:
             print(f"已清除 {changed} 个账号的暂停；下一轮检测会正常重连。")
         return 0
 
-    pause = max(0, min(logout_mod.MAX_PAUSE_SECONDS, int(getattr(args, "pause", logout_mod.DEFAULT_PAUSE_SECONDS))))
     results = []
     ok_all = True
     for account in targets:
@@ -661,6 +680,8 @@ def cmd_usage(args: argparse.Namespace) -> int:
         if not rows:
             print(f"今天（{data.get('since', '')} 起）还没有采样。")
             print("监控跑着会自动采；也可以先 `campusnet usage --save` 手动存一条。")
+            if data.get("note"):
+                print(f"提示：{data['note']}")
             return 0
         print(f"今日用量（自 {data.get('since', '')}）")
         print("账号            今日流量      今日时长    采样数  最近采样")
@@ -672,6 +693,11 @@ def cmd_usage(args: argparse.Namespace) -> int:
                 f"{row.get('samples', 0):<7} "
                 f"{str(row.get('last_ts') or '—')}"
             )
+        # 审查 review9 cli-api-9（cli/net.py 侧）：今日用量被保留窗口截断时，
+        # usage.daily_usage 会给出 note；以前文本分支只打印偏低的数字，提示只在
+        # --json 里才看得到，用户不知道这个值只覆盖 window_start 之后的时间窗。
+        if data.get("note"):
+            print(f"提示：{data['note']}")
         return 0
 
     if getattr(args, "history", False):
@@ -1211,10 +1237,44 @@ def cmd_speedtest(args: argparse.Namespace) -> int:
     # 只在非 --upload 分支合并进来；--upload 只认显式 --url。以前先合并再校验，
     # 存量坏 speedtest_url 会把 `speedtest --upload` 拦在分支外退 2。
     explicit_url = str(getattr(args, "url", "") or "")
-    upload_only = bool(getattr(args, "upload", False)) and not bool(getattr(args, "both", False))
-    url = explicit_url if upload_only else (
+    both = bool(getattr(args, "both", False))
+    upload = bool(getattr(args, "upload", False))
+    ipv6 = bool(getattr(args, "ipv6", False))
+    per_interface = bool(getattr(args, "per_interface", False))
+    bind = str(getattr(args, "bind", "") or "").strip()
+    bufferbloat = bool(getattr(args, "bufferbloat", False))
+    squeeze = bool(getattr(args, "max", False))
+    multi = bool(getattr(args, "multi", False))
+    # 审查 review9 cli-api-4：多开关的判定顺序与 API POST /api/speed/test 完全一致
+    # （both→upload→ipv6→per_interface→bind→bufferbloat→max→multi→url→auto）。
+    # 旧 CLI 把 per_interface/bind/ipv6 排在 both/upload 前面，同一组开关走 CLI
+    # 与走 API 会跑不同子测试、写不同 kind 的测速历史：--upload --ipv6 走 CLI 跑
+    # IPv6 下行、走 API 跑上行；--both --bind 走 CLI 跑绑定测速、走 API 跑下行+上行。
+    if both:
+        mode = "both"
+    elif upload:
+        mode = "upload"
+    elif ipv6:
+        mode = "ipv6"
+    elif per_interface:
+        mode = "per_interface"
+    elif bind:
+        mode = "bind"
+    elif bufferbloat:
+        mode = "bufferbloat"
+    elif squeeze:
+        mode = "max"
+    elif multi:
+        mode = "multi"
+    else:
+        mode = "auto"
+    # 审查 review8 cli-api-2：speedtest_url 设置是「下载」地址，只给非上传分支合并；
+    # --upload 只认显式 --url。
+    url = explicit_url if mode == "upload" else (
         explicit_url or str(store.get_setting("speedtest_url", "") or "")
     )
+    if mode == "auto" and url.strip():
+        mode = "url"
     if url.strip():
         # 审查 cli-api-6：畸形 --url（如 http://[bad）会让 speedup 里的 urlsplit
         # 抛 ValueError 直出 traceback；这里转成 stderr 提示 + 退出码 2。
@@ -1223,20 +1283,7 @@ def cmd_speedtest(args: argparse.Namespace) -> int:
         except ValueError:
             print(f"url 不合法：{url}", file=sys.stderr)
             return 2
-    multi = bool(getattr(args, "multi", False))
-    if getattr(args, "per_interface", False):
-        result = speedup_mod.speedtest_interfaces(
-            urls=[url] if url else None, streams=args.streams, seconds=args.seconds
-        )
-    elif getattr(args, "bind", ""):
-        result = speedup_mod.speedtest_bound(
-            args.bind, urls=[url] if url else None, streams=args.streams, seconds=args.seconds
-        )
-    elif getattr(args, "ipv6", False):
-        result = speedup_mod.speedtest_ipv6(
-            urls=[url] if url else None, streams=args.streams, seconds=args.seconds
-        )
-    elif getattr(args, "both", False):
+    if mode == "both":
         down_urls = [url] if url else None
         if multi:
             down = speedup_mod.speedtest_multi(urls=down_urls, streams=args.streams, seconds=args.seconds)
@@ -1251,29 +1298,41 @@ def cmd_speedtest(args: argparse.Namespace) -> int:
             "upload": up,
             "both": True,
         }
-    elif getattr(args, "upload", False):
+    elif mode == "upload":
         # --upload 用 --url 显式给的上传端点；speedtest_url 设置是下载地址，不套用到上传
         result = speedup_mod.speedtest_upload(
-            urls=[args.url] if getattr(args, "url", "") else None,
+            urls=[explicit_url] if explicit_url else None,
             streams=args.streams,
             seconds=args.seconds,
         )
-    elif getattr(args, "bufferbloat", False):
+    elif mode == "ipv6":
+        result = speedup_mod.speedtest_ipv6(
+            urls=[url] if url else None, streams=args.streams, seconds=args.seconds
+        )
+    elif mode == "per_interface":
+        result = speedup_mod.speedtest_interfaces(
+            urls=[url] if url else None, streams=args.streams, seconds=args.seconds
+        )
+    elif mode == "bind":
+        result = speedup_mod.speedtest_bound(
+            bind, urls=[url] if url else None, streams=args.streams, seconds=args.seconds
+        )
+    elif mode == "bufferbloat":
         result = speedup_mod.bufferbloat(
             urls=[url] if url else None,
             streams=args.streams,
             seconds=args.seconds,
             multi=multi,
         )
-    elif getattr(args, "max", False):
+    elif mode == "max":
         result = speedup_mod.speedtest_squeeze(
             urls=[url] if url else None, seconds=args.seconds, multi=multi
         )
-    elif multi:
+    elif mode == "multi":
         result = speedup_mod.speedtest_multi(
             urls=[url] if url else None, streams=args.streams, seconds=args.seconds
         )
-    elif url:
+    elif mode == "url":
         result = speedup_mod.speedtest(url=url, streams=args.streams, seconds=args.seconds)
     else:
         result = speedup_mod.speedtest_auto(streams=args.streams, seconds=args.seconds)
@@ -1587,7 +1646,10 @@ def cmd_failover(args: argparse.Namespace) -> int:
         return 2
     from .. import failover as failover_mod
 
-    target_spec = getattr(args, "target", "1.1.1.1:443") or "1.1.1.1:443"
+    # 审查 review9 cli-api-7：--target 缺省/空串统一回落到 failover.DEFAULT_PROBE_TARGET
+    # （www.baidu.com:443，与 parser 默认和 API switch_ 的缺省一致）；旧实现用
+    # 从未文档化的公共 DNS 地址兜底，脚本里 --target "$T"（$T 为空）会静默换目标。
+    target_spec = str(getattr(args, "target", "") or "").strip() or failover_mod.DEFAULT_PROBE_TARGET
     # 审查 cli-api-5：--target 的端口必须在 1–65535 之间（越界会被 getaddrinfo
     # 回绕到别的端口），参数错误在提权 / 建库之前按退出码 2 拦下。
     try:
@@ -1624,7 +1686,8 @@ def cmd_failover(args: argparse.Namespace) -> int:
                     print(
                         "以下网卡的度量记录仍保留（当前不在出口列表）："
                         + ", ".join(map(str, missing))
-                        + "；网卡恢复后请重新执行 failover --restore"
+                        + "（以上为接口索引 ifIndex，不是网卡名；"
+                        "网卡恢复后请重新执行 failover --restore）"
                     )
                 if not restored and not missing:
                     print(result.get("message") or "没有需要恢复的度量记录")

@@ -218,13 +218,16 @@ def test_storage_config_4_fail_screenshots_ignored_and_flagged(tmp_path: Path) -
             assert proc.returncode == 0, f"{rel} 未被 .gitignore 忽略"
 
     scanner = _scanner()
-    shot = Path("database/logs/browser-fail-20261231-120000.png")
+    # review9 dev-process-1：实跑夹具改放仓库根级 *-fail-*.png（不在 database/logs/ 下），
+    # 否则会被同组的 (^|/)database/logs/ 模式掩盖——旧 grep -Eq 把 '-fail-...' 模式
+    # 当 -f 选项报错判假，这条门禁实际上从未生效。
+    shot = Path("browser-fail-20261231-120000.png")
+    assert not str(shot).startswith("database/logs/")
     assert scanner._name_rules(shot) == ["敏感文件名"]
     assert scanner.is_distribution_source(shot)
 
     repo = _make_repo(tmp_path)
     target = repo / shot
-    target.parent.mkdir(parents=True, exist_ok=True)
     target.write_bytes(b"\x89PNG\r\n\x1a\n")
     _git(repo, "add", "-f", shot.as_posix())
 
@@ -238,11 +241,16 @@ def test_storage_config_4_fail_screenshots_ignored_and_flagged(tmp_path: Path) -
         for pattern in (r"(^|/)database/logs/", r"-fail-.*\.png$"):
             assert f"'{pattern}'" in current, f"{workflow} 当前树检查缺 {pattern}"
             assert f"'{pattern}'" in history, f"{workflow} 历史检查缺 {pattern}"
+        # review9 dev-process-1：模式以 '-' 开头，grep 必须带 --（或 -e），否则被当选项。
+        assert 'grep -Eq -- "$pattern"' in current, f"{workflow} 当前树 grep 缺 --"
+        assert 'grep -Eq -- "$pattern"' in history, f"{workflow} 历史 grep 缺 --"
     proc = _run_sh(
         str(_step("ci.yml", "secrets", "检查敏感文件是否被提交")["run"]), repo
     )
     assert proc.returncode == 1, f"CI 当前树门禁必须拦下失败截图：{proc.stdout}"
     assert "敏感文件被提交" in proc.stdout
+    assert r"-fail-.*\.png$" in proc.stdout, f"应由 -fail- 模式命中：{proc.stdout}"
+    assert "No such file or directory" not in proc.stderr
 
 
 # ---------------------------------------------------------------- docs-consistency-1

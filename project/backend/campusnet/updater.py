@@ -26,6 +26,10 @@ from . import probe as probe_mod
 from .urlsafe import safe_urlsplit
 
 _STOCK_URLOPEN = urllib.request.urlopen
+# 审查 review9 ops-platform-2：POSIX 上单文件可执行资产落盘后要补可执行位；
+# zip / apk / sha256 / 未知类型不是可执行单文件，不动权限。
+_IS_POSIX = os.name != "nt"
+_NON_EXECUTABLE_PLATFORM_KEYS = ("zip", "apk", "sha256", "other")
 
 UPDATE_API = (
     "https://api.github.com/repos/enmingxiong821-cloud/campusnet/releases/latest"
@@ -98,19 +102,40 @@ class UpdateError(RuntimeError):
     """检查更新或下载失败。"""
 
 
-def _open_api_request(request: urllib.request.Request, timeout: float):
-    """请求 Release API：默认用只认 http(s) 重定向的直连 opener（审查 security-surface-4）。
+def _build_api_opener() -> urllib.request.OpenerDirector:
+    """请求公网 Release API 的 opener：保留环境代理，只认 http(s) 重定向（审查 review9 ops-platform-1）。
 
-    urllib.request.urlopen 默认的 opener 带 FTPHandler/FileHandler，且默认重定向放行
-    ftp://（302 Location: ftp://host:port 会让本机真去连那个端口）；这里改用与
-    probe.build_portal_opener 同口径的 opener。若 urllib.request.urlopen 被替换
-    （test_updater 等既有用例靠它打桩），仍走那个注入点。
+    review8 security-surface-4 曾把 fetch_latest 换到 probe.build_portal_opener，
+    但它的第一项 handler 是 probe._NoProxy（ProxyHandler({})）——强制直连、不读
+    http_proxy / HTTP_PROXY。需要经环境代理出网的机器上 fetch_latest 直连
+    api.github.com 必然失败，而 doctor._update_check 与 _open_download 仍认环境
+    代理，口径矛盾。这里用默认 ProxyHandler()（读 http_proxy / https_proxy /
+    no_proxy）替代 _NoProxy，并沿用 probe._HttpOnlyRedirect 拒绝 302 到 ftp://
+    等非 http(s) 地址；不装 build_opener 默认补的 FileHandler / FTPHandler。
+    """
+    opener = urllib.request.OpenerDirector()
+    for handler in (
+        urllib.request.ProxyHandler(),  # 默认读环境代理
+        probe_mod._HttpOnlyRedirect(),
+        urllib.request.HTTPHandler(),
+        urllib.request.HTTPSHandler(),
+        urllib.request.HTTPDefaultErrorHandler(),
+        urllib.request.HTTPErrorProcessor(),
+        urllib.request.UnknownHandler(),
+    ):
+        opener.add_handler(handler)
+    return opener
+
+
+def _open_api_request(request: urllib.request.Request, timeout: float):
+    """请求 Release API：保留环境代理 + 只认 http(s) 重定向的 opener（审查 review9 ops-platform-1）。
+
+    若 urllib.request.urlopen 被替换（test_updater 等既有用例靠它打桩），仍走那个注入点。
     """
     urlopen = urllib.request.urlopen
     if urlopen is not _STOCK_URLOPEN:
         return urlopen(request, timeout=timeout)
-    opener = probe_mod.build_portal_opener(False, follow=True)
-    return opener.open(request, timeout=timeout)
+    return _build_api_opener().open(request, timeout=timeout)
 
 
 def fetch_latest(api: str = UPDATE_API, timeout: float = TIMEOUT) -> dict[str, Any]:
@@ -151,6 +176,23 @@ def asset_platform_key(asset_name: str) -> str:
     if name.endswith(".zip"):
         return "zip"
     return "other"
+
+
+def _mark_executable(path: Path, asset_name: str) -> None:
+    """POSIX 上给单文件可执行资产补可执行位（审查 review9 ops-platform-2）。
+
+    open(..., "wb") 新建的 .part 文件权限是 0o666 & ~umask（通常 0644），
+    os.replace 只改名不改 mode；GitHub Release 资产本身也不携带权限位，
+    所以 linux-x64 / linux-arm64 / macos-arm64 单文件落盘后直接执行会
+    Permission denied。只对单文件可执行资产加 +x，zip / apk / sha256 / other
+    不动；chmod 失败不影响已校验文件落盘。
+    """
+    if not _IS_POSIX or asset_platform_key(asset_name) in _NON_EXECUTABLE_PLATFORM_KEYS:
+        return
+    try:
+        os.chmod(path, os.stat(path).st_mode | 0o111)
+    except OSError:
+        pass
 
 
 def _is_arm64(arch: str) -> bool:
@@ -347,6 +389,7 @@ def download_asset(
         except OSError:
             pass
         raise UpdateError(f"保存下载文件失败（{target}）：{exc}") from exc
+    _mark_executable(target, name)
     return {
         "path": str(target),
         "size": size,

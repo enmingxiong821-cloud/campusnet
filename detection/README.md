@@ -9,10 +9,10 @@
 ```bash
 python detection/verify_signatures.py          # 21 条 Sigma × 139 条事件夹具
 python detection/network/verify_network.py     # 10 条 HTTP 签名 × 44 条请求 + 6 条 beacon + 9 条 TLS（含 2 条黄金向量）
-python -m pytest detection -q                  # 63 条自测
+python -m pytest detection -q                  # 64 条自测
 ```
 
-预期输出：两个脚本退出码均为 0，末尾打印「全部通过 / 夹具比对：全部匹配」；pytest 63 passed。
+预期输出：两个脚本退出码均为 0，末尾打印「全部通过 / 夹具比对：全部匹配」；pytest 64 passed。
 脚本退出码：0 通过；1 夹具比对/覆盖失败；2 输入或规则有问题（规则目录/夹具缺失、坏 JSON 或非对象夹具行、规则结构校验失败）。
 
 依赖：`PyYAML`（仅规则解析用）。`tshark` 可选，用于从真实抓包提取 JA3/HTTP 字段。
@@ -25,8 +25,8 @@ python -m pytest detection -q                  # 63 条自测
 | `verify_signatures.py` | 规则结构校验 + 夹具逐条比对 + 覆盖检查（每条规则至少 1 正例、1 同 logsource 负例） |
 | `rules/DET-S*.yml` | 21 条 Sigma 规则（Windows 主机侧 + Linux/macOS 自启载体 S1-05/S1-06） |
 | `fixtures/events.jsonl` | 139 条事件夹具，`expect` 是期望命中的规则 ID 集合（精确相等） |
-| `network/signatures.json` | 9 条归一化 HTTP 签名（NET-*） |
-| `network/http_fixtures.jsonl` | 41 条请求夹具（与 `fixtures/events.jsonl` 的 web 事件同源） |
+| `network/signatures.json` | 10 条归一化 HTTP 签名（NET-*） |
+| `network/http_fixtures.jsonl` | 44 条请求夹具（与 `fixtures/events.jsonl` 的 web 事件同源） |
 | `network/beacon_fixtures.jsonl` | 6 组时间戳，验证轮询节律 CV 判定 |
 | `network/tls_fixtures.jsonl` | 9 条 TLS 夹具：2 条黄金向量（固定 ClientHello 十六进制 → 期望 JA3 string/hash/SNI）+ 7 条分类夹具（哈希字面量，不随运行时指纹变化） |
 | `network/ja3.py` | 纯标准库 ClientHello 解析 + JA3 计算 + 来源分类（Python 基线列表 + 浏览器基线） |

@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import secrets
+import sqlite3
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -210,13 +211,13 @@ def read_export(path: Path | str) -> dict[str, Any]:
     return envelope
 
 
-def import_accounts(
-    store: Any,
-    envelope: dict[str, Any],
-    passphrase: str,
-    *,
-    dry_run: bool = False,
-) -> ImportReport:
+def decrypt_export(envelope: dict[str, Any], passphrase: str) -> list[Any]:
+    """先解密并解析导出封套，返回账号记录列表；全程不碰数据库。
+
+    审查 review9 storage-config-2：口令不对 / 明文损坏在这里就抛 ExportError，
+    CLI 能在构造 Store（mkdir + init_db + 迁移）之前把错误报出来，错误口令的
+    导入不再产生任何磁盘副作用。
+    """
     plain = crypto.decrypt_blob(envelope, passphrase)
     try:
         data = json.loads(plain.decode("utf-8"))
@@ -230,10 +231,57 @@ def import_accounts(
     records = data.get("accounts") if isinstance(data, dict) else None
     if not isinstance(records, list):
         raise CredentialFileError("导出内容里没有账号列表")
+    return records
 
-    existing = {
-        (item.name, item.username): item.id for item in store.list_accounts()
+
+def existing_accounts(db_path: Path | str) -> dict[tuple[str, str], int]:
+    """只读读取已有账号映射（review9 storage-config-2）。
+
+    --dry-run 必须是只读诊断：旧实现无条件构造 Store()，库不存在时建出 106KB
+    的库、旧版库顺手迁移并改 user_version。这里用 sqlite 的 mode=ro URI 只查
+    accounts 表，不建库、不迁移、不改 user_version；库不存在返回空映射。
+    """
+    path = Path(db_path)
+    if not path.exists():
+        return {}
+    uri = path.resolve().as_uri() + "?mode=ro"
+    try:
+        conn = sqlite3.connect(uri, uri=True, timeout=5)
+    except sqlite3.Error as exc:
+        raise ExportError(f"读不到现有数据库：{exc}") from exc
+    try:
+        try:
+            rows = conn.execute("SELECT id, name, username FROM accounts").fetchall()
+        except sqlite3.OperationalError as exc:
+            if "no such table" in str(exc).lower():
+                # 空库 / 尚未建表的库：等同于没有任何已有账号（Store 会把它建成空库）
+                return {}
+            raise ExportError(f"读不到现有数据库：{exc}") from exc
+    finally:
+        conn.close()
+    return {
+        (str(name or ""), str(username or "")): int(account_id)
+        for account_id, name, username in rows
     }
+
+
+def import_records(
+    store: Any | None,
+    records: list[Any],
+    *,
+    dry_run: bool = False,
+    existing: dict[tuple[str, str], int] | None = None,
+) -> ImportReport:
+    """把已解密的记录合入数据库；dry_run / 已有映射由调用方决定是否打开 Store。"""
+    if not dry_run and store is None:
+        raise ExportError("导入需要数据库连接")
+    if existing is None:
+        if store is None:
+            existing = {}
+        else:
+            existing = {
+                (item.name, item.username): item.id for item in store.list_accounts()
+            }
     report = ImportReport(dry_run=dry_run)
     for item in records:
         account, reason = _account_from_record(item)
@@ -253,6 +301,17 @@ def import_accounts(
                 account.id = target
                 store.update_account(target, account)
     return report
+
+
+def import_accounts(
+    store: Any,
+    envelope: dict[str, Any],
+    passphrase: str,
+    *,
+    dry_run: bool = False,
+) -> ImportReport:
+    records = decrypt_export(envelope, passphrase)
+    return import_records(store, records, dry_run=dry_run)
 
 
 def _account_from_record(item: object) -> tuple[Account | None, str]:

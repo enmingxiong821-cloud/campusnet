@@ -682,14 +682,51 @@ def test_release_verify_covers_every_ci_job_gate() -> None:
 
 
 def test_contributing_redline_lists_collab_memory_like_agents() -> None:
-    """docs-consistency-4：CONTRIBUTING 的入库红线要与 AGENTS.md/.gitignore 同口径。"""
+    """docs-consistency-4 + review9 dev-process-2：入库红线要与 AGENTS/.gitignore/CI 同口径。"""
     contributing = (ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
     agents = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
     gitignore = (ROOT / ".gitignore").read_text(encoding="utf-8")
+    template = (ROOT / ".github" / "pull_request_template.md").read_text(encoding="utf-8")
     for item in ("`_tmp/`", "`交付文件/`", "`协作记忆/`"):
         assert item in agents, f"AGENTS.md 红线清单缺 {item}"
         assert item in contributing, f"CONTRIBUTING 入库红线缺 {item}"
     assert "协作记忆/" in gitignore
+    # review9 dev-process-2：review7/review8 新增的 CI 敏感文件名门禁项必须同步进两份
+    # 红线清单（旧用例只锁了三个红线目录，门禁加了文档没加也全绿）。
+    aligned = (
+        "`*.pem`",
+        "`database/tls/`",
+        "`database/logs/`",
+        "`*-fail-*.png`",
+        "`.env`",
+        "`key.properties`",
+        "`*.jks`",
+        "`*.keystore`",
+        "`*.apk`",
+        "`*.aab`",
+        "`doc/网络详情-*.md`",
+    )
+    for item in aligned:
+        assert item in agents, f"AGENTS.md 红线清单缺 {item}"
+        assert item in contributing, f"CONTRIBUTING 入库红线缺 {item}"
+    # PR 模板自查项同步关键新项
+    for item in ("*.pem", "database/logs/", "*-fail-*.png", "key.properties", "*.jks", "*.apk"):
+        assert item in template, f"PR 模板自查项缺 {item}"
+    # .gitignore 与红线清单同口径（.env 由 review9 dev-process-2 补齐）
+    for item in (
+        "*.pem",
+        "database/tls/",
+        "database/logs/",
+        "*-fail-*.png",
+        ".env",
+        "key.properties",
+        "*.jks",
+        "*.keystore",
+        "*.apk",
+        "*.aab",
+        "doc/网络详情-*.md",
+    ):
+        assert item in gitignore, f".gitignore 缺 {item}"
 
 
 def test_readme_changelog_unreleased_wording_matches_changelog() -> None:

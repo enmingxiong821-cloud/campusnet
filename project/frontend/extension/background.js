@@ -282,8 +282,29 @@ async function probeOnce(url, timeoutMs = 5000, depth = 0, canary = undefined) {
       // 自定义探测地址自身含 portal/auth/login 等字样时（如 detectportal.firefox.com/success.txt、
       // 校内 /portal/ 探针），未跳转的正常 200 响应不能再被 URL 特征恒判 portal_page；
       // 正文门户特征判定保留（200 直接吐登录页仍判未放行）。
-      const redirected = !!resp.redirected || (finalUrl !== '' && finalUrl !== url);
-      if ((redirected && probeIsPortalUrl(finalUrl)) || probeLooksLikePortalBody(body)) {
+      // 审查 review9 extension-mobile-2：resp.url 是浏览器按 WHATWG URL 规范化后的地址
+      // （主机名小写、显式默认端口 :80/:443 省略），配置里的 url 是设置页原样保存的字符串。
+      // 直接拿原始串全等比较，会把「大写主机名 / 显式 :80」的未重定向 200 误判为 redirected，
+      // 再因路径含 portal 字样被判 portal_page。改为两边先规范化（去 hash）再比较。
+      let normUrl = '';
+      try {
+        const parsed = new URL(url);
+        parsed.hash = '';
+        normUrl = parsed.href;
+      } catch {
+        /* 非法配置地址：不做字符串推断，只看 resp.redirected */
+      }
+      let finalCanon = finalUrl;
+      try {
+        const parsedFinal = new URL(finalUrl);
+        parsedFinal.hash = '';
+        finalCanon = parsedFinal.href;
+      } catch {
+        /* 解析失败保留原值 */
+      }
+      const isRedirected = !!resp.redirected
+        || (finalCanon !== '' && normUrl !== '' && finalCanon !== normUrl);
+      if ((isRedirected && probeIsPortalUrl(finalUrl)) || probeLooksLikePortalBody(body)) {
         return { online: false, status: 'portal_page', detail: `HTTP ${resp.status} 但返回了门户页` };
       }
       // 默认探针核对正文（RFC 8952 canary）：200 空页/劫持页不判在线（后端 captive_unknown）。
@@ -537,6 +558,9 @@ const VISIBLE_SUCCESS_WORDS = [
   '登录成功',
   '登陆成功',
   '认证成功',
+  // 审查 review8 login-protocols-2（review9 extension-mobile-1 补同步）：成功页可见文案
+  // 只写「成功」时，内联脚本的 msgMap（「成功」+「密码错误」）同样不能把页面判成凭据失败终态。
+  '成功',
   'login success',
   'login_ok',
   'already_authenticated',
@@ -559,6 +583,71 @@ const VISIBLE_LOGIN_HINTS = [
 
 /** 页面上还留着 PASSWORD 输入框 → 看起来仍是登录表单（与后端 classify_response 同口径）。 */
 const LOGIN_PASSWORD_INPUT_RE = /<input\b[^>]*\btype\s*=\s*["']?password/i;
+
+/**
+ * 审查 review9 extension-mobile-1（与后端 portal._VISIBLE_NON_CREDENTIAL_FAILURE_HINTS 对齐）：
+ * 可见文本里的「非凭据失败」提示词。门户在验证码错误 / 系统繁忙 / 会话过期重渲染
+ * 登录页 / 正在跳转等待时回显的页面，内联脚本常带成对的错误文案表（msgMap / errMap
+ * 里同时写着「成功」「密码错误」）；这类页面绝不能把脚本原文里的终态凭据 token 当成本次
+ * 登录的结论，否则会被误判成密码错误终态并进入 600 秒凭据冷却。
+ */
+const NON_CREDENTIAL_FAILURE_HINTS = [
+  '验证码',
+  '错误',
+  '失败',
+  '稍后',
+  '稍候',
+  '繁忙',
+  '重试',
+  '异常',
+  '超时',
+  '过期',
+  '跳转',
+  '刷新',
+  '维护',
+];
+
+/**
+ * 成对键值文案表里「key: "值"」的值位置（审查 review9 extension-mobile-1，对齐 portal.py
+ * 的 _RAW_MAP_VALUE_RE）：`{1:"成功",2:"密码错误"}`、`err:"密码错误"` 这类取值只是文案表
+ * 条目，不是门户对本次登录的表态。
+ */
+const RAW_MAP_VALUE_RE = /(?:[{},;]|^)\s*(?:["']([^"']{1,40})["']|([A-Za-z_$][\w$.-]{0,40}|\d{1,5}))\s*[:：]\s*["']?\s*$/;
+
+/** 只有明确的提示字段名（msg / error_msg 等）才按提示语上下文放行（对齐 portal._RAW_PROMPT_KEYS）。 */
+const RAW_PROMPT_KEYS = [
+  'msg',
+  'msga',
+  'message',
+  'error_msg',
+  'errmsg',
+  'errormsg',
+  'tip',
+  'showmsg',
+  'alertmsg',
+];
+
+/**
+ * 原文里的终态凭据标记是否出现在「提示语」上下文（对齐 portal.py 的 _raw_*_prompt）。
+ * 只认提示语形式的出现：alert('密码错误')、layer.msg(...)、Msg=... 等；紧随成对键值的
+ * 「key: "值"」取值位置（文案表 / error map）的出现不算——只有 msg / error_msg 这类
+ * 明确的提示字段名例外。
+ */
+function rawPasswordPromptHit(marker, rawLow) {
+  const m = String(marker || '').toLowerCase();
+  if (!m || !rawLow.includes(m)) return false;
+  let start = 0;
+  for (;;) {
+    const idx = rawLow.indexOf(m, start);
+    if (idx < 0) return false;
+    start = idx + m.length;
+    const window = rawLow.slice(Math.max(0, idx - 80), idx);
+    const hit = RAW_MAP_VALUE_RE.exec(window);
+    if (hit === null) return true;
+    const key = String(hit[1] || hit[2] || '').trim().toLowerCase();
+    if (RAW_PROMPT_KEYS.includes(key)) return true;
+  }
+}
 
 /**
  * 审查 review7 login-protocols-2（与后端 portal._success_evident 同口径搬进扩展）：
@@ -650,11 +739,16 @@ function classify(text, status, url) {
   const successEvident = classifySuccessEvident(low, rawLow, rawTight, url, eqResult);
   const credentialRawOk = !allowRawMarkers
     && !successEvident
+    // 审查 review9 extension-mobile-1（对齐 portal.py:1199）：可见文本已给出「非凭据失败」
+    // 提示（验证码错误、系统繁忙、稍后再试、正在跳转…）时不启用原文终态回退。
+    && !NON_CREDENTIAL_FAILURE_HINTS.some((hint) => low.includes(hint))
     && (probeIsPortalUrl(url)
       || VISIBLE_LOGIN_HINTS.some((hint) => low.includes(hint))
       || LOGIN_PASSWORD_INPUT_RE.test(raw));
+  // 审查 review9 extension-mobile-1（对齐 portal.py:1216-1222）：原文回退只认提示语上下文，
+  // 排除成对文案表（msgMap={1:"成功",2:"密码错误"}）里的取值位置。
   const credentialHit = (marker) => markerHit(marker)
-    || (credentialRawOk && rawLow.includes(marker));
+    || (credentialRawOk && rawPasswordPromptHit(marker, rawLow));
 
   // 凭据失败必须排在成功标记之前（审查 extension-mobile-2，对齐 portal.py 的 P2-19）。
   if (['密码错误', '密码不正确', 'passworderror', 'wrongpassword', 'invalidpassword',

@@ -957,28 +957,18 @@ def _landing_same_endpoint(portal_url: str, landed_url: str) -> bool:
 
 
 def _landing_http_allowed(portal_url: str, landed_url: str) -> bool:
-    """http_login 路径的落点 / 提交地址是否仍在门户端点上（审查 review8 login-protocols-1）。
+    """http_login 路径的落点 / 提交地址是否仍在门户端点上（审查 review8 login-protocols-1，
+    review9 login-protocols-1 收紧）。
 
-    hostname 必须相同；端口相同或两端都是各自 scheme 默认端口（http:80↔https:443）
-    放行；门户是 http 而目标是同主机 https（scheme 升级，端口可不同）也放行——
-    校园网关常见「http 入口 302 到同主机 https 自签登录页」，本地回归用例只能
-    用随机端口模拟这一跳（review5 login-protocols-10 / review8 login-protocols-5）。
-    其余端口不一致（同 scheme 换端口、https→http 换端口）与异主机一律拒绝：
+    与 _landing_same_endpoint 同口径：hostname 必须相同；端口相同放行；两端都是各自
+    scheme 的默认端口（http:80 ↔ https:443 的升降）也放行。任一端是显式非默认端口
+    时端口必须完全一致——review8 曾在 http→https 时跳过端口比较（门户
+    http://host:801 被 302 / 表单 action 指到同主机 https://host:9999 时，已存学号
+    与密码被提交给同主机另一个服务，而 browser_login 对同一端点对明确拒绝）。
     跨主机 302 / iframe / 表单 action 的本地复现是用 127.0.0.1:P → 127.0.0.1:Q
     （同 hostname 不同端口）模拟的，必须靠端口比较才挡得住。
     """
-    left = _landing_endpoint(portal_url)
-    right = _landing_endpoint(landed_url)
-    if left is None or right is None or left[0] != right[0]:
-        return False
-    if left[1] == right[1] or (left[2] and right[2]):
-        return True
-    try:
-        left_scheme = safe_urlsplit(strip_url_userinfo(str(portal_url).strip())).scheme.lower()
-        right_scheme = safe_urlsplit(strip_url_userinfo(str(landed_url).strip())).scheme.lower()
-    except ValueError:
-        return False
-    return left_scheme == "http" and right_scheme == "https"
+    return _landing_same_endpoint(portal_url, landed_url)
 
 
 def _landing_endpoint_text(url: str) -> str:
@@ -1070,26 +1060,49 @@ _VISIBLE_LOGIN_HINTS = (
 )
 
 
-# 审查 review8 login-protocols-2：可见文本里的「非凭据失败」提示词。门户在
+# 审查 review8 login-protocols-2：可见文本里的「非凭据失败」提示语。门户在
 # 验证码错误 / 系统繁忙 / 会话过期重渲染登录页 / 正在跳转等待时回显的页面，
 # 内联脚本常带成对的错误文案表（msgMap / errMap 里同时写着「成功」「密码错误」）；
 # 这类页面绝不能把脚本原文里的终态凭据 token 当成本次登录的结论——review7 的
 # credential_raw_ok 让整页原文一律可命中，会把它们误判成密码错误终态，monitor
 # 随即进入 600 秒凭据冷却，期间网络恢复也不再自动登录。
-_VISIBLE_NON_CREDENTIAL_FAILURE_HINTS = (
-    "验证码",
-    "错误",
-    "失败",
-    "稍后",
-    "稍候",
-    "繁忙",
-    "重试",
-    "异常",
-    "超时",
-    "过期",
-    "跳转",
-    "刷新",
-    "维护",
+#
+# 审查 review9 login-protocols-2：只认完整的结论短语。review8 曾用「验证码」「稍后」
+# 「跳转」「刷新」「重试」「错误」「失败」这些常见单词做整页级否决，而登录表单本身
+# 就带可见标签「验证码：」、页脚「若未跳转/刷新请稍后重试」等静态文案——旧式 ASP/JSP
+# 门户错密码时只在 <script>alert('密码错误')</script> 里给提示、可见 DOM 仍是登录
+# 表单，那个否决会让它不再判 terminal，monitor 不进 600 秒凭据冷却、逐轮重发错密码。
+_VISIBLE_NON_CREDENTIAL_FAILURE_PHRASES = (
+    "验证码错误",
+    "验证码不正确",
+    "验证码已过期",
+    "验证码过期",
+    "校验码错误",
+    "校验码不正确",
+    "系统繁忙",
+    "服务器繁忙",
+    "系统异常",
+    "服务异常",
+    "系统维护",
+    "系统升级中",
+    "请稍后再试",
+    "请稍候再试",
+    "请稍后重试",
+    "请稍候重试",
+    "操作频繁",
+    "操作过于频繁",
+    "操作太频繁",
+    "请求过于频繁",
+    "访问过于频繁",
+    "会话已过期",
+    "会话过期",
+    "登录已过期",
+    "登录超时",
+    "网络异常",
+    "网络超时",
+    "连接超时",
+    "服务不可用",
+    "正在跳转",
 )
 
 # 成对键值文案表里「key: "值"」的值位置：`{1:"成功",2:"密码错误"}`、`err:"密码错误"`
@@ -1194,9 +1207,11 @@ def classify_response(body: str, status: int, final_url: str) -> LoginResult:
     credential_raw_ok = (
         not allow_raw_markers
         and not _success_evident(low, raw_low, final_url, profile, eq_hit)
-        # 审查 review8 login-protocols-2：可见文本已给出「非凭据失败」提示
-        # （验证码错误、系统繁忙、稍后再试、正在跳转…）时不启用原文终态回退。
-        and not any(word in low for word in _VISIBLE_NON_CREDENTIAL_FAILURE_HINTS)
+        # 审查 review8 login-protocols-2：可见文本已给出「非凭据失败」的完整结论
+        # （验证码错误、系统繁忙、请稍后再试、正在跳转…）时不启用原文终态回退。
+        # 审查 review9 login-protocols-2：只认完整短语，表单静态标签「验证码」
+        # 与页脚「若未跳转/刷新」不再整页否决 alert('密码错误') 这类明确提示。
+        and not any(phrase in low for phrase in _VISIBLE_NON_CREDENTIAL_FAILURE_PHRASES)
         and (
             probe_mod.is_portal_url(final_url)
             or any(hint in low for hint in _VISIBLE_LOGIN_HINTS)
@@ -1923,6 +1938,121 @@ def _browser_failure_shot(page: Any, tag: str = "browser", *, scrub: bool = Fals
         return ""
 
 
+# 审查 review9 security-surface-1：读取浏览器里「将提交的登录表单」的 action 与
+# 提交控件的 formaction（均为页面可控的原始值）。优先取密码框所在表单（将要填的
+# 账号密码就在这个表单里），没有密码框时退回页面首个表单。返回字符串数组。
+_BROWSER_FORM_ACTION_JS = (
+    "() => {\n"
+    "  const passSelector = %s;\n"
+    "  let form = null;\n"
+    "  try {\n"
+    "    if (passSelector) {\n"
+    "      const pwd = document.querySelector(passSelector);\n"
+    "      if (pwd && pwd.form) form = pwd.form;\n"
+    "    }\n"
+    "  } catch (e) { form = null; }\n"
+    "  const forms = Array.from(document.forms || []);\n"
+    "  if (!form && forms.length) {\n"
+    "    form = forms.find((f) => {\n"
+    "      try { return !!f.querySelector('input[type=\"password\"]'); }\n"
+    "      catch (e) { return false; }\n"
+    "    }) || forms[0];\n"
+    "  }\n"
+    "  if (!form) return [];\n"
+    "  const out = [];\n"
+    "  let action = '';\n"
+    "  try { action = form.getAttribute('action') || ''; } catch (e) { action = ''; }\n"
+    "  if (!action) { try { action = form.action || ''; } catch (e) { action = ''; } }\n"
+    "  if (action) out.push(String(action));\n"
+    "  try {\n"
+    "    const controls = form.querySelectorAll(\n"
+    "      'button, input[type=\"submit\"], input[type=\"image\"]'\n"
+    "    );\n"
+    "    for (const c of controls) {\n"
+    "      const fa = c.getAttribute ? c.getAttribute('formaction') : '';\n"
+    "      if (fa) out.push(String(fa));\n"
+    "    }\n"
+    "  } catch (e) {}\n"
+    "  return out;\n"
+    "}\n"
+)
+
+
+def _browser_form_action_targets(page: Any, pass_selector: str = "") -> list[str]:
+    """读取浏览器里将提交表单的 action / formaction 原始值（审查 review9 security-surface-1）。
+
+    真实 Playwright 的 page.evaluate 执行 DOM 读取；测试替身没有 evaluate 时返回空表
+    （落点仍由 page.url 复核兜底）。evaluate 抛错（页面跳转中）同样按空表处理，
+    后续点击前的落点复核会兜住。
+    """
+    evaluate = getattr(page, "evaluate", None)
+    if not callable(evaluate):
+        return []
+    try:
+        raw = evaluate(_BROWSER_FORM_ACTION_JS % json.dumps(pass_selector or ""))
+    except Exception:  # noqa: BLE001 - 页面正在跳转时 evaluate 可能抛错
+        return []
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return []
+        try:
+            parsed = json.loads(text)
+        except ValueError:
+            return [text]
+        raw = parsed
+    if isinstance(raw, (list, tuple)):
+        return [str(item).strip() for item in raw if item is not None and str(item).strip()]
+    if raw is None:
+        return []
+    text = str(raw).strip()
+    return [text] if text else []
+
+
+def _browser_form_action_abort(
+    page: Any, portal: str, pass_selector: str, ctx: Any
+) -> LoginResult | None:
+    """将提交表单的 action 落点是否仍在门户端点（审查 review9 security-surface-1）。
+
+    http_login 对同一页面已按 form.action 校验（异主机 / 同主机异端口一律拒绝），
+    browser_login 此前只复核 page.url——点击前 page.url 仍是门户页，但表单 action
+    指向异主机时浏览器会把已存学号与密码直接 POST 给那个端点。这里在填写前与点击
+    提交前读取将提交表单的 action / formaction，urljoin 到当前文档地址后用
+    _landing_same_endpoint（与 browser_login 落点同口径：只忽略 http:80↔https:443
+    默认端口升降，显式非默认端口必须一致）判定，不在门户端点就关上下文拒绝提交。
+    """
+    page_url = getattr(page, "url", "") or ""
+    for raw_action in _browser_form_action_targets(page, pass_selector):
+        action = raw_action.strip()
+        if not action:
+            continue
+        try:
+            target = urllib.parse.urljoin(page_url, action)
+            parts = safe_urlsplit(target)
+        except ValueError:
+            ctx.close()
+            return LoginResult(
+                "error",
+                "登录表单提交地址格式不合法",
+                f"action={_detail_url(action)}",
+            )
+        if parts.scheme.lower() not in ("http", "https") or not parts.netloc:
+            ctx.close()
+            return LoginResult(
+                "error",
+                "登录表单提交地址只支持 http/https",
+                f"action={_detail_url(action)}",
+            )
+        if not _landing_same_endpoint(portal, target):
+            ctx.close()
+            return LoginResult(
+                "error",
+                "登录表单提交地址与门户不在同一主机",
+                f"target={_detail_url(target)}",
+            )
+    return None
+
+
 def browser_login(
     account: Account,
     headless: bool = True,
@@ -2062,6 +2192,11 @@ def browser_login(
                 blocked = _landing_abort()
                 if blocked is not None:
                     return blocked
+                # 审查 review9 security-surface-1：填写前校验将提交表单的 action 落点——
+                # page.url 仍是门户页，但表单 action 可指向异主机 / 同主机异端口。
+                blocked = _browser_form_action_abort(page, portal, selectors.get("pass", ""), ctx)
+                if blocked is not None:
+                    return blocked
                 # 密码必须走 password_encoded：门户提交前要的是编码后的值。
                 # 填明文会让 base64/md5 模式的门户一律报密码错误，
                 # 而 Dr.COM 这类门户正是 base64，也是本项目的主目标场景。
@@ -2130,6 +2265,11 @@ def browser_login(
                 # 填附加字段期间页面若被跳走，绝不把已填好账密的那一页提交/或
                 # 在异主机页上点登录按钮。
                 blocked = _landing_abort()
+                if blocked is not None:
+                    return blocked
+                # 审查 review9 security-surface-1：点击提交前再读一次表单 action /
+                # formaction——填字段期间脚本把落点改到异主机/异端口也不能提交账密。
+                blocked = _browser_form_action_abort(page, portal, selectors.get("pass", ""), ctx)
                 if blocked is not None:
                     return blocked
                 # 审查 login-protocols-8：提交按钮不能靠逗号选择器——CSS 选择器列表

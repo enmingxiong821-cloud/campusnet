@@ -47,15 +47,16 @@ def test_blocked_static_dns_does_not_record_interface_or_restore_dhcp(tmp_db, mo
     assert Store().get_setting("tune_dns_interface", "") == ""
     assert not any("223.5.5.5" in c for c in cmds)
 
-    # 模拟 server.speed_fix / cmd_tune 仍无条件写 tune_dns_interface（跨组未删）：
-    # apply_fixes 已先落空备份表标记 -> restore 不会把静态 DNS 改成 DHCP
+    # 审查 review9 fix-regressions-1：静态 DNS 门禁拦下时不再写 tune_dns_managed / 空备份表
+    # 标记——旧版只留 tune_dns_interface 的存量仍走 restore 的 source=dhcp 迁移兜底。
     Store().set_setting("tune_dns_interface", "以太网")
     assert sp._load_dns_backup() == {}
+    assert sp._dns_managed_recorded() is False
     cmds.clear()
     restored = sp.restore_defaults(dns_interface="以太网")
     assert all(r.ok for r in restored)
     ipv4 = [c for c in cmds if c[:3] == ["netsh", "interface", "ipv4"]]
-    assert ipv4 == []
+    assert ["netsh", "interface", "ipv4", "set", "dnsservers", "name=以太网", "source=dhcp"] in ipv4
 
 
 def test_apply_records_interface_only_on_dns_success_and_dry_run_skips(tmp_db, monkeypatch) -> None:  # noqa: ANN001

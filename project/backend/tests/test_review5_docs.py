@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
@@ -48,6 +49,30 @@ def test_threat_intel_doc_counts_match_detection_readme() -> None:
     )
     assert f"| `fixtures/events.jsonl` | {actual_fixtures} 条事件夹具" in detection
     assert f"| `rules/DET-S*.yml` | {actual_rules} 条 Sigma 规则" in detection
+    # review9 docs-consistency-1：HTTP 签名/夹具计数同样以真实资产为准，不再写死旧数 9/41。
+    signatures = json.loads(
+        (ROOT / "detection" / "network" / "signatures.json").read_text(encoding="utf-8")
+    )["signatures"]
+    http_lines = [
+        line
+        for line in (ROOT / "detection" / "network" / "http_fixtures.jsonl")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if line.strip()
+    ]
+    actual_http_sigs = str(len(signatures))
+    actual_http_fixtures = str(len(http_lines))
+    assert signatures, "detection/network/signatures.json 的 signatures 不应为空"
+    assert http_lines, "detection/network/http_fixtures.jsonl 不应为空"
+    assert f"{actual_http_sigs} 条 HTTP 签名 × {actual_http_fixtures} 条请求" in detection
+    assert f"| `network/signatures.json` | {actual_http_sigs} 条归一化 HTTP 签名" in detection
+    assert f"| `network/http_fixtures.jsonl` | {actual_http_fixtures} 条请求夹具" in detection
+    assert f"HTTP {actual_http_fixtures} 条夹具全部通过" in text
+    assert f"HTTP {actual_http_fixtures} 条 / beacon 6 条 / TLS 9 条" in text
+    assert f"HTTP {actual_http_fixtures} 条、beacon 6 条、TLS 9 条无失败" in text
+    for stale_http in ("HTTP 41 条", "9 条归一化 HTTP 签名", "41 条请求夹具"):
+        assert stale_http not in text, f"底稿仍留着旧 HTTP 计数：{stale_http}"
+        assert stale_http not in detection, f"detection/README.md 仍留着旧 HTTP 计数：{stale_http}"
     assert f"{rule_count} 条 Sigma" in text
     assert f"（{fixture_count} 条）" in text
     assert f"{rule_count} 条规则 × {fixture_count} 条事件夹具" in text

@@ -348,7 +348,10 @@ def test_configure_notify_saves_and_tests(monkeypatch, store) -> None:  # noqa: 
     code = menu_mod.configure_notify(_feed(["http://hook.test/x"]), out.append)
 
     assert code == 0
-    assert store.get_setting("notify_url") == "http://hook.test/x"
+    stored = store.get_setting("notify_url")
+    # 审查 review9 security-core-1：notify_url 封装落库、读出还原
+    assert stored.startswith(("v2.", "v3.dpapi.")), stored
+    assert notify_mod.Notifier.from_store(store).url == "http://hook.test/x"
     assert sent == ["http://hook.test/x"]
     assert any("测试通知已发送" in line for line in out)
 

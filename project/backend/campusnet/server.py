@@ -872,10 +872,14 @@ class ApiHandler(BaseHTTPRequestHandler):
             return True
         self.close_connection = True
         try:
-            self.send_error(
+            # 审查 review9 cli-api-6：与同层 431（_HeaderTooLarge）一致，400 也走
+            # API 契约的 JSON 错误体 {ok:false,error}，不再回 stdlib 的 HTML 错误页。
+            self._send(
                 HTTPStatus.BAD_REQUEST,
-                "Bad Request",
-                "HTTP/1.1 及以上版本的请求必须有且只有一个合法的 Host 头",
+                {
+                    "ok": False,
+                    "error": "HTTP/1.1 及以上版本的请求必须有且只有一个合法的 Host 头",
+                },
             )
         except (ConnectionError, TimeoutError):
             pass
@@ -1890,6 +1894,25 @@ def _coerce_setting(key: str, value: Any) -> Any:
     return value
 
 
+# 审查 review9 security-core-1 / security-surface-2：落库的凭据封装前缀
+# （v2. 本机密钥 / DPAPI. Windows DPAPI），与 crypto.obfuscate 输出一一对应。
+_SECRET_PREFIXES = ("v2.", "v3.dpapi.")
+
+
+def _plain_setting_text(value: Any) -> str:
+    """取设置项的明文：已封装的值先 deobfuscate 还原，旧版明文原样返回。
+
+    审查 review9 security-core-1 / security-surface-2：既用于按生效 URL 校验
+    notify_url，也用于判断一个带前缀的值到底是真密文还是恰好以 v2. 开头的明文。
+    """
+    text = str(value or "").strip()
+    if text.startswith(_SECRET_PREFIXES):
+        plain = crypto_mod.deobfuscate(text).strip()
+        if plain:
+            return plain
+    return text
+
+
 def _public_settings(store: Store) -> dict[str, Any]:
     """GET/PUT /api/settings 响应里的设置（审查 review8 storage-config-2 / security-core-2）。
 
@@ -1898,7 +1921,9 @@ def _public_settings(store: Store) -> dict[str, Any]:
     - ddns_config 里的 token_obf / key_id / zone / source_arg 是 /api/ddns 刻意
       只报「是否已设置」的凭据材料（bundle._redact_settings 也按白名单打码），
       这里复用同一份白名单脱敏；
-    - notify_key 已封装落库，明文/密文都不回显，只回空串 + has_notify_key 布尔。
+    - notify_key 已封装落库，明文/密文都不回显，只回空串 + has_notify_key 布尔；
+    - notify_url 同样可能内嵌 bearer 凭据（审查 review9 security-core-1），已封装
+      落库且不回显，只回空串 + has_notify_url 布尔。
     """
     settings = dict(store.all_settings())
     if "ddns_config" in settings:
@@ -1909,6 +1934,10 @@ def _public_settings(store: Store) -> dict[str, Any]:
         raw_key = settings.get("notify_key")
         settings["notify_key"] = ""
         settings["has_notify_key"] = bool(str(raw_key or "").strip())
+    if "notify_url" in settings:
+        raw_url = settings.get("notify_url")
+        settings["notify_url"] = ""
+        settings["has_notify_url"] = bool(str(raw_url or "").strip())
     return settings
 
 
@@ -1955,24 +1984,50 @@ def routes_system(
         if channel not in notify_mod.CHANNELS:
             # 与 Notifier.from_store 同口径：未知渠道名按 generic 处理。
             channel = "generic"
-        if "notify_url" in checked and channel == "generic":
-            notify_url_value = str(checked["notify_url"]).strip()
-            if notify_url_value and not notify_mod.is_http_url(notify_url_value):
+        # 审查 review9 cli-api-2：按「生效 URL」校验——只切 notify_channel=generic
+        # 而请求不带 notify_url 时，库中残留的坏 notify_url 会成为生效配置，必须
+        # 同样拦下；非 generic 渠道仍不因历史坏值拒保存（保留 review8 修复）。
+        if channel == "generic":
+            if "notify_url" in checked:
+                effective_notify_url = _plain_setting_text(checked["notify_url"])
+            else:
+                effective_notify_url = _plain_setting_text(
+                    store.get_setting("notify_url", "")
+                )
+            if effective_notify_url and not notify_mod.is_http_url(
+                effective_notify_url
+            ):
                 raise ApiError(
                     HTTPStatus.BAD_REQUEST,
                     "notify_url 需要 http:// 或 https:// 开头的完整地址（留空表示清除）",
                 )
-        # 审查 review8 security-core-2：notify_key 是通知渠道凭据，落库前与同仓
-        # 其他凭据（账号密码 / DDNS token）同口径 crypto.obfuscate 封装，库文件/备份里不再
-        # 有明文 token；空串表示清除；已带封装前缀的值不重复包（便于客户端回写）。
+        # 审查 review9 security-surface-2：去掉了「前缀嗅探」——先 deobfuscate
+        # 验真，只有真能解出非空明文的才按密文原样存（兼容客户端回写），否则
+        # 一律按明文封装。gotify 主机名以 v2. 开头的 key（v2.example.com/token）
+        # 不再被误当密文原样落库、读取端也能正常还原。
         if "notify_key" in checked:
             notify_key_value = str(checked["notify_key"] or "").strip()
             if not notify_key_value:
                 checked["notify_key"] = ""
-            elif not notify_key_value.startswith(("v2.", "v3.dpapi.")):
-                checked["notify_key"] = crypto_mod.obfuscate(notify_key_value)
-            else:
+            elif notify_key_value.startswith(_SECRET_PREFIXES) and (
+                crypto_mod.deobfuscate(notify_key_value).strip()
+            ):
                 checked["notify_key"] = notify_key_value
+            else:
+                checked["notify_key"] = crypto_mod.obfuscate(notify_key_value)
+        # 审查 review9 security-core-1：notify_url 里常内嵌 bearer 凭据（钉钉/企微
+        # access_token、Telegram bot token、ServerChan SendKey），与 notify_key
+        # 同口径落库前封装；空串表示清除，已是真密文的回写值验真后原样存。
+        if "notify_url" in checked:
+            notify_url_raw = str(checked["notify_url"] or "").strip()
+            if not notify_url_raw:
+                checked["notify_url"] = ""
+            elif notify_url_raw.startswith(_SECRET_PREFIXES) and (
+                crypto_mod.deobfuscate(notify_url_raw).strip()
+            ):
+                checked["notify_url"] = notify_url_raw
+            else:
+                checked["notify_url"] = crypto_mod.obfuscate(notify_url_raw)
         for key, value in checked.items():
             store.set_setting(key, value)
         monitor = manager.monitor
@@ -2678,6 +2733,12 @@ def routes_failover(store: Store) -> dict[tuple[str, str], Handler]:
                 )
             else:
                 wanted = _strict_text_field(payload, "adapter").strip()
+                # 审查 review9 cli-api-5：缺 adapter / 空白 / null 是缺必填参数，
+                # 回 400 与「没有匹配的出口网卡」404 区分开（与 wifi/connect 同口径）。
+                if not wanted:
+                    raise ApiError(
+                        HTTPStatus.BAD_REQUEST, "缺少 adapter（网卡名称或本机 IPv4）"
+                    )
                 items = failover_mod.adapters(include_virtual=True)
                 chosen = next(
                     (item for item in items if item.name == wanted or item.ip == wanted),
@@ -2831,19 +2892,27 @@ def routes_quality(
         url = payload.get("url", "")
         if not isinstance(url, str):
             raise ApiError(HTTPStatus.BAD_REQUEST, "url 必须是字符串")
-        # 审查 review8 cli-api-2：payload 未给 url（或空串）时回落 settings 里的
-        # speedtest_url（PUT /api/settings 可写、CLI 也读它，README 明确可用），
-        # 并与显式 url 走同一合法性校验。
-        if not url.strip():
-            stored_url = store.get_setting("speedtest_url", "")
-            url = stored_url if isinstance(stored_url, str) else ""
-        if url.strip():
+        # 审查 review9 cli-api-1：显式 url 单独留一份——upload 分支只用它（与 CLI
+        # `speedtest --upload --url` 一致）；settings.speedtest_url 是下载源，不能
+        # 当上传端点。
+        explicit_url = url.strip()
+
+        def _check_url(candidate: str) -> None:
+            if not candidate:
+                return
             # 审查 cli-api-6：畸形 url（如 http://[bad、端口越界）会让 speedup 里的
             # urlsplit/.port 抛 ValueError，落成 500 并写 error 事件；这里先按 400 拒。
             try:
-                _ = safe_urlsplit(url.strip()).port
+                _ = safe_urlsplit(candidate).port
             except ValueError:
                 raise ApiError(HTTPStatus.BAD_REQUEST, "url 不合法") from None
+
+        _check_url(explicit_url)
+        # 审查 review8 cli-api-2：payload 未给 url（或空串）时回落 settings 里的
+        # speedtest_url（PUT /api/settings 可写、CLI 也读它，README 明确可用）。
+        if not explicit_url:
+            stored_url = store.get_setting("speedtest_url", "")
+            url = stored_url if isinstance(stored_url, str) else ""
         # 审查 cli-api-6：streams 先判类型再夹取——旧实现 int(_clamped_float(...))
         # 把 "8"→8、true→1、8.9→8 静默改写；现在只收 JSON 整数，越界夹到 1–16。
         streams = max(1, min(16, _strict_int_field(payload, "streams", 4)))
@@ -2853,6 +2922,10 @@ def routes_quality(
         multi = _bool_field(payload, "multi")
         both_flag = _bool_field(payload, "both")
         upload_flag = _bool_field(payload, "upload")
+        # 审查 review9 cli-api-1：回落 settings 的 url 只在下载类分支使用并校验；
+        # 纯 upload:true 不吃它（存量坏 speedtest_url 也不该拦下上行测速）。
+        if url.strip() and (both_flag or not upload_flag):
+            _check_url(url.strip())
         ipv6_flag = _bool_field(payload, "ipv6")
         per_interface_flag = _bool_field(payload, "per_interface")
         bufferbloat_flag = _bool_field(payload, "bufferbloat")
@@ -2875,9 +2948,10 @@ def routes_quality(
             }
         elif upload_flag:
             # 上行：POST 灌数据到 __up 端点；显式给了 url 就作为上传端点，
-            # 与 CLI `speedtest --upload --url` 的语义对齐（审查 cli-api-8）。
+            # 与 CLI `speedtest --upload --url` 的语义对齐（审查 cli-api-8）；
+            # 不读 settings.speedtest_url（下载源，审查 review9 cli-api-1）。
             result = speedup.speedtest_upload(
-                urls=[url.strip()] if url.strip() else None,
+                urls=[explicit_url] if explicit_url else None,
                 streams=streams,
                 seconds=seconds,
             )
@@ -2972,7 +3046,9 @@ def routes_quality(
     def usage_sample(_: dict[str, Any], h: ApiHandler) -> None:
         payload = h._read_body()
         account_id = _usage_account_id(payload.get("account", 0))
-        timeout = _clamped_float(payload.get("timeout", 6.0), 6.0, 1.0, 20.0)
+        # 审查 review9 cli-api-3：与 speed/test 的 seconds 同口径严格拒 bool /
+        # 字符串 / 数组 / 非有限值（旧 _clamped_float 把 "9"→9、true→1、[]→6）。
+        timeout = max(1.0, min(20.0, _strict_finite_float(payload, "timeout", 6.0)))
         result = usage_mod.sample(store, account_id=account_id, timeout=timeout)
         response: dict[str, Any] = {
             "ok": bool(result.get("ok")),
@@ -3001,9 +3077,18 @@ def routes_quality(
         query = ctx["query"]
         account_id = _usage_account_id((query.get("account") or [None])[0])
         data = usage_mod.daily_usage(store, account_id=account_id)
+        # 审查 review9 cli-api-9：把 daily_usage 的截断提示透传给 API/前端，否则
+        # 今日用量被保留上限截断时只看到一个偏低的数字。
         h._send(
             HTTPStatus.OK,
-            {"ok": True, "since": data.get("since"), "summary": data.get("items") or []},
+            {
+                "ok": True,
+                "since": data.get("since"),
+                "summary": data.get("items") or [],
+                "truncated": bool(data.get("truncated")),
+                "retention_samples": data.get("retention_samples"),
+                "note": data.get("note", ""),
+            },
         )
 
     def ipv6_get(_: dict[str, Any], h: ApiHandler) -> None:

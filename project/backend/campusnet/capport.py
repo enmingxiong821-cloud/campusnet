@@ -192,14 +192,15 @@ def fetch(
                         return CapportResult(False, detail=f"HTTP {status}")
                     # 只跟 http/https（ftp:// 等一律拒掉，不发连接），不跟已访问过的
                     # 地址，跳数到上限就停。
-                    if (
-                        scheme in ("http", "https")
-                        and nxt not in seen
-                        and hop < MAX_REDIRECTS
-                    ):
-                        seen.add(nxt)
-                        current = nxt
-                        continue
+                    if scheme in ("http", "https") and nxt not in seen:
+                        if hop < MAX_REDIRECTS:
+                            seen.add(nxt)
+                            current = nxt
+                            continue
+                        # 审查 tests-quality-2：最后一个允许的跳数（hop ==
+                        # MAX_REDIRECTS）仍收到可跟的 302 → 跳出循环，由循环后的
+                        # 「跳转超过上限」分支统一收尾（此前该 return 结构性不可达）。
+                        break
                 return CapportResult(False, detail=f"HTTP {status}")
         return CapportResult(False, detail="跳转超过上限")
     except urllib.error.HTTPError as exc:

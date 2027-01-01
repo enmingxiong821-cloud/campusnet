@@ -85,7 +85,7 @@ _SUMMARIES: dict[tuple[str, str], str] = {
     ("GET", "/api/egress"): "出口体检（公网 IPv4 / STUN 映射 / NAT 行为）",
     ("GET", "/api/wifi/scan"): "扫描附近无线 AP（SSID / BSSID / 信号 / 频段 / 认证）",
     ("GET", "/api/failover"): "双网卡主备状态（出口列表 / 可选逐个探测）",
-    ("POST", "/api/failover/switch"): "按度量切换默认出口（需 confirm；需管理员）",
+    ("POST", "/api/failover/switch"): "按度量切换默认出口（需 confirm；需管理员；adapter 或 auto 二选一）",
     ("POST", "/api/failover/restore"): "恢复切换前的接口度量（需 confirm）",
     ("POST", "/api/wifi/connect"): "连接指定 SSID 或按信号挑选最佳已保存 AP",
     ("GET", "/api/ipv6"): "IPv6 体检（本地地址 / 默认出口 / 连通性）",
@@ -104,7 +104,9 @@ _SUMMARIES: dict[tuple[str, str], str] = {
 #: 408 / 431 同样来自分发层：请求体读取超时或连接中断回 408；请求头总字节数
 #: 超过 64 KiB 上限回 431（审查 review8 cli-api-3）。
 _BASE_RESPONSES: dict[str, str] = {
-    "400": "参数错误",
+    # 审查 review9 cli-api-6：分发层的 400（含 HTTP/1.1 缺 Host / 重复或非法 Host）
+    # 与其它 400 一样返回 JSON {ok:false,error}，不再是 stdlib HTML 错误页。
+    "400": "参数错误（响应体为 JSON {ok:false,error}；含 HTTP/1.1 缺 Host / 重复或非法 Host）",
     "401": "需要控制台令牌",
     "403": "跨来源请求被拒绝",
     "405": "该路径不支持此 HTTP 方法",
@@ -231,6 +233,9 @@ _EXTRA_RESPONSES: dict[tuple[str, str], dict[str, str]] = {
     # 审查 cli-api-4：failover 的 403 不只表示跨来源被拒，也含「需要管理员权限」
     # （server 把 FailoverError.needs_admin 映射成 403）。
     ("POST", "/api/failover/switch"): {
+        # 审查 review9 cli-api-5：缺 adapter / 空白 / null 属缺必填参数，回 400，
+        # 与「没有匹配的出口网卡」404 区分。
+        "400": "参数错误（缺少 adapter（网卡名称或本机 IPv4）或类型非法）",
         "403": "需要管理员权限，或跨来源请求被拒绝",
         "404": "没有匹配的出口网卡",
     },

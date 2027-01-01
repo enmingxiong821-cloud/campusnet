@@ -447,17 +447,23 @@ def test_notify_url_validation_follows_effective_channel(
     )
     assert status == 400 and "notify_url" in data["error"]
 
-    # 只切换到 generic（不带 notify_url）不被库中旧坏值卡死；之后改其它设置也不卡
+    # 审查 review9 cli-api-2：只切换到 generic（不带 notify_url）也要按「生效 URL」校验——
+    # 库中残留的旧坏值会在此刻生效，必须 400；此时渠道仍是 bark，改其它设置不卡。
     status, data = call(
         f"{api_env.base}/api/settings", "PUT", {"notify_channel": "generic"}
     )
-    assert status == 200, data
+    assert status == 400 and "notify_url" in data["error"]
     status, data = call(f"{api_env.base}/api/settings", "PUT", {"interval": 45})
     assert status == 200, data
+    assert store.get_setting("notify_channel") == "bark"
 
-    # 清空 notify_url 合法
+    # 清空 notify_url 合法（渠道仍是 bark，校验不拦）；清掉旧坏值后切 generic 才放行
     status, data = call(
         f"{api_env.base}/api/settings", "PUT", {"notify_url": ""}
+    )
+    assert status == 200, data
+    status, data = call(
+        f"{api_env.base}/api/settings", "PUT", {"notify_channel": "generic"}
     )
     assert status == 200, data
 

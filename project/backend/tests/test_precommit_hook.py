@@ -30,12 +30,17 @@ def test_hook_invokes_distribution_scanner() -> None:
     assert "sys.version_info" in text
 
 
-def test_hook_actually_runs_clean() -> None:
+def test_hook_actually_runs_clean(tmp_path: Path) -> None:
     """钩子得真能跑通，不是文本里有那几行字就算数。
 
     上面那条只读脚本文本：把钩子换成一句 `echo` 也能过，而这正是「本地放过、
-    CI 才炸」的入口。这里真跑一遍——先 `sh -n` 过语法，再在仓库里执行，
-    退出码必须是 0（仓库本身扫描干净，见下一个用例）。
+    CI 才炸」的入口。这里在 tmp_path 的临时 git 仓库里真跑一遍——先 `sh -n`
+    过语法，再执行钩子，退出码必须是 0。
+
+    tests-quality-3：不碰开发者真实仓库的索引。旧版在 cwd=ROOT 直接跑钩子，
+    暂存区里但凡有尾随空格/冲突标记或红线路径文件（与本次改动无关），钩子就会
+    走 staged 分支 exit 1，让本用例假红；真实仓库的干净度由
+    test_repo_is_clean_under_distribution_scan 负责。
     """
     sh = shutil.which("sh")
     if sh is None:
@@ -46,12 +51,54 @@ def test_hook_actually_runs_clean() -> None:
     )
     assert syntax.returncode == 0, f"钩子语法错误：\n{syntax.stderr}"
 
+    repo = tmp_path / "repo"
+    (repo / "utils").mkdir(parents=True)
+    shutil.copy2(SCANNER, repo / "utils" / "check_distribution.py")
+    shutil.copy2(HOOK, repo / "utils" / "pre-commit")
+    (repo / "README.md").write_text("干净的说明\n", encoding="utf-8")
+
+    # 保证钩子探测解释器时一定能找到可用的 python3（Linux CI 可能只有 python3）
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    wrapper = bindir / "python3"
+    wrapper.write_text(
+        '#!/bin/sh\nexec "{}" "$@"\n'.format(Path(sys.executable).as_posix()),
+        encoding="utf-8",
+        newline="\n",
+    )
+    wrapper.chmod(0o755)
     env = os.environ.copy()
+    env["PATH"] = os.pathsep.join([str(bindir), env.get("PATH", "")])
     # 钩子里的 python 会往 stdout 打中文；不设这个，Windows 下可能直接编码报错。
     env["PYTHONIOENCODING"] = "utf-8"
+
+    def git(*args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [
+                "git",
+                "-c", "user.name=test",
+                "-c", "user.email=test@example.com",
+                "-c", "commit.gpgsign=false",
+                "-c", "core.autocrlf=false",
+                *args,
+            ],
+            cwd=str(repo),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60,
+            env=env,
+        )
+
+    # 建一个有 HEAD、工作区与暂存区都干净的临时仓库
+    for args in (["init", "-q"], ["add", "README.md"], ["commit", "-q", "-m", "base"]):
+        step = git(*args)
+        assert step.returncode == 0, step.stderr
+
     proc = subprocess.run(
-        [sh, str(HOOK)],
-        cwd=ROOT,
+        [sh, "utils/pre-commit"],
+        cwd=str(repo),
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -63,6 +110,7 @@ def test_hook_actually_runs_clean() -> None:
         f"钩子在干净仓库上退出码 {proc.returncode}\n"
         f"stdout:\n{proc.stdout[-1500:]}\nstderr:\n{proc.stderr[-1500:]}"
     )
+    assert "提交被拦截" not in proc.stderr
 
 
 def test_hook_skips_unusable_python3_candidate(tmp_path: Path) -> None:

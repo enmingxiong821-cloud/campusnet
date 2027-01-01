@@ -61,7 +61,12 @@ def load_rule(path: Path | str) -> dict[str, Any]:
     if not isinstance(data, dict):
         raise RuleError(f"{source.name}: 顶层必须是映射")
     data["_path"] = str(source)
-    issues = validate_rule(data)
+    try:
+        issues = validate_rule(data)
+    except TypeError as exc:
+        # 审查 detection-audit-1：校验器兜底——任何意外类型（如非字符串 selection 名）
+        # 都按结构错误报 RuleError，不再以裸 TypeError 穿透 load_rule/load_rules。
+        raise RuleError(f"{source.name}: 规则结构非法：{exc}") from exc
     if issues:
         raise RuleError(f"{source.name}: " + "；".join(issues))
     return data
@@ -117,7 +122,13 @@ def validate_rule(rule: dict[str, Any]) -> list[str]:
     selections = {k: v for k, v in detection.items() if k not in DETECTION_META_KEYS}
     if not selections:
         issues.append("detection 没有任何 selection")
-    names = set(selections)
+    # 审查 detection-audit-1：YAML 会把 `1:` / `true:` / `2026-12-22:` 这类标量键解析成
+    # int/bool/date，selection 名必须是字符串——否则后面 fnmatch/sorted/join 直接抛
+    # TypeError：validate_rule 契约破坏、load_rule 穿透裸异常、CLI 误报为输入错误。
+    for key in selections:
+        if not isinstance(key, str) or not key.strip():
+            issues.append(f"selection 名必须是字符串：{key!r}")
+    names = {k for k in selections if isinstance(k, str) and k.strip()}
     for name, body in selections.items():
         if not isinstance(body, (dict, list)):
             issues.append(f"selection {name} 必须是映射或列表")
@@ -540,7 +551,10 @@ class _ConditionParser:
     def _resolve(self, token: str) -> str:
         if token in self.selections:
             return token
-        matches = [name for name in self.selections if fnmatch(name, token)]
+        matches = [
+            name for name in self.selections
+            if isinstance(name, str) and fnmatch(name, token)
+        ]
         if len(matches) == 1:
             return matches[0]
         raise RuleError(f"condition 引用了未知 selection：{token}")
@@ -549,10 +563,13 @@ class _ConditionParser:
 def _expand_quantifiers(condition: str, selections: dict[str, Any]) -> str:
     def repl(match: re.Match[str]) -> str:
         how, pattern = match.group(1).lower(), match.group(2)
+        # 审查 detection-audit-1：只对字符串 selection 名做 fnmatch/sorted/join；
+        # 非字符串键（YAML 整数/布尔/日期）已由 validate_rule 单独报契约错误。
+        string_names = [name for name in selections if isinstance(name, str)]
         if pattern.lower() == "them":
-            names = sorted(selections)
+            names = sorted(string_names)
         else:
-            names = sorted(name for name in selections if fnmatch(name, pattern))
+            names = sorted(name for name in string_names if fnmatch(name, pattern))
         if not names:
             return "(0)"
         joiner = " or " if how == "1" else " and "
