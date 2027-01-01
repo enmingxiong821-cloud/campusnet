@@ -89,8 +89,16 @@ def _asset(name: str, payload: bytes) -> dict:
 # ---------------------------------------------------------- ops-platform-1
 
 
-def test_api_opener_keeps_env_proxy_handler() -> None:
-    """_build_api_opener 装默认 ProxyHandler（读环境代理），不再是 _NoProxy。"""
+def test_api_opener_keeps_env_proxy_handler(monkeypatch: pytest.MonkeyPatch) -> None:
+    """_build_api_opener 装默认 ProxyHandler（读环境代理），不再是 _NoProxy。
+
+    标准库的 ProxyHandler() 只在构造时 getproxies() 非空才动态挂出 http_open/https_open，
+    否则 add_handler 会把它丢掉（CI 上没有代理环境变量，直接断言会误红）。这里先设上
+    代理环境变量再建 opener，与「确实需要代理」的真实运行口径一致。
+    """
+    _clear_proxy_env(monkeypatch)
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:9")
+    monkeypatch.setenv("https_proxy", "http://127.0.0.1:9")
     opener = updater._build_api_opener()
     proxies = [h for h in opener.handlers if isinstance(h, urllib.request.ProxyHandler)]
     assert proxies, "opener 缺少 ProxyHandler，环境代理会被忽略"
