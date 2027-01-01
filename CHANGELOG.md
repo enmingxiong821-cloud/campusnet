@@ -10,6 +10,20 @@
 
 <!-- 发版前的改动先记在这里；打 tag 时改成对应版本的 `## [x.y.z] - YYYY-MM-DD` 段。 -->
 
+### 修复（v2.22.0 全量审查 review9：P1 1 条 + P2 5 条 + P3 27 条）
+- **P1 1 条**：http_login 落点校验收紧为与 browser_login 同口径——http→https 只在默认端口升降
+  （http:80↔https:443）时放行，同主机换非默认端口不再把已存学号与密码提交给另一服务。
+- **P2 5 条**：browser_login 填表前/提交前校验表单 action 落点（异主机/异端口不提交）；classify_response
+  的可见文案否决词收窄为完整结论短语（「验证码」标签 + alert('密码错误') 仍判终态）；通知渠道切换不再
+  清空已填的 Webhook 地址；扩展 classify 同步原文终态回退的上下文限制；updater 恢复环境代理
+  （HTTP(S)_PROXY）且仍只跟随 http(s) 重定向。
+- **P3 27 条**：notify_url 同 notify_key 一致封装落库/不回显、notify_key 前缀嗅探修正；speedtest 的
+  upload 分支不用 speedtest_url、CLI 多开关顺序对齐 API；settings 按生效渠道校验 notify_url；
+  usage/sample timeout 严格数值；failover/switch 缺 adapter 400；Host 头 400 改 JSON；logout --pause
+  越界报错；usage summary 透出 truncated/note；设置页「清除已保存的 Key/URL」按钮；restoreFailover
+  接口索引映射网卡名；probeOnce URL 规范化；updater 下载 POSIX 可执行位；CI grep -- 修死规则、红线清单
+  对齐；sigma_lite 非字符串 selection 键、文档 HTTP 计数、wifi/capport 覆盖率与测试稳定性等。
+
 ## [2.22.0] - 2027-01-01
 
 ### 修复（v2.21.0 全量审查 review8：P1 1 条 + P2 8 条 + P3 63 条）
