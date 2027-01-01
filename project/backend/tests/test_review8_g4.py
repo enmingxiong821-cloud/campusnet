@@ -312,8 +312,13 @@ def test_cred_import_deep_nested_json_exits_2_without_traceback(
 
 
 def test_import_accounts_deep_nested_plaintext_raises_export_error(tmp_path: Path) -> None:
-    """能解出明文但明文是 5000 层嵌套 JSON 的封套：import_accounts 抛 CredentialFileError。"""
-    depth = 5000
+    """能解出明文但明文是超深嵌套 JSON 的封套：import_accounts 抛 CredentialFileError。
+
+    深度用 _DEEP（200000）：5000 层在 Windows 1MB 线程栈上会触发 RecursionError，
+    Linux 8MB 栈上 json.loads 能解析成功（返回 list → 「导出内容里没有账号列表」），
+    必须有足够深度才会在两种栈大小上都进 RecursionError 分支。
+    """
+    depth = _DEEP
     plain = ("[" * depth + "]" * depth).encode("utf-8")
     envelope = crypto.encrypt_blob(plain, "pw", iterations=1000)
     envelope["kind"] = cred_mod.KIND
