@@ -10,6 +10,8 @@
 
 <!-- 发版前的改动先记在这里；打 tag 时改成对应版本的 `## [x.y.z] - YYYY-MM-DD` 段。 -->
 
+## [2.22.0] - 2027-01-01
+
 ### 修复（v2.21.0 全量审查 review8：P1 1 条 + P2 8 条 + P3 63 条）
 - **P1 1 条**：http_login 表单提交前校验门户落点与表单 action 主机——跨主机 302 / iframe / form action
   不再把已存账号密码 POST 给异主机（同主机 http→https 自签与同端点照常放行）。
@@ -1409,6 +1411,7 @@ GHCR 多架构镜像、四平台单文件分发）、**远程开关机**（前�
 - 开源发布准备（README / LICENSE / CI / Release）、自测指南、
   端口冲突应对说明，以及「提交目标为 `origin/main`」的入库约定。
 
+[2.22.0]: https://github.com/enmingxiong821-cloud/campusnet/compare/v2.21.0...v2.22.0
 [2.21.0]: https://github.com/enmingxiong821-cloud/campusnet/compare/v2.20.0...v2.21.0
 [2.20.0]: https://github.com/enmingxiong821-cloud/campusnet/compare/v2.19.0...v2.20.0
 [2.19.0]: https://github.com/enmingxiong821-cloud/campusnet/compare/v2.18.0...v2.19.0
