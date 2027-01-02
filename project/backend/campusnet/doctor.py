@@ -479,6 +479,49 @@ def _net_services_check(platform_name: str | None = None) -> Check:
     return Check("关键网络服务", OK, "WlanSvc / RmSvc / NlaSvc / Dhcp / Dnscache 均未禁用")
 
 
+def _ipv4_addresses_check() -> Check:
+    """网卡 IPv4 检查：物理网卡拿到 169.254.x（APIPA，RFC 3927）说明 DHCP 没分到地址。
+
+    只看物理网卡（跳过虚拟网卡、回环、以及「本地连接* N / Local Area Connection* N」
+    这种 Wi-Fi Direct 虚拟适配器——它们按名字认不出来，靠名字里的 * 或 loopback/pseudo 排除）。
+    """
+    from . import access as access_mod
+
+    try:
+        addrs = access_mod.local_ipv4_addresses()
+    except Exception:  # noqa: BLE001 - 枚举失败按读不到处理
+        addrs = []
+    if not addrs:
+        return Check("网卡 IPv4", OK, "读不到网卡地址列表，跳过")
+    apipa: list[tuple[str, str]] = []
+    usable = 0
+    for name, ip in addrs:
+        name = str(name or "")
+        low = name.lower()
+        if "*" in name or "loopback" in low or "pseudo" in low:
+            continue
+        if access_mod._is_virtual_name(name):
+            continue
+        ip = str(ip or "").strip()
+        if not ip or ip.startswith("127."):
+            continue
+        if ip.startswith("169.254."):
+            apipa.append((name, ip))
+        else:
+            usable += 1
+    if apipa:
+        where = "、".join(f"{name}（{ip}）" for name, ip in apipa)
+        return Check(
+            "网卡 IPv4",
+            WARN,
+            f"{where} 拿到 169.254.x 自动私有地址（APIPA）：DHCP 没分到地址（多为 DHCP 不可达或地址池耗尽），"
+            "上不了网；可试 `ipconfig /renew`（管理员），仍不行检查网线/无线与 DHCP 服务",
+        )
+    if usable == 0:
+        return Check("网卡 IPv4", WARN, "没有可用的物理网卡 IPv4 地址")
+    return Check("网卡 IPv4", OK, f"{usable} 块物理网卡有可用 IPv4（无 169.254 APIPA 地址）")
+
+
 def _notify_check(store: Any | None) -> Check:
     if store is None:
         return Check("失败通知", WARN, "数据库不可用（或结构待迁移），无法读取通知配置")
@@ -520,6 +563,7 @@ def run(
             _tun_check(),
             _ncsi_check(),
             _net_services_check(),
+            _ipv4_addresses_check(),
             _notify_check(store),
             _update_check(enabled=probe),
         ]

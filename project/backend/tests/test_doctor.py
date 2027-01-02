@@ -500,3 +500,48 @@ def test_net_services_check_reports_disabled_and_fix(monkeypatch: pytest.MonkeyP
 def test_doctor_run_includes_ncsi_and_net_services_checks(store) -> None:  # noqa: ANN001
     names = {item.name for item in doctor_mod.run(probe=False)}
     assert "系统联网探测 (NCSI)" in names and "关键网络服务" in names
+
+
+# ---------- review12：网卡 IPv4 / APIPA 检查 ----------
+
+
+def test_ipv4_check_warns_on_apipa(monkeypatch: pytest.MonkeyPatch) -> None:
+    from campusnet import access as access_mod
+
+    monkeypatch.setattr(
+        access_mod, "local_ipv4_addresses",
+        lambda: [("以太网", "169.254.10.20"), ("WLAN", "10.0.0.5")],
+    )
+    check = doctor_mod._ipv4_addresses_check()
+    assert check.status == doctor_mod.WARN
+    assert "以太网" in check.detail and "169.254" in check.detail and "ipconfig /renew" in check.detail
+
+
+def test_ipv4_check_ignores_virtual_and_wifi_direct_adapters(monkeypatch: pytest.MonkeyPatch) -> None:
+    from campusnet import access as access_mod
+
+    monkeypatch.setattr(
+        access_mod, "local_ipv4_addresses",
+        lambda: [
+            ("以太网", "10.128.228.108"),
+            ("WLAN", "10.110.47.159"),
+            ("本地连接* 10", "169.254.243.104"),
+            ("FlClash", "198.18.0.1"),
+            ("Npcap Loopback Adapter", "169.254.222.228"),
+            ("Loopback Pseudo-Interface 1", "127.0.0.1"),
+        ],
+    )
+    check = doctor_mod._ipv4_addresses_check()
+    assert check.status == doctor_mod.OK and "2 块" in check.detail
+
+    monkeypatch.setattr(access_mod, "local_ipv4_addresses", lambda: [])
+    assert doctor_mod._ipv4_addresses_check().status == doctor_mod.OK
+
+    monkeypatch.setattr(access_mod, "local_ipv4_addresses", lambda: [("FlClash", "198.18.0.1")])
+    check = doctor_mod._ipv4_addresses_check()
+    assert check.status == doctor_mod.WARN and "没有可用" in check.detail
+
+
+def test_doctor_run_includes_ipv4_check(store) -> None:  # noqa: ANN001
+    names = {item.name for item in doctor_mod.run(probe=False)}
+    assert "网卡 IPv4" in names

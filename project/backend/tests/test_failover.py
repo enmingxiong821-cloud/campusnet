@@ -434,3 +434,51 @@ def test_cli_failover_advice_json_and_text(monkeypatch: pytest.MonkeyPatch, caps
     assert rc == 0
     out = capsys.readouterr().out
     assert "默认出口" in out and "TUN" in out and "说明一" in out
+
+
+# ---------- review12：advice 的分流命令示例 ----------
+
+
+def test_advice_split_uses_backup_link_and_persistent_route(monkeypatch: pytest.MonkeyPatch) -> None:
+    items = [
+        _adapter("以太网", "10.128.228.108", "10.128.0.1", index=10, metric=25),
+        _adapter("WLAN", "10.110.47.159", "10.110.0.1", index=18, metric=45),
+    ]
+    monkeypatch.setattr(failover, "adapters", lambda include_virtual=False: items)
+    report = failover.advice()
+    split = report["split"]
+    assert split["interface"] == "WLAN" and split["gateway"] == "10.110.0.1" and split["if_index"] == 18
+    assert split["add"] == "route -p add 203.0.113.0 mask 255.255.255.0 10.110.0.1 metric 5 if 18"
+    assert split["delete"] == "route -p delete 203.0.113.0"
+
+
+def test_advice_split_is_none_with_single_link_and_cli_prints_commands(
+    monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:  # noqa: ANN001
+    items = [_adapter("以太网", "10.128.228.108", "10.128.0.1", index=10, metric=25)]
+    monkeypatch.setattr(failover, "adapters", lambda include_virtual=False: items)
+    assert failover.advice()["split"] is None
+
+    from campusnet import cli
+
+    monkeypatch.setattr(
+        failover,
+        "advice",
+        lambda: {
+            "ok": True, "aggregate": False,
+            "default_link": {"name": "以太网", "ip": "10.0.0.2", "gateway": "10.0.0.1", "index": 3, "metric": 25},
+            "links": [], "tun": [],
+            "split": {
+                "interface": "WLAN", "gateway": "10.110.0.1", "if_index": 18,
+                "add": "route -p add 203.0.113.0 mask 255.255.255.0 10.110.0.1 metric 5 if 18",
+                "delete": "route -p delete 203.0.113.0",
+            },
+            "notes": [],
+        },
+    )
+    rc = cli.main(["failover", "--advice"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "分流示例（走 WLAN 备用链路" in out
+    assert "route -p add 203.0.113.0 mask 255.255.255.0 10.110.0.1 metric 5 if 18" in out
+    assert "route -p delete 203.0.113.0" in out

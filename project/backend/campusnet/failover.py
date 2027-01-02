@@ -712,6 +712,31 @@ def advice() -> dict[str, Any]:
         if item.is_virtual and item.gateway and _is_fake_ip(item.gateway)
     ]
     default = min(physical, key=lambda a: a.metric) if physical else None
+    backup = (
+        min((item for item in physical if item is not default), key=lambda a: a.metric)
+        if len(physical) >= 2 and default is not None
+        else None
+    )
+    split: dict[str, Any] | None = None
+    if backup is not None:
+        # 按本机实际备用链路生成可直接复制的持久静态路由示例（PowerShell 等价物：
+        # New-NetRoute -DestinationPrefix 203.0.113.0/24 -InterfaceIndex <idx> -NextHop <gw>）。
+        # Windows 规则：最长前缀匹配优先于 metric；metric 是加在该接口跃点上的额外成本；
+        # 多网卡时必须带 if，否则系统只按网关地址猜接口。
+        split = {
+            "interface": backup.name,
+            "gateway": backup.gateway,
+            "if_index": backup.index,
+            "add": (
+                f"route -p add 203.0.113.0 mask 255.255.255.0 {backup.gateway} "
+                f"metric 5 if {backup.index}"
+            ),
+            "delete": "route -p delete 203.0.113.0",
+            "note": (
+                "把 203.0.113.0/24 换成要走备用链路的目的网段（单个 IP 用 mask 255.255.255.255）；"
+                "需管理员权限；更具体的前缀优先于默认路由；撤销用 delete 命令"
+            ),
+        }
     links: list[dict[str, Any]] = []
     for item in sorted(physical, key=lambda a: a.metric):
         links.append({
@@ -748,8 +773,7 @@ def advice() -> dict[str, Any]:
         )
     if physical:
         notes.append(
-            "想让第二条链路分担：给特定目的地址加静态路由走备用网卡（如 "
-            "route add <目标> mask 255.255.255.255 <备用网关> metric 1 if <ifIndex>），"
+            "想让第二条链路分担：给特定目的地址加持久静态路由走备用网卡（示例见 split 字段，需管理员），"
             "或使用多路径隧道类工具；同一校园网账号在两个 IP 同时在线可能触发在线设备上限或互踢。"
         )
     else:
@@ -773,5 +797,6 @@ def advice() -> dict[str, Any]:
             {"name": item.name, "gateway": item.gateway, "metric": item.metric}
             for item in tun
         ],
+        "split": split,
         "notes": notes,
     }

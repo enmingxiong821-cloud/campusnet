@@ -1756,6 +1756,11 @@ def cmd_failover(args: argparse.Namespace) -> int:
             )
         for item in report.get("tun") or []:
             print(f"  [TUN] {item['name']}  gw={item['gateway']}  metric={item['metric']}")
+        split = report.get("split")
+        if split:
+            print(f"分流示例（走 {split.get('interface') or '备用链路'} 备用链路，需管理员）：")
+            print(f"  {split.get('add')}")
+            print(f"  撤销：{split.get('delete')}")
         print("结论：aggregate=" + ("true" if report.get("aggregate") else "false（双连不能自动叠加带宽）"))
         for note in report.get("notes") or []:
             print("· " + str(note))

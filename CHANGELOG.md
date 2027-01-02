@@ -11,6 +11,12 @@
 <!-- 发版前的改动先记在这里；打 tag 时改成对应版本的 `## [x.y.z] - YYYY-MM-DD` 段。 -->
 
 ### 新增
+- **`failover --advice` 生成具体分流命令**：有两条物理链路时新增 `split` 字段（`interface` / `gateway` / `if_index` /
+  `add` / `delete` / `note`）与 CLI 打印「分流示例（走 <备用网卡> 备用链路，需管理员）」：
+  `route -p add 203.0.113.0 mask 255.255.255.0 <备用网关> metric 5 if <ifIndex>` 与 `route -p delete 203.0.113.0`
+  ——按本机实际备用链路生成，可直接复制（最长前缀优先于 metric；多网卡必须带 `if`）。
+- **doctor 新增「网卡 IPv4」检查**：物理网卡拿到 169.254.x（APIPA，RFC 3927）说明 DHCP 没分到地址，WARN 并提示
+  `ipconfig /renew`；虚拟网卡、回环与「本地连接* N」Wi-Fi Direct 适配器不计入。
 - **doctor 新增两项 Windows 系统面检查**：`系统联网探测 (NCSI)` 读 `NlaSvc\Parameters\Internet` 与策略键的
   `EnableActiveProbing`——被关掉或探测域名被改成非微软地址时告警并给出恢复项（这类改动会让任务栏误报
   「无 Internet」）；`关键网络服务` 查 WlanSvc / RmSvc / NlaSvc / Dhcp / Dnscache 的注册表 `Start`，被禁用
