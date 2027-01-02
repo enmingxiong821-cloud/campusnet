@@ -445,7 +445,14 @@ def test_sc1_backup_tmp_create_oserror_raises(
     Store(live).add_event("hello")
     out = tmp_path / "backup.db"
 
-    def deny(path, flags, mode=0o777):  # noqa: ANN001, ANN202
+    real_open = os.open
+
+    def deny(path, flags, mode=0o777, **kwargs):  # noqa: ANN001, ANN202
+        # POSIX 的 shutil.rmtree 清理临时快照目录时会带 dir_fd 关键字调 os.open（review10
+        # storage-config-1 的 _temp_copy_connection，顶层 rmtree 也会显式传 dir_fd=None）；
+        # 这类调用放行给真 os.open，只拦不带 dir_fd 的备份临时名创建。
+        if "dir_fd" in kwargs:
+            return real_open(path, flags, mode, **kwargs)
         raise PermissionError("拒绝写入")
 
     monkeypatch.setattr(storage_mod.os, "open", deny)
@@ -465,7 +472,12 @@ def test_sc1_backup_tmp_name_exhaustion_raises(
     Store(live).add_event("hello")
     out = tmp_path / "backup.db"
 
-    def always_exists(path, flags, mode=0o777):  # noqa: ANN001, ANN202
+    real_open = os.open
+
+    def always_exists(path, flags, mode=0o777, **kwargs):  # noqa: ANN001, ANN202
+        # 同上：POSIX 的 shutil.rmtree 带 dir_fd 关键字调 os.open 时放行，只拦备份临时名。
+        if "dir_fd" in kwargs:
+            return real_open(path, flags, mode, **kwargs)
         raise FileExistsError("已存在")
 
     monkeypatch.setattr(storage_mod.os, "open", always_exists)
