@@ -181,6 +181,15 @@ UNKNOWN_REASON_INTERRUPTED = "interrupted"
 # 而不是 retry_interval 空转。
 OFFLINE_REASON_COOLDOWN = "credential_cooldown"
 OFFLINE_REASON_DAILY_LIMIT = "daily_limit"
+# review11：本机还没拿到可用 IPv4（开机网卡/DHCP 未就绪）导致的登录 error，以及
+# 门户侧非终止登录失败（如 SRUN E2901 ldap_first_entry）的退避等待。
+OFFLINE_REASON_LINK_NOT_READY = "link_not_ready"
+OFFLINE_REASON_PORTAL_BACKOFF = "portal_backoff"
+# 门户侧非终止失败的指数退避：连续失败 15 → 30 → 60 → 120 → 240 → 300 秒封顶；
+# 登录成功或探活放行清零。没有它，一次门户临时故障按 5–15 秒节奏重试，一次开机
+# 故障就能把每日登录尝试上限（默认 60）烧掉九成。
+PORTAL_BACKOFF_BASE_SECONDS = 15.0
+PORTAL_BACKOFF_MAX_SECONDS = 300.0
 
 
 @dataclass
@@ -203,6 +212,20 @@ class ProgressItem:
             "ts": round(self.ts, 3),
             "seq": self.seq,
         }
+
+
+def _is_local_network_not_ready(last: Any) -> bool:
+    """登录返回的是「本机还没有可用 IPv4」而不是门户的答复（review11）。
+
+    开机早期网卡还没拿到 DHCP 地址时，portal.login 会直接返回 state=error +
+    「无法确定本机 IPv4，SRUN 认证必须带上 ip 参数」——根本没发出过登录请求。
+    把它计入每日登录尝试预算（实测一次开机故障烧掉 54/60）并把 warning 刷进
+    事件表没有意义；调用方据此跳过计费与轮内重试。
+    """
+    return (
+        str(getattr(last, "state", "")) == "error"
+        and "无法确定本机 IPv4" in str(getattr(last, "message", "") or "")
+    )
 
 
 @dataclass
@@ -467,6 +490,9 @@ class Monitor:
         # 凭据失败冷却：account_id -> 冷却截止时刻（monotonic 秒）。
         # 只在「认证被门户明确拒绝」时写入，网络类失败不进这里，照常退避重试。
         self._credential_cooldown: dict[int, float] = {}
+        # 门户侧临时失败退避（review11）：account_id -> (连续失败次数, 退避截止 monotonic 秒)。
+        # 与凭据冷却分开：这里是可以自己恢复的门户临时异常，退避走指数曲线而不是 10 分钟。
+        self._portal_backoff: dict[int, tuple[int, float]] = {}
         self._last_session_check: dict[int, float] = {}
         # 冷却字典要自己的锁：self._lock 是 check_all 的可重入保护，
         # 在 check_account 期间一直被持有，复用它会死锁。
@@ -594,6 +620,7 @@ class Monitor:
         本来就写着「改对密码请更新账号」，不清冷却就等于提示说了不算。
         """
         with self._cooldown_lock:
+            self._portal_backoff.pop(account_id, None)
             return self._credential_cooldown.pop(account_id, None) is not None
 
     def _safe_add_event(self, message: str, **kwargs: Any) -> None:
@@ -1576,10 +1603,14 @@ class Monitor:
         """
         with self._cooldown_lock:
             cooldown_until = self._credential_cooldown.get(account.id)
+            backoff = self._portal_backoff.get(account.id)
         now = time.monotonic()
         if cooldown_until and now < cooldown_until:
             remaining = max(1.0, cooldown_until - now)
             return ("cooldown", int(remaining) // 60, float(remaining))
+        if backoff and now < backoff[1]:
+            remaining = max(1.0, backoff[1] - now)
+            return ("portal_backoff", int(remaining) // 30, float(remaining))
         daily_limit = _int_setting(
             self.store, "daily_login_limit", DEFAULT_DAILY_LOGIN_LIMIT
         )
@@ -1832,6 +1863,8 @@ class Monitor:
                 self._session_keepalive(account)
             self._deferred_announced.pop(account.id, None)
             self._portal_session_clear_announced(account.id)
+            with self._cooldown_lock:
+                self._portal_backoff.pop(account.id, None)
             self.emit_progress(account, "done", "网络已放行，无需登录")
             outcome = CheckOutcome(
                 account.id, account.name, True, STATE_ONLINE, "网络已放行", check.detail
@@ -1983,6 +2016,40 @@ class Monitor:
                 )
             return outcome
 
+        # 门户侧临时失败退避（review11）：退避期内跳过登录、只保留探活——网络真的
+        # 通了照样报在线；退避到期自然恢复。--force-login 是人工动作，不受它限制。
+        with self._cooldown_lock:
+            backoff = self._portal_backoff.get(account.id)
+        now = time.monotonic()
+        if backoff and now < backoff[1] and not forced:
+            remaining = int(backoff[1] - now)
+            outcome = CheckOutcome(
+                account.id,
+                account.name,
+                False,
+                STATE_OFFLINE,
+                f"门户侧临时失败，退避中（{remaining} 秒后自动重试）",
+                check.detail,
+                0,
+                time.perf_counter() - started,
+                reason=OFFLINE_REASON_PORTAL_BACKOFF,
+                deferred=True,
+                defer_seconds=max(1.0, backoff[1] - now),
+            )
+            self.store.set_state(account.id, STATE_OFFLINE)
+            self.emit_progress(account, "wait", outcome.message)
+            if self._deferred_event_needed(
+                account.id, "portal_backoff", max(0, remaining) // 30
+            ):
+                self._safe_add_event(
+                    f"{account.name}: 门户侧临时失败退避中，跳过登录（{remaining} 秒后重试）",
+                    level="warning",
+                    stage="login",
+                    state=STATE_OFFLINE,
+                    account_id=account.id,
+                )
+            return outcome
+
         daily_limit = _int_setting(self.store, "daily_login_limit", DEFAULT_DAILY_LOGIN_LIMIT)
         remaining_budget: int | None = None
         if daily_limit > 0 and not forced:
@@ -2018,6 +2085,7 @@ class Monitor:
         last = portal.LoginResult("failed", "未执行登录", "")
         aborted = False
         budget_exhausted = False
+        local_not_ready = False
         # 导入的凭据文件/手工改库可能塞进一个巨大或非整数的 max_retries：
         # 不夹取的话一轮检测能发几千次登录请求（还把门户锁号风险拉满），
         # 重试退避最长 8 秒，看起来就是「卡在重试里不动」。
@@ -2071,7 +2139,6 @@ class Monitor:
                     )
                     budget_exhausted = True
                     break
-                remaining_budget -= 1
             attempts = attempt
             total = max_retries
             self.emit_progress(account, "retry", f"第 {attempt}/{total} 次尝试登录")
@@ -2079,7 +2146,6 @@ class Monitor:
             def _progress(stage: str, message: str, _acc: Account = account) -> None:
                 self.emit_progress(_acc, stage, message)
 
-            self.store.record_login_attempt(account.id)
             login_kwargs: dict[str, Any] = {
                 "headless": self.headless,
                 "on_progress": _progress,
@@ -2089,6 +2155,14 @@ class Monitor:
             if stop is not None:
                 login_kwargs["stop"] = stop
             last = portal.login(login_account, **login_kwargs)
+            if _is_local_network_not_ready(last):
+                # 本机还没有可用 IPv4（开机网卡/DHCP 未就绪，review11）：这不是门户
+                # 的答复，不计登录尝试也不占每日预算；轮内重试没有意义，立刻收手。
+                local_not_ready = True
+                break
+            if remaining_budget is not None:
+                remaining_budget -= 1
+            self.store.record_login_attempt(account.id)
             self._safe_add_event(
                 f"{account.name}: 第 {attempt} 次登录 -> {last.state} ({last.message})",
                 level="info" if last.ok else "warning",
@@ -2161,6 +2235,7 @@ class Monitor:
             # 登录成功即清掉冷却：可能是用户改了密码，也可能是上次的拒绝已过期。
             with self._cooldown_lock:
                 self._credential_cooldown.pop(account.id, None)
+                self._portal_backoff.pop(account.id, None)
             self._deferred_announced.pop(account.id, None)
             self._portal_session_clear_announced(account.id)
             state = STATE_LOGGED_IN if network_confirmed else STATE_OFFLINE
@@ -2174,6 +2249,34 @@ class Monitor:
                 last.detail,
                 attempts,
                 elapsed,
+            )
+
+        if local_not_ready:
+            # review11：开机早期网卡还没拿到 DHCP 地址 / 还没可用 IPv4——不是门户
+            # 拒绝，不记登录尝试、不占每日预算，按「网络未就绪」等待下一轮快速重试。
+            message = (
+                "本机尚未获得可用的 IPv4（网络未就绪），本轮不记登录尝试，等网卡就绪后自动重试"
+            )
+            self.store.set_state(account.id, STATE_OFFLINE)
+            self.emit_progress(account, "wait", message)
+            if self._deferred_event_needed(account.id, "link_not_ready", 0):
+                self._safe_add_event(
+                    f"{account.name}: {message}",
+                    level="warning",
+                    stage="login",
+                    state=STATE_OFFLINE,
+                    account_id=account.id,
+                )
+            return CheckOutcome(
+                account.id,
+                account.name,
+                False,
+                STATE_OFFLINE,
+                message,
+                "",
+                0,
+                time.perf_counter() - started,
+                reason=OFFLINE_REASON_LINK_NOT_READY,
             )
 
         if budget_exhausted:
@@ -2220,10 +2323,23 @@ class Monitor:
             )
 
         state = STATE_FAILED if last.state == "failed" else STATE_OFFLINE
+        backoff_note = ""
+        if last.state == "failed":
+            # 门户侧临时失败（非凭据错误，如 SRUN E2901 ldap_first_entry）：指数退避，
+            # 不再按 5–15 秒节奏重试把每日登录尝试预算烧光（review11）。
+            with self._cooldown_lock:
+                prev_count = (self._portal_backoff.get(account.id) or (0, 0.0))[0]
+                count = prev_count + 1
+                delay = min(
+                    PORTAL_BACKOFF_BASE_SECONDS * (2 ** (count - 1)),
+                    PORTAL_BACKOFF_MAX_SECONDS,
+                )
+                self._portal_backoff[account.id] = (count, time.monotonic() + delay)
+            backoff_note = f"，进入 {int(delay)} 秒退避（连续第 {count} 次）"
         self.store.set_state(account.id, state)
         self.emit_progress(account, "fail", f"重连未成功：{last.message}")
         self._safe_add_event(
-            f"{account.name}: 重连未成功 - {last.message}",
+            f"{account.name}: 重连未成功 - {last.message}{backoff_note}",
             level="error",
             stage="login",
             state=state,
@@ -2238,6 +2354,7 @@ class Monitor:
             last.detail,
             attempts,
             elapsed,
+            reason=OFFLINE_REASON_PORTAL_BACKOFF if last.state == "failed" else "",
         )
 
     def check_all(self) -> list[dict[str, Any]]:

@@ -2200,3 +2200,84 @@ def test_int_setting_clamps_sqlite_overflow_value(store) -> None:  # noqa: ANN00
     # 正常范围内的值仍然生效。
     store.set_setting("max_events", 2)
     assert monitor_mod._keep_setting(store, "max_events", monitor_mod.DEFAULT_MAX_EVENTS) == 2  # noqa: SLF001
+
+
+# ---------------------------------------------------------------- review11 开机故障退避
+
+def test_local_ipv4_not_ready_does_not_consume_daily_budget(store, account, offline_probe, monkeypatch) -> None:  # noqa: ANN001
+    """开机没拿到 IPv4 时登录返回的 error 不计登录尝试、轮内不再重试。"""
+    acc_id = store.add_account(account)
+    offline_probe["online"] = False
+    calls = {"count": 0}
+
+    def fake_login(*a, **k):
+        calls["count"] += 1
+        return LoginResult("error", "无法确定本机 IPv4，SRUN 认证必须带上 ip 参数", "可在附加字段里手动填")
+
+    monkeypatch.setattr(monitor_mod.portal, "login", fake_login)
+    monkeypatch.setattr(time, "sleep", lambda *_a: None)
+
+    mon = Monitor(store, interval=10, warmup_seconds=0, warmup_interval=1, retry_interval=1)
+    result = mon.check_account(store.get_account(acc_id))
+
+    assert calls["count"] == 1, "本地未就绪时轮内不应重试"
+    assert result.attempts == 0
+    assert result.reason == monitor_mod.OFFLINE_REASON_LINK_NOT_READY
+    assert store.count_login_attempts_today(acc_id) == 0, "本地没 IPv4 不该烧每日登录预算"
+    assert "尚未获得可用的 IPv4" in result.message
+
+
+def test_portal_side_failure_enters_backoff_and_skips_next_login(store, account, offline_probe, monkeypatch) -> None:  # noqa: ANN001
+    """门户侧非终止失败（E2901）→ 指数退避；退避期内跳过登录只探活。"""
+    acc_id = store.add_account(account)
+    offline_probe["online"] = False
+    calls = {"count": 0}
+
+    def fake_login(*a, **k):
+        calls["count"] += 1
+        return LoginResult("failed", "E2901: (Third party 1)ldap_first_entry error")
+
+    monkeypatch.setattr(monitor_mod.portal, "login", fake_login)
+    monkeypatch.setattr(time, "sleep", lambda *_a: None)
+
+    mon = Monitor(store, interval=10, warmup_seconds=0, warmup_interval=1, retry_interval=1)
+    acc = store.get_account(acc_id)
+    first = mon.check_account(acc)
+    assert first.state == STATE_FAILED
+    assert first.reason == monitor_mod.OFFLINE_REASON_PORTAL_BACKOFF
+    assert acc_id in mon._portal_backoff
+    used = store.count_login_attempts_today(acc_id)
+    assert used == calls["count"]
+
+    second = mon.check_account(acc)
+    assert calls["count"] == used, "退避期内不该再发起登录"
+    assert second.attempts == 0 and second.deferred
+    assert "退避" in second.message
+
+
+def test_portal_backoff_grows_and_clears_on_online(store, account, offline_probe, monkeypatch) -> None:  # noqa: ANN001
+    acc_id = store.add_account(account)
+    offline_probe["online"] = False
+
+    def fake_login(*a, **k):
+        return LoginResult("failed", "E2901: (Third party 1)ldap_first_entry error")
+
+    monkeypatch.setattr(monitor_mod.portal, "login", fake_login)
+    monkeypatch.setattr(time, "sleep", lambda *_a: None)
+
+    mon = Monitor(store, interval=10, warmup_seconds=0, warmup_interval=1, retry_interval=1)
+    acc = store.get_account(acc_id)
+    mon.check_account(acc)
+    count1, until1 = mon._portal_backoff[acc_id]
+    assert count1 == 1 and until1 > time.monotonic()
+
+    # 让退避到期，再失败一次 → 连续次数 +1、退避翻倍
+    mon._portal_backoff[acc_id] = (count1, time.monotonic() - 1)
+    mon.check_account(acc)
+    count2, until2 = mon._portal_backoff[acc_id]
+    assert count2 == 2 and (until2 - time.monotonic()) > 15
+
+    offline_probe["online"] = True
+    res = mon.check_account(acc)
+    assert res.online is True
+    assert acc_id not in mon._portal_backoff
