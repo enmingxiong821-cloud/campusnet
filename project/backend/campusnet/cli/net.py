@@ -622,6 +622,11 @@ def cmd_egress(args: argparse.Namespace) -> int:
         print(json.dumps(report, ensure_ascii=False, indent=2))
         return 0 if report.get("ok") else 1
     print(f"本地 IPv4: {report.get('local_ipv4') or '未知'}")
+    if report.get("tun"):
+        print(
+            f"代理 TUN: 是（{report.get('tun_local_ipv4') or '198.18.x'}）— "
+            "公网 IP / STUN 反映代理出口的 NAT，不是校园网直连出口"
+        )
     print(f"公网 IPv4: {report.get('public_ip') or '未知'}（{report.get('public_source') or '无来源'}）")
     mapped = (report.get("stun") or {}).get("mapped") or []
     if mapped:

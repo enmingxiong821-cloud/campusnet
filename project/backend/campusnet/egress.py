@@ -67,6 +67,30 @@ def _local_ipv4() -> str:
         sock.close()
 
 
+_FAKE_NET = ipaddress.IPv4Network("198.18.0.0/15")
+
+
+def _is_fake_ip(addr: str) -> bool:
+    """198.18.0.0/15：Clash/Mihomo 等代理 TUN 的 fake-IP 段。"""
+    try:
+        return ipaddress.IPv4Address(str(addr or "").strip()) in _FAKE_NET
+    except ValueError:
+        return False
+
+
+def _physical_local_ipv4() -> str:
+    """TUN 接管时取物理网卡的局域网 IPv4（access.lan_ip）；拿不到返回空串。"""
+    try:
+        from . import access as access_mod
+
+        ip = str(access_mod.lan_ip() or "").strip()
+    except Exception:  # noqa: BLE001 - 枚举失败按拿不到处理
+        return ""
+    if not ip or _is_fake_ip(ip):
+        return ""
+    return ip
+
+
 def _binding_request() -> tuple[bytes, bytes]:
     txid = secrets.token_bytes(12)
     packet = struct.pack("!HHI", STUN_BINDING_REQUEST, 0, STUN_MAGIC) + txid
@@ -364,9 +388,22 @@ def status(
     public_ip = http_info.get("ip") or ""
     if not public_ip and mapping["mapped"]:
         public_ip = mapping["mapped"][0]["ip"]
-    return {
+    local_ip = _local_ipv4()
+    tun_local = local_ip if _is_fake_ip(local_ip) else ""
+    if tun_local:
+        local_ip = _physical_local_ipv4() or local_ip
+    note = (
+        "STUN 映射一致（endpoint-independent）→ 打洞成功率高"
+        if mapping["behavior"] == "endpoint-independent"
+        else "STUN 映射不一致（address/port-dependent）→ 对称 NAT，P2P 打洞成功率低"
+        if mapping["behavior"] == "address/port-dependent"
+        else "UDP 被拦截或只有一个 STUN 响应，无法判定完整 NAT 类型"
+        if mapping["behavior"] in ("blocked", "single-server-only", "unknown")
+        else "多个 STUN 看到不同出口 IP（多出口/VPN 分流）"
+    )
+    report: dict[str, Any] = {
         "ok": bool(public_ip or mapping["mapped"]),
-        "local_ipv4": _local_ipv4(),
+        "local_ipv4": local_ip,
         "public_ip": public_ip,
         "public_source": http_info.get("source", "") or (
             mapping["mapped"][0]["server"] if mapping["mapped"] else ""
@@ -374,13 +411,16 @@ def status(
         "http": http_info,
         "http_error": http_error,
         "stun": mapping,
-        "note": (
-            "STUN 映射一致（endpoint-independent）→ 打洞成功率高"
-            if mapping["behavior"] == "endpoint-independent"
-            else "STUN 映射不一致（address/port-dependent）→ 对称 NAT，P2P 打洞成功率低"
-            if mapping["behavior"] == "address/port-dependent"
-            else "UDP 被拦截或只有一个 STUN 响应，无法判定完整 NAT 类型"
-            if mapping["behavior"] in ("blocked", "single-server-only", "unknown")
-            else "多个 STUN 看到不同出口 IP（多出口/VPN 分流）"
-        ),
+        "note": note,
     }
+    if tun_local:
+        # RFC 5780：STUN 测到的只是路径最外层 NAT 的可观测行为。代理 TUN 接管时 UDP 先被
+        # TUN 抓走、由代理出口 SNAT，得到的 endpoint-independent 是代理服务器的 NAT，
+        # 不是校园网出口——不点破会让人误判「校园网能打洞」。
+        report["tun"] = True
+        report["tun_local_ipv4"] = tun_local
+        report["note"] = (
+            note + "；当前默认路由被代理 TUN 接管：公网 IP / STUN 映射反映的是代理出口的 NAT，"
+            "不是校园网直连出口（关掉 TUN 再测才是校园网出口）"
+        )
+    return report

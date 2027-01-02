@@ -27,6 +27,9 @@
   配套把网卡自己的 DNS 服务器带进 `Adapter.dns`（PowerShell `Get-DnsClientServerAddress`）。
 
 ### 修复
+- **`egress` 出口体检识别代理 TUN**：`local_ipv4` 落在 198.18.0.0/15（Clash/Mihomo TUN 的 fake 地址）时改报
+  物理网卡 IP（`access.lan_ip()`），结果加 `tun: true` / `tun_local_ipv4`，note 与 CLI 行说明「公网 IP / STUN
+  映射反映的是代理出口的 NAT，不是校园网直连出口」（RFC 5780：STUN 只能测到路径最外层 NAT 的可观测行为）。
 - **CAPPORT 解析补 `bytes-remaining`**：RFC 8908 §3 的字节限额会话字段（与 `seconds-remaining` 同语义）进
   `CapportResult.bytes_remaining`，`--json` 输出同步带 `bytes_remaining`。
 - **默认网关跳过代理 TUN 网关**：`quality.default_gateway()` 解析 ipconfig 分块，跳过虚拟网卡（Clash/Mihomo TUN、

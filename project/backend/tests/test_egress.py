@@ -469,3 +469,68 @@ def test_public_ip_http_budget_is_shared_across_urls(
     with pytest.raises(egress.EgressError):
         egress.public_ip_http(timeout=0.6)
     assert len(seen) == 1
+
+
+# ---------- review12：代理 TUN 下的出口体检语义 ----------
+
+
+def test_status_under_tun_reports_physical_ip_and_flags_proxy_nat(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(egress, "_local_ipv4", lambda: "198.18.0.1")
+    monkeypatch.setattr(egress, "_physical_local_ipv4", lambda: "10.128.228.108")
+    monkeypatch.setattr(
+        egress, "nat_mapping",
+        lambda *a, **k: {
+            "behavior": "endpoint-independent",
+            "mapped": [{"server": "s", "ip": "203.0.113.1", "port": 1, "latency_ms": 1.0}],
+            "errors": [],
+        },
+    )
+    monkeypatch.setattr(egress, "public_ip_http", lambda timeout=5.0: {"ip": "203.0.113.1", "source": "cf"})
+    report = egress.status()
+    assert report["local_ipv4"] == "10.128.228.108"
+    assert report["tun"] is True and report["tun_local_ipv4"] == "198.18.0.1"
+    assert "代理 TUN" in report["note"] and "代理出口" in report["note"]
+    assert report["ok"] is True
+
+
+def test_status_under_tun_without_physical_keeps_tun_ip(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(egress, "_local_ipv4", lambda: "198.18.0.1")
+    monkeypatch.setattr(egress, "_physical_local_ipv4", lambda: "")
+    monkeypatch.setattr(
+        egress, "nat_mapping", lambda *a, **k: {"behavior": "blocked", "mapped": [], "errors": ["x"]}
+    )
+    monkeypatch.setattr(
+        egress, "public_ip_http", lambda timeout=5.0: (_ for _ in ()).throw(egress.EgressError("down"))
+    )
+    report = egress.status()
+    assert report["tun"] is True and report["local_ipv4"] == "198.18.0.1"
+    assert report["ok"] is False
+
+
+def test_status_without_tun_has_no_tun_fields(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(egress, "_local_ipv4", lambda: "10.0.0.9")
+    monkeypatch.setattr(
+        egress, "nat_mapping", lambda *a, **k: {"behavior": "blocked", "mapped": [], "errors": ["x"]}
+    )
+    monkeypatch.setattr(egress, "public_ip_http", lambda timeout=5.0: {"ip": "203.0.113.1", "source": "cf"})
+    report = egress.status()
+    assert "tun" not in report and "tun_local_ipv4" not in report
+
+
+def test_cli_egress_under_tun_prints_flag(monkeypatch: pytest.MonkeyPatch, capsys) -> None:  # noqa: ANN001
+    from campusnet import cli
+
+    monkeypatch.setattr(
+        egress,
+        "status",
+        lambda **kwargs: {
+            "ok": True, "local_ipv4": "10.128.228.108", "tun": True, "tun_local_ipv4": "198.18.0.1",
+            "public_ip": "203.0.113.1", "public_source": "cf",
+            "stun": {"behavior": "endpoint-independent", "mapped": [], "errors": []},
+            "note": "ok；代理出口",
+        },
+    )
+    rc = cli.main(["egress"])
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "代理 TUN: 是（198.18.0.1）" in out and "本地 IPv4: 10.128.228.108" in out
