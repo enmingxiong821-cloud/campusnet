@@ -10,19 +10,25 @@
 - security-core-1（前端侧）：#setNotifyUrl 与 notify_key 同口径「留空=不改」。
 - cli-api-9（前端侧）：renderUsageSummary 按 r.truncated / r.note 渲染一行警示。
 
-两条腿：1) 静态断言钉住代码特征；2) 把 index.html 里的函数切出来在 node 里用最小桩驱动
-（无 node 时 skip，静态断言仍生效）。
+两条腿：1) 静态断言只钉稳定契约（DOM id / 按钮与 placeholder 文案 / 用户可见文案）；
+2) 把 index.html 里的函数切出来在 node 里用最小桩驱动（无 node 时 skip，静态断言仍生效）。
+
+审查 review10 fix-regressions-4：不再用相邻函数签名做字符串切片（改用与
+test_review8_g7 相同的 _fn：正则定位声明 + 花括号配对），也删掉了断言精确 JS 语句 /
+局部变量 / 赋值字面量的静态断言——这些行为已由同文件的 node 行为用例覆盖。
 """
 
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 import tempfile
 from pathlib import Path
 
 import pytest
+from test_review8_g7 import _match_brace
 
 ROOT = Path(__file__).resolve().parents[3]
 INDEX = ROOT / "project/frontend/index.html"
@@ -32,11 +38,39 @@ def _read() -> str:
     return INDEX.read_text(encoding="utf-8")
 
 
-def _slice(src: str, start: str, end: str) -> str:
-    assert start in src, f"找不到起点 {start!r}"
-    i = src.index(start)
-    assert end in src[i:], f"找不到终点 {end!r}（起点 {start!r} 之后）"
-    return src[i : i + src[i:].index(end)]
+def _fn(src: str, name: str) -> str:
+    """按「function 声明 + 花括号配对」切出函数源码，不依赖相邻函数名或语句字面量。
+
+    复用 test_review8_g7._match_brace；这里先配对参数表的右括号再找函数体的 '{'，
+    因此默认参数里带 {} 的函数（如 loadSettings(opts = {})）也能切对。
+    """
+    m = re.search(rf"(?:async\s+)?function\s+{re.escape(name)}\s*\(", src)
+    assert m, f"找不到函数 {name} 的声明"
+    k = m.end() - 1  # 指向参数表的 '('
+    depth = 0
+    while k < len(src):
+        ch = src[k]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                break
+        k += 1
+    assert depth == 0, f"函数 {name} 的括号不配对"
+    brace = src.index("{", k + 1)
+    return src[m.start() : _match_brace(src, brace + 1)]
+
+
+def _tag_with_id(src: str, tag: str, eid: str) -> str:
+    """切出带指定 id 的起始标签（只用于检查 DOM 属性/文案契约）。"""
+    needle = f'id="{eid}"'
+    assert needle in src, f"找不到 DOM id {eid}"
+    start = src.rfind(f"<{tag}", 0, src.index(needle))
+    assert start >= 0, f"{needle} 不在 <{tag}> 标签上"
+    end = src.find(">", src.index(needle))
+    assert end >= 0
+    return src[start : end + 1]
 
 
 def _node(js: str) -> dict:
@@ -61,27 +95,25 @@ def _node(js: str) -> dict:
 # ────────────────────────── frontend-web-1 ──────────────────────────
 
 
-def test_web1_toggle_keeps_notify_url_static() -> None:
+def test_web1_notify_url_dom_contract() -> None:
+    """toggle/保存逻辑的静态侧只钉 DOM id 与 placeholder 文案契约。"""
     src = _read()
-    toggle = _slice(src, "function toggleNotifyFields()", "async function saveSettings()")
-    assert "if (!generic) $('setNotifyUrl').value = '';" not in toggle, (
-        "切到非 generic 渠道不能再清空 #setNotifyUrl（切回 generic 会丢已保存地址）"
-    )
-    save_body = _slice(src, "async function saveSettings()", "async function testNotify()")
-    assert "notify_url: $('setNotifyUrl').value.trim()," not in save_body, (
-        "putBody 里不能无条件带 notify_url"
-    )
-    assert "if (notifyChannel === 'generic')" in save_body, "只有 generic 渠道才处理 notify_url"
+    assert 'id="setNotifyUrl"' in src and 'id="setNotifyChannel"' in src
+    assert 'id="setNotifyKey"' in src
+    url_tag = _tag_with_id(src, "input", "setNotifyUrl")
+    assert "placeholder=" in url_tag, "#setNotifyUrl 要有用户可见的填写提示"
 
 
 def test_web1_web2_web1_notify_url_and_secret_behavior() -> None:
     """toggle 不清空输入框；保存只在 generic 且填了新地址时才提交 notify_url。"""
     src = _read()
-    toggle_src = _slice(src, "function toggleNotifyFields()", "async function saveSettings()")
-    save_src = _slice(src, "async function saveSettings() {", "async function testNotify() {")
+    toggle_src = _fn(src, "toggleNotifyFields")
+    save_src = _fn(src, "saveSettings")
+    sync_src = _fn(src, "syncNotifySecretUi")
     js = r"""
 const toggleSrc = __TOGGLE__;
 const saveSrc = __SAVE__;
+const syncSrc = __SYNC__;
 function runToggle(channel, value) {
   const els = {setNotifyChannel: {value: channel}, setNotifyUrl: {value}, notifyUrlLabel: {}, notifyKeyLabel: {}};
   const $ = id => els[id];
@@ -95,15 +127,16 @@ const VALUES = {setInterval: '15', setHeadless: '1', setAutostart: '1', setNotif
   setStealthProfile: 'chrome', setStealthJitter: '15', setStealthRedact: '1', setStealthMask: '0'};
 async function runSave(channel, url, key) {
   const vals = Object.assign({}, VALUES, {setNotifyChannel: channel, setNotifyUrl: url, setNotifyKey: key || ''});
-  const $ = id => ({value: vals[id] === undefined ? '' : vals[id], disabled: false, textContent: ''});
+  const els = {};
+  const $ = id => els[id] || (els[id] = {value: vals[id] === undefined ? '' : vals[id], disabled: false, hidden: false, placeholder: '', textContent: ''});
   const calls = {puts: [], toasts: []};
   const toast = (...a) => calls.toasts.push(a);
   const state = {monitor: {alive: false}, notifyEvents: []};
   const once = async (btn, fn) => await fn();
-  const api = async (path, opts) => { if (path === '/api/settings') { calls.puts.push(opts.body); return {ok: true}; } return {ok: true}; };
+  const api = async (path, opts) => { if (path === '/api/settings') { calls.puts.push(opts.body); return {ok: true, settings: {}}; } return {ok: true}; };
   const refresh = () => {};
   const head = "let settingsDirty = false; let _settingsEditSeq = 0; let settingsLoaded = true; const _settingsFieldSeq = {}; const _settingsEdited = new Set();";
-  const f = new Function('$', 'toast', 'state', 'once', 'api', 'refresh', head + saveSrc + '\n; return saveSettings;');
+  const f = new Function('$', 'toast', 'state', 'once', 'api', 'refresh', head + syncSrc + '\n' + saveSrc + '\n; return saveSettings;');
   await f($, toast, state, once, api, refresh)();
   return calls;
 }
@@ -119,7 +152,7 @@ async function runSave(channel, url, key) {
   out.save_generic_key = await runSave('generic', '', 'new-key');
   console.log(JSON.stringify(out));
 })();
-""".replace("__TOGGLE__", json.dumps(toggle_src)).replace("__SAVE__", json.dumps(save_src))
+""".replace("__TOGGLE__", json.dumps(toggle_src)).replace("__SAVE__", json.dumps(save_src)).replace("__SYNC__", json.dumps(sync_src))
     out = _node(js)
 
     assert out["toggle_bark"] == {"value": "https://hook.test/x", "urlHidden": True}, (
@@ -146,26 +179,21 @@ async function runSave(channel, url, key) {
 # ────────────────────────── frontend-web-2 ──────────────────────────
 
 
-def test_web2_clear_notify_key_markup_and_bindings_static() -> None:
+def test_web2_clear_notify_key_markup_contract() -> None:
+    """清除按钮的静态契约：DOM id、默认 hidden、用户可见按钮文案。"""
     src = _read()
-    assert 'id="btnClearNotifyKey"' in src and 'id="btnClearNotifyUrl"' in src
-    clear_tag = src[src.index('id="btnClearNotifyKey"') - 60 : src.index('id="btnClearNotifyKey"') + 80]
-    assert "hidden" in clear_tag, "未保存 Key 时清除按钮先隐藏"
+    key_tag = _tag_with_id(src, "button", "btnClearNotifyKey")
+    url_tag = _tag_with_id(src, "button", "btnClearNotifyUrl")
+    assert "hidden" in key_tag, "未保存 Key 时清除按钮先隐藏"
+    assert "hidden" in url_tag, "未保存地址时清除按钮先隐藏"
     assert "清除已保存的 Key" in src
-    assert "$('btnClearNotifyKey').onclick = () => clearSavedNotifySecret('key');" in src
-    assert "$('btnClearNotifyUrl').onclick = () => clearSavedNotifySecret('url');" in src
-    load_body = _slice(src, "async function loadSettings(", "function toggleNotifyFields()")
-    assert "$('btnClearNotifyKey').hidden = !hasSavedNotifyKey;" in load_body
-    assert "settings.has_notify_key === true" in load_body
-    clear_fn = _slice(src, "async function clearSavedNotifySecret(which)", "async function testNotify()")
-    assert "body: isKey ? { notify_key: '' } : { notify_url: '' }" in clear_fn
-    assert "await loadSettings();" in clear_fn
+    assert "清除已保存的 Webhook 地址" in src
 
 
 def test_web2_clear_notify_secret_behavior() -> None:
     """清除按钮：确认后 PUT {notify_key:''} / {notify_url:''}，复位输入框与按钮并刷新设置。"""
     src = _read()
-    clear_src = _slice(src, "async function clearSavedNotifySecret(which)", "async function testNotify()")
+    clear_src = _fn(src, "clearSavedNotifySecret")
     js = r"""
 const clearSrc = __SRC__;
 async function run(which, confirmResult, resp, dirty) {
@@ -174,7 +202,11 @@ async function run(which, confirmResult, resp, dirty) {
   const calls = {puts: [], toasts: [], loads: 0};
   const toast = (...a) => calls.toasts.push(a);
   const confirm = () => confirmResult;
-  const once = async (btn, fn) => await fn();
+  // 与 index.html 的 once() 同口径：进入时 disabled=true，finally 复位为 false。
+  const once = async (btn, fn) => {
+    if (btn) btn.disabled = true;
+    try { return await fn(); } finally { if (btn) btn.disabled = false; }
+  };
   const api = async (path, opts) => { calls.puts.push({path, body: opts.body}); return resp; };
   const loadSettings = async () => { calls.loads += 1; };
   const f = new Function('$', 'api', 'toast', 'once', 'confirm', 'loadSettings', 'settingsLoaded', 'settingsDirty', clearSrc + '\n; return clearSavedNotifySecret;');
@@ -224,16 +256,18 @@ async function run(which, confirmResult, resp, dirty) {
 def test_web2_load_settings_shows_clear_buttons_by_has_flags() -> None:
     """GET 回 has_notify_key / has_notify_url 时显示清除按钮并设「留空=不改」placeholder。"""
     src = _read()
-    load_src = _slice(src, "async function loadSettings(opts = {}) {", "function toggleNotifyFields()")
+    load_src = _fn(src, "loadSettings")
+    sync_src = _fn(src, "syncNotifySecretUi")
     js = r"""
 const loadSrc = __SRC__;
+const syncSrc = __SYNC__;
 function makeEnv(settings) {
   const form = {};
   const $ = id => form[id] || (form[id] = {value: '', textContent: '', hidden: false, disabled: false, placeholder: ''});
   const api = async () => ({settings});
   const toast = () => {};
   const state = {notifyEvents: []};
-  const f = new Function('$', 'api', 'toast', 'state', 'toggleNotifyFields', 'settingsLoaded', 'settingsDirty', '_settingsEditSeq', '_settingsEdited', loadSrc + '\n; return { load: loadSettings };');
+  const f = new Function('$', 'api', 'toast', 'state', 'toggleNotifyFields', 'settingsLoaded', 'settingsDirty', '_settingsEditSeq', '_settingsEdited', syncSrc + '\n' + loadSrc + '\n; return { load: loadSettings };');
   const ui = f($, api, toast, state, () => {}, false, false, 0, new Set());
   return {form, ui};
 }
@@ -260,7 +294,7 @@ const base = {interval: 15, headless: true, autostart: true, notify_channel: 'ge
   };
   console.log(JSON.stringify(out));
 })();
-""".replace("__SRC__", json.dumps(load_src))
+""".replace("__SRC__", json.dumps(load_src)).replace("__SYNC__", json.dumps(sync_src))
     out = _node(js)
 
     both = out["both"]
@@ -276,26 +310,86 @@ const base = {interval: 15, headless: true, autostart: true, notify_channel: 'ge
     assert "留空=不改" not in none["urlPlaceholder"], "未保存时 placeholder 回到普通提示"
 
 
+# ─────────────────── review10 frontend-web-1：保存成功后同步清除按钮/占位 ───────────────────
+
+
+def test_web1_save_settings_refreshes_clear_notify_key_ui_behavior() -> None:
+    """has_notify_key=false 加载 → 填 key 保存（PUT 返回 has_notify_key=true）→ 按钮立即可用。
+
+    审查 review10 frontend-web-1：saveSettings 原来丢弃 PUT 响应且不刷新设置页的
+    「清除已保存的 Key / Webhook 地址」按钮与 placeholder，全新环境首次保存 Key 后
+    按钮仍隐藏、占位仍写未保存态，必须切页签/刷新才恢复。
+    """
+    src = _read()
+    save_src = _fn(src, "saveSettings")
+    sync_src = _fn(src, "syncNotifySecretUi")
+    js = r"""
+const saveSrc = __SRC__;
+const syncSrc = __SYNC__;
+const VALUES = {setInterval: '15', setHeadless: '1', setAutostart: '1', setNotifyChannel: 'generic', setNotifyUrl: '', setNotifyKey: 'new-key',
+  setNotifyAfter: '3', setQualityNotify: '0', setDdnsNotify: '0', setQualityEnabled: '1', setQualityInterval: '60', setQualityScore: '',
+  setQualityAfter: '3', setUsageInterval: '1800', setUsageAlertBalance: '0', setUsageAlertGB: '0', setQuietHours: '',
+  setStealthProfile: 'chrome', setStealthJitter: '15', setStealthRedact: '1', setStealthMask: '0'};
+async function run() {
+  const els = {};
+  const $ = id => els[id] || (els[id] = {value: VALUES[id] === undefined ? '' : VALUES[id], disabled: false, hidden: false, placeholder: '', textContent: ''});
+  // 加载（has_notify_key=false）后的初始态：两个清除按钮隐藏，Key 输入框是未保存提示
+  $('btnClearNotifyKey').hidden = true; $('btnClearNotifyKey').disabled = true;
+  $('btnClearNotifyUrl').hidden = true; $('btnClearNotifyUrl').disabled = true;
+  $('setNotifyKey').placeholder = 'Bark 填设备 key；Telegram 填 bot_token/chat_id；Gotify 填 host/app_token';
+  const calls = {puts: [], toasts: []};
+  const toast = (...a) => calls.toasts.push(a);
+  const state = {monitor: {alive: false}, notifyEvents: []};
+  const once = async (btn, fn) => await fn();
+  const savedSettings = {interval: 15, headless: true, autostart: true, notify_channel: 'generic', notify_url: '', notify_key: '',
+    notify_after_failures: 3, notify_events: ['recovered', 'failing'], quality_enabled: true, quality_interval: 60,
+    quality_alert_score: 50, quality_alert_after: 3, usage_sample_interval: 1800, usage_alert_balance: 0,
+    usage_alert_used_gb: 0, quiet_hours: '', stealth_profile: 'chrome', stealth_jitter_pct: 15, stealth_redact: true, stealth_mask_network: false,
+    has_notify_key: true, has_notify_url: false};
+  const api = async (path, opts) => { if (path === '/api/settings') { calls.puts.push(opts.body); return {ok: true, settings: savedSettings}; } return {ok: true}; };
+  const refresh = () => {};
+  const head = "let settingsDirty = false; let _settingsEditSeq = 0; let settingsLoaded = true; const _settingsFieldSeq = {}; const _settingsEdited = new Set();";
+  const f = new Function('$', 'toast', 'state', 'once', 'api', 'refresh', head + syncSrc + '\n' + saveSrc + '\n; return saveSettings;');
+  await f($, toast, state, once, api, refresh)();
+  return {calls, els};
+}
+(async () => {
+  const out = await run();
+  console.log(JSON.stringify({
+    puts: out.calls.puts, toasts: out.calls.toasts,
+    keyHidden: out.els.btnClearNotifyKey.hidden, keyDisabled: out.els.btnClearNotifyKey.disabled,
+    keyPlaceholder: out.els.setNotifyKey.placeholder,
+    urlHidden: out.els.btnClearNotifyUrl.hidden, rowHidden: out.els.notifyClearRow.hidden,
+  }));
+})();
+""".replace("__SRC__", json.dumps(save_src)).replace("__SYNC__", json.dumps(sync_src))
+    out = _node(js)
+
+    assert out["puts"], "应发出 PUT /api/settings"
+    assert out["puts"][0].get("notify_key") == "new-key"
+    assert out["keyHidden"] is False, "保存成功后「清除已保存的 Key」按钮要立即可见"
+    assert out["keyDisabled"] is False
+    assert "已保存" in out["keyPlaceholder"] and "留空=不改" in out["keyPlaceholder"], (
+        "保存成功后 Key 输入框 placeholder 要切到已保存态"
+    )
+    assert out["urlHidden"] is True, "未保存地址时清除地址按钮保持隐藏"
+    assert out["rowHidden"] is False, "至少保存了一项时清除行要显示"
+
+
 # ────────────────────────── frontend-web-3 ──────────────────────────
 
 
-def test_web3_restore_failover_maps_interface_index_static() -> None:
-    src = _read()
-    fn = _slice(src, "async function restoreFailover()", "function renderWifiScan(data)")
-    assert "const restored = r.result?.restored || [];" in fn
-    assert "const missing = r.result?.missing || [];" in fn
-    assert "adapters.find(a => String(a.index) === text)" in fn, "按 adapters 的 index 映射网卡名"
-    assert "接口索引 ${text}" in fn, "映射不到时显示「接口索引 N」"
+def test_web3_restore_failover_missing_labels_copy_contract() -> None:
+    """restoreFailover 的静态契约只保留用户可见文案（映射行为由 node 用例覆盖）。"""
+    fn = _fn(_read(), "restoreFailover")
+    assert "接口索引" in fn, "映射不到时显示「接口索引 N」"
     assert "以下网卡" not in fn, "missing 是接口索引，文案不能把索引称作网卡"
-    assert "missing.join(', ')" not in fn
-    rf = _slice(src, "function renderFailover(data)", "async function loadFailover()")
-    assert "_failoverAdapters = adapters;" in rf
-    assert "let _failoverAdapters = [];" in src
+    assert "failover --restore" in fn, "提示用户恢复网卡后如何重跑"
 
 
 def test_web3_restore_failover_missing_labels_behavior() -> None:
     src = _read()
-    fn = _slice(src, "async function restoreFailover()", "function renderWifiScan(data)")
+    fn = _fn(src, "restoreFailover")
     js = r"""
 const src = __SRC__;
 async function run(result, opts) {
@@ -366,19 +460,18 @@ async function run(result, opts) {
 # ────────────────────────── cli-api-9（前端侧） ──────────────────────────
 
 
-def test_cli_api_9_usage_summary_warning_static() -> None:
+def test_cli_api_9_usage_summary_warning_contract() -> None:
+    """静态侧只钉警示样式 token 与加载处把 truncated/note 传给渲染，不钉语句写法。"""
     src = _read()
-    fn = _slice(src, "function renderUsageSummary(items, since, meta)", "async function loadUsageSummary()")
-    assert "meta.truncated" in fn and "meta.note" in fn
-    assert "var(--warn)" in fn
-    load = _slice(src, "async function loadUsageSummary()", "async function loadUsageHistory()")
-    assert "truncated: !!r.truncated" in load, "要把 /api/usage/summary 的 truncated 传给渲染"
-    assert "note: r.note || ''" in load, "要把 note 传给渲染"
+    fn = _fn(src, "renderUsageSummary")
+    assert "var(--warn)" in fn, "截断警示用警示色样式"
+    load = _fn(src, "loadUsageSummary")
+    assert "truncated" in load and "note" in load, "要把 /api/usage/summary 的 truncated/note 传给渲染"
 
 
 def test_cli_api_9_usage_summary_warning_behavior() -> None:
     src = _read()
-    fn = _slice(src, "function renderUsageSummary(items, since, meta)", "async function loadUsageSummary()")
+    fn = _fn(src, "renderUsageSummary")
     js = r"""
 const src = __SRC__;
 const els = {};
@@ -408,3 +501,7 @@ console.log(JSON.stringify(out));
     assert "A" in out["with_note"] and "1.2 GB" in out["with_note"], "警示行不能挤掉正常表格"
     assert "仅统计保留最近 200 条采样" in out["empty_items"]
     assert "var(--warn)" not in out["legacy_two_args"], "旧的两参调用不报错也不加警示"
+
+# 审查 review10 fix-regressions-4：旧版 _slice 依赖相邻函数签名（如
+# "renderUsageSummary(items, since, meta)" 后跟 "async function loadUsageSummary()"），
+# 语义等价的重排/改名即假红；现统一用 test_review8_g7._fn 的花括号配对切函数。

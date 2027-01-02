@@ -681,6 +681,52 @@ def test_cli_merge_ignores_stale_evidence_ids(tmp_path):
     assert set(ev) - {"_meta"} == {"A-01"}
 
 
+def test_unknown_evidence_status_is_discarded_and_not_pass_is_bad(tmp_path, capsys):
+    """detection-audit-3（review10）：旧 evidence 的 status 限定白名单；executed 中非 PASS 一律未通过。
+
+    旧实现 status 只查是 str：把 X1-02 改成 'OK' 后 --only X1-01 输出
+    「PASS 1/2，未通过：无」并退出 0，既进分母又不计未通过，门禁漏判。
+    """
+    for good in ("PASS", "FAIL", "INCONCLUSIVE", "ERROR", "SKIPPED", "MANUAL"):
+        assert av._valid_evidence_entry({"id": "X", "status": good, "note": "n"}), good
+    for bad in ("OK", "ok", "", "pass", None, 5, ["PASS"]):
+        assert not av._valid_evidence_entry({"id": "X", "status": bad, "note": "n"}), bad
+    assert not av._valid_evidence_entry({"status": "PASS"})
+    assert not av._valid_evidence_entry("PASS")
+
+    spec_path = _write(
+        tmp_path, "s.json", _spec(_check(id="X1-01"), _check(id="X1-02"))
+    )
+    ev_path = tmp_path / "evidence.json"
+    base = [
+        "--spec", str(spec_path), "--target", str(tmp_path / "none.json"),
+        "--out-dir", str(tmp_path), "--run",
+    ]
+    assert av.main(base + ["--fresh"]) == 0
+    capsys.readouterr()
+
+    # 1) 未知状态 'OK'：形状非法丢弃，不再以「PASS 1/2、未通过：无」自相矛盾
+    ev = json.loads(ev_path.read_text(encoding="utf-8"))
+    ev["X1-02"]["status"] = "OK"
+    ev_path.write_text(json.dumps(ev, ensure_ascii=False), encoding="utf-8")
+    assert av.main(base + ["--only", "X1-01"]) == 0
+    out = capsys.readouterr().out
+    assert "PASS 1/1" in out and "PASS 1/2" not in out, out
+    ev = json.loads(ev_path.read_text(encoding="utf-8"))
+    assert "X1-02" not in ev, ev
+
+    # 2) 白名单内的非 PASS 状态（MANUAL）在 executed 里一律算未通过：退出 1
+    assert av.main(base + ["--fresh"]) == 0
+    capsys.readouterr()
+    ev = json.loads(ev_path.read_text(encoding="utf-8"))
+    ev["X1-02"]["status"] = "MANUAL"
+    ev["X1-02"]["note"] = "待人工确认"
+    ev_path.write_text(json.dumps(ev, ensure_ascii=False), encoding="utf-8")
+    assert av.main(base + ["--only", "X1-01"]) == 1
+    out = capsys.readouterr().out
+    assert "PASS 1/2" in out and "X1-02" in out and "未通过" in out, out
+
+
 def test_cli_merge_discards_evidence_when_spec_changes(tmp_path):
     """审查 P3-97：同一 out_dir 换模板（spec hash 变化）自动丢弃旧 evidence。"""
     spec_path = tmp_path / "s.json"
@@ -1483,6 +1529,56 @@ def test_redactor_bad_replacement_template_is_config_error(tmp_path, capsys):
     # 合法模板仍可加载并执行替换
     red = av.Redactor({"redact": {"extra": [["a(b)c", r"\1!"]]}})
     assert red("abc") == "b!"
+
+
+def test_redactor_rejects_malformed_extra_shape(tmp_path, capsys):
+    """detection-audit-2（review10）：redact.extra 形状非法一律按配置错误退出 2。
+
+    旧实现：extra=5/true 抛裸 TypeError（迭代在 try 外）；{"ab": "x"} 或 ["ab"]
+    被解包成 ('a','b') 静默安装规则把 a→b；[["", "X"]] 空正则把 'abc' 改成 'XaXbXcX'。
+    """
+    bad_shapes = [
+        5,
+        True,
+        {"ab": "x"},
+        ["ab"],
+        ["ab", "cd"],
+        [["", "X"]],
+        [["   ", "X"]],
+        [["only-one"]],
+        [["a", "b", "c"]],
+        [123],
+        [["ok", "x"], "ab"],
+        [{"pattern": "a", "repl": "b"}],
+    ]
+    for extra in bad_shapes:
+        with pytest.raises(SystemExit) as exc:
+            av.Redactor({"redact": {"extra": extra}})
+        assert exc.value.code == 2, extra
+        assert "redact.extra" in capsys.readouterr().err
+    # None 视为空；合法 list/tuple 形 [pattern, repl] 仍按预期工作
+    assert av.Redactor({"redact": {"extra": None}})("hello-world 42") == "hello-world 42"
+    red = av.Redactor({"redact": {"extra": [["secret-\\d+", "<S>"], ("bob", "<u>")]}})
+    assert red("secret-42 bob") == "<S> <u>"
+
+    # 经 main：退出 2，不抛未捕获 TypeError，不写证据/底稿
+    spec_path = _write(tmp_path, "s.json", _spec(_check()))
+    for idx, bad_extra in enumerate((5, True, {"ab": "x"}, [["", "X"]])):
+        target = _write(tmp_path, f"t{idx}.json", {
+            "name": "bad-extra",
+            "workdir": str(tmp_path),
+            "redact": {"extra": bad_extra},
+        })
+        out_dir = tmp_path / f"out{idx}"
+        with pytest.raises(SystemExit) as exc:
+            av.main([
+                "--spec", str(spec_path), "--target", str(target),
+                "--out-dir", str(out_dir), "--run",
+            ])
+        assert exc.value.code == 2, bad_extra
+        assert "redact.extra" in capsys.readouterr().err
+        assert not (out_dir / "evidence.json").exists()
+        assert not (out_dir / "workpaper.md").exists()
 
 
 def test_substituted_empty_pass_on_is_config_error(tmp_path, capsys):

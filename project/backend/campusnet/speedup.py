@@ -290,13 +290,31 @@ def _speed_guard():
                 from .lockfile import SingleInstance
 
                 candidate = SingleInstance(path)
-                if candidate.acquire():
+                acquired = candidate.acquire()
+                if not acquired:
+                    # 审查 review10 monitor-concurrency-3：照 usage._sample_guard
+                    # 同形轮询重试——持锁者 release 会先 unlink 再解锁（POSIX）/
+                    # 解锁后 unlink（Windows），单次 path.exists() 为假不等于锁路径
+                    # 不可用。path 存在就继续等到 CROSS_PROCESS_LOCK_TIMEOUT 再
+                    # 返回 busy；连续 4 次不存在才判锁路径不可用、降级为仅进程内互斥。
+                    deadline = time.monotonic() + max(
+                        0.0, float(CROSS_PROCESS_LOCK_TIMEOUT)
+                    )
+                    missing = 0
+                    while not acquired:
+                        if path.exists():
+                            missing = 0
+                        else:
+                            missing += 1
+                            if missing >= 4:
+                                break
+                        if time.monotonic() >= deadline:
+                            yield False
+                            return
+                        time.sleep(0.05)
+                        acquired = candidate.acquire()
+                if acquired:
                     lock = candidate
-                elif path.exists():
-                    # 锁文件在但锁被别的进程持有：不等待，直接 busy。
-                    yield False
-                    return
-                # 锁文件建不出来（只读盘/ACL）时降级为仅进程内互斥。
         _SPEED_LOCK_STATE.depth = 1
         try:
             yield True

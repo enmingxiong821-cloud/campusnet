@@ -235,30 +235,30 @@ def decrypt_export(envelope: dict[str, Any], passphrase: str) -> list[Any]:
 
 
 def existing_accounts(db_path: Path | str) -> dict[tuple[str, str], int]:
-    """只读读取已有账号映射（review9 storage-config-2）。
+    """只读读取已有账号映射（review9 storage-config-2 / review10 storage-config-2）。
 
     --dry-run 必须是只读诊断：旧实现无条件构造 Store()，库不存在时建出 106KB
-    的库、旧版库顺手迁移并改 user_version。这里用 sqlite 的 mode=ro URI 只查
-    accounts 表，不建库、不迁移、不改 user_version；库不存在返回空映射。
+    的库、旧版库顺手迁移并改 user_version。这里复用 storage._open_readonly
+    只查 accounts 表（静止 WAL 库 immutable=1、有写者 mode=ro、只读介质走临时
+    副本），不建库、不迁移、不改 user_version，也不在数据目录留下 -shm/-wal；
+    库不存在返回空映射。
     """
     path = Path(db_path)
     if not path.exists():
         return {}
-    uri = path.resolve().as_uri() + "?mode=ro"
+    from .storage import _open_readonly
+
     try:
-        conn = sqlite3.connect(uri, uri=True, timeout=5)
-    except sqlite3.Error as exc:
+        with _open_readonly(path) as conn:
+            try:
+                rows = conn.execute("SELECT id, name, username FROM accounts").fetchall()
+            except sqlite3.OperationalError as exc:
+                if "no such table" in str(exc).lower():
+                    # 空库 / 尚未建表的库：等同于没有任何已有账号（Store 会把它建成空库）
+                    return {}
+                raise ExportError(f"读不到现有数据库：{exc}") from exc
+    except (sqlite3.Error, OSError) as exc:
         raise ExportError(f"读不到现有数据库：{exc}") from exc
-    try:
-        try:
-            rows = conn.execute("SELECT id, name, username FROM accounts").fetchall()
-        except sqlite3.OperationalError as exc:
-            if "no such table" in str(exc).lower():
-                # 空库 / 尚未建表的库：等同于没有任何已有账号（Store 会把它建成空库）
-                return {}
-            raise ExportError(f"读不到现有数据库：{exc}") from exc
-    finally:
-        conn.close()
     return {
         (str(name or ""), str(username or "")): int(account_id)
         for account_id, name, username in rows
@@ -293,7 +293,12 @@ def import_records(
         target = existing.get(key)
         if target is None:
             report.created += 1
-            if not dry_run:
+            if dry_run:
+                # 审查 review10 storage-config-3：试运行也给新键占位（0 表示「本批新建」，
+                # 不会被当成已有 id 用于更新），同一批里后续同 (name, username) 的记录
+                # 按「更新」计数，与真实导入（store.add_account 返回值写回 existing）一致。
+                existing[key] = 0
+            else:
                 existing[key] = store.add_account(account)
         else:
             report.updated += 1

@@ -1211,6 +1211,11 @@ def _wal_sidecar(path: Path) -> Path:
     return path.with_name(path.name + "-wal")
 
 
+def _shm_sidecar(path: Path) -> Path:
+    """同目录的 `<db>-shm` 旁挂文件路径。"""
+    return path.with_name(path.name + "-shm")
+
+
 def _sqlite_is_wal(path: Path) -> bool:
     """读文件头 18/19 字节判断是否 WAL 模式（2 = WAL，1 = 传统回滚日志）。
 
@@ -1229,35 +1234,108 @@ def _sqlite_is_wal(path: Path) -> bool:
     )
 
 
+_SNAPSHOT_ATTEMPTS = 5
+
+
+def _temp_copy_connection(
+    resolved: Path, *, include_wal: bool
+) -> tuple[Path, sqlite3.Connection]:
+    """把源库复制到私有临时目录并校验快照自洽，返回 (临时目录, 连接)。
+
+    审查 review10 storage-config-1：
+    - `include_wal=True`（只读目录 / 只读介质上 mode=ro 打不开的慢路径）：复制
+      主文件与 -wal，在临时目录里用普通连接打开（SQLite 自行回放 -wal）；-shm
+      不复制，打开时会按 -wal 重建。
+    - `include_wal=False`（源目录无 -wal 且无 -shm 的静止 WAL 库）：只复制主文件，
+      用 `mode=ro&immutable=1` 打开副本——immutable 只在确认没有写者（无 -wal 且
+      无 -shm）时使用，绝不忽略可能存在的未 checkpoint WAL 内容；同时不在源目录
+      留下 -shm/-wal，只读目录/只读介质上也能读。
+
+    无论哪条路径，快照都要过一遍 PRAGMA quick_check：复制途中源库若正被并发
+    checkpoint 改写，可能复制到半旧半新的 torn 快照，quick_check 会报错/抛异常，
+    此时丢弃重新复制（最多 _SNAPSHOT_ATTEMPTS 次）；连续多次都不过（源库真损坏）
+    则返回最后一次的连接，由调用方按损坏库口径报错。
+    """
+    for attempt in range(_SNAPSHOT_ATTEMPTS):
+        temp_dir = Path(tempfile.mkdtemp(prefix="campusnet-dbcheck-"))
+        try:
+            temp_db = temp_dir / resolved.name
+            shutil.copyfile(resolved, temp_db)
+            if include_wal:
+                wal = _wal_sidecar(resolved)
+                if wal.exists():
+                    # -wal 在检查与复制之间被并发 checkpoint 删掉时会抛
+                    # FileNotFoundError，由 _open_readonly 重试（重走逻辑）。
+                    shutil.copyfile(wal, _wal_sidecar(temp_db))
+                conn = sqlite3.connect(temp_db, timeout=5)
+            else:
+                uri = temp_db.resolve().as_uri() + "?mode=ro&immutable=1"
+                conn = sqlite3.connect(uri, uri=True, timeout=5)
+            try:
+                row = conn.execute("PRAGMA quick_check").fetchone()
+                ok = bool(row and str(row[0]).lower() == "ok")
+            except sqlite3.Error:
+                ok = False
+            if ok or attempt == _SNAPSHOT_ATTEMPTS - 1:
+                return temp_dir, conn
+            conn.close()
+            shutil.rmtree(temp_dir, ignore_errors=True)
+        except BaseException:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+            raise
+    raise sqlite3.OperationalError(f"无法为数据库生成一致快照：{resolved}")
+
+
 @contextmanager
 def _open_readonly(path: Path) -> Iterator[sqlite3.Connection]:
-    """只读打开 SQLite 供校验/备份使用（审查 review9 storage-config-1）。
+    """只读打开 SQLite 供校验/备份使用（审查 review9 storage-config-1 / review10 storage-config-1）。
 
-    WAL 模式的库即使没有 -wal 文件，`mode=ro` 连接也要在库所在目录建 -shm/-wal
-    才能打开：只读目录 / 只读介质上直接 `unable to open database file`，可写目录
-    则平白留下两个旁挂文件。因此：
-    - 无 -wal 的 WAL 库用 `mode=ro&immutable=1`（无需锁与旁挂，quick_check 可用）；
-    - 无 -wal 的传统（DELETE）库用 `mode=ro`；
-    - 有 -wal（含尚未 checkpoint 的改动）时把主文件连同 -wal 复制到临时目录再
-      打开，源目录即使只读也能校验包含 WAL 内容的完整状态，且不在源目录落盘。
+    优先让 SQLite 自己打开源库，不再用 exists→copyfile 抢文件：
+    - 有 -wal 或 -shm（有写者 / 尚未 checkpoint 的改动）：普通 `mode=ro` 直接打开
+      源库，由 SQLite 处理 -wal 回放、并发 checkpoint 与临时删文件；
+    - 无 -wal 且无 -shm 的静止 WAL 库：把主文件复制到临时目录，用
+      `mode=ro&immutable=1` 打开副本并 quick_check 校验（immutable 只在没有写者
+      迹象时用；直接对可能随时被 checkpoint 改写的源库用 immutable 不加锁，会
+      读到半改的页）；源目录不留 -shm/-wal；
+    - 传统（DELETE 模式）库：普通 `mode=ro`。
+
+    只有只读目录 / 只读介质上 `mode=ro` 打不开（`unable to open database file`）
+    才退回「复制到临时目录」的慢路径；复制中途 -wal 被 checkpoint 删掉
+    （FileNotFoundError / PermissionError）时重试一次（重新检查 -wal 后重走逻辑）。
     """
     resolved = path.resolve()
     temp_dir: Path | None = None
+    conn: sqlite3.Connection | None = None
     try:
-        if _wal_sidecar(resolved).exists():
-            temp_dir = Path(tempfile.mkdtemp(prefix="campusnet-dbcheck-"))
-            temp_db = temp_dir / resolved.name
-            shutil.copyfile(resolved, temp_db)
-            shutil.copyfile(_wal_sidecar(resolved), _wal_sidecar(temp_db))
-            conn = sqlite3.connect(temp_db, timeout=5)
-        elif _sqlite_is_wal(resolved):
-            conn = sqlite3.connect(
-                resolved.as_uri() + "?mode=ro&immutable=1", uri=True, timeout=5
-            )
-        else:
-            conn = sqlite3.connect(
-                resolved.as_uri() + "?mode=ro", uri=True, timeout=5
-            )
+        for attempt in range(2):
+            wal_exists = _wal_sidecar(resolved).exists()
+            shm_exists = _shm_sidecar(resolved).exists()
+            if not wal_exists and not shm_exists and _sqlite_is_wal(resolved):
+                # 静止 WAL 库：走快照副本 + immutable（无写者时才用 immutable）
+                try:
+                    temp_dir, conn = _temp_copy_connection(
+                        resolved, include_wal=False
+                    )
+                    break
+                except (FileNotFoundError, PermissionError):
+                    if attempt == 1:
+                        raise
+                    continue
+            try:
+                conn = sqlite3.connect(
+                    resolved.as_uri() + "?mode=ro", uri=True, timeout=5
+                )
+                break
+            except sqlite3.OperationalError:
+                # 只读目录 / 只读介质：mode=ro 无法建/写 -shm 等 → 慢路径
+                try:
+                    temp_dir, conn = _temp_copy_connection(resolved, include_wal=True)
+                    break
+                except (FileNotFoundError, PermissionError):
+                    if attempt == 1:
+                        raise
+        if conn is None:  # pragma: no cover - 循环内要么 break 要么 raise
+            raise sqlite3.OperationalError(f"无法只读打开数据库：{resolved}")
         try:
             yield conn
         finally:
@@ -1338,15 +1416,33 @@ def _sqlite_tables(path: Path) -> set[str] | None:
 def _copy_db_via_backup(src_path: Path, dst_path: Path) -> None:
     """用 sqlite3 backup API 把 src 落成自洽单文件 dst，含未 checkpoint 的 WAL 改动。
 
-    审查 review9 storage-config-1：源库经 `_open_readonly` 只读打开——只读介质 /
-    只读目录上的 WAL 库（可写 connect 要与目录/锁文件打交道）也能完整备份/还原。
+    审查 review10 storage-config-1：主路径用普通连接打开源库（只调 src.backup，
+    不写源库）——由 SQLite 自己处理 WAL 回放、并发 checkpoint 与临时删文件；
+    review9 的 mode=ro + copyfile 路径在监控进程并发写时会随机报
+    FileNotFoundError / PermissionError。可写连接在只读目录 / 只读介质上打不开
+    （OperationalError）时，才退回 `_open_readonly` 的只读路径（静止 WAL 用
+    immutable=1，只读介质上的 -wal 用临时目录副本）。
     """
-    with _open_readonly(src_path) as src_conn:
+
+    def _backup(src_conn: sqlite3.Connection) -> None:
         dst_conn = sqlite3.connect(dst_path, timeout=10)
         try:
             src_conn.backup(dst_conn)
         finally:
             dst_conn.close()
+
+    src_conn: sqlite3.Connection | None = None
+    try:
+        src_conn = sqlite3.connect(src_path, timeout=10)
+        _backup(src_conn)
+        return
+    except sqlite3.OperationalError:
+        pass
+    finally:
+        if src_conn is not None:
+            src_conn.close()
+    with _open_readonly(src_path) as ro_conn:
+        _backup(ro_conn)
 
 
 def _pre_restore_backup(dst_path: Path) -> Path | None:

@@ -338,8 +338,10 @@ class Notifier:
             url = str(store.get_setting("notify_url", "") or "").strip()
             # 审查 review9 security-core-1：notify_url 与 notify_key 同口径封装落库，
             # 读出后先 deobfuscate 再 strip；旧版存量明文（无封装前缀）原样兼容。
+            # 审查 review10 security-surface-2：带封装前缀却解不开（换机/丢密钥/损坏）
+            # 时按空 URL 处理——密文原文不是 http(s) 地址，不能当生效地址继续用。
             if url.startswith(("v2.", "v3.dpapi.")):
-                url = crypto.deobfuscate(url).strip() or url
+                url = crypto.deobfuscate(url).strip()
         key = str(store.get_setting("notify_key", "") or "").strip()
         # 审查 review8 security-core-2：notify_key 落库前经 crypto.obfuscate 封装
         # （v2. 本机密钥 / v3.dpapi. Windows DPAPI），读出后还原；旧版存量明文

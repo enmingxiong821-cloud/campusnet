@@ -14,9 +14,8 @@ import sqlite3
 from pathlib import Path
 
 import pytest
-from campusnet import cli
+from campusnet import cli, crypto
 from campusnet import credentials as cred_mod
-from campusnet import crypto
 from campusnet.paths import SCHEMA_PATH
 from campusnet.storage import Account, Store
 
@@ -193,11 +192,16 @@ def test_failover_target_empty_and_missing_fall_back_to_default(
     assert rc == 0 and seen[-1] == "example.com:8443"
 
 
-def test_failover_has_no_hardcoded_1111_fallback() -> None:
-    source = (Path(__file__).resolve().parents[1] / "campusnet" / "cli" / "net.py").read_text(
-        encoding="utf-8"
-    )
-    assert "1.1.1.1" not in source
+def test_failover_default_probe_target_is_not_hardcoded_1111() -> None:
+    """审查 review10 fix-regressions-4：只断言默认探测目标行为，不做全文件禁词 grep。
+
+    旧用例对 cli/net.py 整个文件 `assert "1.1.1.1" not in source`——连解释「旧默认
+    1.1.1.1 已删」的注释/文档串都会假红；真正的行为契约是默认探测目标不含 1.1.1.1。
+    """
+    from campusnet import failover as failover_mod
+
+    assert failover_mod.DEFAULT_PROBE_TARGET != "1.1.1.1"
+    assert "1.1.1.1" not in failover_mod.DEFAULT_PROBE_TARGET
 
 
 # ───────────────────────── cli-api-8：logout --pause 越界退 2 ─────────────────────────
@@ -320,6 +324,93 @@ def _make_old_db(path: Path) -> None:
     conn.execute("INSERT INTO settings VALUES ('legacy', '42')")
     conn.commit()
     conn.close()
+
+
+def test_cred_dry_run_zero_byte_db_reports_created_and_keeps_file_untouched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    """审查 review10 tests-quality-2：0 字节库走 existing_accounts 的 no-such-table 分支。
+
+    空库上 --dry-run 要按「没有已有账号」比较出新增计数，且整个文件（字节/大小）
+    一个字节都不能被写。
+    """
+    db = tmp_path / "zero.db"
+    db.write_bytes(b"")
+    before = db.read_bytes()
+    monkeypatch.setenv("CAMPUSNET_DB", str(db))
+    export_path, pw_path = _export_files(
+        tmp_path, [_record("宿舍", "20240001"), _record("图书馆", "20240002")]
+    )
+
+    rc = cli.main(
+        ["cred", "import", "--file", str(export_path), "--dry-run", "--passphrase-file", str(pw_path)]
+    )
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "试运行" in out and "新增 2 个" in out and "更新 0 个" in out
+    assert db.read_bytes() == before, "--dry-run 不能写入 0 字节库"
+    assert db.stat().st_size == 0
+    for suffix in ("-wal", "-shm", "-journal"):
+        assert not Path(f"{db}{suffix}").exists(), f"--dry-run 不应留下 {suffix} 旁挂文件"
+
+
+def test_cred_dry_run_db_without_accounts_table_reports_created_and_keeps_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    """审查 review10 tests-quality-2：只有无关表的库同样按空映射比较，不改库内容。"""
+    db = tmp_path / "unrelated.db"
+    conn = sqlite3.connect(db)
+    try:
+        conn.execute("CREATE TABLE misc (k TEXT, v TEXT)")
+        conn.execute("INSERT INTO misc VALUES ('a', 'b')")
+        conn.commit()
+    finally:
+        conn.close()
+    before = db.read_bytes()
+    monkeypatch.setenv("CAMPUSNET_DB", str(db))
+    export_path, pw_path = _export_files(tmp_path, [_record("宿舍", "20240001")])
+
+    rc = cli.main(
+        ["cred", "import", "--file", str(export_path), "--dry-run", "--passphrase-file", str(pw_path)]
+    )
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert "试运行" in out and "新增 1 个" in out and "更新 0 个" in out
+    assert db.read_bytes() == before, "--dry-run 不能改写无关表库"
+    conn = sqlite3.connect(db)
+    try:
+        rows = conn.execute("SELECT k, v FROM misc").fetchall()
+    finally:
+        conn.close()
+    assert rows == [("a", "b")]
+
+
+def test_cred_dry_run_corrupt_db_fails_readably_without_touching_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    """审查 review10 tests-quality-2：损坏库上的 --dry-run 给出可读错误且不改文件。
+
+    existing_accounts 目前只把 OperationalError 归为 ExportError；损坏库抛的是
+    sqlite3.DatabaseError，由 cli.main 顶层兜成 exit=1 的「数据库文件损坏或无法打开」。
+    这里允许两种可读出口（rc=2 导入失败 / rc=1 库损坏），只要求不甩 traceback、不动库。
+    """
+    db = tmp_path / "corrupt.db"
+    db.write_bytes(b"this is not a sqlite database file" * 40)
+    before = db.read_bytes()
+    monkeypatch.setenv("CAMPUSNET_DB", str(db))
+    export_path, pw_path = _export_files(tmp_path, [_record("宿舍", "20240001")])
+
+    rc = cli.main(
+        ["cred", "import", "--file", str(export_path), "--dry-run", "--passphrase-file", str(pw_path)]
+    )
+    captured = capsys.readouterr()
+    assert rc in (1, 2)
+    err = captured.err
+    assert (
+        "导入失败" in err or "数据库文件损坏" in err or "读不到现有数据库" in err
+    ), f"损坏库要给出可读错误：{err!r}"
+    assert "Traceback" not in err
+    assert db.read_bytes() == before
 
 
 def test_cred_dry_run_missing_db_creates_no_file(

@@ -19,6 +19,12 @@
     sudo install -d -o campusnet -g campusnet /opt/campusnet
     sudo cp -r project utils database /opt/campusnet/
     sudo chown -R campusnet:campusnet /opt/campusnet
+    # 审查 ops-platform-2：先确认解释器 >= (3, 10)。macOS 的 /usr/bin/python3 来自
+    # Xcode 命令行工具，是 3.9.x；用 python.org 装的 3.10+ 在 /usr/local/bin，不会
+    # 替换 /usr/bin/python3。若下面这行打印的版本低于 (3, 10)，执行
+    #   command -v python3        # 找到 3.10+ 的绝对路径（如 /usr/local/bin/python3）
+    # 并把 ProgramArguments 里第一个 <string>（解释器）换成该绝对路径。
+    python3 -c 'import sys;print(sys.version_info[:2])'
     sudo install -m 0644 packaging/com.campusnet.daemon.plist /Library/LaunchDaemons/
     sudo launchctl load -w /Library/LaunchDaemons/com.campusnet.daemon.plist
 
@@ -49,8 +55,11 @@
              换成冻结版（单文件）安装的话，把这两个元素改成单个
              /opt/campusnet/campusnet 即可。
              解释器要写绝对路径（launchd 不做 PATH 查找），且路径得真实存在——
-             先 `command -v python3` 看一眼；macOS 上只有在装过 Xcode 命令行工具
-             之后才有 /usr/bin/python3。 -->
+             先 `command -v python3` 看一眼，并确认它 >= 3.10：
+             `python3 -c 'import sys;print(sys.version_info[:2])'`（审查 ops-platform-2）。
+             macOS 上只有在装过 Xcode 命令行工具之后才有 /usr/bin/python3，而它是
+             3.9.x，低于项目最低要求 3.10+（doctor 判 FAIL、setup 当 blocker）；
+             这种情况要把下一行换成 command -v 找到的 3.10+ 解释器绝对路径。 -->
         <string>/usr/bin/python3</string>
         <string>/opt/campusnet/utils/run.py</string>
         <string>serve</string>

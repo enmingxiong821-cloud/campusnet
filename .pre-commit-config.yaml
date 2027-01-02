@@ -9,6 +9,9 @@
 repos:
   - repo: local
     hooks:
+      # dev-process-1：pass_filenames 传不进文件名，scan 子命令自行判定范围——
+      # 暂存区有改动时扫 index（正常 commit），索引干净时（--all-files / --files）
+      # 退回全仓 --repo 扫描，不再只检查 0 个文件就假绿放行。
       - id: campusnet-sensitive-scan
         name: 敏感串与敏感文件名扫描
         entry: sh utils/pre-commit scan

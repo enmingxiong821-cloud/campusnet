@@ -10,6 +10,12 @@
 #   sudo install -d -o campusnet -g campusnet /opt/campusnet
 #   sudo cp -r project utils database /opt/campusnet/          # 或把单文件放进去
 #   sudo chown -R campusnet:campusnet /opt/campusnet           # 见下方说明
+#   # 审查 ops-platform-2：先确认解释器是 3.10+（Ubuntu 20.04 / Debian 11 的
+#   # /usr/bin/python3 还是 3.8/3.9，doctor 会判运行环境 FAIL，setup 也把它当 blocker）。
+#   # 若下面这行打印的版本低于 (3, 10)，用 python.org / deadsnakes 另装 3.10+，
+#   # 把 ExecStart（以及 ExecStartPre）里的 /usr/bin/python3 换成 `command -v python3.12`
+#   # 之类的绝对路径（systemd 不做 PATH 查找）。
+#   python3 -c 'import sys;print(sys.version_info[:2])'
 #   sudo install -m 0644 packaging/campusnet.service /etc/systemd/system/
 #   sudo systemctl daemon-reload
 #   sudo systemctl enable --now campusnet
@@ -46,6 +52,11 @@ Environment=PYTHONUTF8=1
 # 用绝对路径 /usr/bin/python3：systemd 的 ExecStart 不做 PATH 查找，
 # 写 python3 会直接 "executable not found"。
 #
+# 审查 ops-platform-2：版本门——解释器低于 3.10 时在启动前就以非 0 退出，日志里
+# 留下明确原因（journalctl -u campusnet 可见），而不是让服务跑在项目自判 FAIL 的
+# 解释器上、每次自检都报「低于 3.10」。若把 ExecStart 换成了别的解释器路径，
+# 这两行也要同步换。
+ExecStartPre=/usr/bin/python3 -c 'import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)'
 # 这里是 127.0.0.1：默认只有本机能访问控制台。要从手机连，
 # 把 --host 换成 0.0.0.0，并先确认控制台令牌已设好。
 ExecStart=/usr/bin/python3 /opt/campusnet/utils/run.py serve --host 127.0.0.1 --port 2268

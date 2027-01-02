@@ -9,7 +9,7 @@
 # `sh utils/pre-commit <子命令>`，在这里统一做 python3→python 的 3.10+ 探测，
 # 不再写死裸 `python`（Ubuntu 默认只有 python3，裸 python 会 command not found）：
 #   utils/pre-commit            git hook：敏感内容扫描 + 空白检查
-#   utils/pre-commit scan       pre-commit：只做敏感内容扫描（读暂存区）
+#   utils/pre-commit scan       pre-commit：只做敏感内容扫描（有暂存改动读 index，索引干净时扫全仓）
 #   utils/pre-commit ruff       pre-commit：ruff 静态检查
 #   utils/pre-commit profiles   pre-commit：厂商规则校验
 #
@@ -51,8 +51,16 @@ run_sensitive_scan() {
             "$python_bin" "$repo_root/utils/check_distribution.py" --staged "$repo_root"
         fi
     else
-        # pre-commit 框架的 scan 钩子：同样是提交内容，以暂存区（index）为准。
-        "$python_bin" "$repo_root/utils/check_distribution.py" --staged "$repo_root"
+        # pre-commit 框架的 scan 钩子（dev-process-1）：与 hook 分支同口径。
+        # 暂存区有改动时以 index 为准（正常 git commit）；索引干净时（`pre-commit
+        # run --all-files` / `--files`，.pre-commit-config.yaml 里 pass_filenames: false
+        # 传不进文件名）如果还跑 --staged 就只扫 0 个文件直接 rc=0——历史里已提交的
+        # config.json / 明文凭据全被假绿放行。此时退回全仓 `--repo` 扫描。
+        if git diff --cached --quiet -- 2>/dev/null; then
+            "$python_bin" "$repo_root/utils/check_distribution.py" --repo "$repo_root"
+        else
+            "$python_bin" "$repo_root/utils/check_distribution.py" --staged "$repo_root"
+        fi
     fi
 }
 

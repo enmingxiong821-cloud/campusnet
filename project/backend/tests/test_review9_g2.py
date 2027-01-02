@@ -166,6 +166,28 @@ def test_notify_url_obfuscated_at_rest_and_not_echoed(
     assert notify_mod.Notifier.from_store(store).url == legacy
 
 
+def test_notify_url_valid_ciphertext_rewrite_kept_verbatim(
+    api_env, store: Store  # noqa: ANN001
+) -> None:
+    """审查 review10 tests-quality-2：PUT 已是有效密文的 notify_url 原样落库，不二次封装。
+
+    走 server.py 的「前缀是 v2./v3.dpapi. 且 deobfuscate 验真出非空明文 → 原样存」分支：
+    客户端回写服务端自己的密文时库值必须全等、from_store 仍能还原原 URL。
+    """
+    url = "https://hook.test/incoming?access_token=abc"
+    encrypted = crypto_mod.obfuscate(url)
+    assert isinstance(encrypted, str) and encrypted.startswith(("v2.", "v3.dpapi."))
+
+    status, data = call(f"{api_env.base}/api/settings", "PUT", {"notify_url": encrypted})
+    assert status == 200, data
+    assert store.get_setting("notify_url") == encrypted, "有效密文回写不能被二次封装"
+    notifier = notify_mod.Notifier.from_store(store)
+    assert notifier.url == url
+    assert notifier.enabled is True
+    assert data["settings"]["notify_url"] == "", "响应不回显密文/明文"
+    assert data["settings"]["has_notify_url"] is True
+
+
 def test_menu_configure_notify_obfuscates_url_at_rest(store: Store, monkeypatch) -> None:  # noqa: ANN001
     monkeypatch.setattr(notify_mod, "send_test", lambda notifier: True)
     hook = "https://oapi.dingtalk.com/robot/send?access_token=menu-token"
@@ -584,9 +606,15 @@ def test_readonly_dir_wal_db_check_backup_restore(
     assert {p.name for p in ro_dir.iterdir()} == before, "只读目录不应出现旁挂文件"
 
 
-def test_wal_with_live_wal_file_checked_via_temp_copy(
+def test_wal_with_live_wal_file_checked_readonly_without_copying(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """有活跃 -wal 时走 SQLite 自身只读连接（review10 storage-config-1 目标行为）。
+
+    review9 的「有 -wal 就 copyfile 到临时目录」在并发 checkpoint 下会抢文件报错，
+    review10 改为 mode=ro 由 SQLite 处理 -wal 回放；只读目录才退回复制慢路径。
+    这里钉住：有活跃写者时校验成功、能看到未 checkpoint 的 WAL 内容、不再 copyfile。
+    """
     db = tmp_path / "live.db"
     store = Store(db)
     store.set_setting("k", "initial")
@@ -610,9 +638,13 @@ def test_wal_with_live_wal_file_checked_via_temp_copy(
         monkeypatch.setattr(storage_mod.shutil, "copyfile", spy)
         ok, detail = storage_mod.integrity_check(db)
         assert (ok, detail) == (True, "ok")
-        assert any(src == str(wal.resolve()) for src, _ in copied), "有 -wal 时应复制到临时目录校验"
+        assert not copied, "有活跃 -wal 时应由 SQLite 只读连接处理，不再复制文件到临时目录"
         assert storage_mod._read_user_version(db) == storage_mod.SCHEMA_VERSION
         assert storage_mod._sqlite_tables(db) is not None
+        # 只读连接能回放到 -wal 里未 checkpoint 的改动
+        with storage_mod._open_readonly(db) as conn:
+            row = conn.execute("SELECT value FROM settings WHERE key='k'").fetchone()
+        assert row and row[0] == '"pending"'
     finally:
         holder.close()
 
@@ -641,4 +673,50 @@ def test_doctor_storage_check_on_readonly_wal_db(
     assert check.status == doctor_mod.WARN, check
     assert "完整性检查失败" not in check.detail
     assert "结构版本" in check.detail
+    assert store_obj is None
+
+
+# ---------------------------------------------------------------- review10 tests-quality-2
+
+
+def test_sqlite_tables_and_restore_reject_corrupt_backup(tmp_path: Path) -> None:
+    """审查 review10 tests-quality-2：损坏备份走 _sqlite_tables → None / restore 可读 ValueError。"""
+    corrupt = tmp_path / "corrupt.db"
+    corrupt.write_bytes(b"this is not a sqlite database file" * 64)
+
+    assert storage_mod._sqlite_tables(corrupt) is None, "不是 SQLite 的文件要返回 None"
+    assert storage_mod._read_user_version(corrupt) is None
+    ok, detail = storage_mod.integrity_check(corrupt)
+    assert ok is False and detail, "损坏文件完整性检查要给出可读原因"
+
+    dest = tmp_path / "live.db"
+    Store(dest).set_setting("k", "keep")
+    with pytest.raises(ValueError) as excinfo:
+        storage_mod.restore_database(corrupt, target=dest)
+    assert "备份文件" in str(excinfo.value), "拒绝原因要是可读的 ValueError"
+    # 损坏备份被拒后现有库原样保留
+    assert Store(dest).get_setting("k") == "keep"
+    assert not list(tmp_path.glob("*.pre-restore-*")), "拒绝损坏备份前不应先动现有库"
+
+
+def test_doctor_storage_check_non_readonly_operational_error_is_fail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """审查 review10 tests-quality-2：Store 抛非只读 OperationalError 仍是 FAIL 文案。"""
+    db = tmp_path / "doctor_fail.db"
+    Store(db).set_setting("k", "v")
+    for suffix in ("-wal", "-shm"):
+        side = Path(f"{db}{suffix}")
+        if side.exists():
+            side.unlink()
+    monkeypatch.setenv("CAMPUSNET_DB", str(db))
+
+    def boom(path):  # noqa: ANN001, ANN202
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(storage_mod, "Store", boom)
+    check, store_obj = doctor_mod._storage_check()
+    assert check.status == doctor_mod.FAIL, check
+    assert "无法打开" in check.detail
+    assert "disk I/O error" in check.detail
     assert store_obj is None

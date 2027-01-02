@@ -533,16 +533,24 @@ def test_case_and_whitespace_variants_align_across_carriers() -> None:
     assert r'pcre:"/^gzip, deflate$/i"' in portal_rules
     assert r"\s*gzip" not in portal_rules
 
-    # 3) query 大小写：Python 命中，portal.rules 对应 query content 带 nocase
+    # 3) query 大小写：Python 命中；portal.rules 的 query 约束（review10 detection-audit-4）限定到首个 ?
+    #    之后（http.uri; pcre:"/^[^?]*\?(?=[^#]*KEY).../i"），不再把 content 写在整条 http.uri 上
     login = {
         "method": "POST", "path": "/eportal/portal/login",
         "query": "CALLBACK=DR1003&LOGIN_METHOD=1&RCN=7f3a",
     }
     assert net.match_request(signatures["NET-S3-01B"]["match"], login)
+    query_pcres = re.findall(r'http\.uri; pcre:"(/\^\[\^\?\]\*\\\?[^"]*)"', portal_rules)
+    assert query_pcres, "缺少限定在首个 ? 之后的 query pcre"
     for value in ("callback=dr1003", "login_method=1", "rcn=", "program_index="):
-        assert re.search(
-            r'content:"' + re.escape(value) + r'";\s*nocase;', portal_rules, re.I
+        assert any(
+            ("(?=[^#]*" + value + ")") in body and body.endswith("/i")
+            for body in query_pcres
         ), value
+    assert not re.search(
+        r'http\.uri;\s*content:"(?:callback=|login_method=|rcn=|program_index=)', portal_rules, re.I
+    ), "query 约束不能再挂在整条 http.uri 的 content 上（path 里有同文本会误中）"
+    assert re.search(r'http\.uri; pcre:"/\^\[\^\?\]\*\\\?\(\?=[^"]+/i"', portal_rules), "query pcre 必须带 /i"
 
     # 4) evaluate_tls 的 browser_ua 改 casefold：小写 UA + python-ssl 指纹被标记
     baseline = ja3_mod.load_baseline()

@@ -3303,6 +3303,61 @@ function probeWith(fetchImpl) {
       });
     }
 
+    console.log('\n[review10 extension-mobile-1：classify 非凭据失败门改用完整结论短语表]');
+    {
+      // 与后端 test_review9_g1.py 同输入的三条对照：旧式 ASP/JSP 门户登录表单的静态
+      // 标签「验证码：」与页脚「若未跳转请刷新」不得否决原文提示语里的「密码错误」终态
+      // （此前宽泛单词表「验证码」「跳转」「刷新」会把它们误判成非终态 failed）。
+      const captchaLabelAlert = '<html><body><form>'
+        + "<div>验证码：<input name='code'></div>"
+        + '<div>若页面未跳转请刷新</div>'
+        + "<input type='text' name='username'>"
+        + "<input type='password' name='upass'>"
+        + "</form><script>alert('密码错误');history.back();</script></body></html>";
+      const labelAlert = probeApi.classify(captchaLabelAlert, 200, 'http://10.0.0.1/login.asp');
+      check("验证码标签 + 页脚「若未跳转请刷新」+ alert('密码错误') → failed terminal", () => {
+        eq(labelAlert.state, 'failed', 'state');
+        eq(labelAlert.terminal, true, 'terminal');
+      });
+
+      const captchaLabelMsg = '<html><body><div>验证码：'
+        + "<input name='code'></div>"
+        + '用户名 密码 登录<script>var data={"code":1,"msg":"密码错误"};</script>'
+        + '</body></html>';
+      const labelMsg = probeApi.classify(captchaLabelMsg, 200, 'http://10.0.0.1/login');
+      check("验证码标签 + msg:'密码错误' → failed terminal", () => {
+        eq(labelMsg.state, 'failed', 'state');
+        eq(labelMsg.terminal, true, 'terminal');
+      });
+
+      const captchaLabelLayer = '<html><body><form><div>验证码：'
+        + "<input name='code'></div>"
+        + "<input type='password' name='upass'></form>"
+        + "<script>layer.msg('密码错误');</script></body></html>";
+      const labelLayer = probeApi.classify(captchaLabelLayer, 200, 'http://10.0.0.1/login');
+      check("验证码标签 + layer.msg('密码错误') → failed terminal", () => {
+        eq(labelLayer.state, 'failed', 'state');
+        eq(labelLayer.terminal, true, 'terminal');
+      });
+
+      // 回归锁：完整结论短语仍否决原文 prompt 上下文里的「密码错误」。
+      const phraseCaptcha = '<html><body><div>验证码错误，请重试</div>'
+        + '<script>var msg="密码错误";</script></body></html>';
+      const phraseCaptchaResp = probeApi.classify(phraseCaptcha, 200, 'http://10.0.0.1/eportal/index.jsp');
+      check('完整短语「验证码错误」仍 terminal=false（否决原文 msg 的「密码错误」）', () => {
+        eq(phraseCaptchaResp.state, 'failed', 'state');
+        eq(phraseCaptchaResp.terminal, false, 'terminal');
+      });
+
+      const phraseBusy = '<html><body><div>系统繁忙，请稍后再试</div>'
+        + '<script>var errMap={1:"密码错误"};</script></body></html>';
+      const phraseBusyResp = probeApi.classify(phraseBusy, 200, 'http://10.0.0.1/eportal/index.jsp');
+      check('完整短语「系统繁忙」仍 terminal=false', () => {
+        eq(phraseBusyResp.state, 'failed', 'state');
+        eq(phraseBusyResp.terminal, false, 'terminal');
+      });
+    }
+
     console.log('\n[extension-mobile-2：probeOnce 规范化比较 URL（大写主机名 / 显式默认端口）]');
     {
       const probeNormalized = (configuredUrl) => {

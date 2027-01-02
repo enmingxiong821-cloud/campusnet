@@ -134,56 +134,48 @@ def _deleted_account_mask_map(store: Any) -> dict[str, str]:
 def _fallback_mask_map_from_db() -> dict[str, str]:
     """store 不可用（CLI 在数据库打不开时传 store=None）时的只读兜底（审查 security-surface-3）。
 
-    直接从默认库文件以只读 URI 读账号 name/username 与删号 tombstone；打不开 /
-    读不出就返回空表，绝不在排查包路径上新建或改写库文件。
+    复用 storage._open_readonly 读默认库文件里账号 name/username 与删号
+    tombstone（审查 review10 storage-config-2：裸 mode=ro 会在数据目录新建
+    -shm/-wal，只读介质上直接读失败）；打不开 / 读不出就返回空表，绝不在排查
+    包路径上新建或改写库文件。
     """
     try:
         from .paths import db_path as default_db_path
+        from .storage import _DELETED_ALIASES_KEY, _open_readonly
 
         db = Path(default_db_path())
         if not db.is_file():
             return {}
-        uri = db.resolve().as_uri() + "?mode=ro"
-        conn = sqlite3.connect(uri, uri=True, timeout=2)
-    except Exception:  # noqa: BLE001 - 兜底读不到就按无映射处理
-        return {}
-    try:
-        from .storage import _DELETED_ALIASES_KEY
-
-        mapping: dict[str, str] = {}
-        try:
-            rows = conn.execute("SELECT name, username FROM accounts").fetchall()
-        except sqlite3.Error:
-            rows = []
-        for row in rows:
-            for raw in row:
-                text = str(raw or "")
-                if len(text) >= 2:
-                    mapping.setdefault(text, _mask_username(text))
-        try:
-            alias_row = conn.execute(
-                "SELECT value FROM settings WHERE key = ?", (_DELETED_ALIASES_KEY,)
-            ).fetchone()
-        except sqlite3.Error:
-            alias_row = None
-        if alias_row is not None:
+        with _open_readonly(db) as conn:
+            mapping: dict[str, str] = {}
             try:
-                parsed = json.loads(alias_row[0])
-            except (TypeError, ValueError):
-                parsed = None
-            if isinstance(parsed, list):
-                for item in parsed:
-                    text = str(item or "")
+                rows = conn.execute("SELECT name, username FROM accounts").fetchall()
+            except sqlite3.Error:
+                rows = []
+            for row in rows:
+                for raw in row:
+                    text = str(raw or "")
                     if len(text) >= 2:
                         mapping.setdefault(text, _mask_username(text))
-        return mapping
-    except Exception:  # noqa: BLE001
+            try:
+                alias_row = conn.execute(
+                    "SELECT value FROM settings WHERE key = ?", (_DELETED_ALIASES_KEY,)
+                ).fetchone()
+            except sqlite3.Error:
+                alias_row = None
+            if alias_row is not None:
+                try:
+                    parsed = json.loads(alias_row[0])
+                except (TypeError, ValueError):
+                    parsed = None
+                if isinstance(parsed, list):
+                    for item in parsed:
+                        text = str(item or "")
+                        if len(text) >= 2:
+                            mapping.setdefault(text, _mask_username(text))
+            return mapping
+    except Exception:  # noqa: BLE001 - 兜底读不到就按无映射处理
         return {}
-    finally:
-        try:
-            conn.close()
-        except Exception:  # noqa: BLE001
-            pass
 
 
 _URL_RE = re.compile(r"https?://[^\s<>\"']+")

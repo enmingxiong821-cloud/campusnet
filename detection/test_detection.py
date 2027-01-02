@@ -588,7 +588,7 @@ def test_portal_rules_content_matches_signatures() -> None:
             ):
                 constraint_values.extend(str(v) for v in (s["match"].get(key) or []))
         # 审查 detection-audit-8：路径约束改写到 pcre 里（\/ 与 \. 转义），对齐比较按
-        # 反转义后的文本查值；content 子串只用于 query/body。
+        # 反转义后的文本查值；content 子串只用于 body（query 走锚定 pcre，见下方 audit-4）。
         normalized_text = text.replace("\\/", "/").replace("\\.", ".").casefold()
         for value in constraint_values:
             assert value.casefold() in normalized_text, (fam, value)
@@ -616,8 +616,11 @@ def test_portal_rules_content_matches_signatures() -> None:
         # Sigma/Python 命中而 Suricata 漏告警
         assert r'http.user_agent; pcre:"/(Chrome|Firefox|Edg)\//i"' in text
 
-    # 审查 detection-audit-13：query content 必须带 nocase（Python query_contains_* 与
-    # Sigma query|contains 都是 casefold），path content 保持大小写敏感与 Python 一致。
+    # 审查 detection-audit-4（review10）：query 约束必须限定在首个 ? 之后（http.uri 是
+    # path+query，无边界 content 会被 path 里内嵌的查询串文本命中），且大小写口径与
+    # Python query_contains_* / Sigma query|contains 的 casefold 一致——统一写成
+    # http.uri; pcre:"/^[^?]*\?(?=[^#]*V1)(?=[^#]*V2)/i"。
+    # 同时 http.method 的 content 必须带 nocase（Python str.upper / Sigma casefold 均大小写不敏感）。
     for fam in ("NET-S3-01", "NET-S3-02", "NET-S3-03", "NET-S3-05", "NET-S3-06"):
         text = "\n".join(rule_lines[fam])
         query_values = [
@@ -627,10 +630,23 @@ def test_portal_rules_content_matches_signatures() -> None:
             for v in (s["match"].get(key) or [])
         ]
         assert query_values, fam
+        query_pcres = re.findall(
+            r'http\.uri;\s*pcre:"/\^\[\^\?\]\*\\\?((?:\(\?=\[\^#\]\*[^)]*\))+)/i"',
+            text,
+        )
+        assert query_pcres, fam
+        joined = "".join(query_pcres).casefold()
         for value in query_values:
-            assert re.search(
-                r'content:"' + re.escape(value) + r'";\s*nocase;', text, re.I
-            ), (fam, value)
+            assert f"(?=[^#]*{value.casefold()})" in joined, (fam, value)
+        # query 键不得再以无边界 content 出现在 http.uri 上
+        assert "http.uri; content:" not in text, fam
+        # http.method 的 content 一律 nocase
+        methods = list(
+            re.finditer(r'http\.method;\s*content:"[A-Z]+";(\s*nocase;)?', text)
+        )
+        assert methods, fam
+        for m in methods:
+            assert m.group(1), (fam, m.group(0))
 
     # 审查 detection-audit-12：Sigma DET-S3-* / DET-S2-02 各 selection 的关键约束
     # （method / path / query / body / UA / host / accept_encoding）必须与对应 NET-*
@@ -1147,6 +1163,45 @@ def test_non_string_selection_names_are_contract_errors_not_typeerror(tmp_path, 
     assert "输入错误" not in err
 
 
+def test_non_string_selection_field_names_are_rule_errors(tmp_path, capsys) -> None:
+    """detection-audit-1（review10）：YAML 把 1:/true:/2026-12-22: 读成非字符串字段名时，
+    validate_rule 记 issue、evaluate_rule 抛 RuleError（不抛 AttributeError），CLI 走 [规则错误]。"""
+    from datetime import date
+
+    for key in (1, True, date(2026, 12, 22)):
+        rule = _base_rule(detection={"selection": {key: "x"}, "condition": "selection"})
+        issues = sigma_lite.validate_rule(rule)
+        assert any("字段名必须是字符串" in m for m in issues), (key, issues)
+        assert not any("'int' object has no attribute" in m for m in issues), (key, issues)
+    # 空串 / 纯空白字段名同样在校验阶段拦下
+    for key in ("", "   "):
+        rule = _base_rule(detection={"selection": {key: "x"}, "condition": "selection"})
+        issues = sigma_lite.validate_rule(rule)
+        assert any("字段名不能为空" in m for m in issues), (key, issues)
+    # 绕过校验直接求值：坏字段名是 RuleError，不是裸 AttributeError
+    rule = _base_rule(detection={"selection": {1: "x"}, "condition": "selection"})
+    events = [
+        {"logsource": {"category": "web", "product": "proxy"}, "fields": {"Host": "x"}},
+    ]
+    with pytest.raises(sigma_lite.RuleError, match="字段名必须是字符串"):
+        sigma_lite.evaluate_rule(rule, events)
+
+    bad_dir = tmp_path / "field_key_rules"
+    bad_dir.mkdir()
+    (bad_dir / "bad.yml").write_text(
+        "id: T-4\ntitle: t\ndescription: d\nlogsource:\n  category: web\n"
+        "detection:\n  selection:\n    1: x\n  condition: selection\n"
+        "level: low\ntags: [attack.t1071.001]\nfalsepositives: [none]\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(sigma_lite.RuleError, match="字段名必须是字符串"):
+        sigma_lite.load_rule(bad_dir / "bad.yml")
+    assert sig.main(["--rules", str(bad_dir)]) == 2
+    err = capsys.readouterr().err
+    assert "规则错误" in err and "字段名必须是字符串" in err
+    assert "输入错误" not in err
+
+
 def test_load_events_rejects_bad_logsource_fields_and_expect(tmp_path) -> None:
     """detection-audit-2：logsource/fields 非对象、expect 非字符串数组抛 ValueError。"""
     bad_events = [
@@ -1553,8 +1608,20 @@ def _pcres_after(line: str, keyword: str) -> list[re.Pattern[str]]:
     return out
 
 
+def _uri_path_pcres(line: str) -> list[re.Pattern[str]]:
+    """只取 http.uri 上的路径 pcre；detection-audit-4 新增的 query pcre 以 ^[^?]*\\? 锚定，排除。"""
+    return [
+        p for p in _pcres_after(line, "http.uri")
+        if not p.pattern.startswith("^[^?]*\\?")
+    ]
+
+
 def test_portal_rules_anchor_host_and_path_boundaries() -> None:
-    """detection-audit-8：host 精确锚定 + 路径按 (?|$) 边界锚定，与 Python 签名同判定。"""
+    """detection-audit-8：host 精确锚定 + 路径按 (?|$) 边界锚定，与 Python 签名同判定。
+
+    detection-audit-5（review10）：家族循环覆盖 NET-S3-* 全家族（补上 review9 新增的
+    NET-S3-06），路径 pcre 边界与 content-vs-path 断言不再漏掉 ACSetting 规则。
+    """
     signatures = json.loads(net.SIGNATURES.read_text(encoding="utf-8"))["signatures"]
     by_id = {s["id"]: s for s in signatures}
     by_family: dict[str, list[str]] = {}
@@ -1575,10 +1642,10 @@ def test_portal_rules_anchor_host_and_path_boundaries() -> None:
             assert not net.match_request({"host": hosts}, {"host": approx})
     assert net.match_request({"host": hosts}, {"host": hosts[0].upper()})
 
-    # 2) NET-S3-* 的路径 pcre 与 Python path_suffix endswith 同判定（边界 (?|$) + 不跨查询串）
-    for fam in ("NET-S3-01", "NET-S3-02", "NET-S3-03", "NET-S3-04", "NET-S3-05"):
+    # 2) NET-S3-* 全家族的路径 pcre 与 Python path_suffix endswith 同判定（边界 (?|$) + 不跨查询串）
+    for fam in ("NET-S3-01", "NET-S3-02", "NET-S3-03", "NET-S3-04", "NET-S3-05", "NET-S3-06"):
         lines = by_family[fam]
-        uri_pcres = [p for ln in lines for p in _pcres_after(ln, "http.uri")]
+        uri_pcres = [p for ln in lines for p in _uri_path_pcres(ln)]
         assert uri_pcres, fam
         suffixes = sorted({
             str(value)
@@ -1616,3 +1683,175 @@ def test_portal_rules_anchor_host_and_path_boundaries() -> None:
                 assert not net.match_request(
                     {"path_suffix": suffixes}, {"path": uri.split("?", 1)[0]}
                 )
+
+    # NET-S3-06 的 /eportal/ 后缀：带查询串正例 /eportal/?c=ACSetting&a=Login 命中，
+    # 无边界/大小写变体不命中（与 Python path_suffix endswith 同判定）
+    s306_pcres = [p for ln in by_family["NET-S3-06"] for p in _uri_path_pcres(ln)]
+    assert s306_pcres
+    assert any(p.search("/eportal/?c=ACSetting&a=Login") for p in s306_pcres)
+    assert net.match_request({"path_suffix": ["/eportal/"]}, {"path": "/eportal/"})
+    for bad_path in ("/eportal/X", "/eportal", "/eportal?c=ACSetting&a=Login", "/EPORTAL/"):
+        py_match = bad_path.endswith("/eportal/")
+        assert net.match_request({"path_suffix": ["/eportal/"]}, {"path": bad_path}) == py_match
+        # path 上的 pcre 只看 ? 之前；/eportal?c=... 的 path 是 /eportal（不以 /eportal/ 结尾）
+        assert any(p.search(bad_path) for p in s306_pcres) == py_match, bad_path
+
+
+def _suricata_rule_clauses(line: str) -> list[tuple[str, str, str, bool]]:
+    """极简 Suricata 子句解析：返回 (kind, buffer, value, flag) 列表。
+
+    只支持 portal.rules 用到的 content / pcre 形式，用于在 pytest 里离线模拟
+    Suricata 的 http.* 缓冲区匹配（content 默认大小写敏感、nocase 折叠；pcre 按 /i）。
+    """
+    body = line.split("(", 1)[1]
+    clauses = [c.strip() for c in body.split(";")]
+    checks: list[tuple[str, str, str, bool]] = []
+    current = ""
+    idx = 0
+    while idx < len(clauses):
+        clause = clauses[idx]
+        if (
+            not clause
+            or clause.startswith(("msg:", "flow:", "classtype:", "metadata:", "sid:", "rev:"))
+            or clause.endswith(")")
+        ):
+            idx += 1
+            continue
+        if re.fullmatch(r"http\.[a-z_]+", clause):
+            current = clause
+            idx += 1
+            continue
+        content_match = re.fullmatch(r'content:"([^"]*)"', clause)
+        if content_match:
+            nocase = idx + 1 < len(clauses) and clauses[idx + 1].strip() == "nocase"
+            if nocase:
+                idx += 1
+            checks.append(("content", current, content_match.group(1), nocase))
+            idx += 1
+            continue
+        pcre_match = re.fullmatch(r'pcre:"/(.*)/([a-z]*)"', clause)
+        if pcre_match:
+            checks.append(
+                ("pcre", current, pcre_match.group(1), "i" in pcre_match.group(2))
+            )
+            idx += 1
+            continue
+        raise AssertionError(f"未支持的 Suricata 子句：{clause!r}")
+    return checks
+
+
+def _suricata_matches(line: str, request: dict) -> bool:
+    path = str(request.get("path", ""))
+    query = str(request.get("query", ""))
+    headers = {str(k).lower(): str(v) for k, v in (request.get("headers") or {}).items()}
+    buffers = {
+        "http.method": str(request.get("method", "")),
+        "http.uri": path + ("?" + query if query else ""),
+        "http.host": str(request.get("host", "")),
+        "http.user_agent": str(request.get("user_agent") or headers.get("user-agent", "")),
+        "http.accept_enc": str(
+            request.get("accept_encoding") or headers.get("accept-encoding", "")
+        ),
+        "http.request_body": str(request.get("body", "")),
+    }
+    for kind, buffer, value, flag in _suricata_rule_clauses(line):
+        actual = buffers[buffer]
+        if kind == "content":
+            if flag:
+                if value.casefold() not in actual.casefold():
+                    return False
+            elif value not in actual:
+                return False
+        else:
+            flags = re.I if flag else 0
+            if not re.search(value.replace(r"\/", "/"), actual, flags):
+                return False
+    return True
+
+
+def test_portal_rules_query_limited_after_question_mark_and_method_nocase() -> None:
+    """detection-audit-4（review10）：query 约束只看首个 ? 之后、method 大小写不敏感，
+    与 Python match_request / Sigma 规则同判定。
+
+    旧实现 query 键写成 http.uri 的无边界 content：path 里内嵌查询串文本即可让 Suricata
+    单独告警（Python/Sigma 不命中）；http.method content 无 nocase：小写 get 时 Suricata
+    漏报（Python/Sigma 命中）。
+    """
+    rules = {r["id"]: r for r in sigma_lite.load_rules(sig.DEFAULT_RULES)}
+    signatures = json.loads(net.SIGNATURES.read_text(encoding="utf-8"))["signatures"]
+    by_family: dict[str, list[str]] = {}
+    for line in _portal_rule_lines():
+        family = re.search(r'msg:"DET (NET-S\d-\d+)', line).group(1)
+        by_family.setdefault(family, []).append(line)
+
+    def suri_family_hits(request: dict) -> set[str]:
+        return {
+            family
+            for family, lines in by_family.items()
+            if any(_suricata_matches(line, request) for line in lines)
+        }
+
+    logsource = {"category": "web", "product": "proxy"}
+
+    # 1) 查询串文本塞进 path、query 为空：Python / Sigma / Suricata-emu 都不命中
+    sneaky = {
+        "method": "POST",
+        "host": "portal.example",
+        "path": "/callback=dr1003&login_method=1&rcn=/eportal/portal/login",
+        "query": "",
+        "body": "user_account=a&rcn=x",
+        "user_agent": "Mozilla/5.0 Chrome/120",
+        "accept_encoding": "identity",
+    }
+    assert not any(net.match_request(s["match"], sneaky) for s in signatures)
+    assert sigma_lite.evaluate_rule(rules["DET-S3-01"], [
+        {"logsource": logsource, "fields": sneaky}
+    ]) == set()
+    assert suri_family_hits(sneaky) == set(), suri_family_hits(sneaky)
+
+    # 2) 同样查询串文本在 path、但 query 是非空无关串：仍不命中（锚定到首个 ? 之后）
+    sneaky_q = dict(sneaky, query="x=1")
+    assert "NET-S3-01" not in suri_family_hits(sneaky_q), suri_family_hits(sneaky_q)
+
+    # 3) 小写 method：Python / Sigma / Suricata-emu 都命中
+    probe = {
+        "method": "get",
+        "host": "connectivitycheck.gstatic.com",
+        "path": "/generate_204",
+        "query": "",
+        "user_agent": "Mozilla/5.0 (X11) Chrome/120.0",
+        "accept_encoding": "gzip, deflate",
+    }
+    assert net.match_request(
+        next(s for s in signatures if s["id"] == "NET-S2-01")["match"], probe
+    )
+    assert sigma_lite.evaluate_rule(rules["DET-S2-02"], [
+        {"logsource": logsource, "fields": probe}
+    ]) == {0}
+    assert "NET-S2-01" in suri_family_hits(probe), suri_family_hits(probe)
+
+    login = {
+        "method": "post",
+        "host": "10.0.0.1",
+        "path": "/eportal/portal/login",
+        "query": "callback=dr1003&login_method=1&rcn=x",
+        "body": "user_account=a&rcn=x",
+        "user_agent": "Mozilla/5.0 Chrome/120",
+        "accept_encoding": "gzip, deflate",
+    }
+    assert sigma_lite.evaluate_rule(rules["DET-S3-01"], [
+        {"logsource": logsource, "fields": login}
+    ]) == {0}
+    assert {"NET-S3-01", "NET-S3-04"} <= suri_family_hits(login), suri_family_hits(login)
+
+    # 4) 现有全部 HTTP 夹具：Suricata-emu 家族集合与 Python 命中家族集合一致
+    for row in net.load_jsonl(net.HTTP_FIXTURES):
+        request = row["request"]
+        py_fams = {
+            re.sub(r"[A-Z]$", "", s["id"])
+            for s in signatures
+            if net.match_request(s["match"], request)
+        }
+        assert suri_family_hits(request) == py_fams, (
+            row.get("_case"), suri_family_hits(request), py_fams
+        )

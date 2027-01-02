@@ -80,7 +80,10 @@ MANUAL_REQUIRED = (
 )
 PLACEHOLDER = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}")
 PLATFORM_TOKENS = {"windows", "win32", "linux", "darwin", "macos", "posix", "any"}
-BAD_STATUSES = ("FAIL", "INCONCLUSIVE", "ERROR")
+# 审查 detection-audit-3（review10）：evidence 条目的 status 只认这六种；未知状态
+# （如被外部编辑成 OK）视为形状非法丢弃，不能既进分母又不算未通过。结论段也不再
+# 依赖旧的 BAD_STATUSES 枚举，executed 中非 PASS 一律记未通过。
+VALID_STATUSES = ("PASS", "FAIL", "INCONCLUSIVE", "ERROR", "SKIPPED", "MANUAL")
 SID_RE = re.compile(r"\bS-1-\d+(?:-\d+){2,}\b")
 # 审查 detection-audit-4：用户名段允许空格，必须匹配到下一个路径分隔符为止
 # （旧实现 [^\s] 遇到 `C:\Users\Alice Smith\` 只脱掉 Alice，Smith 原样泄露）。
@@ -227,6 +230,26 @@ class Redactor:
             cfg is False or (isinstance(cfg, dict) and cfg.get("enabled") is False)
         )
         extra = cfg.get("extra") if isinstance(cfg, dict) else None
+        # 审查 detection-audit-2（review10）：extra 形状必须先显式校验——旧实现把
+        # 迭代放在 try 之外，非可迭代值（5/true）抛裸 TypeError 不按配置错误退出 2；
+        # dict / 2 字符串会被当 (pattern, repl) 静默解包安装规则，空正则 '' 还会在
+        # 每个字符间插替换把证据内容改坏。
+        if extra is None:
+            extra = []
+        if not isinstance(extra, list):
+            _config_error(
+                f"目标档案 redact.extra 非法：必须是 [pattern, repl] 列表，收到 {extra!r}"
+            )
+        for item in extra:
+            if (
+                not isinstance(item, (list, tuple))
+                or len(item) != 2
+                or not str(item[0]).strip()
+            ):
+                _config_error(
+                    "目标档案 redact.extra 非法：每项必须是长度 2 的 [pattern, repl]，"
+                    f"且 pattern 非空：{item!r}"
+                )
         hostnames: set[str] = set()
         try:
             hostnames.add(socket.gethostname())
@@ -267,9 +290,8 @@ class Redactor:
         for host in sorted(hostnames):
             if host and len(host) >= 3:
                 self.patterns.append((re.compile(re.escape(host), re.I), "<HOST>"))
-        for item in extra or []:
+        for pattern, repl in extra:
             try:
-                pattern, repl = item
                 compiled = re.compile(str(pattern))
                 repl_text = str(repl)
                 # 审查 detection-audit-5（review7）：替换模板（如 \9 引用不存在的分组）
@@ -278,7 +300,9 @@ class Redactor:
                 # CPython 抛的是 IndexError（不是 re.error），同样要拦成配置错误。
                 compiled.sub(repl_text, "")
             except (TypeError, ValueError, re.error, IndexError) as exc:
-                _config_error(f"目标档案 redact.extra 非法：{item!r} ({exc})")
+                _config_error(
+                    f"目标档案 redact.extra 非法：{[pattern, repl]!r} ({exc})"
+                )
             self.patterns.append((compiled, repl_text))
 
     def __call__(self, text: str) -> str:
@@ -296,10 +320,15 @@ class Redactor:
 
 
 def _valid_evidence_entry(entry) -> bool:
-    """审查 detection-audit-6：evidence 条目必须是含字符串 status/note 的对象。"""
+    """审查 detection-audit-6：evidence 条目必须是含字符串 status/note 的对象。
+
+    审查 detection-audit-3（review10）：status 限定 VALID_STATUSES 白名单，未知状态
+    （如 OK / 拼错）视为形状非法丢弃；旧实现只查 str，未知状态计入分母却不算未通过，
+    结论输出「PASS 1/2、未通过：无」并退出 0。
+    """
     return (
         isinstance(entry, dict)
-        and isinstance(entry.get("status"), str)
+        and entry.get("status") in VALID_STATUSES
         and isinstance(entry.get("note"), str)
     )
 
@@ -1169,7 +1198,10 @@ def main(argv: list[str] | None = None) -> int:
             )
             print(f"[结论] 未执行任何自动检查项（SKIPPED {len(skipped)}）")
             return 2
-        bad = [cid for cid in executed if statuses[cid] in BAD_STATUSES]
+        # 审查 detection-audit-3（review10）：executed 里除 PASS 外一律记为未通过，
+        # 不再依赖 BAD_STATUSES 枚举——白名单外的状态已被 _valid_evidence_entry 丢弃，
+        # 仍可能出现非 PASS 状态（FAIL/INCONCLUSIVE/ERROR/MANUAL），漏算就是门禁漏判。
+        bad = [cid for cid in executed if statuses[cid] != "PASS"]
         passed = sum(1 for cid in executed if statuses[cid] == "PASS")
         suffix = f"（SKIPPED {len(skipped)}）" if skipped else ""
         print(f"[结论] PASS {passed}/{len(executed)}，未通过：{bad or '无'}{suffix}")

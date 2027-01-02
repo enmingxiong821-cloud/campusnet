@@ -433,11 +433,11 @@ python utils/run.py serve
 | 恢复默认 | `tune --restore`；`POST /api/speed/fix {confirm:true, restore:true}` | TCP 参数回 default、删除写过的注册表值、无线节能回 1；DNS 只恢复 `tune --fix --dns` 记录且有备份的那张网卡（从未跑过 `--dns` 时不碰任何 DNS），不再把所有网卡一起清成 DHCP；`--max` 同时删除低延迟注册表值、把网卡高级属性重置回驱动默认（`Reset-NetAdapterAdvancedProperty`），并恢复网卡电源管理、pacing 与 SYN 重试次数 |
 | 多网卡多拨 | `add --iface`；`bind`；`GET/POST/PUT /api/accounts`；`GET /api/network/interfaces` | 账号可绑定网卡名（精确 / 子串）或本机 IPv4；HTTP 系登录（http / srun / drcom / ruijie）、探活、SRUN 的 `ip` 参数、手动登录与注销全部从该网卡的源地址发出（urllib `source_address`），一块网卡一个账号互不顶号；浏览器登录与 PPPoE/802.1X 不走这条链路；网卡解析失败直接判 `failed` 并跳过登录，绝不退回默认路由；留空行为与旧版完全一致；schema v9 新增 `accounts.interface`，控制台账号表单带网卡下拉、列表显示绑定 |
 | 自动识别登录 | `login_mode=auto`；`add --login-mode auto`；控制台登录方式选「自动识别」 | 打开门户页按 profiles + 正文特征识别厂商，候选顺序（最多 3 个）逐个尝试：srun / ruijie / eportal / drcom / http，命中即停；凭据被拒（terminal）立即停手；按规则自动采用建议的密码编码；注销同理按 URL 特征挑协议并退回通用注销；CLI `--option KEY=VALUE`（可重复）任意注入附加字段（如 Dr.COM 旧版 `R1/R3/para`），优先于 `--extra` |
-| 经典 ePortal（ACSetting） | `login-mode eportal`；profile `eportal-acsetting` | 旧一代 Dr.COM / 华为 AC：`POST {origin}/eportal/?c=ACSetting&a=Login&wlanuserip=…&mac=…`，表单 `DDDDD/upass/R1/R2/R3/R6/para/0MKKey`（`R1/R3/para` 可用 `--option` 覆盖）；`Msg=00` 成功、`msga` 为原因；门户地址未写端口时按 80 → 801 → 803 依次尝试；`discover`/`auto` 命中 `acsetting`/`DDDDD` 时建议 `eportal` |
+| 经典 ePortal（ACSetting） | `login_mode=eportal`；profile `eportal-acsetting` | 旧一代 Dr.COM / 华为 AC：`POST {origin}/eportal/?c=ACSetting&a=Login&wlanuserip=…&mac=…`，表单 `DDDDD/upass/R1/R2/R3/R6/para/0MKKey`（`R1/R3/para` 可用 `--option` 覆盖）；`Msg=00` 成功、`msga` 为原因；门户地址未写端口时按 80 → 801 → 803 依次尝试；`discover`/`auto` 命中 `acsetting`/`DDDDD` 时建议 `eportal` |
 | 暂停时段 | 设置项 `quiet_hours`；控制台「暂停时段」输入框 | 形如 `23:30-07:00`（可跨午夜）；窗口内掉线只探活不自动登录，状态记 unknown 不计失败，一天一条事件；窗口结束自动恢复；`--force-login` 与手动登录不受限制；`PUT /api/settings` 校验格式 |
-| Dr.COM 旧版兼容 | `login-mode drcom` | 取不到 `loadConfig` 的 `rcn` 令牌时不再直接判死：按旧版 ePortal JSONP 直接请求 `portal/login`（不带 rcn 参数），响应判定沿用 `result/ret_code/msg`；`detail` 标注 `rcn=yes/no` |
-| SRUN 页面提示嗅探 | `login-mode srun` | 抓门户页解析 `CONFIG.ip` 时顺带记录 `ac_id` 与 `enc`（`srun_*`，15 秒 TTL 进程内缓存）；`ac_id` 优先级：附加字段 > URL 查询串 > 页面 > 默认 1；`enc` 优先级：附加字段 > 页面 > `srun_bx1` |
-| 302 跳转参数抓取（ePortal） | `login-mode eportal`；自动模式 | 探活被 302 到门户时从跳转地址查询串抓 `wlanuserip/wlanacip/wlanacname/mac`（`userip` 也映射到 `wlanuserip`），按「精确地址 → 去查询串 → origin」三级索引缓存 15 秒并按绑定源地址隔离（不同网卡账号互不串）；`eportal` 登录自动带入，`--option` / 附加字段覆盖（显式 `ip` / `user_ip` 会盖掉抓到的 `wlanuserip`）；解决网关报「源IP与重定向地址中用户IP不一致」 |
+| Dr.COM 旧版兼容 | `login_mode=drcom` | 取不到 `loadConfig` 的 `rcn` 令牌时不再直接判死：按旧版 ePortal JSONP 直接请求 `portal/login`（不带 rcn 参数），响应判定沿用 `result/ret_code/msg`；`detail` 标注 `rcn=yes/no` |
+| SRUN 页面提示嗅探 | `login_mode=srun` | 抓门户页解析 `CONFIG.ip` 时顺带记录 `ac_id` 与 `enc`（`srun_*`，15 秒 TTL 进程内缓存）；`ac_id` 优先级：附加字段 > URL 查询串 > 页面 > 默认 1；`enc` 优先级：附加字段 > 页面 > `srun_bx1` |
+| 302 跳转参数抓取（ePortal） | `login_mode=eportal`；自动模式 | 探活被 302 到门户时从跳转地址查询串抓 `wlanuserip/wlanacip/wlanacname/mac`（`userip` 也映射到 `wlanuserip`），按「精确地址 → 去查询串 → origin」三级索引缓存 15 秒并按绑定源地址隔离（不同网卡账号互不串）；`eportal` 登录自动带入，`--option` / 附加字段覆盖（显式 `ip` / `user_ip` 会盖掉抓到的 `wlanuserip`）；解决网关报「源IP与重定向地址中用户IP不一致」 |
 | Captive Portal API（RFC 8908） | 附加字段 `captive_api=URL`；CLI `capport --url URL` | 监控先 GET 该 API（`Accept: application/captive+json`）：`captive=false` 直接判在线不探活（仍按 `session_keepalive` 周期保活）；`captive=true` 直接按掉线登录，`user-portal-url` 在账号没填门户或开了 `capport_prefer_user_url` 时替代门户地址，其查询串里的 `wlanuserip/wlanacip/wlanacname/mac` 也会记给 ePortal；API 不可用回退普通探活；`--force-login` 不走捷径；`--option capport_insecure=1` 接受自签 HTTPS；DHCP option 114 原始报文仍需抓包/管理员权限，地址用附加字段显式给出 |
 | 多网络方案匹配 | 附加字段 `match_ssid` / `match_gateway` | 按当前 Wi-Fi SSID（关键字，只按逗号分隔——SSID 可带空格；不区分大小写）与默认网关（CIDR 或前缀，逗号分隔）匹配账号；网关取通向门户的默认路由（按绑定网卡 IPv4 / 门户路由出口定位，跳过 Clash/Mihomo TUN 的 198.18.0.0/15 虚拟网关）；两类都配按 AND；不匹配当前网络的账号在网卡解析前就跳过（不探活不登录），状态记 unknown（`skipped=true`，不参与「连通未确认」升级），同一网络状态只写一条事件；配了 `wifi_auto_connect` 时先连回校园网再匹配；`--force-login` 不受限 |
 | 空闲超时阶梯探测 | CLI `idle-probe --account ID` | 「等 N 秒 → 探活」阶梯（默认 1800 起、每轮 +900、上限 10800，`--factor` 可改乘数；`--start` 不能大于 `--max-wait`），测出会话空闲多久掉线并打印区间（如 `1800~2700 秒`），用于设置 `session_keepalive_interval`；只读探活、不发登录请求，绑定网卡的账号也从该网卡探活；测之前先停掉后台监控（它每轮探活会刷新会话） |
@@ -534,21 +534,33 @@ python utils/run.py discover
 
 ```
 探活状态: redirected (HTTP 302 -> http://10.0.0.1/eportal/portal/login)
+跳转到门户: http://10.0.0.1/eportal/portal/login
 
-找到 3 个门户候选：
+找到 1 个门户候选：
 
-[1] Dr.COM / 深澜  HTTP 200
+[1] Dr.COM  HTTP 200
     地址   : http://10.0.0.1/eportal/portal/login
-    标题   : Dr.COM 认证系统
+    标题   : Dr.COM 认证系统 - 深澜网络
     账号框 : DDDDD
     密码框 : upass
-    提交路径: /eportal/portal/login/
-    建议方式: login_mode=http password_mode=base64
-    隐藏域 : 0MKKey, user_ip, user_mac
+    提交路径: /eportal/portal/login
+    建议方式: login_mode=drcom password_mode=base64
+    隐藏域 : user_ip, user_mac, 0MKKey
 
-一键建号命令（用最佳候选）：
-  python utils/run.py add --name 我的校园网 ...
+一键建号命令（用最佳候选，参数已写入 C:\Users\<你>\AppData\Local\Temp\campusnet-add-args.json）
+在 cmd 或 PowerShell 中粘贴这一行执行：
+  python "C:\Users\<你>\AppData\Local\Temp\campusnet-add.py"
+脚本里的参数（仅作查看；不要手动拼成命令行）：
+  add --name 我的校园网 --portal ... --username '<学号>' --password '<密码>' --password-mode base64 --login-mode drcom ...
 ```
+
+示例里的厂商名取自 `project/backend/campusnet/profiles/*.json` 的 `name`（Dr.COM 规则就是
+`Dr.COM`，门户页面标题里才带「深澜网络」），`建议方式` 的 `login_mode` 取自同一规则的
+`login_mode`（Dr.COM → `drcom`）。Windows 下 `discover` 不再直接打印整行
+`python utils/run.py add ...`（门户可控的字段名 / 隐藏域值进命令行不安全），而是把参数写进
+`%TEMP%\campusnet-add-args.json`、在同目录生成固定内容的驱动脚本 `campusnet-add.py`，
+只打印一条只含固定路径的执行命令；非 Windows（或 Windows 下写脚本失败）才打印单行
+`python utils/run.py add ...` 形式。
 
 ### 步骤三：建号并验证
 
@@ -635,7 +647,7 @@ XDG autostart、以及没开 systemd 的 WSL 环境，都会被明确标出来�
 | 字段 | 说明 |
 |---|---|
 | 门户地址 | 浏览器打开认证页后的地址 |
-| 登录方式 | `srun` / `eportal` / `drcom` / `ruijie` / `http` / `auto` / `browser` / `manual`；不确定就选 `auto` |
+| 登录方式 | 账号字段 `login_mode`：`srun` / `eportal` / `drcom` / `ruijie` / `http` / `auto` / `browser` / `manual` / `pppoe` / `dot1x`（`pppoe` / `dot1x` 见「802.1X / PPPoE」小节）；不确定就选 `auto` |
 | 绑定网卡 | 可选；网卡名（支持子串）或本机 IPv4。多网卡多拨时一个账号绑一块，留空走默认路由 |
 
 **字段名留空会自动识别**，识别错了再手工指定。

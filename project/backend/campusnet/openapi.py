@@ -39,7 +39,7 @@ _SUMMARIES: dict[tuple[str, str], str] = {
     ("GET", "/api/discover"): "自动发现本网门户与字段",
     ("GET", "/api/progress"): "拉取实时检测进度（增量）",
     ("POST", "/api/accounts/{id}/login"): "手动登录某个账号",
-    ("POST", "/api/accounts/{id}/logout"): "主动注销账号会话（可附 pause_seconds 暂停自动重连）",
+    ("POST", "/api/accounts/{id}/logout"): "主动注销账号会话（可附 pause_seconds 暂停自动重连，0–604800 秒）",
     ("POST", "/api/accounts/{id}/resume"): "清除手动注销的暂停，恢复自动重连",
     ("POST", "/api/check"): "立即检测全部启用账号",
     ("GET", "/api/monitor"): "监控运行状态",
@@ -109,7 +109,10 @@ _BASE_RESPONSES: dict[str, str] = {
     "400": "参数错误（响应体为 JSON {ok:false,error}；含 HTTP/1.1 缺 Host / 重复或非法 Host）",
     "401": "需要控制台令牌",
     "403": "跨来源请求被拒绝",
-    "405": "该路径不支持此 HTTP 方法",
+    # 审查 review10 cli-api-1：路径不存在（含 /api/ 拼错或旧路由）一律 404，
+    # 405 只表示「该路径存在，但不支持此 HTTP 方法」。
+    "404": "路径不存在",
+    "405": "该路径存在，但不支持此 HTTP 方法（路径不存在回 404）",
     "408": "请求体读取超时或连接中断",
     "413": "请求体超过 1 MiB 上限",
     "431": "请求头总字节数超过 64 KiB 上限",
@@ -213,7 +216,11 @@ _EXTRA_RESPONSES: dict[tuple[str, str], dict[str, str]] = {
     ("PUT", "/api/accounts/{id}"): {"404": "账号不存在"},
     ("DELETE", "/api/accounts/{id}"): {"404": "账号不存在"},
     ("POST", "/api/accounts/{id}/login"): {"404": "账号不存在"},
-    ("POST", "/api/accounts/{id}/logout"): {"404": "账号不存在"},
+    # 审查 review10 cli-api-6：pause_seconds 越界（< 0 或 > 604800）回 400，不再静默夹取。
+    ("POST", "/api/accounts/{id}/logout"): {
+        "400": "参数错误（pause_seconds 须为 0–604800 之间的整数）",
+        "404": "账号不存在",
+    },
     ("POST", "/api/accounts/{id}/resume"): {"404": "账号不存在"},
     ("POST", "/api/check"): {"409": "后台检测正在进行中，请稍后再试"},
     ("POST", "/api/bootstart/install"): {"415": "要求 application/json"},

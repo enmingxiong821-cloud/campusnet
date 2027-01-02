@@ -102,6 +102,9 @@ MAX_HEADER_BYTES = 64 * 1024
 NON_LOOPBACK_FIRST_REQUEST_TIMEOUT = 3.0
 NON_LOOPBACK_CONN_BURST = 16
 NON_LOOPBACK_CONN_RATE = 2.0
+# 审查 review10 monitor-concurrency-2：serve() 关闭时等在途请求线程收尾的上限。
+# 超时后不再等（卡死的请求不能永久挡住关闭），但实例锁一定在等待之后才释放。
+SHUTDOWN_HANDLER_DRAIN_TIMEOUT = 35.0
 # 审查 review6 security-core-5：Host 头语法（reg-name 或 [IPv6]，可选 :port）。
 _HOST_HEADER_RE = re.compile(
     r"^(?:\[([0-9A-Fa-f:.]+)\]|([A-Za-z0-9._-]+))(?::([0-9]{1,5}))?$"
@@ -1096,15 +1099,29 @@ class ApiHandler(BaseHTTPRequestHandler):
                         {"ok": False, "error": f"{path} 只支持 {'/'.join(allowed)}"},
                         extra_headers={"Allow": ", ".join(allowed)},
                     )
+                elif path.startswith("/api/"):
+                    # 审查 review10 cli-api-1：不存在的 API 路径回 404（与 GET 同
+                    # 口径），不再拿 405「只支持 GET/HEAD」冒充「方法不对」。
+                    self._send(
+                        HTTPStatus.NOT_FOUND,
+                        {"ok": False, "error": f"找不到 {path}"},
+                    )
                 elif method in ("GET", "HEAD"):
                     self._serve_static(path)
-                else:
+                elif method == "CONNECT" or _static_asset_exists(path):
                     # 审查 fix-regressions-4：静态资源只接受 GET/HEAD；其它方法不能
                     # 落到 _serve_static 拿到 200 静态文件，统一回 JSON 405 + Allow。
+                    # 审查 review10 cli-api-1：非 /api 路径只在静态文件确实存在
+                    # （或 CONNECT 的 authority-form 目标）时才回 405，否则 404。
                     self._send(
                         HTTPStatus.METHOD_NOT_ALLOWED,
                         {"ok": False, "error": f"{path} 只支持 GET/HEAD"},
                         extra_headers={"Allow": "GET, HEAD"},
+                    )
+                else:
+                    self._send(
+                        HTTPStatus.NOT_FOUND,
+                        {"ok": False, "error": f"找不到 {path}"},
                     )
             except (ConnectionError, TimeoutError):
                 # 审查 security-core-1：写出有总时限后，客户端提前断开/慢读超时会在
@@ -1525,6 +1542,13 @@ def routes_actions(
         pause = _strict_int_field(
             payload, "pause_seconds", logout_mod.DEFAULT_PAUSE_SECONDS
         )
+        # 审查 review10 cli-api-6：与 CLI --pause 同口径（越界退 2），API 侧
+        # 越界直接 400，不再 200 接受后静默夹成 0 / 7 天。
+        if not 0 <= pause <= logout_mod.MAX_PAUSE_SECONDS:
+            raise ApiError(
+                HTTPStatus.BAD_REQUEST,
+                f"pause_seconds 必须在 0–{logout_mod.MAX_PAUSE_SECONDS} 之间",
+            )
         monitor = manager.ensure(store)
         # 与后台检测共用按账号互斥锁（审查 P2-28）：注销期间后台轮次不会对同一
         # 账号并发登录/复检。
@@ -1677,9 +1701,12 @@ def routes_monitor(
             # 以前 int("60")→60、int(60.9)→60 静默接受。范围仍按 Monitor._clamp 夹取。
             interval_val = _strict_int_field(payload, "interval", 0)
             new_interval = Monitor._clamp(interval_val)
-        if "headless" in payload:
+        # 审查 review10 cli-api-5：显式 JSON null 视作缺省（不覆盖库中值），与
+        # _strict_int_field / _strict_text_field / PUT /api/settings 同口径；
+        # 旧写法 `"headless" in payload` 会把 null 经 _bool_field 当 false 落库。
+        if payload.get("headless") is not None:
             new_headless = _bool_field(payload, "headless")
-        if "autostart" in payload:
+        if payload.get("autostart") is not None:
             new_autostart = _bool_field(payload, "autostart")
         if new_interval is not None:
             previous_interval = monitor.interval
@@ -1904,12 +1931,13 @@ def _plain_setting_text(value: Any) -> str:
 
     审查 review9 security-core-1 / security-surface-2：既用于按生效 URL 校验
     notify_url，也用于判断一个带前缀的值到底是真密文还是恰好以 v2. 开头的明文。
+    审查 review10 security-surface-2：带封装前缀却解不开（换机/丢密钥/损坏）的
+    值视为不可用，返回空串——不能回退成密文原文，否则它会被当成坏 URL 把之后
+    所有不带 notify_url 的设置保存全部 400 拒掉。
     """
     text = str(value or "").strip()
     if text.startswith(_SECRET_PREFIXES):
-        plain = crypto_mod.deobfuscate(text).strip()
-        if plain:
-            return plain
+        return crypto_mod.deobfuscate(text).strip()
     return text
 
 
@@ -1987,9 +2015,21 @@ def routes_system(
         # 审查 review9 cli-api-2：按「生效 URL」校验——只切 notify_channel=generic
         # 而请求不带 notify_url 时，库中残留的坏 notify_url 会成为生效配置，必须
         # 同样拦下；非 generic 渠道仍不因历史坏值拒保存（保留 review8 修复）。
+        # 审查 review10 security-surface-2：本次请求提交的 notify_url 必须合法
+        # （明文或能解开的回写密文）；请求没带 notify_url 时，库中解不开的存量
+        # 密文经 _plain_setting_text 视为空、不再连带拒掉其它设置的保存，而旧版
+        # 明文坏值仍按生效 URL 拦下（保留 review9 cli-api-2）。
         if channel == "generic":
             if "notify_url" in checked:
-                effective_notify_url = _plain_setting_text(checked["notify_url"])
+                submitted = str(checked["notify_url"] or "").strip()
+                if submitted.startswith(_SECRET_PREFIXES):
+                    # 客户端回写的真密文：解出明文再校验；解不开的伪密文按明文
+                    # 口径交给 is_http_url 判非法（与落库封装分支一致）。
+                    effective_notify_url = (
+                        crypto_mod.deobfuscate(submitted).strip() or submitted
+                    )
+                else:
+                    effective_notify_url = submitted
             else:
                 effective_notify_url = _plain_setting_text(
                     store.get_setting("notify_url", "")
@@ -3228,6 +3268,20 @@ def build_handler(
     return handler_cls
 
 
+def _static_asset_exists(path: str) -> bool:
+    """path 是否对应前端目录里真实存在的静态文件（审查 review10 cli-api-1）。
+
+    与 _serve_static 同一套解析与越界判断；不存在、越界或解析失败都返回 False。
+    """
+    rel = "index.html" if path == "/" else path.lstrip("/")
+    try:
+        target = (FRONTEND_DIR / rel).resolve()
+        target.relative_to(FRONTEND_DIR.resolve())
+    except (OSError, ValueError):
+        return False
+    return target.is_file()
+
+
 def _match_route(
     handler: type[ApiHandler], method: str, path: str
 ) -> tuple[Handler | None, dict[str, str]]:
@@ -3502,17 +3556,33 @@ def _install_dispatch(handler: type[ApiHandler]) -> None:
                         {"ok": False, "error": f"{path} 只支持 {'/'.join(allowed)}"},
                         extra_headers={"Allow": ", ".join(allowed)},
                     )
+                elif path.startswith("/api/"):
+                    # 审查 review10 cli-api-1：不存在的 API 路径（任何方法）一律
+                    # 404「找不到 <path>」，与 GET 同口径；405 只留给「路径存在
+                    # 但方法不对」，不再把拼错端点/旧路由误导成换方法重试。
+                    self._send(
+                        HTTPStatus.NOT_FOUND,
+                        {"ok": False, "error": f"找不到 {path}"},
+                    )
                 elif route_method == "GET":
                     # 审查 fix-regressions-4：只有 GET/HEAD（route_method 已把 HEAD
                     # 映射到 GET）可以取静态资源；旧实现 fn is None 就无条件走
                     # _serve_static，PATCH/TRACE/CONNECT 等新绑定的方法也能拿到
                     # 200 + 静态文件（甚至 TRACE 回 200）。其它方法统一 JSON 405。
                     self._serve_static(path)
-                else:
+                elif method == "CONNECT" or _static_asset_exists(path):
+                    # 审查 review10 cli-api-1：非 /api 路径仅当静态文件确实存在时
+                    # 才回 405「只支持 GET/HEAD」，否则同样是 404。（CONNECT 的目标
+                    # 是 authority-form host:port，不是资源路径，按既有约定始终 405。）
                     self._send(
                         HTTPStatus.METHOD_NOT_ALLOWED,
                         {"ok": False, "error": f"{path} 只支持 GET/HEAD"},
                         extra_headers={"Allow": "GET, HEAD"},
+                    )
+                else:
+                    self._send(
+                        HTTPStatus.NOT_FOUND,
+                        {"ok": False, "error": f"找不到 {path}"},
                     )
             except (ConnectionError, TimeoutError):
                 # 审查 security-core-1：写出有总时限后，客户端提前断开/慢读超时会在
@@ -3673,6 +3743,30 @@ def serve(
     stop_event = threading.Event()
     failover_mod.set_default_stop(stop_event)
     speedup.set_default_stop(stop_event)
+    # 审查 review10 monitor-concurrency-1 / monitor-concurrency-2：serve 创建的
+    # httpd 与在途请求线程登记表要能在异常清理块里访问；关闭流程必须等请求线程
+    # 收尾后才清 set_default_stop 与释放实例锁。
+    httpd: _QuietServer | None = None
+    inflight_handlers: set[threading.Thread] = set()
+    inflight_lock = threading.Lock()
+
+    def _drain_inflight_handlers() -> None:
+        """关闭流程：等在途请求线程收尾（带上限）再放行停止事件/实例锁。"""
+        deadline = time.monotonic() + float(SHUTDOWN_HANDLER_DRAIN_TIMEOUT)
+        current = threading.current_thread()
+        while True:
+            with inflight_lock:
+                alive = [
+                    t
+                    for t in inflight_handlers
+                    if t is not current and t.is_alive()
+                ]
+            if not alive:
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            alive[0].join(remaining)
 
     try:
         try:
@@ -3735,6 +3829,24 @@ def serve(
             print(f"[错误] 端口 {port} 绑定失败：{exc}", file=sys.stderr)
             raise SystemExit(1) from exc
         httpd.daemon_threads = True
+        # 审查 review10 monitor-concurrency-2：daemon 线程让进程可随时退出，但
+        # ThreadingMixIn 因此不 join 它们——包一层 process_request_thread 登记每条
+        # 请求线程，关闭时先在 _drain_inflight_handlers 里等它们收尾再释放实例锁，
+        # 避免在途登录/测速/提速请求与下一次 serve 的监控并发操作同一库与门户。
+        _original_request_thread = getattr(httpd, "process_request_thread", None)
+        if _original_request_thread is not None:
+
+            def _tracked_request_thread(request: Any, client_address: Any) -> None:
+                me = threading.current_thread()
+                with inflight_lock:
+                    inflight_handlers.add(me)
+                try:
+                    _original_request_thread(request, client_address)
+                finally:
+                    with inflight_lock:
+                        inflight_handlers.discard(me)
+
+            httpd.process_request_thread = _tracked_request_thread  # type: ignore[method-assign]
 
         scheme = "http"
         if tls or tls_cert or tls_key:
@@ -3812,9 +3924,14 @@ def serve(
                     try:
                         manager.stop()
                     finally:
-                        failover_mod.set_default_stop(None)
-                        speedup.set_default_stop(None)
-                        lock.release()
+                        # 审查 review10 monitor-concurrency-2：先等在途请求线程
+                        # 收尾，再清 set_default_stop 与释放实例锁。
+                        try:
+                            _drain_inflight_handlers()
+                        finally:
+                            failover_mod.set_default_stop(None)
+                            speedup.set_default_stop(None)
+                            lock.release()
 
             def shutdown() -> None:
                 try:
@@ -3866,13 +3983,31 @@ def serve(
                 try:
                     httpd.server_close()
                 finally:
-                    failover_mod.set_default_stop(None)
-                    speedup.set_default_stop(None)
-                    lock.release()
+                    try:
+                        _drain_inflight_handlers()
+                    finally:
+                        failover_mod.set_default_stop(None)
+                        speedup.set_default_stop(None)
+                        lock.release()
         return httpd
     except BaseException:
+        # 审查 review10 monitor-concurrency-1：启动阶段（manager.start 之后、写
+        # 「服务启动」事件、thread.start 等）抛异常时，正常退出路径的清理一样要做：
+        # 先停已启动的监控线程，再关监听套接字，等在途请求收尾；最后才清
+        # failover/speedup 的默认停止事件并释放实例锁。任何清理失败都不掩盖原始异常。
         stop_event.set()
-        failover_mod.set_default_stop(None)
-        speedup.set_default_stop(None)
-        lock.release()
+        try:
+            if httpd is not None:
+                try:
+                    try:
+                        manager.stop()
+                    finally:
+                        httpd.server_close()
+                except Exception:  # noqa: BLE001 - 清理失败不能掩盖原始异常
+                    pass
+                _drain_inflight_handlers()
+        finally:
+            failover_mod.set_default_stop(None)
+            speedup.set_default_stop(None)
+            lock.release()
         raise

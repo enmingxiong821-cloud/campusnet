@@ -11,8 +11,19 @@ from ..storage import Store
 
 def cmd_events(args: argparse.Namespace) -> int:
     stdout_ready()
+    # 审查 cli-api-3：--limit 以前原样传给 storage.list_events，被它的
+    # max(1, min(limit, 2000)) 静默夹取（--limit 0 / -5 都得 1 条）。越界与非法值
+    # 按参数错给一行 stderr 退 2；校验放在 Store() 之前，参数错不产生建库副作用。
+    raw_limit = getattr(args, "limit", 50)
+    try:
+        limit = int(50 if raw_limit is None else raw_limit)
+    except (TypeError, ValueError):
+        limit = 0
+    if not 1 <= limit <= 2000:
+        print(f"--limit 必须在 1–2000 之间：{raw_limit}", file=sys.stderr)
+        return 2
     store = Store()
-    for event in store.list_events(limit=args.limit):
+    for event in store.list_events(limit=limit):
         print(f"{event['ts']} [{event['level']:<7}] {event['stage']:<12} {event['message']}")
     return 0
 

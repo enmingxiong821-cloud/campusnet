@@ -585,26 +585,49 @@ const VISIBLE_LOGIN_HINTS = [
 const LOGIN_PASSWORD_INPUT_RE = /<input\b[^>]*\btype\s*=\s*["']?password/i;
 
 /**
- * 审查 review9 extension-mobile-1（与后端 portal._VISIBLE_NON_CREDENTIAL_FAILURE_HINTS 对齐）：
- * 可见文本里的「非凭据失败」提示词。门户在验证码错误 / 系统繁忙 / 会话过期重渲染
+ * 审查 review10 extension-mobile-1（与后端 portal._VISIBLE_NON_CREDENTIAL_FAILURE_PHRASES 逐条对齐）：
+ * 可见文本里的「非凭据失败」完整结论短语。门户在验证码错误 / 系统繁忙 / 会话过期重渲染
  * 登录页 / 正在跳转等待时回显的页面，内联脚本常带成对的错误文案表（msgMap / errMap
  * 里同时写着「成功」「密码错误」）；这类页面绝不能把脚本原文里的终态凭据 token 当成本次
  * 登录的结论，否则会被误判成密码错误终态并进入 600 秒凭据冷却。
+ *
+ * 审查 review9 曾用「验证码」「跳转」「刷新」「稍后」这些宽泛单词做整页级否决，而旧式
+ * ASP/JSP 门户的登录表单本身就带可见静态标签「验证码：」、页脚「若未跳转请刷新」——那把
+ * <script>alert('密码错误')</script> 这类终态判掉了（后端同输入 terminal=true，见
+ * test_review9_g1.py::test_lp2_captcha_label_with_alert_wrong_pass_is_terminal）。这里只认
+ * 完整结论短语，与 portal.py 的 _VISIBLE_NON_CREDENTIAL_FAILURE_PHRASES 逐条一致。
  */
 const NON_CREDENTIAL_FAILURE_HINTS = [
-  '验证码',
-  '错误',
-  '失败',
-  '稍后',
-  '稍候',
-  '繁忙',
-  '重试',
-  '异常',
-  '超时',
-  '过期',
-  '跳转',
-  '刷新',
-  '维护',
+  '验证码错误',
+  '验证码不正确',
+  '验证码已过期',
+  '验证码过期',
+  '校验码错误',
+  '校验码不正确',
+  '系统繁忙',
+  '服务器繁忙',
+  '系统异常',
+  '服务异常',
+  '系统维护',
+  '系统升级中',
+  '请稍后再试',
+  '请稍候再试',
+  '请稍后重试',
+  '请稍候重试',
+  '操作频繁',
+  '操作过于频繁',
+  '操作太频繁',
+  '请求过于频繁',
+  '访问过于频繁',
+  '会话已过期',
+  '会话过期',
+  '登录已过期',
+  '登录超时',
+  '网络异常',
+  '网络超时',
+  '连接超时',
+  '服务不可用',
+  '正在跳转',
 ];
 
 /**
@@ -739,9 +762,10 @@ function classify(text, status, url) {
   const successEvident = classifySuccessEvident(low, rawLow, rawTight, url, eqResult);
   const credentialRawOk = !allowRawMarkers
     && !successEvident
-    // 审查 review9 extension-mobile-1（对齐 portal.py:1199）：可见文本已给出「非凭据失败」
-    // 提示（验证码错误、系统繁忙、稍后再试、正在跳转…）时不启用原文终态回退。
-    && !NON_CREDENTIAL_FAILURE_HINTS.some((hint) => low.includes(hint))
+    // 审查 review10 extension-mobile-1（对齐 portal.py 的 _VISIBLE_NON_CREDENTIAL_FAILURE_PHRASES）：
+    // 可见文本已给出「非凭据失败」完整结论短语（验证码错误、系统繁忙、正在跳转…）时
+    // 不启用原文终态回退；单独的静态标签「验证码：」/ 页脚「若未跳转请刷新」不算。
+    && !NON_CREDENTIAL_FAILURE_HINTS.some((phrase) => low.includes(phrase))
     && (probeIsPortalUrl(url)
       || VISIBLE_LOGIN_HINTS.some((hint) => low.includes(hint))
       || LOGIN_PASSWORD_INPUT_RE.test(raw));

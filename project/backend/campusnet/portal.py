@@ -46,7 +46,9 @@ _USERNAME_SKIPPED_TYPES = (
 )
 # 优先匹配的文本类控件；其余未被跳过的类型只作兜底。
 _USERNAME_PREFERRED_TYPES = ("text", "email", "tel", "search", "url", "number")
-PASSWORD_HINTS = ("pass", "pwd", "password", "upass", "0mkkey", "upwd")
+# 审查 review10 login-protocols-3：0mkkey 是 Dr.COM 的固定隐藏令牌（不是密码框），
+# 放进密码框候选会让隐藏域 0MKKey 抢走密码；从启发式表里拿掉。
+PASSWORD_HINTS = ("pass", "pwd", "password", "upass", "upwd")
 
 # 已认证会话的标志：命中即说明这台机器本来就在线，不需要再登录。
 # srun_portal_success 是 H3C 新版门户的登录成功页（某高校科大在用）。
@@ -140,11 +142,30 @@ class LoginForm:
                     self.password_field = key
                     break
         if not self.password_field:
-            for key in self.fields:
-                low = key.lower()
-                if any(h in low for h in PASSWORD_HINTS):
-                    self.password_field = key
-                    break
+            # 审查 review10 login-protocols-3：密码框回退分支照账号框口径排除不可填类型
+            # （hidden 等）——隐藏的 oldpwd / 0MKKey 曾抢走密码、真密码框留空。
+            # 优先级：type=password（上面已查）→ 可见文本/密码类含提示词 →
+            # 最后才把 hidden 当兜底。
+            def pick_pass(allow_hidden: bool) -> str:
+                hidden_fallback = ""
+                for key in self.fields:
+                    low = key.lower()
+                    if not any(h in low for h in PASSWORD_HINTS):
+                        continue
+                    kind = (self.types.get(key) or "text").lower()
+                    if kind == "password":
+                        # 上面的 type 扫描已经命中过；走到这里说明此前无密码类型框
+                        continue
+                    if kind == "hidden":
+                        if allow_hidden and not hidden_fallback:
+                            hidden_fallback = key
+                        continue
+                    if kind in _USERNAME_SKIPPED_TYPES:
+                        continue
+                    return key
+                return hidden_fallback
+
+            self.password_field = pick_pass(False) or pick_pass(True)
         return self
 
 
@@ -1938,9 +1959,11 @@ def _browser_failure_shot(page: Any, tag: str = "browser", *, scrub: bool = Fals
         return ""
 
 
-# 审查 review9 security-surface-1：读取浏览器里「将提交的登录表单」的 action 与
-# 提交控件的 formaction（均为页面可控的原始值）。优先取密码框所在表单（将要填的
-# 账号密码就在这个表单里），没有密码框时退回页面首个表单。返回字符串数组。
+# 审查 review9 security-surface-1 / review10 security-surface-1：读取浏览器里
+# 「将提交的登录表单」实际解析后的绝对 action 与提交控件 formaction。优先取密码框
+# 所在表单（将要填的账号密码就在这个表单里），没有密码框时退回页面首个表单。
+# 返回的是浏览器按 document.baseURI（<base href>）解析后的绝对地址，提交控件按
+# HTML 规范用 form= 属性外置也算该表单的提交者（document 级枚举后过滤 c.form）。
 _BROWSER_FORM_ACTION_JS = (
     "() => {\n"
     "  const passSelector = %s;\n"
@@ -1960,17 +1983,29 @@ _BROWSER_FORM_ACTION_JS = (
     "  }\n"
     "  if (!form) return [];\n"
     "  const out = [];\n"
-    "  let action = '';\n"
-    "  try { action = form.getAttribute('action') || ''; } catch (e) { action = ''; }\n"
-    "  if (!action) { try { action = form.action || ''; } catch (e) { action = ''; } }\n"
-    "  if (action) out.push(String(action));\n"
     "  try {\n"
-    "    const controls = form.querySelectorAll(\n"
+    "    let action = '';\n"
+    "    try { action = form.getAttribute('action') || ''; } catch (e) { action = ''; }\n"
+    "    if (!action) { try { action = form.action || ''; } catch (e) { action = ''; } }\n"
+    "    if (action) {\n"
+    "      try { out.push(String(new URL(action, document.baseURI).href)); }\n"
+    "      catch (e) { out.push(String(action)); }\n"
+    "    }\n"
+    "  } catch (e) {}\n"
+    "  try {\n"
+    "    const controls = document.querySelectorAll(\n"
     "      'button, input[type=\"submit\"], input[type=\"image\"]'\n"
     "    );\n"
     "    for (const c of controls) {\n"
-    "      const fa = c.getAttribute ? c.getAttribute('formaction') : '';\n"
-    "      if (fa) out.push(String(fa));\n"
+    "      if (c.form !== form) continue;\n"
+    "      let fa = '';\n"
+    "      try { fa = c.getAttribute ? (c.getAttribute('formaction') || '') : ''; }\n"
+    "      catch (e) { fa = ''; }\n"
+    "      if (!fa) continue;\n"
+    "      let abs = '';\n"
+    "      try { abs = c.formAction || new URL(fa, document.baseURI).href; }\n"
+    "      catch (e) { abs = fa; }\n"
+    "      if (abs) out.push(String(abs));\n"
     "    }\n"
     "  } catch (e) {}\n"
     "  return out;\n"
@@ -1979,7 +2014,7 @@ _BROWSER_FORM_ACTION_JS = (
 
 
 def _browser_form_action_targets(page: Any, pass_selector: str = "") -> list[str]:
-    """读取浏览器里将提交表单的 action / formaction 原始值（审查 review9 security-surface-1）。
+    """读取浏览器里将提交表单的 action / formaction 绝对地址（审查 review9/10 security-surface-1）。
 
     真实 Playwright 的 page.evaluate 执行 DOM 读取；测试替身没有 evaluate 时返回空表
     （落点仍由 page.url 复核兜底）。evaluate 抛错（页面跳转中）同样按空表处理，
@@ -2012,23 +2047,21 @@ def _browser_form_action_targets(page: Any, pass_selector: str = "") -> list[str
 def _browser_form_action_abort(
     page: Any, portal: str, pass_selector: str, ctx: Any
 ) -> LoginResult | None:
-    """将提交表单的 action 落点是否仍在门户端点（审查 review9 security-surface-1）。
+    """将提交表单的 action 落点是否仍在门户端点（审查 review9/10 security-surface-1）。
 
     http_login 对同一页面已按 form.action 校验（异主机 / 同主机异端口一律拒绝），
     browser_login 此前只复核 page.url——点击前 page.url 仍是门户页，但表单 action
     指向异主机时浏览器会把已存学号与密码直接 POST 给那个端点。这里在填写前与点击
-    提交前读取将提交表单的 action / formaction，urljoin 到当前文档地址后用
-    _landing_same_endpoint（与 browser_login 落点同口径：只忽略 http:80↔https:443
-    默认端口升降，显式非默认端口必须一致）判定，不在门户端点就关上下文拒绝提交。
+    提交前读取将提交表单的 action / formaction（JS 已按 document.baseURI 解析成绝对
+    地址，不再对 page.url 做 urljoin），用 _landing_same_endpoint（与 browser_login
+    落点同口径：只忽略 http:80↔https:443 默认端口升降，显式非默认端口必须一致）判定，
+    不在门户端点就关上下文拒绝提交。
+    审查 review10 fix-regressions-5：javascript: / about: 不是导航落点（表单靠页面
+    onsubmit 脚本提交），直接放行；ftp / data 等其它 scheme 仍拒绝。
     """
-    page_url = getattr(page, "url", "") or ""
-    for raw_action in _browser_form_action_targets(page, pass_selector):
-        action = raw_action.strip()
-        if not action:
-            continue
+    for action in _browser_form_action_targets(page, pass_selector):
         try:
-            target = urllib.parse.urljoin(page_url, action)
-            parts = safe_urlsplit(target)
+            parts = safe_urlsplit(action)
         except ValueError:
             ctx.close()
             return LoginResult(
@@ -2036,19 +2069,22 @@ def _browser_form_action_abort(
                 "登录表单提交地址格式不合法",
                 f"action={_detail_url(action)}",
             )
-        if parts.scheme.lower() not in ("http", "https") or not parts.netloc:
+        scheme = parts.scheme.lower()
+        if scheme in ("javascript", "about"):
+            continue
+        if scheme not in ("http", "https") or not parts.netloc:
             ctx.close()
             return LoginResult(
                 "error",
                 "登录表单提交地址只支持 http/https",
                 f"action={_detail_url(action)}",
             )
-        if not _landing_same_endpoint(portal, target):
+        if not _landing_same_endpoint(portal, action):
             ctx.close()
             return LoginResult(
                 "error",
                 "登录表单提交地址与门户不在同一主机",
-                f"target={_detail_url(target)}",
+                f"target={_detail_url(action)}",
             )
     return None
 
@@ -2200,34 +2236,55 @@ def browser_login(
                 # 密码必须走 password_encoded：门户提交前要的是编码后的值。
                 # 填明文会让 base64/md5 模式的门户一律报密码错误，
                 # 而 Dr.COM 这类门户正是 base64，也是本项目的主目标场景。
-                for selector, value in (
-                    (selectors.get("user"), account.username),
-                    (selectors.get("pass"), account.password_encoded),
+                # 审查 review10 login-protocols-2：密码框不能靠逗号选择器列表（CSS 列表
+                # 按文档顺序取第一个匹配，靠前的其它 password 框会抢走密码），
+                # 按 (pass, pass_fallback) 逐个单选择器尝试，填不进去再换下一个。
+                for value, candidates in (
+                    (account.username, [selectors.get("user") or ""]),
+                    (
+                        account.password_encoded,
+                        [selectors.get("pass") or "", selectors.get("pass_fallback") or ""],
+                    ),
                 ):
-                    if not selector:
+                    tried: list[str] = []
+                    for candidate in candidates:
+                        if candidate and candidate not in tried:
+                            tried.append(candidate)
+                    if not tried:
                         continue
-                    if _stop_requested(stop):
-                        return _interrupted_login()
-                    # 审查 review8 security-surface-2：每填一个字段前重新取 page.url
-                    # 核对落点——账号填完后页面被 JS/meta 跳到异主机时，密码绝不能再填。
-                    blocked = _landing_abort()
-                    if blocked is not None:
-                        return blocked
-                    try:
-                        page.fill(selector, value, timeout=8000)
-                    except Exception:  # noqa: BLE001 - 换用键盘输入兜底
+                    filled = False
+                    last_selector = tried[-1]
+                    last_error: Exception | None = None
+                    for selector in tried:
                         if _stop_requested(stop):
                             return _interrupted_login()
+                        # 审查 review8 security-surface-2：每填一个字段前重新取 page.url
+                        # 核对落点——账号填完后页面被 JS/meta 跳到异主机时，密码绝不能再填。
+                        blocked = _landing_abort()
+                        if blocked is not None:
+                            return blocked
                         try:
-                            page.click(selector, timeout=4000)
-                            page.keyboard.type(value)
-                        except Exception as inner:  # noqa: BLE001
-                            shot = _browser_failure_shot(page, scrub=True)
-                            return LoginResult(
-                                "error",
-                                f"填写字段失败: {_sanitize_exception(inner)}",
-                                selector + (f" screenshot={shot}" if shot else ""),
-                            )
+                            page.fill(selector, value, timeout=8000)
+                            filled = True
+                            break
+                        except Exception:  # noqa: BLE001 - 换用键盘输入兜底
+                            if _stop_requested(stop):
+                                return _interrupted_login()
+                            try:
+                                page.click(selector, timeout=4000)
+                                page.keyboard.type(value)
+                                filled = True
+                                break
+                            except Exception as inner:  # noqa: BLE001
+                                last_error = inner
+                                last_selector = selector
+                    if not filled:
+                        shot = _browser_failure_shot(page, scrub=True)
+                        return LoginResult(
+                            "error",
+                            f"填写字段失败: {_sanitize_exception(last_error)}",
+                            last_selector + (f" screenshot={shot}" if shot else ""),
+                        )
                     if _stop_requested(stop):
                         return _interrupted_login()
 
@@ -2382,14 +2439,14 @@ def _click_submit(
 def _browser_selectors(page, user_field: str, pass_field: str) -> dict[str, Any]:  # noqa: ANN001
     """把字段名映射成 CSS 选择器，并准备常见兜底。
 
-    密码框要特殊处理：`PASSWORD_HINTS` 永远能猜出一个名字，
-    所以 `pwd or 兜底` 里的兜底是死代码。
-    改成用逗号把两者串成一个选择器，
-    让浏览器按顺序尝试，字段名猜错时仍能落到 type=password 上。
+    密码框（审查 review10 login-protocols-2）：`PASSWORD_HINTS` 永远能猜出
+    一个名字，`pwd or 兜底` 里的兜底曾是死代码；但也不能用逗号把两者串成一个选择器
+    列表——CSS 选择器列表按文档顺序取第一个匹配，页面上靠前有别的 type=password
+    输入框（旧密码 / 隐藏的 oldpwd）时密码会填错框。这里 out["pass"] 只放单个首选
+    选择器，兜底另存 out["pass_fallback"]，由 browser_login 逐个单选择器尝试。
 
-    提交按钮不能这样做（审查 login-protocols-8）：逗号选择器按文档顺序取第一个
-    匹配，链首的 #login-account 并不优先。这里返回按优先级排好的候选列表，
-    由 _click_submit 逐个 count 后再点。
+    提交按钮同理不能这样做（审查 login-protocols-8）：这里返回按优先级排好的候选
+    列表，由 _click_submit 逐个 count 后再点。
     """
     out: dict[str, Any] = {}
     user = _selector_for(page, user_field, CREDENTIAL_HINTS)
@@ -2399,7 +2456,9 @@ def _browser_selectors(page, user_field: str, pass_field: str) -> dict[str, Any]
     if not user:
         user = _fallback_text_selector(page)
     out["user"] = user
-    out["pass"] = f'{pwd}, input[type="password"]' if pwd else 'input[type="password"]'
+    type_fallback = 'input[type="password"]'
+    out["pass"] = pwd or type_fallback
+    out["pass_fallback"] = type_fallback if pwd and pwd != type_fallback else ""
     out["submit"] = SUBMIT_SELECTORS
     return out
 

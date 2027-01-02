@@ -58,7 +58,12 @@ def cmd_console(args: argparse.Namespace) -> int:
         print(port_err, file=sys.stderr)
         return 2
     scheme = "https" if getattr(args, "tls", False) else "http"
-    url = f"{scheme}://{args.host}:{args.port}"
+    # 审查 cli-api-2：--host 可以为 IPv6 字面量（如 ::1，serve 的 LOOPBACK_HOSTS
+    # 显式接受它），RFC 3986 要求 URL 中 IPv6 字面量加方括号；以前直接拼成
+    # http://::1:2268，浏览器解析不了却还回报「已在浏览器打开」。
+    host = str(args.host)
+    host_part = f"[{host}]" if (":" in host and not host.startswith("[")) else host
+    url = f"{scheme}://{host_part}:{args.port}"
     opened = webbrowser.open(url)
     print(f"已在浏览器打开 {url}" if opened else f"未能自动打开，请手动访问 {url}")
     return 0

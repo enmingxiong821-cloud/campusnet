@@ -682,7 +682,7 @@ def test_release_verify_covers_every_ci_job_gate() -> None:
 
 
 def test_contributing_redline_lists_collab_memory_like_agents() -> None:
-    """docs-consistency-4 + review9 dev-process-2：入库红线要与 AGENTS/.gitignore/CI 同口径。"""
+    """docs-consistency-4 + review9/review10 dev-process-2：入库红线要与 AGENTS/.gitignore/CI 同口径。"""
     contributing = (ROOT / "CONTRIBUTING.md").read_text(encoding="utf-8")
     agents = (ROOT / "AGENTS.md").read_text(encoding="utf-8")
     gitignore = (ROOT / ".gitignore").read_text(encoding="utf-8")
@@ -691,27 +691,86 @@ def test_contributing_redline_lists_collab_memory_like_agents() -> None:
         assert item in agents, f"AGENTS.md 红线清单缺 {item}"
         assert item in contributing, f"CONTRIBUTING 入库红线缺 {item}"
     assert "协作记忆/" in gitignore
-    # review9 dev-process-2：review7/review8 新增的 CI 敏感文件名门禁项必须同步进两份
-    # 红线清单（旧用例只锁了三个红线目录，门禁加了文档没加也全绿）。
-    aligned = (
-        "`*.pem`",
-        "`database/tls/`",
-        "`database/logs/`",
-        "`*-fail-*.png`",
-        "`.env`",
-        "`key.properties`",
-        "`*.jks`",
-        "`*.keystore`",
-        "`*.apk`",
-        "`*.aab`",
-        "`doc/网络详情-*.md`",
+    # review10 dev-process-2：CI 当前树门禁（ci.yml 的 `for pattern in ...; do` +
+    # `if git ls-files | grep -Eq`）里的每一条模式都要在三份文档里有对应写法，映射
+    # 表与门禁模式清单双向一一对应：门禁加模式而文档没跟（或反过来映射表留了门禁
+    # 已删的旧项）这里都会红。旧用例只列了 11 个词，audit/evidence.json、*.db-wal、
+    # *.pre-restore-*.bak、*.db-*.old-* 等 7 项漏了也不红。
+    ci = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
+    gate = re.search(
+        r"for pattern in ([^\n]+?); do\s*\n\s*if git ls-files \| grep -Eq", ci
     )
-    for item in aligned:
-        assert item in agents, f"AGENTS.md 红线清单缺 {item}"
-        assert item in contributing, f"CONTRIBUTING 入库红线缺 {item}"
-    # PR 模板自查项同步关键新项
-    for item in ("*.pem", "database/logs/", "*-fail-*.png", "key.properties", "*.jks", "*.apk"):
-        assert item in template, f"PR 模板自查项缺 {item}"
+    assert gate, "ci.yml 里找不到当前树敏感文件名门禁（for pattern in ... 后接 git ls-files）"
+    patterns = re.findall(r"'([^']*)'", gate.group(1))
+    assert len(patterns) >= 20, f"从 ci.yml 抽出的门禁模式太少：{patterns}"
+    aligned: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
+        r"\.db$": (("database/*.db",), ("database/campusnet.db",)),
+        r"\.db-wal$": (("*.db-wal",), ("database/campusnet.db-wal",)),
+        r"\.db-shm$": (("*.db-shm",), ("database/campusnet.db-shm",)),
+        r"\.db-journal$": (("*.db-journal",), ("database/campusnet.db-journal",)),
+        r"(^|/)\.env$": ((".env",), ("project/.env",)),
+        r"\.key$": (("*.key",), ("project/backend/campusnet/api.key",)),
+        r"\.pem$": (("*.pem",), ("database/tls/server.pem",)),
+        r"\.api-token$": (("*.api-token",), ("utils/campus.api-token",)),
+        r"(^|/)config\.json$": (("config.json",), ("config.json",)),
+        r"(^|/)audit/evidence\.json$": (("audit/evidence.json",), ("audit/evidence.json",)),
+        r"(^|/)audit/workpaper\.md$": (("audit/workpaper.md",), ("audit/workpaper.md",)),
+        r"(^|/)database/backup/": (
+            ("database/backup/",),
+            ("database/backup/campusnet.db",),
+        ),
+        r"(^|/)database/tls/": (("database/tls/",), ("database/tls/cert.pem",)),
+        r"\.log$": (("*.log",), ("database/logs/serve.log",)),
+        r"(^|/)\.coverage$": ((".coverage",), ("project/.coverage",)),
+        r"(^|/)key\.properties$": (
+            ("key.properties",),
+            ("project/mobile/android/key.properties",),
+        ),
+        r"\.jks$": (("*.jks",), ("project/mobile/release.jks",)),
+        r"\.keystore$": (("*.keystore",), ("project/mobile/release.keystore",)),
+        r"\.apk$": (("*.apk",), ("project/mobile/app.apk",)),
+        r"\.aab$": (("*.aab",), ("project/mobile/app.aab",)),
+        r"\.pre-restore-.*\.bak$": (
+            ("*.pre-restore-*.bak",),
+            ("database/campusnet.db.pre-restore-20270101.bak",),
+        ),
+        r"\.db-(wal|shm|journal)\.old-": (
+            ("*.db-*.old-*",),
+            ("database/campusnet.db-wal.old-1",),
+        ),
+        r"(^|/)doc/网络详情-.*\.md$": (
+            ("doc/网络详情-*.md",),
+            ("doc/网络详情-2027-01-01.md",),
+        ),
+        r"(^|/)nul$": (("nul",), ("nul",)),
+        r"(^|/)(_tmp|交付文件|协作记忆)/": (
+            ("_tmp/", "交付文件/", "协作记忆/"),
+            ("_tmp/review10/fix/x.json", "交付文件/x.txt", "协作记忆/x.md"),
+        ),
+        r"(^|/)utils/local_sensitive\.txt$": (
+            ("utils/local_sensitive.txt",),
+            ("utils/local_sensitive.txt",),
+        ),
+        r"(^|/)database/logs/": (("database/logs/",), ("database/logs/serve.log",)),
+        r"-fail-.*\.png$": (("*-fail-*.png",), ("login-fail-20270101-120000.png",)),
+    }
+    assert set(aligned) == set(patterns), (
+        "ci.yml 敏感文件名门禁与测试映射表不同口径；"
+        f"仅在门禁：{sorted(set(patterns) - set(aligned))}；"
+        f"仅在映射表：{sorted(set(aligned) - set(patterns))}"
+    )
+    for pattern in patterns:
+        tokens, samples = aligned[pattern]
+        for sample in samples:
+            assert re.search(pattern, sample), (
+                f"示例文件名 {sample!r} 没被 ci.yml 模式 {pattern!r} 命中"
+            )
+        for token in tokens:
+            assert f"`{token}`" in agents, f"AGENTS.md 红线清单缺 `{token}`（门禁 {pattern}）"
+            assert f"`{token}`" in contributing, (
+                f"CONTRIBUTING 入库红线缺 `{token}`（门禁 {pattern}）"
+            )
+            assert token in template, f"PR 模板自查项缺 {token}（门禁 {pattern}）"
     # .gitignore 与红线清单同口径（.env 由 review9 dev-process-2 补齐）
     for item in (
         "*.pem",
@@ -727,6 +786,28 @@ def test_contributing_redline_lists_collab_memory_like_agents() -> None:
         "doc/网络详情-*.md",
     ):
         assert item in gitignore, f".gitignore 缺 {item}"
+
+
+def test_review_detail_disposition_updated_not_before_baseline() -> None:
+    """review10 dev-process-3：明细 JSON 的 disposition.updated 不能早于基线的 Release 日期。"""
+    checked = 0
+    for path in sorted((ROOT / "doc").glob("审查报告-*发现明细.json")):
+        data = json.loads(path.read_text(encoding="utf-8"))
+        disposition = data.get("disposition")
+        if not isinstance(disposition, dict):
+            continue
+        baseline = str((data.get("baseline") or {}).get("release_published_at") or "")
+        updated = str(disposition.get("updated") or "")
+        base_date = re.match(r"(\d{4}-\d{2}-\d{2})", baseline)
+        upd_date = re.match(r"(\d{4}-\d{2}-\d{2})", updated)
+        if not (base_date and upd_date):
+            continue
+        assert upd_date.group(1) >= base_date.group(1), (
+            f"{path.name}: disposition.updated={updated!r} 早于基线 "
+            f"release_published_at={baseline!r}"
+        )
+        checked += 1
+    assert checked >= 5, f"只核对了 {checked} 份明细 JSON，路径或字段口径可能已变"
 
 
 def test_readme_changelog_unreleased_wording_matches_changelog() -> None:

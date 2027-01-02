@@ -78,3 +78,50 @@ def test_readme_has_no_uncopyable_invocation() -> None:
         "README 出现从仓库根敲不通的 `python -m campusnet`，"
         "改成 `python utils/run.py <子命令>`：\n" + "\n".join(bad)
     )
+
+
+# docs-consistency-1：login-mode 连字符写法既不是 CLI 参数也不是账号字段。真正的
+# 账号字段是下划线的 login_mode；CLI 的登录方式参数是 add 的位置参数（见 cli/__init__.py）。
+_BARE_LOGIN_MODE_RE = re.compile(r"(?<![-\w])login-mode(?![-\w])")
+
+
+def test_readme_has_no_bare_login_mode_writing() -> None:
+    """docs-consistency-1：README 不许再出现裸 `login-mode X` 这种敲不通的写法。"""
+    bad = [
+        f"{number}: {line.strip()}"
+        for number, line in enumerate(README.read_text(encoding="utf-8").splitlines(), 1)
+        if _BARE_LOGIN_MODE_RE.search(line)
+    ]
+    assert not bad, (
+        "README 出现裸 `login-mode`（既不是 CLI 参数也不是账号字段）；"
+        "账号字段写 `login_mode=...`：\n" + "\n".join(bad)
+    )
+
+
+def test_readme_manual_login_mode_enum_includes_pppoe_dot1x() -> None:
+    """docs-consistency-1：手动配置的登录方式枚举要补齐 pppoe / dot1x 并指到对应小节。"""
+    rows = [
+        line
+        for line in README.read_text(encoding="utf-8").splitlines()
+        if line.startswith("| 登录方式 |")
+    ]
+    assert len(rows) == 1, f"README 应有且只有一行「| 登录方式 |」表格行，实际 {len(rows)}"
+    row = rows[0]
+    for mode in ("pppoe", "dot1x"):
+        assert f"`{mode}`" in row, f"「手动配置」登录方式枚举缺 `{mode}`"
+    assert "802.1X / PPPoE" in row, "登录方式枚举应注明 pppoe / dot1x 见「802.1X / PPPoE」小节"
+
+
+def test_readme_discover_example_matches_current_output() -> None:
+    """docs-consistency-2：discover 示例要跟当前真实输出一致（Dr.COM / drcom / Windows 驱动脚本）。"""
+    text = README.read_text(encoding="utf-8")
+    for snippet in (
+        "[1] Dr.COM  HTTP 200",
+        "建议方式: login_mode=drcom ",
+        "campusnet-add-args.json",
+        "campusnet-add.py",
+    ):
+        assert snippet in text, f"README 的 discover 示例缺当前真实输出片段 {snippet!r}"
+    assert "Dr.COM / 深澜  HTTP 200" not in text, "README 仍在用过期厂商串 `Dr.COM / 深澜`"
+    guide = (REPO_ROOT / "doc" / "自测指南.md").read_text(encoding="utf-8")
+    assert "`Dr.COM / 深澜`" not in guide, "doc/自测指南.md 仍在期望过期厂商串 `Dr.COM / 深澜`"

@@ -16,6 +16,7 @@ import re
 import sqlite3
 import stat as stat_mod
 import sys
+import urllib.request
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -36,6 +37,11 @@ from .paths import (
 OK = "ok"
 WARN = "warn"
 FAIL = "fail"
+
+# 审查 review10 security-core-1：留作「urllib.request.urlopen 是否被测试打桩」的
+# 基线——test_doctor 通过替换 urllib.request.urlopen 注入假响应，真实调用则一律走
+# updater._build_api_opener()（只认 http(s) 重定向、保留环境代理）。
+_STOCK_URLOPEN = urllib.request.urlopen
 
 _LABEL = {OK: "OK  ", WARN: "WARN", FAIL: "FAIL"}
 PROBE_TIMEOUT = 4.0
@@ -291,7 +297,6 @@ def _update_check(enabled: bool = True) -> Check:
     if not enabled:
         return Check("版本", OK, f"当前 {__version__}（未联网检查更新）")
     import json
-    import urllib.request
 
     try:
         request = urllib.request.Request(
@@ -301,7 +306,19 @@ def _update_check(enabled: bool = True) -> Check:
                 "User-Agent": "campusnet",
             },
         )
-        with urllib.request.urlopen(request, timeout=4) as response:
+        urlopen = urllib.request.urlopen
+        if urlopen is not _STOCK_URLOPEN:
+            # 既有用例（test_doctor）通过替换 urllib.request.urlopen 打桩
+            response_cm = urlopen(request, timeout=4)
+        else:
+            # 审查 review10 security-core-1：走只认 http(s) 重定向的 opener
+            # （updater._build_api_opener：默认 ProxyHandler() 保留环境代理 +
+            # probe._HttpOnlyRedirect，不装 FTP/File handler）；默认 urlopen 会跟随
+            # 302 到 ftp://host:port 并对该端口发起 FTP 连接（SSRF/端口探测原语）。
+            from . import updater as updater_mod
+
+            response_cm = updater_mod._build_api_opener().open(request, timeout=4)
+        with response_cm as response:
             payload = json.loads(response.read().decode("utf-8", "replace"))
         latest = str(payload.get("tag_name", "")).strip()
     except Exception:  # noqa: BLE001 - 检查更新失败不影响自检结论

@@ -419,7 +419,17 @@ def cmd_discover(args: argparse.Namespace) -> int:
 def cmd_wifi(args: argparse.Namespace) -> int:
     """有线/无线网卡总览、AP 扫描，或连信号最好的校园网 AP。"""
     stdout_ready()
-    min_signal = max(0, min(100, int(getattr(args, "min_signal", 0) or 0)))
+    # 审查 cli-api-3：--min-signal 越界以前被 max(0, min(100, ...)) 静默夹取，
+    # 传 150 得到 100、传 -5 得到 0，脚本无法从退出码发现参数写错。与 logout
+    # --pause / quality --history 同口径：越界按参数错给一行 stderr 退 2。
+    raw_min_signal = getattr(args, "min_signal", 0)
+    try:
+        min_signal = int(0 if raw_min_signal is None else raw_min_signal)
+    except (TypeError, ValueError):
+        min_signal = -1
+    if not 0 <= min_signal <= 100:
+        print(f"--min-signal 必须在 0–100 之间：{raw_min_signal}", file=sys.stderr)
+        return 2
     prefer_5g = not bool(getattr(args, "no_prefer_5g", False))
 
     if getattr(args, "scan", False):
@@ -651,12 +661,33 @@ def _print_usage_items(items: list[dict]) -> None:
             print(f"      IP {item['online_ip']}" + (f" / {user}" if user else ""))
 
 
+def _parse_limit(args: argparse.Namespace, default: int = 20) -> int | None:
+    """审查 cli-api-3：--limit 只接受 1–2000 的整数。
+
+    以前 usage/speedtest 用 `int(getattr(args, "limit", 20) or 20)`：0 被 or 改成
+    20，负数原样传给 store 再被 max(1, ...) 夹成 1；events 则把越界值直接交给
+    storage.list_events 夹取。越界/非法值现在按参数错处理：stderr 一行，返回 None
+    由调用方退 2（与 cmd_quality --history 同口径）。
+    """
+    raw = getattr(args, "limit", default)
+    try:
+        limit = int(default if raw is None else raw)
+    except (TypeError, ValueError):
+        limit = 0
+    if not 1 <= limit <= 2000:
+        shown = default if raw is None else raw
+        print(f"--limit 必须在 1–2000 之间：{shown}", file=sys.stderr)
+        return None
+    return limit
+
+
 def cmd_usage(args: argparse.Namespace) -> int:
     """会话用量：查询 / 采样入库 / 历史（SRUN rad_user_info，免凭据）。"""
     stdout_ready()
     from .. import usage as usage_mod
 
-    store = Store()
+    # 审查 cli-api-4：--account / --limit / --timeout 的校验全部前移到 Store() 之前，
+    # 参数写错时不再 mkdir + 建库（与 cmd_logout / cmd_quality / cmd_failover 同口径）。
     # 审查 cli-api-9 收尾：--account 与 API 同口径——缺省/0 = 全部账号，只接受
     # 非负整数；非法/负数直接报错退出 2，不拿负数去精确过滤。
     raw_account = getattr(args, "account", 0)
@@ -671,7 +702,31 @@ def cmd_usage(args: argparse.Namespace) -> int:
         # 审查 cli-api-11：超过 SQLite INTEGER 上界的 ID 绑参直接抛 OverflowError。
         print(f"--account 超出账号 ID 范围（最大 {MAX_ACCOUNT_ID}）：{raw_account}", file=sys.stderr)
         return 2
-    if getattr(args, "summary", False):
+
+    # 审查 cli-api-3：--limit 越界以前被 `or 20`（0 → 20）和 storage 的 max(1, ...)
+    # （负数 → 1）静默改写；现在按参数错给一行 stderr 退 2（在建 Store 之前）。
+    limit = _parse_limit(args)
+    if limit is None:
+        return 2
+
+    summary_mode = bool(getattr(args, "summary", False))
+    history_mode = not summary_mode and bool(getattr(args, "history", False))
+    timeout = 6.0
+    if not summary_mode and not history_mode:
+        # 审查 cli-api-10：与 cmd_discover / cmd_egress 同口径校验超时值——
+        # nan/inf/负数以前被报成「门户连不上（ValueError/OverflowError）」，
+        # `--timeout 0` 又被 `or 6.0` 静默改成 6 秒。非法值在这里按参数错误退 2。
+        raw_timeout = getattr(args, "timeout", 6.0)
+        try:
+            timeout = float(raw_timeout)
+        except (TypeError, ValueError):
+            timeout = float("nan")
+        if not math.isfinite(timeout) or not 0 < timeout <= 600:
+            print(f"--timeout 必须是 0–600 秒之间的正数：{raw_timeout}", file=sys.stderr)
+            return 2
+
+    store = Store()
+    if summary_mode:
         data = usage_mod.daily_usage(store, account_id=account_id)
         if getattr(args, "json", False):
             print(json.dumps(data, ensure_ascii=False, indent=2))
@@ -680,8 +735,9 @@ def cmd_usage(args: argparse.Namespace) -> int:
         if not rows:
             print(f"今天（{data.get('since', '')} 起）还没有采样。")
             print("监控跑着会自动采；也可以先 `campusnet usage --save` 手动存一条。")
-            if data.get("note"):
-                print(f"提示：{data['note']}")
+            # 审查 tests-quality-3：空列表不可能带 note（usage.daily_usage 只在
+            # truncated 且 items 非空时给 note），原在这里的「提示：…」分支恒不执行，
+            # 已删除；真正打印 note 的是表格之后的同一判断（保留）。
             return 0
         print(f"今日用量（自 {data.get('since', '')}）")
         print("账号            今日流量      今日时长    采样数  最近采样")
@@ -700,10 +756,8 @@ def cmd_usage(args: argparse.Namespace) -> int:
             print(f"提示：{data['note']}")
         return 0
 
-    if getattr(args, "history", False):
-        data = usage_mod.history(
-            store, account_id=account_id, limit=int(getattr(args, "limit", 20) or 20)
-        )
+    if history_mode:
+        data = usage_mod.history(store, account_id=account_id, limit=limit)
         if getattr(args, "json", False):
             print(json.dumps(data, ensure_ascii=False, indent=2))
             return 0
@@ -723,17 +777,6 @@ def cmd_usage(args: argparse.Namespace) -> int:
             )
         return 0
 
-    # 审查 cli-api-10：与 cmd_discover / cmd_egress 同口径校验超时值——
-    # nan/inf/负数以前被报成「门户连不上（ValueError/OverflowError）」，
-    # `--timeout 0` 又被 `or 6.0` 静默改成 6 秒。非法值在这里按参数错误退 2。
-    raw_timeout = getattr(args, "timeout", 6.0)
-    try:
-        timeout = float(raw_timeout)
-    except (TypeError, ValueError):
-        timeout = float("nan")
-    if not math.isfinite(timeout) or not 0 < timeout <= 600:
-        print(f"--timeout 必须是 0–600 秒之间的正数：{raw_timeout}", file=sys.stderr)
-        return 2
     if getattr(args, "save", False):
         result = usage_mod.sample(store, account_id=account_id, timeout=timeout)
     else:
@@ -1217,22 +1260,14 @@ def cmd_speedtest(args: argparse.Namespace) -> int:
     stdout_ready()
     from .. import speedup as speedup_mod
 
-    store = Store()
-    if getattr(args, "clear_history", False):
-        n = store.clear_speed_tests()
-        if args.json:
-            # 审查 P3-30：--clear-history 与 --history 同样尊重 --json
-            print(json.dumps({"ok": True, "cleared": n}, ensure_ascii=False))
-        else:
-            print(f"已清除 {n} 条测速记录")
-        return 0
-    if getattr(args, "history", False):
-        rows = store.list_speed_tests(limit=getattr(args, "limit", 20) or 20)
-        if args.json:
-            print(json.dumps({"ok": True, "items": rows}, ensure_ascii=False, indent=2))
-        else:
-            _print_speed_history(rows)
-        return 0
+    # 审查 cli-api-4：--limit 校验与 --url / 多开关判定全部前移到 Store() 之前，
+    # 参数写错时不再 mkdir + 建库（与 cmd_logout / cmd_quality / cmd_failover 同口径）。
+    # 审查 cli-api-3：--limit 0 以前被 `or 20` 改成 20、负数被 storage 夹成 1，
+    # 越界值现在按参数错给一行 stderr 退 2。
+    limit = _parse_limit(args)
+    if limit is None:
+        return 2
+
     # 审查 review8 cli-api-2（cli/net.py 侧）：speedtest_url 设置是「下载」地址，
     # 只在非 --upload 分支合并进来；--upload 只认显式 --url。以前先合并再校验，
     # 存量坏 speedtest_url 会把 `speedtest --upload` 拦在分支外退 2。
@@ -1268,6 +1303,32 @@ def cmd_speedtest(args: argparse.Namespace) -> int:
         mode = "multi"
     else:
         mode = "auto"
+    # 审查 cli-api-4：显式 --url 的合法性在 Store() 之前校验——畸形 --url（如
+    # http://[bad）会让 speedup 里的 urlsplit 抛 ValueError，判退 2 即可，不该
+    # 先建出数据库文件。设置里的 speedtest_url 要读库，Store() 之后再校验。
+    if explicit_url.strip():
+        try:
+            _ = safe_urlsplit(explicit_url.strip()).port
+        except ValueError:
+            print(f"url 不合法：{explicit_url}", file=sys.stderr)
+            return 2
+
+    store = Store()
+    if getattr(args, "clear_history", False):
+        n = store.clear_speed_tests()
+        if args.json:
+            # 审查 P3-30：--clear-history 与 --history 同样尊重 --json
+            print(json.dumps({"ok": True, "cleared": n}, ensure_ascii=False))
+        else:
+            print(f"已清除 {n} 条测速记录")
+        return 0
+    if getattr(args, "history", False):
+        rows = store.list_speed_tests(limit=limit)
+        if args.json:
+            print(json.dumps({"ok": True, "items": rows}, ensure_ascii=False, indent=2))
+        else:
+            _print_speed_history(rows)
+        return 0
     # 审查 review8 cli-api-2：speedtest_url 设置是「下载」地址，只给非上传分支合并；
     # --upload 只认显式 --url。
     url = explicit_url if mode == "upload" else (

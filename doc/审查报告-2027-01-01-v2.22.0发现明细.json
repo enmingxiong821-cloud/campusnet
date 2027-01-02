@@ -726,7 +726,7 @@
   }
  ],
  "disposition": {
-  "updated": "2026-12-31",
+  "updated": "2027-01-01",
   "by": "v2.22.0 全量审查（review9）修复轮",
   "commit": "2ee5951",
   "note": "33 条独立确认（P1 1 / P2 5 / P3 27）在 2ee5951 全部处置；1 条同根因重复（status=duplicate）随根条目一并修复。逐条 status/commit 由 review9 修复轮补齐。",

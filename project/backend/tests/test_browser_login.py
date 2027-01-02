@@ -111,8 +111,9 @@ def test_selector_for_returns_empty_when_no_hint() -> None:
 def test_browser_selectors_password_keeps_type_fallback() -> None:
     """密码选择器必须带 type=password 兜底。
 
-    PASSWORD_HINTS 永远能猜出一个名字，`pwd or 兜底` 是死代码；
-    正确做法是用逗号把两者串起来让浏览器依次尝试。
+    PASSWORD_HINTS 永远能猜出一个名字，`pwd or 兜底` 是死代码；但也不能用逗号
+    串成一个选择器列表（列表按文档顺序取第一个匹配）。首选放 pass，兜底另存
+    pass_fallback，由 browser_login 逐个单选择器尝试。
     """
     got = portal._browser_selectors(_StubPage(), "", "")
     assert got["pass"] == 'input[type="password"]'
@@ -123,7 +124,8 @@ def test_browser_selectors_uses_named_fields() -> None:
     page = _StubPage('input[name="DDDDD"]', 'input[name="upass"]')
     got = portal._browser_selectors(page, "DDDDD", "upass")
     assert got["user"] == 'input[name="DDDDD"]'
-    assert got["pass"] == 'input[name="upass"], input[type="password"]'
+    assert got["pass"] == 'input[name="upass"]'
+    assert got["pass_fallback"] == 'input[type="password"]'
 
 
 # ---------- playwright stub ----------
@@ -355,8 +357,8 @@ def test_browser_login_fills_both_fields(monkeypatch: pytest.MonkeyPatch, accoun
 
     filled = {c[1]: c[2] for c in page.calls if c[0] == "fill"}
     assert filled['input[name="DDDDD"]'] == "20240001"
-    # 密码选择器带 type=password 兜底，键是整条逗号链
-    assert filled['input[name="upass"], input[type="password"]'] == "campus@2024"
+    # 密码选择器首选单个 input[name="upass"]，兜底另存 pass_fallback 逐个尝试
+    assert filled['input[name="upass"]'] == "campus@2024"
 
 
 def test_browser_login_fills_extra_fields(monkeypatch: pytest.MonkeyPatch) -> None:

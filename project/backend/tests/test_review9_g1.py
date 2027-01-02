@@ -289,7 +289,9 @@ def test_ss1_browser_login_rejects_cross_host_action_before_click(monkeypatch) -
     portal_url = "http://10.0.0.1/eportal/"
     page = _StubPage(
         portal_url,
-        lambda n: ["/do_login"] if n == 1 else ["https://evil.example/collect"],
+        lambda n: ["http://10.0.0.1/eportal/do_login"]
+        if n == 1
+        else ["https://evil.example/collect"],
     )
     state = _install_playwright(monkeypatch, page)
     acc = _account(portal_url=portal_url, login_mode="browser")
@@ -304,10 +306,152 @@ def test_ss1_browser_login_rejects_cross_host_action_before_click(monkeypatch) -
 
 def test_ss1_browser_login_allows_same_endpoint_action(monkeypatch) -> None:  # noqa: ANN001
     portal_url = "http://10.0.0.1:801/eportal/"
-    page = _StubPage(portal_url, ["/do_login"])
+    page = _StubPage(portal_url, ["http://10.0.0.1:801/eportal/do_login"])
     _install_playwright(monkeypatch, page)
     _stub_probe_online(monkeypatch)
     acc = _account(portal_url=portal_url, login_mode="browser")
     result = portal.browser_login(acc, timeout=0.2)
     assert result.state == "success", result
     assert page.filled and page.clicks
+
+
+# ---------------------------------------------------------------- review10 G1
+
+
+class _RaisingEvalPage(_StubPage):
+    """evaluate 永远抛错（模拟页面跳转中 DOM 不可读）。"""
+
+    def evaluate(self, script: str):  # noqa: ANN201
+        self.evaluate_calls += 1
+        raise RuntimeError("Execution context was destroyed, most likely because of a navigation")
+
+
+def test_r10_evaluate_error_does_not_abort_and_landing_check_holds(monkeypatch) -> None:  # noqa: ANN001
+    """tests-quality-1：evaluate 抛错 → 不抛异常、继续落点复核并正常登录。"""
+    portal_url = "http://10.0.0.1:801/eportal/"
+    page = _RaisingEvalPage(portal_url, [])
+    _install_playwright(monkeypatch, page)
+    _stub_probe_online(monkeypatch)
+    acc = _account(portal_url=portal_url, login_mode="browser")
+    result = portal.browser_login(acc, timeout=0.2)
+    assert result.state == "success", result
+    assert page.filled and page.clicks
+    assert portal._browser_form_action_targets(page, "") == []
+
+
+def test_r10_evaluate_error_still_rejects_foreign_landing(monkeypatch) -> None:  # noqa: ANN001
+    """tests-quality-1：evaluate 抛错时落点复核仍兜底——page.url 异主机照样拒绝。"""
+    portal_url = "http://10.0.0.1:801/eportal/"
+    page = _RaisingEvalPage("http://evil.example/login", [])
+    state = _install_playwright(monkeypatch, page)
+    acc = _account(portal_url=portal_url, login_mode="browser")
+    result = portal.browser_login(acc, timeout=0.2)
+    assert result.state == "error"
+    assert "浏览器落点与门户主机不一致" in result.message
+    assert page.filled == [] and page.clicks == []
+    assert state["closed"] is True
+
+
+def test_r10_javascript_action_is_allowed(monkeypatch) -> None:  # noqa: ANN001
+    """fix-regressions-5：action=javascript:; / void(0) 不再当硬错误拒绝。"""
+    portal_url = "http://10.0.0.1:801/eportal/"
+    for action in ("javascript:;", "javascript:void(0)", "about:blank"):
+        page = _StubPage(portal_url, [action])
+        _install_playwright(monkeypatch, page)
+        _stub_probe_online(monkeypatch)
+        acc = _account(portal_url=portal_url, login_mode="browser")
+        result = portal.browser_login(acc, timeout=0.2)
+        assert result.state == "success", (action, result)
+        assert page.filled and page.clicks
+
+
+def test_r10_mailto_and_ftp_actions_rejected_before_fill(monkeypatch) -> None:  # noqa: ANN001
+    """tests-quality-1：mailto: / ftp: 等非 http(s) scheme 仍拒绝，且不 fill/click。"""
+    portal_url = "http://10.0.0.1:801/eportal/"
+    for action in ("mailto:a@b", "ftp://10.0.0.1/x", "data:text/html,x"):
+        page = _StubPage(portal_url, [action])
+        state = _install_playwright(monkeypatch, page)
+        acc = _account(portal_url=portal_url, login_mode="browser")
+        result = portal.browser_login(acc, timeout=0.2)
+        assert result.state == "error", (action, result)
+        assert "登录表单提交地址只支持 http/https" in result.message
+        assert page.filled == [] and page.clicks == []
+        assert state["closed"] is True
+
+
+def test_r10_malformed_action_url_is_format_error(monkeypatch) -> None:  # noqa: ANN001
+    """tests-quality-1：非法 URL（https://[bad）报「格式不合法」，不 fill/click。"""
+    portal_url = "http://10.0.0.1:801/eportal/"
+    page = _StubPage(portal_url, ["https://[bad"])
+    state = _install_playwright(monkeypatch, page)
+    acc = _account(portal_url=portal_url, login_mode="browser")
+    result = portal.browser_login(acc, timeout=0.2)
+    assert result.state == "error"
+    assert "登录表单提交地址格式不合法" in result.message
+    assert page.filled == [] and page.clicks == []
+    assert state["closed"] is True
+
+
+def test_r10_browser_form_action_targets_shapes() -> None:  # noqa: ANN001
+    """tests-quality-1：_browser_form_action_targets 覆盖 str/None/JSON/空白/非字符串/无 evaluate/抛错。"""
+
+    class _Page:
+        def __init__(self, result) -> None:  # noqa: ANN001
+            self.result = result
+
+        def evaluate(self, script):  # noqa: ANN001, ANN202
+            if isinstance(self.result, Exception):
+                raise self.result
+            return self.result
+
+    assert portal._browser_form_action_targets(object(), "") == []
+    assert portal._browser_form_action_targets(_Page(RuntimeError("navigating")), "") == []
+    assert portal._browser_form_action_targets(_Page(None), "") == []
+    assert portal._browser_form_action_targets(_Page("   "), "") == []
+    assert portal._browser_form_action_targets(_Page(123), "") == ["123"]
+    assert portal._browser_form_action_targets(_Page("https://a.example/x"), "") == [
+        "https://a.example/x"
+    ]
+    assert portal._browser_form_action_targets(
+        _Page('["https://a.example/x", "/y"]'), ""
+    ) == ["https://a.example/x", "/y"]
+    assert portal._browser_form_action_targets(
+        _Page(["   ", None, " https://a.example/x ", 7]), ""
+    ) == ["https://a.example/x", "7"]
+    assert portal._browser_form_action_targets(_Page(("https://a.example/x",)), "") == [
+        "https://a.example/x"
+    ]
+
+
+def test_r10_browser_form_action_abort_direct_absolute() -> None:  # noqa: ANN001
+    """security-surface-1：abort 直接消费绝对地址，相对地址不再按 page.url 补全放行。"""
+
+    class _Ctx:
+        closed = 0
+
+        def close(self) -> None:
+            type(self).closed += 1
+
+    class _Page:
+        url = "http://10.0.0.1:801/eportal/"
+
+        def __init__(self, actions) -> None:  # noqa: ANN001
+            self.actions = actions
+
+        def evaluate(self, script):  # noqa: ANN001, ANN202
+            return list(self.actions)
+
+    portal_url = "http://10.0.0.1:801/eportal/"
+    _Ctx.closed = 0
+    assert portal._browser_form_action_abort(
+        _Page(["http://10.0.0.1:801/eportal/do_login"]), portal_url, "", _Ctx()
+    ) is None
+    result = portal._browser_form_action_abort(
+        _Page(["/do_login"]), portal_url, "", _Ctx()
+    )
+    assert result is not None and result.state == "error"
+    result = portal._browser_form_action_abort(
+        _Page(["https://evil.example/x"]), portal_url, "", _Ctx()
+    )
+    assert result is not None and "不在同一主机" in result.message
+    assert _Ctx.closed == 2

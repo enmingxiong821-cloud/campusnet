@@ -56,10 +56,11 @@ cp utils/pre-commit .git/hooks/pre-commit && chmod +x .git/hooks/pre-commit
 扫当前树与历史，命中即红；清单与 `.gitignore`、`.github/workflows/ci.yml` 的敏感文件名
 门禁同口径）：
 
-- 凭据与本地配置：`config.json`、`*.api-token`、`*.key`、`*.pem`、`.env`、`.campusnet_obf.key`
-- 数据库与 TLS：`database/*.db`、`database/backup/`、`database/tls/`
+- 凭据与本地配置：`config.json`、`*.api-token`、`*.key`、`*.pem`、`.env`、`.campusnet_obf.key`、`utils/local_sensitive.txt`
+- 数据库与 TLS：`database/*.db`、`database/backup/`、`database/tls/`、`*.db-wal`、`*.db-shm`、`*.db-journal`、`*.db-*.old-*`、`*.pre-restore-*.bak`
 - 签名材料与移动端产物：`key.properties`、`*.jks`、`*.keystore`、`*.apk`、`*.aab`
 - 运行日志与失败截图：`.coverage`、`*.log`、`database/logs/`、`*-fail-*.png`、`nul`
+- 审计产物：`audit/evidence.json`、`audit/workpaper.md`
 - 红线目录与内部资料：`_tmp/`、`交付文件/`、`协作记忆/`、`doc/网络详情-*.md`
 
 本地私有的内网地址 / SSID 这类标识放进 `utils/local_sensitive.txt`（不入库），

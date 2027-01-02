@@ -315,7 +315,16 @@ def _validate_selection(name: str, body: Any, issues: list[str]) -> None:
         issues.append(f"selection {name} 为空映射（会恒真）")
         return
     for spec in body:
-        spec_str = str(spec)
+        # 审查 detection-audit-1（review10）：YAML 会把 `1:` / `true:` / `2026-12-22:`
+        # 这类字段键解析成 int/bool/date；旧实现 str(spec) 后放行，求值时 _match_field
+        # 对原键调 spec.split 抛裸 AttributeError，verify_signatures 误报为输入错误。
+        if not isinstance(spec, str):
+            issues.append(f"selection {name} 字段名必须是字符串：{spec!r}")
+            continue
+        if not spec.strip():
+            issues.append(f"selection {name} 字段名不能为空：{spec!r}")
+            continue
+        spec_str = spec
         bits = spec_str.split("|")
         field, modifiers = bits[0], bits[1:]
         if not field:
@@ -430,6 +439,10 @@ def _match_one(actual: Any, expected: Any, modifier: str) -> bool:
 
 
 def _match_field(fields: dict[str, Any], spec: str, expected: Any) -> bool:
+    # 审查 detection-audit-1（review10）：绕过 validate_rule 的规则也不能以裸
+    # AttributeError 崩，应与其它坏结构一样抛 RuleError。
+    if not isinstance(spec, str):
+        raise RuleError(f"selection 字段名必须是字符串：{spec!r}")
     bits = spec.split("|")
     field, modifiers = bits[0], bits[1:]
     want_all = "all" in modifiers

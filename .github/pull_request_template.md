@@ -11,10 +11,13 @@
 
 ## 自查
 
-- [ ] 没把 `config.json`、`*.api-token`、`*.key`、`*.pem`、`.env`、`database/*.db`、
-      `database/tls/`、`database/logs/`、`*-fail-*.png`、`key.properties`、`*.jks`、
-      `*.keystore`、`*.apk`、`*.aab`、`_tmp/`、`交付文件/`、`协作记忆/`、`*.log`、
-      `doc/网络详情-*.md` 加进提交（红线清单见 [CONTRIBUTING.md](CONTRIBUTING.md)）
+- [ ] 没把 `config.json`、`*.api-token`、`*.key`、`*.pem`、`.env`、`.campusnet_obf.key`、
+      `utils/local_sensitive.txt`、`database/*.db`、`database/backup/`、`database/tls/`、
+      `database/logs/`、`*.db-wal`、`*.db-shm`、`*.db-journal`、`*.db-*.old-*`、
+      `*.pre-restore-*.bak`、`audit/evidence.json`、`audit/workpaper.md`、`*-fail-*.png`、
+      `key.properties`、`*.jks`、`*.keystore`、`*.apk`、`*.aab`、`_tmp/`、`交付文件/`、
+      `协作记忆/`、`*.log`、`.coverage`、`nul`、`doc/网络详情-*.md` 加进提交
+      （红线清单见 [CONTRIBUTING.md](CONTRIBUTING.md)）
 - [ ] 没引入运行时第三方依赖——后端保持纯标准库
 - [ ] 没改协议层已实测逻辑（`srun.py` 的 challenge / HMAC-MD5 / xxtea、
       `portal.py` 的表单提交顺序）：改这些没法在本地对着真实门户验证

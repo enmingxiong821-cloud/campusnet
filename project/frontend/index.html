@@ -2007,34 +2007,13 @@ async function loadSettings(opts = {}) {
     if (!keepField('setHeadless')) $('setHeadless').value = (settings.headless === false) ? '0' : '1';
     if (!keepField('setAutostart')) $('setAutostart').value = (settings.autostart === false) ? '0' : '1';
     if (!keepField('setNotifyChannel')) $('setNotifyChannel').value = settings.notify_channel ?? 'generic';
-    if (!keepField('setNotifyUrl')) {
-      $('setNotifyUrl').value = settings.notify_url ?? '';
-      // 审查 review9 security-core-1（前端侧）：服务端不再回显 notify_url（只回 has_notify_url 布尔），
-      // 与 notify_key 同口径「留空=不改」：已保存时用 placeholder 提示；清空输入框提交不会清除，
-      // 要清除只能点「清除已保存的 Webhook 地址」按钮（显式 PUT 空串）。
-      $('setNotifyUrl').placeholder = settings.has_notify_url
-        ? '已保存（留空=不改；填写新地址才覆盖）'
-        : '通用渠道填完整 webhook URL';
-    }
-    if (!keepField('setNotifyKey')) {
-      $('setNotifyKey').value = settings.notify_key ?? '';
-      // 审查 review8 security-core-2：服务端不再回显 notify_key（只回 has_notify_key 布尔）；
-      // 留空提交会被当成「不改」——已保存时用 placeholder 提示留空=不改。
-      $('setNotifyKey').placeholder = settings.has_notify_key
-        ? '已保存（留空=不改；填写新值才覆盖）'
-        : 'Bark 填设备 key；Telegram 填 bot_token/chat_id；Gotify 填 host/app_token';
-    }
-    // 审查 review9 frontend-web-2 / security-core-1（前端侧）：已保存的 Key / Webhook 地址
-    // 只能靠显式 PUT 空串清除（留空提交=不改），按服务端的 has_* 布尔显示 / 启用「清除」按钮。
-    const hasSavedNotifyKey = settings.has_notify_key === true;
-    const hasSavedNotifyUrl = settings.has_notify_url === undefined
-      ? !!(settings.notify_url || '').trim()
-      : settings.has_notify_url === true;
-    $('btnClearNotifyKey').hidden = !hasSavedNotifyKey;
-    $('btnClearNotifyKey').disabled = !hasSavedNotifyKey;
-    $('btnClearNotifyUrl').hidden = !hasSavedNotifyUrl;
-    $('btnClearNotifyUrl').disabled = !hasSavedNotifyUrl;
-    if ($('notifyClearRow')) $('notifyClearRow').hidden = !(hasSavedNotifyKey || hasSavedNotifyUrl);
+    if (!keepField('setNotifyUrl')) $('setNotifyUrl').value = settings.notify_url ?? '';
+    if (!keepField('setNotifyKey')) $('setNotifyKey').value = settings.notify_key ?? '';
+    // 审查 review9 frontend-web-2 / security-core-1（前端侧）+ review10 frontend-web-1：
+    // 服务端不再回显 notify_url / notify_key（只回 has_notify_url / has_notify_key 布尔），
+    // 「已保存（留空=不改…）」placeholder 与「清除」按钮的显隐/可用态统一交给
+    // syncNotifySecretUi 同步，loadSettings / saveSettings / clearSavedNotifySecret 三处共用。
+    syncNotifySecretUi(settings);
     if (!keepField('setNotifyAfter')) $('setNotifyAfter').value = settings.notify_after_failures ?? 3;
     const ev = Array.isArray(settings.notify_events) ? settings.notify_events : ['recovered', 'failing'];
     state.notifyEvents = ev;
@@ -2072,6 +2051,41 @@ async function loadSettings(opts = {}) {
     }
     if (!opts.silent) toast('加载设置失败: ' + e.message, 'err');
   }
+}
+
+// 审查 review9 frontend-web-2 / security-core-1（前端侧）；review10 frontend-web-1 抽出：
+// 已保存的 Key / Webhook 地址只能靠显式 PUT 空串清除（留空提交=不改），按服务端的
+// has_notify_key / has_notify_url 布尔同步：
+// - 输入框 placeholder：已保存时提示「留空=不改」，未保存时给出普通填写提示；
+// - 「清除已保存的 Key / Webhook 地址」按钮的 hidden / disabled 与 #notifyClearRow 的显隐。
+// loadSettings 回填、saveSettings 保存成功、clearSavedNotifySecret 清除共用这一份状态同步。
+// 否则全新环境首次保存 Key、或清除后重填保存后，按钮仍隐藏、placeholder 仍写未保存态，
+// 要切页签/刷新才恢复（review9 修复不完整）。
+function syncNotifySecretUi(settings) {
+  const s = settings || {};
+  const hasSavedNotifyKey = s.has_notify_key === true;
+  const hasSavedNotifyUrl = s.has_notify_url === undefined
+    ? !!(s.notify_url || '').trim()
+    : s.has_notify_url === true;
+  if ($('setNotifyUrl')) {
+    $('setNotifyUrl').placeholder = hasSavedNotifyUrl
+      ? '已保存（留空=不改；填写新地址才覆盖）'
+      : '通用渠道填完整 webhook URL';
+  }
+  if ($('setNotifyKey')) {
+    $('setNotifyKey').placeholder = hasSavedNotifyKey
+      ? '已保存（留空=不改；填写新值才覆盖）'
+      : 'Bark 填设备 key；Telegram 填 bot_token/chat_id；Gotify 填 host/app_token';
+  }
+  if ($('btnClearNotifyKey')) {
+    $('btnClearNotifyKey').hidden = !hasSavedNotifyKey;
+    $('btnClearNotifyKey').disabled = !hasSavedNotifyKey;
+  }
+  if ($('btnClearNotifyUrl')) {
+    $('btnClearNotifyUrl').hidden = !hasSavedNotifyUrl;
+    $('btnClearNotifyUrl').disabled = !hasSavedNotifyUrl;
+  }
+  if ($('notifyClearRow')) $('notifyClearRow').hidden = !(hasSavedNotifyKey || hasSavedNotifyUrl);
 }
 
 function toggleNotifyFields() {
@@ -2193,7 +2207,7 @@ async function saveSettings() {
         adjusted.push(`用量自动采样间隔 已调整为 60（需为 0 或 60–86400 的整数）`);
         putBody.usage_sample_interval = 60;
       }
-      await api('/api/settings', { method:'PUT', body: putBody });
+      const saved = await api('/api/settings', { method:'PUT', body: putBody });
       // 审查 frontend-web-6：有字段被取整/钳位时明确提示，不让用户以为原值生效了。
       if (adjusted.length) toast(adjusted.join('；'), '');
       if (_settingsEditSeq === saveSeq) {
@@ -2203,6 +2217,11 @@ async function saveSettings() {
         // 审查 review6 frontend-web-2：表单里的值已经是服务端值，改过的字段集合也清空，
         // 并把「有未保存的修改」的页内提示收掉。
         _settingsEdited.clear();
+        // 审查 review10 frontend-web-1：保存成功即用 PUT 响应里的 settings（has_notify_key /
+        // has_notify_url 布尔）刷新「清除已保存的 Key / Webhook 地址」按钮与 placeholder。
+        // 原来这里丢弃响应体也不重读设置，全新环境首次保存 Key 或清除后重填保存后，
+        // 按钮仍隐藏、占位仍写未保存态，要切页签/刷新才恢复；不重读整份设置，避免覆盖表单。
+        if (saved && saved.settings) syncNotifySecretUi(saved.settings);
         if ($('settingsLoadHint')) $('settingsLoadHint').textContent = '';
       } else {
         // 审查 review7 frontend-web-4：PUT 在途时又有新修改——本次提交的只是点击时的旧值。
@@ -2239,10 +2258,12 @@ async function clearSavedNotifySecret(which) {
   const label = isKey ? '已保存的渠道 Key' : '已保存的 Webhook 地址';
   if (!confirm(`清除${label}？清除后对应通知渠道在重新填写前将无法发送。`)) return;
   const btn = $(isKey ? 'btnClearNotifyKey' : 'btnClearNotifyUrl');
+  let cleared = null;
   await once(btn, async () => {
     try {
       const r = await api('/api/settings', { method:'PUT', body: isKey ? { notify_key: '' } : { notify_url: '' } });
       const s = r?.settings || {};
+      cleared = s;
       if (isKey) {
         const has = s.has_notify_key === true;
         $('setNotifyKey').value = '';
@@ -2267,6 +2288,15 @@ async function clearSavedNotifySecret(which) {
       if (!(settingsLoaded && settingsDirty)) await loadSettings();
     } catch (e) { toast('清除失败：' + e.message, 'err'); }
   });
+  // 审查 review10 frontend-web-1：once() 的 finally（1180 行）会把传入按钮的 disabled 复位为
+  // false，覆盖上面按清除结果设的 disabled——未保存的按钮会停在 hidden=true / disabled=false
+  // 的自相矛盾状态。disabled 必须等 once 返回之后再按 hidden（= 未保存）重写一遍。
+  if (cleared) {
+    for (const id of ['btnClearNotifyKey', 'btnClearNotifyUrl']) {
+      const b = $(id);
+      if (b) b.disabled = !!b.hidden;
+    }
+  }
 }
 
 async function testNotify() {
