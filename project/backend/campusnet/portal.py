@@ -11,6 +11,7 @@ from __future__ import annotations
 import html
 import http.client
 import inspect
+import ipaddress
 import json
 import os
 import re
@@ -3658,9 +3659,26 @@ def _local_ip_for_portal(portal_url: str, stop: Any = None) -> str:
     ip = _ip_from_portal_page(portal_url, stop=stop) if stop is not None else _ip_from_portal_page(portal_url)
     if bound:
         return bound
-    if ip:
+    if ip and not _is_fake_or_unusable_ipv4(ip):
         return ip
     return _guess_ip_by_route(portal_url)
+
+
+def _is_fake_or_unusable_ipv4(ip: str) -> bool:
+    """SRUN 的 ip 参数不能是 TUN fake-IP（198.18.0.0/15）或环回/链路本地/0.0.0.0。"""
+    text = str(ip or "").strip()
+    if not text:
+        return True
+    try:
+        addr = ipaddress.IPv4Address(text)
+    except ValueError:
+        return True
+    return (
+        addr.is_loopback
+        or addr.is_link_local
+        or addr.is_unspecified
+        or addr in ipaddress.IPv4Network("198.18.0.0/15")
+    )
 
 
 def _guess_ip_by_route(portal_url: str) -> str:
@@ -3668,7 +3686,9 @@ def _guess_ip_by_route(portal_url: str) -> str:
 
     不建立真实连接，不发包，只是让内核按路由表选源地址。
     目的地址用门户 IP，保证路由选择与实际访问门户一致。
-    只在前面的页面解析失败时兜底。
+    只在前面的页面解析失败时兜底；Clash/Mihomo 等 TUN 接管默认路由时
+    getsockname 会给出 fake-IP 段（198.18.x）或环回地址，这种值不能当
+    SRUN 的 ip 参数提交，返回空串让上层按「无法确定本机 IPv4」处理。
     """
     import socket
     try:
@@ -3685,7 +3705,8 @@ def _guess_ip_by_route(portal_url: str) -> str:
     try:
         sock.settimeout(0.5)
         sock.connect((host, 1))
-        return sock.getsockname()[0]
+        ip = sock.getsockname()[0]
+        return "" if _is_fake_or_unusable_ipv4(ip) else ip
     except OSError:
         return ""
     finally:

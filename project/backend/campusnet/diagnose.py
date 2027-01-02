@@ -15,6 +15,7 @@ Linux `ping -M do -s <payload>`，macOS `ping -D -s <payload>`；
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import platform
 import re
@@ -87,6 +88,31 @@ def local_ipv4() -> str:
             return str(sock.getsockname()[0])
     except OSError:
         return ""
+
+
+_FAKE_NET = ipaddress.IPv4Network("198.18.0.0/15")
+
+
+def _is_fake_ip(addr: str) -> bool:
+    """198.18.0.0/15：Clash/Mihomo 等 TUN 的 fake-IP 段。"""
+    try:
+        return ipaddress.IPv4Address(str(addr or "").strip()) in _FAKE_NET
+    except ValueError:
+        return False
+
+
+def _physical_egress() -> tuple[str, str]:
+    """TUN 接管默认路由时，找 metric 最小的物理出口 → (ip, gateway)；找不到返回空串。"""
+    try:
+        from . import failover as failover_mod
+
+        items = [a for a in failover_mod.adapters(include_virtual=False) if a.gateway]
+    except Exception:  # noqa: BLE001 - 枚举失败按没有回退
+        return "", ""
+    if not items:
+        return "", ""
+    best = min(items, key=lambda a: a.metric)
+    return best.ip, best.gateway
 
 
 def classify(
@@ -203,6 +229,15 @@ def diagnose(
         status, detail = result.status, result.detail
     ip = local_ipv4()
     gateway = quality.default_gateway() if ip else ""
+    tun_gateway = ""
+    if ip and (_is_fake_ip(ip) or _is_fake_ip(gateway)):
+        # 默认路由被代理 TUN 接管时 local_ipv4/default_gateway 拿到的是 198.18.x
+        # 的 fake 地址（如 198.18.0.1 / 198.18.0.2）；证据里改报物理出口，
+        # TUN 网关单独记 tun_gateway，不把 198.18.0.1 当成本机 IP。
+        tun_gateway = gateway or ip
+        real_ip, real_gateway = _physical_egress()
+        if real_ip:
+            ip, gateway = real_ip, real_gateway
     gateway_ok: bool | None = None
     if ip and gateway:
         stats = quality.ping_stats(gateway, count=1, timeout_ms=1000)
@@ -219,6 +254,8 @@ def diagnose(
         dns_ok=dns_ok,
     )
     diag.evidence["local_ip"] = ip
+    if tun_gateway:
+        diag.evidence["tun_gateway"] = tun_gateway
     if with_mtu:
         target = mtu_target or gateway
         if target:

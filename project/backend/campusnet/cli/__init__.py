@@ -300,6 +300,11 @@ def build_parser() -> argparse.ArgumentParser:
     fo.add_argument("--switch", default=None, metavar="网卡|IP", help="切到指定网卡（名称或本机 IPv4）")
     fo.add_argument("--auto", action="store_true", help="按 --primary/--backup 探测结果自动选主/备")
     fo.add_argument("--restore", action="store_true", help="按切换前保存的度量恢复")
+    fo.add_argument(
+        "--advice",
+        action="store_true",
+        help="双链路体检（只读）：当前默认出口、TUN 接管与能否叠加带宽",
+    )
     p_failover.add_argument("--primary", default="", help="自动模式的主用网卡名关键字")
     p_failover.add_argument("--backup", default="", help="自动模式的备用网卡名关键字")
     p_failover.add_argument("--probe", action="store_true", help="状态模式：逐个绑定源 IP 做 TCP 探测")

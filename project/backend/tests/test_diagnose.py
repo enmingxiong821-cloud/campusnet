@@ -191,3 +191,24 @@ def test_ping_ok_passes_create_no_window_flags(monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setattr(diag_mod.subprocess, "run", fake_run)
     assert diag_mod._ping_ok("10.0.0.1", 64, 1.0) is True
     assert seen.get("creationflags") == 0x08000000
+
+
+def test_diagnose_tun_takeover_reports_physical_egress(monkeypatch: pytest.MonkeyPatch) -> None:
+    """默认路由被 Clash TUN 接管时，证据里报物理出口而不是 198.18.0.1。"""
+    monkeypatch.setattr(diag_mod, "local_ipv4", lambda: "198.18.0.1")
+    monkeypatch.setattr(diag_mod.quality, "default_gateway", lambda: "198.18.0.2")
+    monkeypatch.setattr(diag_mod.quality, "ping_stats", lambda *_a, **_k: {"sent": 1, "received": 1})
+    monkeypatch.setattr(diag_mod, "_physical_egress", lambda: ("10.128.228.108", "10.128.0.1"))
+    result = diag_mod.diagnose(status="online")
+    assert result.cause == diag_mod.CAUSE_ONLINE
+    assert result.evidence["local_ip"] == "10.128.228.108"
+    assert result.evidence["gateway"] == "10.128.0.1"
+    assert result.evidence["tun_gateway"] == "198.18.0.2"
+
+
+def test_diagnose_without_tun_keeps_evidence_shape(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(diag_mod, "local_ipv4", lambda: "10.0.0.5")
+    monkeypatch.setattr(diag_mod.quality, "default_gateway", lambda: "10.0.0.1")
+    monkeypatch.setattr(diag_mod.quality, "ping_stats", lambda *_a, **_k: {"sent": 1, "received": 1})
+    result = diag_mod.diagnose(status="online")
+    assert "tun_gateway" not in result.evidence

@@ -12,6 +12,7 @@ import json
 import os
 import re
 import socket
+import struct
 import subprocess
 import threading
 import time
@@ -141,6 +142,7 @@ class Adapter:
     description: str = ""
     media: str = ""
     is_virtual: bool = False
+    dns: list[str] = field(default_factory=list)
     health: dict[str, Any] = field(default_factory=dict)
 
     def as_dict(self) -> dict[str, Any]:
@@ -154,6 +156,7 @@ class Adapter:
             "description": self.description,
             "media": self.media,
             "is_virtual": self.is_virtual,
+            "dns": list(self.dns),
             "health": self.health,
         }
 
@@ -210,6 +213,8 @@ _PS_ADAPTERS = (
     "Status = [string]$_.NetAdapter.Status; "
     "Description = [string]$_.NetAdapter.InterfaceDescription; "
     "Media = [string]$_.NetAdapter.PhysicalMediaType; "
+    "Dns = @((Get-DnsClientServerAddress -InterfaceIndex $_.InterfaceIndex "
+    "-AddressFamily IPv4 -ErrorAction SilentlyContinue).ServerAddresses); "
     "Metric = [int](Get-NetIPInterface -InterfaceIndex $_.InterfaceIndex "
     "-AddressFamily IPv4 -ErrorAction SilentlyContinue).InterfaceMetric } } | "
     "ConvertTo-Json -Compress"
@@ -221,6 +226,22 @@ def _is_virtual(name: str) -> bool:
         return bool(access_mod._is_virtual_name(name))  # noqa: SLF001 - 同项目的网卡分类
     except Exception:  # noqa: BLE001
         return False
+
+
+def _clean_dns(raw: Any) -> list[str]:
+    """把 PowerShell 的 Dns 字段（数组或单值字符串）收敛成合法 IPv4 DNS 列表。"""
+    if isinstance(raw, str):
+        raw = [raw]
+    servers: list[str] = []
+    for value in raw or []:
+        text = str(value or "").strip()
+        try:
+            ipaddress.IPv4Address(text)
+        except ValueError:
+            continue
+        if text not in servers:
+            servers.append(text)
+    return servers
 
 
 def _from_items(items: list[dict[str, Any]]) -> list[Adapter]:
@@ -245,6 +266,7 @@ def _from_items(items: list[dict[str, Any]]) -> list[Adapter]:
                 description=str(item.get("Description") or ""),
                 media=str(item.get("Media") or ""),
                 is_virtual=_is_virtual(name),
+                dns=_clean_dns(item.get("Dns")),
             )
         )
     return adapters
@@ -318,6 +340,125 @@ def parse_target(target: str) -> tuple[str, int]:
     return host, port
 
 
+_FAKE_NETWORKS = (ipaddress.IPv4Network("198.18.0.0/15"),)
+
+
+def _is_fake_ip(addr: str) -> bool:
+    """198.18.0.0/15 是 RFC 2544 测试段，Clash/Mihomo TUN 常拿它当 fake-IP 网关/地址。"""
+    try:
+        ip = ipaddress.IPv4Address(str(addr or "").strip())
+    except ValueError:
+        return False
+    return any(ip in net for net in _FAKE_NETWORKS)
+
+
+def _dns_encode_name(host: str) -> bytes:
+    labels = [part for part in host.strip().rstrip(".").split(".") if part]
+    out = b"".join(bytes([len(part)]) + part.encode("idna") for part in labels)
+    return out + b"\x00"
+
+
+def _dns_skip_name(data: bytes, offset: int) -> int:
+    """跳过 DNS 报文里的域名（处理 0xC0 压缩指针），返回下一个字段偏移。"""
+    while offset < len(data):
+        length = data[offset]
+        if length == 0:
+            return offset + 1
+        if length & 0xC0 == 0xC0:
+            return offset + 2
+        offset += 1 + length
+    return len(data)
+
+
+def _parse_dns_a(data: bytes) -> list[str]:
+    """从 DNS 应答里取 A 记录（只认 type=1/class=1，兼容压缩指针与 CNAME 链）。"""
+    if len(data) < 12:
+        return []
+    qdcount, ancount = struct.unpack("!HH", data[4:8])
+    offset = 12
+    for _ in range(qdcount):
+        offset = _dns_skip_name(data, offset) + 4
+    ips: list[str] = []
+    for _ in range(ancount):
+        if offset >= len(data):
+            break
+        offset = _dns_skip_name(data, offset)
+        if offset + 10 > len(data):
+            break
+        rtype, rclass, _ttl, rdlen = struct.unpack("!HHIH", data[offset:offset + 10])
+        offset += 10
+        rdata = data[offset:offset + rdlen]
+        offset += rdlen
+        if rtype == 1 and rclass == 1 and len(rdata) == 4:
+            ip = socket.inet_ntoa(rdata)
+            if ip not in ips:
+                ips.append(ip)
+    return ips
+
+
+def _dns_query_a(
+    server: str, host: str, *, source_ip: str = "", timeout: float = 1.5
+) -> list[str]:
+    """直接向指定 DNS 服务器发一次 UDP A 查询。
+
+    绑定到网卡源地址，绕开 Clash/Mihomo TUN 的 DNS 劫持（系统解析器会返回
+    fake-IP 段 198.18.0.0/15 的假地址）；任何网络错误都返回空列表。
+    """
+    try:
+        query = struct.pack("!HHHHHH", 0x71A3, 0x0100, 1, 0, 0, 0) + _dns_encode_name(host) + struct.pack("!HH", 1, 1)
+    except (UnicodeError, ValueError):
+        return []
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.settimeout(max(0.3, float(timeout)))
+        if source_ip:
+            sock.bind((source_ip, 0))
+        sock.sendto(query, (server, 53))
+        data, _addr = sock.recvfrom(1500)
+    except OSError:
+        return []
+    finally:
+        sock.close()
+    return _parse_dns_a(data)
+
+
+def _resolve_a_for_adapter(
+    adapter: Adapter, host: str, port: int, timeout: float = 2.0
+) -> tuple[str, str]:
+    """解析探测目标 → (IPv4, 错误文案)。
+
+    系统解析（getaddrinfo）优先；只拿到 198.18.0.0/15 的代理 TUN fake-IP
+    （Clash/Mihomo TUN 下 www.baidu.com 这类域名会解析成 198.18.x）时，改用该网卡
+    自己的 DNS 服务器直接发 UDP 查询问真实地址——否则把 TCP 绑到物理网卡源地址去连
+    fake-IP 必然超时，两块物理网卡都会被误判成 FAIL。
+    """
+    try:
+        infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
+    except (OSError, OverflowError) as exc:
+        return "", f"解析 {host} 失败：{type(exc).__name__}"
+    addrs: list[str] = []
+    for info in infos or []:
+        try:
+            ip = info[4][0]
+        except (IndexError, TypeError):
+            continue
+        if ip and ip not in addrs:
+            addrs.append(ip)
+    real = [ip for ip in addrs if not _is_fake_ip(ip)]
+    if real:
+        return real[0], ""
+    for server in adapter.dns:
+        for ip in _dns_query_a(server, host, source_ip=adapter.ip, timeout=min(max(timeout, 0.5), 2.0)):
+            if not _is_fake_ip(ip):
+                return ip, ""
+    if addrs:
+        return "", (
+            f"解析 {host} 只得到代理 TUN fake-IP（{addrs[0]}）：按网卡直连探测拿不到真实地址，"
+            "请把目标改成真实 IP 或在代理里把该域名设为 DIRECT"
+        )
+    return "", f"解析 {host} 失败：无地址"
+
+
 def probe_adapter(
     adapter: Adapter, host: str = "www.baidu.com", port: int = 443, timeout: float = 2.0
 ) -> dict[str, Any]:
@@ -328,12 +469,10 @@ def probe_adapter(
         return {"ok": False, "error": f"端口无效：{port!r}"}
     if not 1 <= port_value <= 65535:
         return {"ok": False, "error": f"端口必须在 1–65535 之间：{port_value}"}
-    try:
-        addr = socket.getaddrinfo(
-            host, port_value, socket.AF_INET, socket.SOCK_STREAM
-        )[0][4]
-    except (OSError, OverflowError) as exc:
-        return {"ok": False, "error": f"解析 {host} 失败：{type(exc).__name__}"}
+    addr_ip, resolve_error = _resolve_a_for_adapter(adapter, host, port_value, timeout=timeout)
+    if not addr_ip:
+        return {"ok": False, "error": resolve_error}
+    addr = (addr_ip, port_value)
     started = time.perf_counter()
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
@@ -556,3 +695,79 @@ def restore(store: Any, dry_run: bool = False, *, stop: Any = None) -> dict[str,
             "missing": missing,
             "dry_run": dry_run,
         }
+
+
+def advice() -> dict[str, Any]:
+    """双链路体检（只读）：默认出口、TUN 接管情况，以及 Windows 能不能靠双连提速。
+
+    结论固定：Windows 客户端不做跨网卡带宽聚合（没有把 Wi-Fi+有线捆成一条管道的
+    原生机制，单条 TCP 连接只按路由表走一块网卡），双连默认只提供冗余/主备；
+    另把当前默认路由是否被 Clash/Mihomo 等 TUN（198.18.0.0/15 fake-IP 网关）接管
+    单独点出来——TUN 接管时外网流量走隧道，物理双连基本不参与分流。
+    """
+    items = adapters(include_virtual=True)
+    physical = [item for item in items if not item.is_virtual and item.gateway]
+    tun = [
+        item for item in items
+        if item.is_virtual and item.gateway and _is_fake_ip(item.gateway)
+    ]
+    default = min(physical, key=lambda a: a.metric) if physical else None
+    links: list[dict[str, Any]] = []
+    for item in sorted(physical, key=lambda a: a.metric):
+        links.append({
+            "name": item.name,
+            "ip": item.ip,
+            "gateway": item.gateway,
+            "index": item.index,
+            "metric": item.metric,
+            "role": "default" if item is default else "backup",
+        })
+    notes = [
+        "Windows 不做跨网卡带宽聚合：单条 TCP 连接只按路由表走一条链路，双连默认只提供冗余/主备。"
+    ]
+    if len(physical) >= 2 and default is not None:
+        others = "、".join(
+            item.name for item in sorted(physical, key=lambda a: a.metric)
+            if item is not default
+        )
+        notes.append(
+            f"检测到 {len(physical)} 条物理链路：默认走 {default.name}（metric {default.metric} 最小），"
+            f"{others} 为备用；多连接并发时内核也不会按带宽自动分摊。"
+        )
+    if tun:
+        tun_text = "、".join(
+            f"{item.name}（网关 {item.gateway}，metric {item.metric}）" for item in tun
+        )
+        notes.append(
+            f"代理 TUN 正在接管默认路由：{tun_text}；外网流量先进入 TUN，双连此时基本不参与分流，"
+            "按网卡直连探测会改问网卡自己的 DNS 绕过 fake-IP。"
+        )
+    if physical:
+        notes.append(
+            "想让第二条链路分担：给特定目的地址加静态路由走备用网卡（如 "
+            "route add <目标> mask 255.255.255.255 <备用网关> metric 1 if <ifIndex>），"
+            "或使用多路径隧道类工具；同一校园网账号在两个 IP 同时在线可能触发在线设备上限或互踢。"
+        )
+    else:
+        notes.append("没有检测到带默认网关的物理出口（可能未联网或只有虚拟网卡）。")
+    return {
+        "ok": True,
+        "aggregate": False,
+        "default_link": (
+            {
+                "name": default.name,
+                "ip": default.ip,
+                "gateway": default.gateway,
+                "index": default.index,
+                "metric": default.metric,
+            }
+            if default is not None
+            else None
+        ),
+        "links": links,
+        "tun": [
+            {"name": item.name, "gateway": item.gateway, "metric": item.metric}
+            for item in tun
+        ],
+        "notes": notes,
+    }

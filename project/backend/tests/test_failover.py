@@ -10,10 +10,10 @@ from campusnet import failover
 from campusnet.storage import Store
 
 
-def _adapter(name="以太网", ip="10.0.0.2", gateway="10.0.0.1", index=3, metric=25, virtual=False):
+def _adapter(name="以太网", ip="10.0.0.2", gateway="10.0.0.1", index=3, metric=25, virtual=False, dns=None):
     return failover.Adapter(
         name=name, ip=ip, gateway=gateway, index=index, metric=metric,
-        status="Up", is_virtual=virtual,
+        status="Up", is_virtual=virtual, dns=list(dns or []),
     )
 
 
@@ -325,3 +325,111 @@ def test_load_saved_tolerates_overflow_values(store: Store) -> None:
     store.set_setting(failover.METRICS_KEY, {"1": float("inf"), "2": 10**400, "3": 30})
     saved = failover._load_saved(store)  # noqa: SLF001
     assert saved == {"3": 30}
+
+
+# ---------------------------------------------------------------- review11 网络体检
+
+def test_parse_dns_a_handles_compression_pointer() -> None:
+    header = b"\x71\xa3\x81\x80" + b"\x00\x01" + b"\x00\x01" + b"\x00\x00" + b"\x00\x00"
+    qname = b"\x03www\x05baidu\x03com\x00"
+    question = qname + b"\x00\x01\x00\x01"
+    answer = b"\xc0\x0c" + b"\x00\x01\x00\x01" + b"\x00\x00\x00\x3c" + b"\x00\x04" + bytes([39, 156, 66, 10])
+    assert failover._parse_dns_a(header + question + answer) == ["39.156.66.10"]
+
+
+def test_from_items_reads_dns_scalar_and_list() -> None:
+    items = [
+        {"Name": "以太网", "IP": "10.0.0.2", "Gateway": "10.0.0.1", "Dns": "119.29.29.29"},
+        {"Name": "WLAN", "IP": "10.0.0.3", "Gateway": "10.0.0.1", "Dns": ["210.27.82.101", "bad", "210.27.82.101"]},
+    ]
+    found = failover._from_items(items)
+    assert found[0].dns == ["119.29.29.29"]
+    assert found[1].dns == ["210.27.82.101"]
+
+
+def test_resolve_a_for_adapter_falls_back_to_adapter_dns_on_fake_ip(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        failover.socket, "getaddrinfo",
+        lambda *a, **k: [(2, 1, 6, "", ("198.18.0.7", 443))],
+    )
+    asked: list = []
+    monkeypatch.setattr(
+        failover, "_dns_query_a",
+        lambda server, host, **kw: asked.append((server, host, kw.get("source_ip"))) or ["39.156.66.10"],
+    )
+    item = _adapter(dns=["119.29.29.29"])
+    ip, err = failover._resolve_a_for_adapter(item, "www.baidu.com", 443)
+    assert ip == "39.156.66.10" and err == ""
+    assert asked == [("119.29.29.29", "www.baidu.com", item.ip)]
+
+
+def test_resolve_a_for_adapter_reports_fake_ip_without_adapter_dns(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        failover.socket, "getaddrinfo",
+        lambda *a, **k: [(2, 1, 6, "", ("198.18.0.7", 443))],
+    )
+    ip, err = failover._resolve_a_for_adapter(_adapter(), "www.baidu.com", 443)
+    assert ip == "" and "fake-IP" in err and "198.18.0.7" in err
+
+
+def test_probe_adapter_uses_real_ip_from_adapter_dns(monkeypatch: pytest.MonkeyPatch) -> None:
+    import socket as socket_mod
+
+    server = socket_mod.socket(socket_mod.AF_INET, socket_mod.SOCK_STREAM)
+    server.bind(("127.0.0.1", 0))
+    server.listen(1)
+    port = server.getsockname()[1]
+    monkeypatch.setattr(
+        failover.socket, "getaddrinfo",
+        lambda *a, **k: [(2, 1, 6, "", ("198.18.0.7", port))],
+    )
+    monkeypatch.setattr(failover, "_dns_query_a", lambda *a, **k: ["127.0.0.1"])
+    try:
+        result = failover.probe_adapter(
+            _adapter(ip="127.0.0.1", dns=["10.0.0.53"]), host="www.baidu.com", port=port, timeout=1
+        )
+    finally:
+        server.close()
+    assert result["ok"] is True
+
+
+def test_advice_dual_link_reports_tun_and_no_aggregation(monkeypatch: pytest.MonkeyPatch) -> None:
+    items = [
+        _adapter("以太网", "10.128.228.108", "10.128.0.1", index=10, metric=25),
+        _adapter("WLAN", "10.110.47.159", "10.110.0.1", index=18, metric=40),
+        _adapter("FlClash", "198.18.0.1", "198.18.0.2", index=69, metric=0, virtual=True),
+    ]
+    monkeypatch.setattr(
+        failover, "adapters",
+        lambda include_virtual=False: items if include_virtual else items[:2],
+    )
+    report = failover.advice()
+    assert report["aggregate"] is False
+    assert report["default_link"]["name"] == "以太网"
+    assert [link["role"] for link in report["links"]] == ["default", "backup"]
+    assert report["tun"] and report["tun"][0]["name"] == "FlClash"
+    joined = "".join(report["notes"])
+    assert "带宽聚合" in joined and "TUN" in joined
+
+
+def test_cli_failover_advice_json_and_text(monkeypatch: pytest.MonkeyPatch, capsys) -> None:  # noqa: ANN001
+    from campusnet import cli
+
+    monkeypatch.setattr(
+        failover, "advice",
+        lambda: {
+            "ok": True, "aggregate": False,
+            "default_link": {"name": "以太网", "ip": "10.0.0.2", "gateway": "10.0.0.1", "index": 3, "metric": 25},
+            "links": [{"name": "以太网", "ip": "10.0.0.2", "gateway": "10.0.0.1", "index": 3, "metric": 25, "role": "default"}],
+            "tun": [{"name": "FlClash", "gateway": "198.18.0.2", "metric": 0}],
+            "notes": ["说明一"],
+        },
+    )
+    rc = cli.main(["failover", "--advice", "--json"])
+    assert rc == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["aggregate"] is False and data["default_link"]["name"] == "以太网"
+    rc = cli.main(["failover", "--advice"])
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "默认出口" in out and "TUN" in out and "说明一" in out

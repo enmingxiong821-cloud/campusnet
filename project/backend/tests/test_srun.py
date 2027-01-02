@@ -1316,3 +1316,37 @@ def test_parse_jsonp_error_scrubs_secret_before_truncating() -> None:
     with pytest.raises(SrunError) as excinfo:
         parse_jsonp(raw)
     assert secret not in str(excinfo.value)
+
+
+def test_guess_ip_by_route_rejects_tun_fake_ip(monkeypatch) -> None:
+    """Clash/Mihomo TUN 接管时 getsockname 给 198.18.x——不能当 SRUN 的 ip 参数。"""
+    import socket
+    from campusnet import portal
+
+    class FakeSocket:
+        def settimeout(self, value):
+            pass
+
+        def connect(self, target):
+            pass
+
+        def getsockname(self):
+            return ("198.18.0.1", 12345)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(socket, "socket", lambda *args: FakeSocket())
+    assert portal._guess_ip_by_route("http://10.10.10.10/index_1.html") == ""
+    assert portal._is_fake_or_unusable_ipv4("10.20.30.40") is False
+    assert portal._is_fake_or_unusable_ipv4("127.0.0.1") is True
+    assert portal._is_fake_or_unusable_ipv4("169.254.1.2") is True
+    assert portal._is_fake_or_unusable_ipv4("0.0.0.0") is True
+
+
+def test_local_ip_for_portal_ignores_fake_page_ip(monkeypatch) -> None:
+    from campusnet import portal
+
+    monkeypatch.setattr(portal, "_ip_from_portal_page", lambda url: "198.18.0.1")
+    monkeypatch.setattr(portal, "_guess_ip_by_route", lambda url: "10.5.5.5")
+    assert portal._local_ip_for_portal("http://10.10.10.10/srun_portal_pc") == "10.5.5.5"

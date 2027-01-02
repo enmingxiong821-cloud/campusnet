@@ -1721,6 +1721,30 @@ def cmd_failover(args: argparse.Namespace) -> int:
         if getattr(args, "json", False):
             print(json.dumps({"ok": False, "error": message}, ensure_ascii=False))
         return 2
+    if getattr(args, "advice", False):
+        report = failover_mod.advice()
+        if getattr(args, "json", False):
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+            return 0
+        default = report.get("default_link")
+        if default:
+            print(
+                f"默认出口：{default['name']}  {default['ip']}  gw={default['gateway']}  "
+                f"ifIndex={default['index']}  metric={default['metric']}"
+            )
+        else:
+            print("默认出口：无（没有带默认网关的物理网卡）")
+        for link in report.get("links") or []:
+            print(
+                f"  [{link['role']}] {link['name']}  {link['ip']}  gw={link['gateway']}  "
+                f"ifIndex={link['index']}  metric={link['metric']}"
+            )
+        for item in report.get("tun") or []:
+            print(f"  [TUN] {item['name']}  gw={item['gateway']}  metric={item['metric']}")
+        print("结论：aggregate=" + ("true" if report.get("aggregate") else "false（双连不能自动叠加带宽）"))
+        for note in report.get("notes") or []:
+            print("· " + str(note))
+        return 0
     if _failover_needs_elevation(args):
         return _relaunch_elevated(
             "campusnet_failover_elevated.log",

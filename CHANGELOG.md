@@ -10,6 +10,22 @@
 
 <!-- 发版前的改动先记在这里；打 tag 时改成对应版本的 `## [x.y.z] - YYYY-MM-DD` 段。 -->
 
+### 新增
+- **双链路体检 `failover --advice`**（只读，支持 `--json`）：列出各物理出口的默认/备用角色、metric、网关与
+  ifIndex，识别 Clash/Mihomo 等 TUN（198.18.0.0/15 fake-IP 网关）是否接管默认路由，并给出「Windows 不做
+  跨网卡带宽聚合，双连默认只提供冗余；要分担需按目的地址加静态路由或改用多路径隧道」的结论与注意点。
+  配套把网卡自己的 DNS 服务器带进 `Adapter.dns`（PowerShell `Get-DnsClientServerAddress`）。
+
+### 修复
+- **`failover --status --probe` 兼容代理 TUN 的 fake-IP**：系统解析只拿到 198.18.0.0/15（如
+  www.baidu.com → 198.18.0.7）时，改用该网卡自己的 DNS 服务器（绑定网卡源 IP 直接发 UDP A 查询）拿真实
+  地址再按源 IP 探测，不再把两块物理网卡都误判成 FAIL。
+- **`diagnose` 识别 TUN 接管**：默认路由被 fake-IP TUN 接管时，evidence 里的 `gateway`/`local_ip` 改报
+  metric 最小的物理出口，TUN 网关另记 `tun_gateway`，不再把 198.18.0.1 当本机 IP。
+- **SRUN 登录的 `ip` 参数拒绝 TUN fake-IP 与不可用地址**：`_guess_ip_by_route` 与门户页 CONFIG.ip 给出
+  198.18.0.0/15、环回、链路本地或 0.0.0.0 时不再采用（TUN 接管或开机无网时不再把假地址当 `ip` 提交），
+  回退正常猜测或「无法确定本机 IPv4」。
+
 ### 修复（v2.23.0 全量审查 review10：P2 4 条 + P3 31 条）
 - **P2 4 条**：browser_login 表单 action 落点校验按浏览器真实解析（document.baseURI / 控件 formAction）——
   `<base href>` 或外置 `button[formaction]` 不再能把已存账号密码提交到异主机；serve() 启动阶段抛异常时

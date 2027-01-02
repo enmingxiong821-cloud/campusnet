@@ -314,9 +314,10 @@ python utils/run.py ddns --update --dry-run
 python utils/run.py ddns --update
 python utils/run.py ddns
 
-# 双网卡主备：列出出口、逐个探测、按接口度量切换默认路由（切换需管理员）
+# 双网卡主备：列出出口、逐个探测、按接口度量切换默认路由（切换需管理员）；--advice 双链路体检
 python utils/run.py failover --status
 python utils/run.py failover --status --probe
+python utils/run.py failover --advice
 python utils/run.py failover --switch 以太网 --dry-run
 python utils/run.py failover --auto --primary 以太网 --backup WLAN
 python utils/run.py failover --restore
@@ -449,7 +450,7 @@ python utils/run.py serve
 | 主动注销 | `logout`；`POST /api/accounts/{id}/logout` | 按 `login_mode` 调门户注销：SRUN `action=logout` + `rad_user_info` 复核、Dr.COM `/portal/logout`、锐捷 `InterFace.do?method=logout`、通用 HTTP 门户自动找「注销 / 下线 / logout」链接或表单、PPPoE `rasdial /disconnect`、无线 802.1X `netsh wlan disconnect`；注销后用探活确认是否真离线。默认暂停自动重连 600 秒（API 传 `pause_seconds`），`--resume` / `POST /api/accounts/{id}/resume` 立即恢复；`GET /api/accounts` 返回 `paused_until` / `pause_remaining` |
 | 会话用量 | `usage`；`GET /api/usage`；`POST /api/usage/sample`；`GET /api/usage/history`；`GET /api/usage/summary` | SRUN 门户 `rad_user_info` 免凭据读取本机会话：已用流量（`sum_bytes`）、在线时长（`sum_seconds`）、在线设备数、余额原始值（`user_balance` / `wallet_balance`，各校单位不同不换算）；`--account` 指定账号、`--json` 结构化输出；`--save` 采样入库，`usage_alert_balance`（余额原始值）/ `usage_alert_used_gb`（已用 GB）只在跨阈值时写 warning 事件到事件表（不推送通知渠道）；监控按 `usage_sample_interval`（默认 1800 秒，0=关闭）自动只采启用账号；`--history` 看最近采样（`max_usage_samples` 控制保留条数），`--summary` / `GET /api/usage/summary` 看今日增量（当天相邻采样正差值累加，重连归零不计负）；其他登录方式明确返回「没有通用用量接口」 |
 | 动态域名 DDNS | `ddns`；`GET /api/ddns`；`POST /api/ddns/update` | 取本机默认路由 IPv4（`--source local`）或 HTTP 出口公网 IP（`--source public`），新建/更新 A 记录；`--record-type AAAA` 改走 IPv6 默认出口源地址、写 AAAA 记录；**`--domain a.example.com,b.example.com` 支持多域名**，共用服务商 / Zone / TTL / 记录类型，逐域更新，单域失败不阻塞其余（CLI 退出码 1、`results` 逐域结果）；**`--source local|public|interface|api|command`**：`interface --source-arg 以太网` 取指定网卡（名字子串或本机地址），`api --source-arg https://...` 从自定义接口响应（纯文本 / JSON / `ip=x`）里挑地址，`command --source-arg "命令"` 执行命令并从 stdout 挑地址（超时 1–10 秒，失败报退出码、不回显命令）；更新成功可按 `notify_events` 的 `ddns` 分类走通知；支持 Cloudflare（`--zone` 填 Zone ID + `--token`）、阿里云 DNS（`--zone` 主域名 + `--key-id` AccessKeyId + `--token` AccessKeySecret，RPC HMAC-SHA1 签名）、DNSPod（`--zone` 主域名 + `--key-id` SecretId + `--token` SecretKey，TC3-HMAC-SHA256 签名）；密钥经 `crypto.obfuscate` 加密存 settings（也可用 `CAMPUSNET_DDNS_TOKEN` / `CAMPUSNET_DDNS_KEY_ID`），状态接口只回是否已保存；IP 未变跳过，`--force` 强制，`--dry-run` 只预览；监控按 `--interval`（默认 300 秒，最小 30）自动更新，失败写 warning 事件 |
-| 双网卡主备 | `failover`；`GET /api/failover`；`POST /api/failover/switch`；`POST /api/failover/restore` | 列出有 IPv4 默认网关的物理出口（VPN/TUN 默认排除）；`--probe` 绑到各网卡源地址做 TCP 探测；`--switch 网卡|IP` 把目标接口度量压到 1、其它网关网卡抬到 50；`--auto --primary/--backup` 按探测结果自动选主/备；切换前保存原度量，`--restore` 写回。改度量需管理员；只影响新连接 |
+| 双网卡主备 | `failover`；`GET /api/failover`；`POST /api/failover/switch`；`POST /api/failover/restore` | 列出有 IPv4 默认网关的物理出口（VPN/TUN 默认排除）；`--probe` 绑到各网卡源地址做 TCP 探测；`--switch 网卡|IP` 把目标接口度量压到 1、其它网关网卡抬到 50；`--auto --primary/--backup` 按探测结果自动选主/备；切换前保存原度量，`--restore` 写回。改度量需管理员；只影响新连接；`--advice` 双链路体检（只读）：默认出口/备用角色、TUN(fake-IP) 接管与 Windows 不能跨网卡叠加带宽的结论；`--probe` 遇代理 TUN 的 fake-IP 解析会改用网卡自己的 DNS 直查真实地址 |
 | 无线 AP | `wifi --scan`；`wifi --best/--connect`；`GET /api/wifi/scan`；`POST /api/wifi/connect` | 解析 `netsh wlan show networks mode=bssid`（中英文标签），列出 SSID / BSSID / 信号 / 频段 / 信道 / 认证；同一 SSID 多 BSSID 逐个列；`--best` 按信号 + 5GHz 加权挑最佳**已保存** AP 连接；`--min-signal` 过滤弱信号，`--no-prefer-5g` 关闭 5G 加权 |
 | 出口体检 | `egress`；`GET /api/egress` | 本地出口 IPv4、HTTPS 公网 IP（Cloudflare trace / ipify 回退）、STUN Binding 拿到 NAT 映射；同一 socket 问多个 STUN 服务器，映射一致判 `endpoint-independent`（打洞成功率高），同 IP 不同端口判 `address/port-dependent`（对称 NAT），不同 IP 判多出口；UDP 被拦时仍给出 HTTP 公网 IP。`--json` 输出结构化结果 |
 | IPv6 体检 | `ipv6`；`ipv6 --speed`；`GET /api/ipv6` | 列出本机可用 IPv6 地址（`Get-NetIPAddress`，滤掉链路本地 / 回环 / 组播）、对 IPv6 字面量 UDP connect 找默认出口源地址、对 Cloudflare / Google / Quad9 的 IPv6 地址做 TCP 握手计时；任一探测通即 `ok`，并给出延迟最低的目标；`--speed` 再走 `speedtest_ipv6` 强制 IPv6 测速 |
