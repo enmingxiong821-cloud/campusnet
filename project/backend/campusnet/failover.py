@@ -742,6 +742,10 @@ def advice() -> dict[str, Any]:
             f"代理 TUN 正在接管默认路由：{tun_text}；外网流量先进入 TUN，双连此时基本不参与分流，"
             "按网卡直连探测会改问网卡自己的 DNS 绕过 fake-IP。"
         )
+        notes.append(
+            "想让测速等按网卡直连的流量绕开 TUN：在代理配置里把对应域名（如 speed.cloudflare.com、"
+            "proof.ovh.net）加入 fake-ip-filter 或规则设为 DIRECT；route-exclude-address 只收 IP/CIDR，不收域名。"
+        )
     if physical:
         notes.append(
             "想让第二条链路分担：给特定目的地址加静态路由走备用网卡（如 "

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import socket
+import struct
 import sys
 import threading
 import time
@@ -1375,6 +1376,246 @@ def test_speedtest_bound_downloads_via_local_source_address(download_server: str
         [download_server], streams=1, seconds=1.0, timeout=3.0, source_ip="127.0.0.1"
     )
     assert result["ok"] is True and result["bytes"] > 0 and result["errors"] == []
+
+
+def test_bound_hostname_download_uses_bound_creator(download_server: str, fast_speedtest_clock) -> None:  # noqa: ANN001
+    # 主机名（不是字面 IP）走 _BoundHTTPConnection._create_connection → 按网卡解析
+    url = download_server.replace("127.0.0.1", "localhost")
+    result = sp._speedtest_targets([url], streams=1, seconds=1.0, timeout=3.0, source_ip="127.0.0.1")
+    assert result["ok"] is True and result["bytes"] > 0 and result["errors"] == []
+
+
+def test_bound_candidates_prefers_real_system_address(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        sp.socket,
+        "getaddrinfo",
+        lambda host, port, family=0, type=0: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("203.0.113.9", port))],
+    )
+    assert sp._bound_candidates("speed.example", 443, ("119.29.29.29",), "10.0.0.2") == [("203.0.113.9", 443)]
+
+
+def test_bound_candidates_fake_ip_falls_back_to_adapter_dns(monkeypatch: pytest.MonkeyPatch) -> None:
+    from campusnet import failover as fo
+
+    monkeypatch.setattr(
+        sp.socket,
+        "getaddrinfo",
+        lambda host, port, family=0, type=0: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.18.2.97", port))],
+    )
+    calls: list[tuple] = []
+
+    def fake_dns(server, host, *, source_ip="", timeout=1.5):  # noqa: ANN001, ANN201
+        calls.append((server, host, source_ip))
+        return ["198.18.9.9", "172.66.0.218"]
+
+    monkeypatch.setattr(fo, "_dns_query_a", fake_dns)
+    out = sp._bound_candidates("speed.cloudflare.com", 443, ("119.29.29.29",), "10.0.0.2")
+    assert out == [("172.66.0.218", 443)]  # 网卡 DNS 回的 fake-IP 同样被过滤
+    assert calls == [("119.29.29.29", "speed.cloudflare.com", "10.0.0.2")]
+    # 没有网卡 DNS 可用时如实返回空：调用方报「按网卡解析失败」，不去连 fake-IP 干等超时
+    assert sp._bound_candidates("speed.cloudflare.com", 443, (), "10.0.0.2") == []
+
+
+def test_bound_candidates_literal_ip_skips_resolution(monkeypatch: pytest.MonkeyPatch) -> None:
+    def boom(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+        raise AssertionError("字面 IP 不该再走解析")
+
+    monkeypatch.setattr(sp.socket, "getaddrinfo", boom)
+    assert sp._bound_candidates("172.66.0.218", 443, (), "10.0.0.2") == [("172.66.0.218", 443)]
+    assert sp._bound_candidates("", 443, (), "10.0.0.2") == []
+
+
+def test_make_bound_create_connection_sets_unicast_if_and_binds(monkeypatch: pytest.MonkeyPatch) -> None:
+    events: list[tuple] = []
+
+    class _FakeSock:
+        def __init__(self, family, socktype, proto=0):  # noqa: ANN001
+            events.append(("socket", family, socktype))
+
+        def settimeout(self, t):  # noqa: ANN001
+            events.append(("settimeout", t))
+
+        def setsockopt(self, level, opt, value):  # noqa: ANN001
+            events.append(("setsockopt", level, opt, value))
+
+        def bind(self, addr):  # noqa: ANN001
+            events.append(("bind", addr))
+
+        def connect(self, addr):  # noqa: ANN001
+            events.append(("connect", addr))
+
+        def close(self):  # noqa: ANN001
+            events.append(("close",))
+
+    monkeypatch.setattr(sp, "is_windows", lambda: True)
+    monkeypatch.setattr(sp.socket, "socket", _FakeSock)
+    creator = sp._make_bound_create_connection("10.0.0.2", if_index=10, dns=())
+    sock = creator(("172.66.0.218", 443), timeout=5.0)
+    assert isinstance(sock, _FakeSock)
+    assert ("setsockopt", socket.IPPROTO_IP, sp._IP_UNICAST_IF, struct.pack("!I", 10)) in events
+    assert ("bind", ("10.0.0.2", 0)) in events
+    assert ("connect", ("172.66.0.218", 443)) in events
+    assert ("setsockopt", socket.IPPROTO_TCP, socket.TCP_NODELAY, 1) in events
+
+
+def test_make_bound_create_connection_windows_off_skips_unicast_if(monkeypatch: pytest.MonkeyPatch) -> None:
+    events: list[tuple] = []
+
+    class _FakeSock:
+        def __init__(self, *args, **kwargs):  # noqa: ANN002, ANN003
+            pass
+
+        def settimeout(self, t):  # noqa: ANN001
+            pass
+
+        def setsockopt(self, level, opt, value):  # noqa: ANN001
+            events.append((level, opt, value))
+
+        def bind(self, addr):  # noqa: ANN001
+            pass
+
+        def connect(self, addr):  # noqa: ANN001
+            pass
+
+        def close(self):  # noqa: ANN001
+            pass
+
+    monkeypatch.setattr(sp, "is_windows", lambda: False)
+    monkeypatch.setattr(sp.socket, "socket", _FakeSock)
+    creator = sp._make_bound_create_connection("10.0.0.2", if_index=10, dns=())
+    creator(("172.66.0.218", 443), timeout=5.0)
+    assert not any(opt == sp._IP_UNICAST_IF for _lvl, opt, _val in events)
+
+
+def test_make_bound_create_connection_tries_next_candidate(monkeypatch: pytest.MonkeyPatch) -> None:
+    from campusnet import failover as fo
+
+    monkeypatch.setattr(
+        sp.socket,
+        "getaddrinfo",
+        lambda host, port, family=0, type=0: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.18.2.97", port))],
+    )
+    monkeypatch.setattr(fo, "_dns_query_a", lambda server, host, **k: ["172.66.0.218", "162.159.140.220"])
+    attempted: list[str] = []
+    closed: list[int] = []
+
+    class _Sock:
+        def __init__(self, *a, **k):  # noqa: ANN002, ANN003
+            pass
+
+        def settimeout(self, t):  # noqa: ANN001
+            pass
+
+        def setsockopt(self, *a):  # noqa: ANN002
+            pass
+
+        def bind(self, addr):  # noqa: ANN001
+            pass
+
+        def connect(self, addr):  # noqa: ANN001
+            attempted.append(addr[0])
+            if addr[0] == "172.66.0.218":
+                raise OSError("unreachable")
+
+        def close(self):  # noqa: ANN001
+            closed.append(1)
+
+    monkeypatch.setattr(sp, "is_windows", lambda: False)
+    monkeypatch.setattr(sp.socket, "socket", _Sock)
+    creator = sp._make_bound_create_connection("10.0.0.2", if_index=0, dns=("119.29.29.29",))
+    sock = creator(("speed.cloudflare.com", 443), timeout=5.0)
+    assert isinstance(sock, _Sock)
+    assert attempted == ["172.66.0.218", "162.159.140.220"]
+    assert len(closed) == 1  # 失败的那个 socket 已关
+
+
+def test_make_bound_create_connection_raises_when_only_fake_ip(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        sp.socket,
+        "getaddrinfo",
+        lambda host, port, family=0, type=0: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.18.2.97", port))],
+    )
+    creator = sp._make_bound_create_connection("10.0.0.2", if_index=0, dns=())
+    with pytest.raises(OSError, match="fake-IP"):
+        creator(("speed.cloudflare.com", 443), timeout=5.0)
+
+
+def test_bind_hint_uses_targeted_windows_lookup_and_caches(monkeypatch: pytest.MonkeyPatch) -> None:
+    from campusnet import failover as fo
+
+    sp._BIND_HINT_CACHE.clear()
+    seen: dict = {}
+
+    def fake_ps(script, timeout=15.0):  # noqa: ANN001, ANN201
+        seen["script"] = script
+        return {"Index": 12, "Dns": ["119.29.29.29", "223.6.6.6"]}
+
+    monkeypatch.setattr(fo, "_is_windows", lambda: True)
+    monkeypatch.setattr(fo, "_powershell_json", fake_ps)
+    try:
+        assert sp._bind_hint("10.9.9.9") == (12, ("119.29.29.29", "223.6.6.6"))
+        assert "10.9.9.9" in seen["script"] and "Get-NetIPAddress" in seen["script"]
+
+        def boom(*a, **k):  # noqa: ANN002, ANN003, ANN202
+            raise AssertionError("第二次应命中缓存，不再起 PowerShell")
+
+        monkeypatch.setattr(fo, "_powershell_json", boom)
+        assert sp._bind_hint("10.9.9.9") == (12, ("119.29.29.29", "223.6.6.6"))
+        # 非 IPv4 不拼进 PowerShell 脚本
+        assert sp._bind_hint("x'; calc") == (0, ())
+    finally:
+        sp._BIND_HINT_CACHE.clear()
+
+
+def test_bound_creator_skips_hint_for_loopback_and_empty(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[str] = []
+    monkeypatch.setattr(sp, "_bind_hint", lambda ip: (calls.append(ip), (0, ()))[1])
+    assert sp._bound_creator("") is None
+    assert sp._bound_creator("127.0.0.1") is not None
+    assert calls == []
+    assert sp._bound_creator("10.0.0.2") is not None
+    assert calls == ["10.0.0.2"]
+
+
+def test_speedtest_targets_warms_bind_hint_outside_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[str] = []
+
+    class _FailingOpener:
+        def open(self, *a, **k):  # noqa: ANN002, ANN003, ANN202
+            raise OSError("stub refused")
+
+    monkeypatch.setattr(sp, "_bind_hint", lambda ip: (calls.append(ip), (0, ()))[1])
+    monkeypatch.setattr(sp, "_opener", lambda *a, **k: _FailingOpener())
+    monkeypatch.setattr(sp, "_wait_speedtest_seconds", lambda *a, **k: None)
+    r = sp._speedtest_targets(["https://a/x"], streams=1, seconds=1.0, timeout=1.0, source_ip="10.0.0.2")
+    assert r["ok"] is False and calls == ["10.0.0.2"]
+    # ipv6 / 未绑定时不碰网卡枚举
+    calls.clear()
+    sp._speedtest_targets(["https://a/x"], streams=1, seconds=1.0, timeout=1.0, source_ip="10.0.0.2", ipv6=True)
+    assert calls == []
+
+
+def test_bound_targets_falls_back_to_single_source(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[list[str]] = []
+
+    def fake(targets, streams=4, seconds=6.0, timeout=15.0, source_ip=""):  # noqa: ANN001, ANN201
+        calls.append(list(targets))
+        if len(targets) > 1:
+            return {"ok": False, "mbps": 0.0, "bytes": 0, "seconds": seconds, "streams": streams,
+                    "url": targets[0], "urls": list(targets), "errors": ["首源被挡"]}
+        ok = targets[0] == "https://good"
+        return {"ok": ok, "mbps": 30.0 if ok else 0.0, "bytes": 10 if ok else 0, "seconds": seconds,
+                "streams": streams, "url": targets[0], "urls": list(targets), "errors": [] if ok else ["dead"]}
+
+    monkeypatch.setattr(sp, "_speedtest_targets", fake)
+    # streams=1：首轮只覆盖 targets[0]，回退只补跑没覆盖到的源
+    r = sp._bound_targets(["https://dead", "https://good"], 1, 1.0, 3.0, "10.0.0.2")
+    assert r["ok"] is True and r["url"] == "https://good" and r["mbps"] == 30.0
+    assert calls == [["https://dead", "https://good"], ["https://good"]]
+    # streams=2：首轮两条流已覆盖全部候选，失败也不再重复跑
+    calls.clear()
+    r = sp._bound_targets(["https://dead", "https://good"], 2, 1.0, 3.0, "10.0.0.2")
+    assert r["ok"] is False and calls == [["https://dead", "https://good"]]
 
 
 def test_speed_record_bind_and_interfaces_kinds() -> None:

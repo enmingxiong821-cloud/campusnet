@@ -17,6 +17,11 @@
   配套把网卡自己的 DNS 服务器带进 `Adapter.dns`（PowerShell `Get-DnsClientServerAddress`）。
 
 ### 修复
+- **绑定/分网卡/绑源上传测速兼容代理 TUN（fake-IP）**：`speedtest --bind`、`--per-interface` 与
+  `--upload --bind` 在 Clash/Mihomo TUN 接管默认路由时不再「各网卡都没跑出数据」——绑定连接改为先看系统
+  解析结果，只拿到 198.18.0.0/15 的 fake-IP 就改问该网卡自己的 DNS 服务器（绑源地址 UDP 直查真实 A 记录），
+  Windows 上再补 `IP_UNICAST_IF` 把出接口钉在源地址所在网卡；网卡枚举（PowerShell）预热到测速计时窗口之外。
+  多候选并发没跑出数据时，对没被流覆盖到的候选逐个整组流重试（`--bind x --streams 1` 不至于只撞首个死源）。
 - **`failover --status --probe` 兼容代理 TUN 的 fake-IP**：系统解析只拿到 198.18.0.0/15（如
   www.baidu.com → 198.18.0.7）时，改用该网卡自己的 DNS 服务器（绑定网卡源 IP 直接发 UDP A 查询）拿真实
   地址再按源 IP 探测，不再把两块物理网卡都误判成 FAIL。

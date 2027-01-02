@@ -410,6 +410,7 @@ def test_advice_dual_link_reports_tun_and_no_aggregation(monkeypatch: pytest.Mon
     assert report["tun"] and report["tun"][0]["name"] == "FlClash"
     joined = "".join(report["notes"])
     assert "带宽聚合" in joined and "TUN" in joined
+    assert "fake-ip-filter" in joined and "route-exclude-address" in joined
 
 
 def test_cli_failover_advice_json_and_text(monkeypatch: pytest.MonkeyPatch, capsys) -> None:  # noqa: ANN001

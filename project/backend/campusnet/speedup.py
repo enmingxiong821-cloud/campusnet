@@ -1574,11 +1574,152 @@ def _v6_create_connection(
     raise last or OSError("没有可用的 IPv6 地址")
 
 
+_IP_UNICAST_IF = 31  # Windows IPPROTO_IP 层的 IP_UNICAST_IF（ws2ipdef.h），值=网络字节序接口索引
+_BIND_HINT_TTL = 120.0
+_BIND_HINT_CACHE: dict[str, tuple[float, int, tuple[str, ...]]] = {}
+# 只查这一个 IP 的接口索引与 DNS：比 failover 的全量 Get-NetIPConfiguration 快一倍多
+# （实测 3.1s vs 7.6s，PowerShell 启动才是大头）；ip 已过 IPv4Address 校验才拼进脚本。
+_PS_BIND_HINT = (
+    "$a = Get-NetIPAddress -AddressFamily IPv4 -IPAddress '__IP__' -ErrorAction SilentlyContinue "
+    "| Select-Object -First 1; if ($a) { [pscustomobject]@{ Index = [int]$a.InterfaceIndex; "
+    "Dns = @((Get-DnsClientServerAddress -InterfaceIndex $a.InterfaceIndex "
+    "-AddressFamily IPv4 -ErrorAction SilentlyContinue).ServerAddresses) } | ConvertTo-Json -Compress }"
+)
+
+
+def _bind_hint(source_ip: str) -> tuple[int, tuple[str, ...]]:
+    """source_ip 对应网卡的 (接口索引, DNS 服务器)；枚举失败返回 (0, ())。
+
+    代理 TUN（Clash/Mihomo）接管默认路由后，系统 DNS 会把测速域名解析成
+    198.18.0.0/15 的 fake-IP；绑源地址的连接去连 fake-IP 必然超时（两块物理网卡
+    都会 timeout）。这里取网卡自己的 DNS，改用绑源地址的 UDP 直查真实 A 记录。
+    """
+    try:
+        ipaddress.IPv4Address(source_ip)
+    except ValueError:
+        return 0, ()
+    now = time.monotonic()
+    hit = _BIND_HINT_CACHE.get(source_ip)
+    if hit is not None and now - hit[0] < _BIND_HINT_TTL:
+        return hit[1], hit[2]
+    if_index, dns = 0, ()
+    try:
+        from . import failover as failover_mod
+
+        if failover_mod._is_windows():
+            data = failover_mod._powershell_json(_PS_BIND_HINT.replace("__IP__", source_ip), timeout=10.0)
+            if isinstance(data, dict):
+                if_index = int(data.get("Index") or 0)
+                dns = tuple(failover_mod._clean_dns(data.get("Dns")))
+        else:
+            for item in failover_mod.adapters(include_virtual=True):
+                if item.ip == source_ip:
+                    if_index, dns = int(item.index or 0), tuple(item.dns or ())
+                    break
+    except Exception:  # noqa: BLE001 - 枚举失败退化为只绑源地址
+        pass
+    _BIND_HINT_CACHE[source_ip] = (now, if_index, dns)
+    return if_index, dns
+
+
+def _bound_candidates(host: str, port: int, dns: tuple[str, ...], source_ip: str) -> list[tuple[str, int]]:
+    """按网卡解析目标地址：过滤 TUN fake-IP，系统解析全是假地址时问网卡 DNS。"""
+    host = str(host or "").strip().strip("[]")
+    if not host:
+        return []
+    try:
+        ipaddress.IPv4Address(host)
+        return [(host, port)]
+    except ValueError:
+        pass
+    from . import failover as failover_mod
+
+    addrs: list[str] = []
+    try:
+        infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
+    except (OSError, OverflowError, UnicodeError):
+        infos = []
+    for info in infos or []:
+        try:
+            ip = str(info[4][0])
+        except (IndexError, TypeError, ValueError):
+            continue
+        if ip and ip not in addrs:
+            addrs.append(ip)
+    real = [ip for ip in addrs if not failover_mod._is_fake_ip(ip)]
+    if real:
+        return [(ip, port) for ip in real]
+    resolved: list[str] = []
+    for server in dns:
+        for ip in failover_mod._dns_query_a(server, host, source_ip=source_ip, timeout=1.5):
+            if ip and not failover_mod._is_fake_ip(ip) and ip not in resolved:
+                resolved.append(ip)
+        if resolved:
+            break
+    return [(ip, port) for ip in resolved]
+
+
+def _make_bound_create_connection(source_ip: str, *, if_index: int = 0, dns: tuple[str, ...] = ()):
+    """按网卡源地址绑定的 socket.create_connection 替身。
+
+    - 域名解析走 _bound_candidates（绕开 TUN fake-IP，改用真实 IP 连接）；
+    - Windows 上额外设 IP_UNICAST_IF，把出接口钉在源地址所在网卡；
+    - 同时用 source_address 绑源（strong host 模型下 bind 到本地 IP 即锁定接口）。
+    """
+
+    def _create(
+        address: tuple[str, int],
+        timeout: float | object = socket._GLOBAL_DEFAULT_TIMEOUT,
+        source_address: tuple[str, int] | None = None,
+    ) -> socket.socket:
+        host, port = str(address[0]), int(address[1])
+        candidates = _bound_candidates(host, port, dns, source_ip)
+        if not candidates:
+            raise OSError(
+                f"按网卡解析 {host} 失败：系统 DNS 只给了代理 TUN fake-IP，且网卡 DNS 没查到真实地址"
+            )
+        last: OSError | None = None
+        for ip, dest_port in candidates:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                if timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
+                    sock.settimeout(timeout)  # type: ignore[arg-type]
+                if is_windows() and if_index > 0:
+                    try:
+                        sock.setsockopt(socket.IPPROTO_IP, _IP_UNICAST_IF, struct.pack("!I", int(if_index)))
+                    except OSError:
+                        pass
+                sock.bind(source_address or (source_ip, 0))
+                sock.connect((ip, dest_port))
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                return sock
+            except OSError as exc:
+                last = exc
+                sock.close()
+        raise last or OSError(f"无法连接到 {host}")
+
+    return _create
+
+
+def _bound_creator(source_ip: str):
+    """空 source_ip 返回 None；回环源地址不需要查网卡（测试里的 127.0.0.1 走系统解析）。"""
+    if not source_ip:
+        return None
+    try:
+        is_loop = ipaddress.IPv4Address(source_ip).is_loopback
+    except ValueError:
+        is_loop = False
+    if_index, dns = (0, ()) if is_loop else _bind_hint(source_ip)
+    return _make_bound_create_connection(source_ip, if_index=if_index, dns=dns)
+
+
 def _opener(source_ip: str = "", ipv6: bool = False):
     """测速直连：不读 http_proxy（校园网门户是内网地址，代理到不了）。
 
     source_ip 非空时把每条连接绑到该本地 IPv4（多网卡时指定走哪块网卡）；
     ipv6=True 时只解析 AAAA 并走 IPv6 连接。两者都设时按源地址 + IPv6 绑定。
+    绑源地址的 IPv4 路径走 _bound_creator：过滤 TUN fake-IP、用网卡 DNS 查真实
+    地址、Windows 上补 IP_UNICAST_IF，否则代理 TUN 下按网卡测速全部超时。
     那块网卡 / IPv6 没有到目标的链路时连不上，worker 里记错误、这条流不计字节。
     审查 security-surface-4：不再用 urllib.request.build_opener（它会补上默认的
     FTPHandler/FileHandler/DataHandler，且默认重定向放行 ftp://）；只装 HTTP/HTTPS
@@ -1593,6 +1734,8 @@ def _opener(source_ip: str = "", ipv6: bool = False):
             urllib.request.HTTPSHandler(context=ctx),
         ]
     else:
+        bound_creator = None if ipv6 else _bound_creator(source_ip)
+
         class _BoundHTTPConnection(http.client.HTTPConnection):
             def __init__(self, *args: Any, **kwargs: Any) -> None:
                 if source_ip:
@@ -1600,6 +1743,8 @@ def _opener(source_ip: str = "", ipv6: bool = False):
                 super().__init__(*args, **kwargs)
                 if ipv6:
                     self._create_connection = _v6_create_connection
+                elif bound_creator is not None:
+                    self._create_connection = bound_creator
 
         class _BoundHTTPSConnection(http.client.HTTPSConnection):
             def __init__(self, *args: Any, **kwargs: Any) -> None:
@@ -1608,6 +1753,8 @@ def _opener(source_ip: str = "", ipv6: bool = False):
                 super().__init__(*args, **kwargs)
                 if ipv6:
                     self._create_connection = _v6_create_connection
+                elif bound_creator is not None:
+                    self._create_connection = bound_creator
 
         class _BoundHTTPHandler(urllib.request.HTTPHandler):
             def http_open(self, req: urllib.request.Request) -> Any:
@@ -1670,6 +1817,10 @@ def _speedtest_targets(
     """
     streams = max(1, min(int(streams), 16))
     seconds = max(1.0, min(float(seconds), 60.0))
+    if source_ip and not ipv6:
+        # 预热：Windows 上查网卡索引/DNS 要走 PowerShell（实测 3–7 秒），放到计时
+        # 窗口之外；否则几条流同时首次枚举，头几秒全耗在枚举上，3 秒测速颗粒无收。
+        _bind_hint(source_ip)
     read_stop = threading.Event()
 
     def halted() -> bool:
@@ -1831,6 +1982,10 @@ def _upload_connection(url: str, timeout: float, source_ip: str = "") -> tuple[h
         )
     else:
         conn = http.client.HTTPConnection(host, port, timeout=timeout, source_address=source)
+    if source_ip:
+        creator = _bound_creator(source_ip)
+        if creator is not None:
+            conn._create_connection = creator
     return conn, path
 
 
@@ -1899,6 +2054,8 @@ def speedtest_upload(
         return {"ok": False, "error": "没有可用的 http/https 上传测速地址", "mbps": 0.0, "upload": True}
     streams = max(1, min(int(streams), 16))
     seconds = max(1.0, min(float(seconds), 60.0))
+    if source_ip and not source_ip.startswith("127."):
+        _bind_hint(source_ip)  # 同 _speedtest_targets：枚举网卡放在计时窗口外
     with _speed_guard() as acquired:
         if not acquired:
             return _speed_busy_result("upload")
@@ -1961,6 +2118,27 @@ def _resolve_bind(bind: str) -> tuple[str, str]:
     return "", ""
 
 
+def _bound_targets(
+    valid: list[str],
+    streams: int,
+    seconds: float,
+    timeout: float,
+    source_ip: str,
+) -> dict[str, Any]:
+    """按网卡绑源测速的候选回退：先多源并发跑一遍（流轮询分给前 min(streams, 源数)
+    个源）；没跑出数据时，再对上一轮**没被流覆盖到**的候选逐个整组流重试——
+    直连路径上首源被挡/超慢时，不至于让只分到死源的流白等，也不重复跑已试过的源。"""
+    result = _speedtest_targets(valid, streams=streams, seconds=seconds, timeout=timeout, source_ip=source_ip)
+    if result.get("ok"):
+        return result
+    for target in valid[min(streams, len(valid)):]:
+        r = _speedtest_targets([target], streams=streams, seconds=seconds, timeout=timeout, source_ip=source_ip)
+        if r.get("ok"):
+            return r
+        result = r if r.get("errors") else result
+    return result
+
+
 def speedtest_bound(
     bind: str,
     urls: tuple[str, ...] | list[str] | None = None,
@@ -1979,7 +2157,7 @@ def speedtest_bound(
     with _speed_guard() as acquired:
         if not acquired:
             return _speed_busy_result("bind")
-        result = _speedtest_targets(valid, streams=streams, seconds=seconds, timeout=timeout, source_ip=ip)
+        result = _bound_targets(valid, streams, seconds, timeout, ip)
     result["bind"] = {"name": name, "ip": ip}
     return result
 
@@ -2009,7 +2187,7 @@ def speedtest_interfaces(
             return _speed_busy_result("interfaces")
         rows: list[dict[str, Any]] = []
         for name, ip in adapters:
-            r = _speedtest_targets(valid, streams=streams, seconds=seconds, timeout=timeout, source_ip=ip)
+            r = _bound_targets(valid, streams, seconds, timeout, ip)
             rows.append(
                 {
                     "name": name,
