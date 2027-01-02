@@ -372,6 +372,113 @@ def _tun_check(platform_name: str | None = None) -> Check:
     return Check("代理/TUN 干扰", OK, "未检测到 TUN 虚拟默认路由")
 
 
+# NCSI 主动探测的微软默认值（Win10 1607+/Win11）：注册表 NlaSvc\Parameters\Internet。
+_NCSI_INTERNET_KEY = r"SYSTEM\CurrentControlSet\Services\NlaSvc\Parameters\Internet"
+_NCSI_POLICY_KEY = r"SOFTWARE\Policies\Microsoft\Windows\NetworkConnectivityStatusIndicator"
+_NCSI_DEFAULT_HOSTS = (
+    "www.msftconnecttest.com", "ipv6.msftconnecttest.com", "www.msftncsi.com", "dns.msftncsi.com",
+)
+# doctor 关注的关键网络服务：名称 → (说明, 被禁用后的恢复命令 start= 值)
+_NET_SERVICES = (
+    ("WlanSvc", "WLAN AutoConfig（无线连接）", "demand"),
+    ("RmSvc", "Radio Management（Wi-Fi/飞行模式开关）", "demand"),
+    ("NlaSvc", "Network Location Awareness（网络位置感知）", "demand"),
+    ("Dhcp", "DHCP Client", "auto"),
+    ("Dnscache", "DNS Client", "auto"),
+)
+
+
+def _winreg_values(path: str, names: tuple[str, ...]) -> dict[str, Any]:
+    """读 HKLM 某键下的若干值；非 Windows / 键不存在 / 读不到都返回 {}（测试可打桩）。"""
+    try:
+        import winreg
+    except ImportError:
+        return {}
+    out: dict[str, Any] = {}
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, path) as key:
+            for name in names:
+                try:
+                    value, _typ = winreg.QueryValueEx(key, name)
+                except OSError:
+                    continue
+                out[name] = value
+    except OSError:
+        return {}
+    return out
+
+
+def _read_ncsi_settings() -> dict[str, Any]:
+    """NCSI 主动探测配置：Internet 键的四个值 + 策略键的 EnableActiveProbing（若设）。"""
+    settings = _winreg_values(
+        _NCSI_INTERNET_KEY,
+        ("EnableActiveProbing", "ActiveWebProbeHost", "ActiveWebProbePath", "ActiveWebProbeContent"),
+    )
+    policy = _winreg_values(_NCSI_POLICY_KEY, ("EnableActiveProbing",))
+    if "EnableActiveProbing" in policy:
+        settings["PolicyEnableActiveProbing"] = policy["EnableActiveProbing"]
+    return settings
+
+
+def _read_network_service_starts() -> dict[str, int]:
+    """关键网络服务的注册表 Start 值（2=自动 3=手动 4=禁用）；读不到的略过。"""
+    starts: dict[str, int] = {}
+    for name, _desc, _fix in _NET_SERVICES:
+        values = _winreg_values(rf"SYSTEM\CurrentControlSet\Services\{name}", ("Start",))
+        start = values.get("Start")
+        if isinstance(start, int):
+            starts[name] = start
+    return starts
+
+
+def _ncsi_check(platform_name: str | None = None) -> Check:
+    """检查 Windows NCSI 主动探测配置：被关闭或被改坏时任务栏会误报「无 Internet」。"""
+    name = platform_name or ("nt" if os.name == "nt" else "posix")
+    if name != "nt":
+        return Check("系统联网探测 (NCSI)", OK, "非 Windows 平台，跳过 NCSI 配置检查")
+    settings = _read_ncsi_settings()
+    if not settings:
+        return Check("系统联网探测 (NCSI)", OK, "读不到 NCSI 注册表配置（按系统默认处理）")
+    disabled = any(
+        settings.get(key) in (0, "0") for key in ("EnableActiveProbing", "PolicyEnableActiveProbing")
+    )
+    if disabled:
+        return Check(
+            "系统联网探测 (NCSI)",
+            WARN,
+            "NCSI 主动探测已关闭（EnableActiveProbing=0）：Windows 任务栏可能把已联网显示成「无 Internet」"
+            f"或延迟识别网络；恢复：把 HKLM\\{_NCSI_POLICY_KEY} 的 EnableActiveProbing 改成 1 或删掉，"
+            f"HKLM\\{_NCSI_INTERNET_KEY} 的 EnableActiveProbing 设回 1",
+        )
+    host = str(settings.get("ActiveWebProbeHost") or "").strip()
+    if host and host.lower() not in _NCSI_DEFAULT_HOSTS:
+        return Check(
+            "系统联网探测 (NCSI)",
+            WARN,
+            f"NCSI 探测域名被改成了 {host}（默认 www.msftconnecttest.com）：可能是被加速器/校园工具改过，"
+            "系统联网状态判断可能失真；把 NlaSvc\\Parameters\\Internet\\ActiveWebProbeHost 改回 www.msftconnecttest.com",
+        )
+    shown = host or "www.msftconnecttest.com"
+    path = str(settings.get("ActiveWebProbePath") or "connecttest.txt")
+    return Check("系统联网探测 (NCSI)", OK, f"主动探测开启（{shown}/{path}）")
+
+
+def _net_services_check(platform_name: str | None = None) -> Check:
+    """关键网络服务是否被禁用（Start=4）：WlanSvc / RmSvc / NlaSvc / Dhcp / Dnscache。"""
+    name = platform_name or ("nt" if os.name == "nt" else "posix")
+    if name != "nt":
+        return Check("关键网络服务", OK, "非 Windows 平台，跳过网络服务启动类型检查")
+    starts = _read_network_service_starts()
+    if not starts:
+        return Check("关键网络服务", OK, "读不到网络服务启动类型（按系统默认处理）")
+    disabled = [item for item in _NET_SERVICES if starts.get(item[0]) == 4]
+    if disabled:
+        fixes = "；".join(f"sc config {svc} start= {fix}" for svc, _d, fix in disabled)
+        names = "、".join(f"{svc}（{desc}）" for svc, desc, _f in disabled)
+        return Check("关键网络服务", WARN, f"被禁用：{names}——无线/联网可能起不来；恢复：{fixes}")
+    return Check("关键网络服务", OK, "WlanSvc / RmSvc / NlaSvc / Dhcp / Dnscache 均未禁用")
+
+
 def _notify_check(store: Any | None) -> Check:
     if store is None:
         return Check("失败通知", WARN, "数据库不可用（或结构待迁移），无法读取通知配置")
@@ -411,6 +518,8 @@ def run(
             _port_check(host, port),
             _log_check(),
             _tun_check(),
+            _ncsi_check(),
+            _net_services_check(),
             _notify_check(store),
             _update_check(enabled=probe),
         ]

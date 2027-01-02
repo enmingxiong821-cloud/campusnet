@@ -11,6 +11,12 @@
 <!-- 发版前的改动先记在这里；打 tag 时改成对应版本的 `## [x.y.z] - YYYY-MM-DD` 段。 -->
 
 ### 新增
+- **doctor 新增两项 Windows 系统面检查**：`系统联网探测 (NCSI)` 读 `NlaSvc\Parameters\Internet` 与策略键的
+  `EnableActiveProbing`——被关掉或探测域名被改成非微软地址时告警并给出恢复项（这类改动会让任务栏误报
+  「无 Internet」）；`关键网络服务` 查 WlanSvc / RmSvc / NlaSvc / Dhcp / Dnscache 的注册表 `Start`，被禁用
+  （=4）时告警并给出 `sc config … start= …` 恢复命令。
+- **控制台新增「缓冲延迟」测速入口**：并发测速旁加「缓冲延迟」「含上行」两个复选框，走
+  `/api/speed/test` 的 `bufferbloat` / `bloat_upload`，结果区显示空载→满载延迟增量、A–F 分级、上行明细与较差方向。
 - **bufferbloat 上行方向 `--bloat-upload`**（API 传 `bloat_upload: true`，配合 `--bufferbloat`）：下载阶段后再跑
   一轮上行负载（`speedtest_upload` 灌 `__up`）并同样采样网关延迟；两个方向取延迟增量更差的一边评级（上行带宽窄
   常比下行更堵），结果另给 `download_*` / `upload_*` 明细与 `worst_direction`；上传负载造不出来时
@@ -21,6 +27,8 @@
   配套把网卡自己的 DNS 服务器带进 `Adapter.dns`（PowerShell `Get-DnsClientServerAddress`）。
 
 ### 修复
+- **CAPPORT 解析补 `bytes-remaining`**：RFC 8908 §3 的字节限额会话字段（与 `seconds-remaining` 同语义）进
+  `CapportResult.bytes_remaining`，`--json` 输出同步带 `bytes_remaining`。
 - **默认网关跳过代理 TUN 网关**：`quality.default_gateway()` 解析 ipconfig 分块，跳过虚拟网卡（Clash/Mihomo TUN、
   Hyper-V 等）与 198.18.0.0/15 的网关，取物理网卡的默认网关——此前 TUN 排在最前时把 198.18.0.2 当默认网关，
   质量采样的网关延迟/丢包与 bufferbloat 都在 ping 本机 TUN 端点（永远 0.5ms、A 级）；`diagnose` 的 `tun_gateway`

@@ -437,3 +437,66 @@ def test_integrity_check_accepts_missing_and_good_db(tmp_path) -> None:  # noqa:
     db = tmp_path / "ok.db"
     storage_mod.Store(db)
     assert storage_mod.integrity_check(db)[0] is True
+
+
+# ---------- review12：NCSI 主动探测与关键网络服务检查 ----------
+
+
+def test_ncsi_check_warns_when_active_probing_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(doctor_mod, "_read_ncsi_settings", lambda: {"EnableActiveProbing": 0})
+    check = doctor_mod._ncsi_check("nt")
+    assert check.status == doctor_mod.WARN and "EnableActiveProbing" in check.detail
+
+    # 策略键关掉主动探测同样算关闭
+    monkeypatch.setattr(doctor_mod, "_read_ncsi_settings", lambda: {
+        "EnableActiveProbing": 1, "PolicyEnableActiveProbing": 0,
+        "ActiveWebProbeHost": "www.msftconnecttest.com",
+    })
+    assert doctor_mod._ncsi_check("nt").status == doctor_mod.WARN
+
+
+def test_ncsi_check_warns_when_probe_host_modified(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(doctor_mod, "_read_ncsi_settings", lambda: {
+        "EnableActiveProbing": 1, "ActiveWebProbeHost": "www.example.com", "ActiveWebProbePath": "connecttest.txt",
+    })
+    check = doctor_mod._ncsi_check("nt")
+    assert check.status == doctor_mod.WARN and "www.example.com" in check.detail
+
+
+def test_ncsi_check_ok_and_non_windows(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(doctor_mod, "_read_ncsi_settings", lambda: {
+        "EnableActiveProbing": 1, "ActiveWebProbeHost": "www.msftconnecttest.com", "ActiveWebProbePath": "connecttest.txt",
+    })
+    check = doctor_mod._ncsi_check("nt")
+    assert check.status == doctor_mod.OK and "www.msftconnecttest.com" in check.detail
+
+    check = doctor_mod._ncsi_check("posix")
+    assert check.status == doctor_mod.OK and "非 Windows" in check.detail
+
+    monkeypatch.setattr(doctor_mod, "_read_ncsi_settings", lambda: {})
+    assert doctor_mod._ncsi_check("nt").status == doctor_mod.OK
+
+
+def test_net_services_check_reports_disabled_and_fix(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(doctor_mod, "_read_network_service_starts", lambda: {
+        "WlanSvc": 4, "RmSvc": 3, "NlaSvc": 3, "Dhcp": 2, "Dnscache": 2,
+    })
+    check = doctor_mod._net_services_check("nt")
+    assert check.status == doctor_mod.WARN
+    assert "WlanSvc" in check.detail and "sc config WlanSvc start= demand" in check.detail
+
+    # Dhcp 被禁用时恢复命令是 auto
+    monkeypatch.setattr(doctor_mod, "_read_network_service_starts", lambda: {"Dhcp": 4})
+    check = doctor_mod._net_services_check("nt")
+    assert check.status == doctor_mod.WARN and "sc config Dhcp start= auto" in check.detail
+
+    monkeypatch.setattr(doctor_mod, "_read_network_service_starts", lambda: {
+        "WlanSvc": 2, "RmSvc": 3, "NlaSvc": 3, "Dhcp": 2, "Dnscache": 2,
+    })
+    assert doctor_mod._net_services_check("nt").status == doctor_mod.OK
+    assert doctor_mod._net_services_check("posix").status == doctor_mod.OK
+
+
+def test_doctor_run_includes_ncsi_and_net_services_checks(store) -> None:  # noqa: ANN001
+    names = {item.name for item in doctor_mod.run(probe=False)}
+    assert "系统联网探测 (NCSI)" in names and "关键网络服务" in names

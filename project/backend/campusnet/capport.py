@@ -74,6 +74,8 @@ class CapportResult:
     venue_info_url: str = ""
     can_extend_session: bool | None = None
     seconds_remaining: float | None = None
+    # RFC 8908 §3：按字节数限额的会话（与 seconds-remaining 同语义，二选一或都给）。
+    bytes_remaining: float | None = None
     detail: str = ""
 
     def as_dict(self) -> dict[str, Any]:
@@ -84,6 +86,7 @@ class CapportResult:
             "venue_info_url": self.venue_info_url,
             "can_extend_session": self.can_extend_session,
             "seconds_remaining": self.seconds_remaining,
+            "bytes_remaining": self.bytes_remaining,
             "detail": self.detail,
         }
 
@@ -121,14 +124,16 @@ def parse(body: str) -> CapportResult:
         return CapportResult(False, detail="缺少 captive 布尔字段")
     extend = data.get("can-extend-session")
     seconds = data.get("seconds-remaining")
+    nbytes = data.get("bytes-remaining")
     return CapportResult(
-        True,
-        captive,
-        _safe_url(data.get("user-portal-url")),
-        _safe_url(data.get("venue-info-url")),
-        extend if isinstance(extend, bool) else None,
-        float(seconds) if isinstance(seconds, (int, float)) and not isinstance(seconds, bool) else None,
-        "ok",
+        ok=True,
+        captive=captive,
+        user_portal_url=_safe_url(data.get("user-portal-url")),
+        venue_info_url=_safe_url(data.get("venue-info-url")),
+        can_extend_session=extend if isinstance(extend, bool) else None,
+        seconds_remaining=float(seconds) if isinstance(seconds, (int, float)) and not isinstance(seconds, bool) else None,
+        bytes_remaining=float(nbytes) if isinstance(nbytes, (int, float)) and not isinstance(nbytes, bool) else None,
+        detail="ok",
     )
 
 

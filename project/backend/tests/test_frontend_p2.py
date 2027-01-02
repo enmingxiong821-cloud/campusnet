@@ -234,3 +234,13 @@ def test_p2_web2_settings_save_requires_loaded() -> None:
     assert re.search(r'<select id="setQualityNotify"><option value="0">否</option><option value="1">是</option></select>', src)
     assert re.search(r'<select id="setDdnsNotify"><option value="0">否</option><option value="1">是</option></select>', src)
     assert re.search(r'<button id="btnSaveSettings" disabled>', src)
+
+
+# ---------------------------------------------------------------- review12：控制台 bufferbloat 入口
+
+
+def test_frontend_speedtest_exposes_bufferbloat_controls() -> None:
+    src = _read(INDEX)
+    assert 'id="chkSpeedBloat"' in src and 'id="chkSpeedBloatUp"' in src
+    assert "body.bufferbloat = true" in src and "body.bloat_upload = true" in src
+    assert "r.bloat_ms != null" in src and "r.upload_bloat_ms != null" in src

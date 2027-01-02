@@ -537,3 +537,14 @@ def test_capport_fetch_rejects_ftp_redirect_without_connecting() -> None:
         httpd.server_close()
         thread.join(timeout=5)
         listener.close()
+
+
+def test_parse_bytes_remaining_field() -> None:
+    """RFC 8908 §3 的 bytes-remaining 与 seconds-remaining 同语义（字节限额会话）。"""
+    r = capport.parse('{"captive": false, "bytes-remaining": 1048576, "can-extend-session": false}')
+    assert r.ok and r.bytes_remaining == 1048576.0 and r.seconds_remaining is None
+    assert r.as_dict()["bytes_remaining"] == 1048576.0
+    bad = capport.parse('{"captive": false, "bytes-remaining": "many"}')
+    assert bad.ok and bad.bytes_remaining is None
+    flag = capport.parse('{"captive": false, "bytes-remaining": true}')
+    assert flag.bytes_remaining is None
