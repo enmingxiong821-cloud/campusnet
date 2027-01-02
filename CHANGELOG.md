@@ -10,6 +10,24 @@
 
 <!-- 发版前的改动先记在这里；打 tag 时改成对应版本的 `## [x.y.z] - YYYY-MM-DD` 段。 -->
 
+### 修复（v2.23.0 全量审查 review10：P2 4 条 + P3 31 条）
+- **P2 4 条**：browser_login 表单 action 落点校验按浏览器真实解析（document.baseURI / 控件 formAction）——
+  `<base href>` 或外置 `button[formaction]` 不再能把已存账号密码提交到异主机；serve() 启动阶段抛异常时
+  清理块补 manager.stop()（monitor 线程不再在实例锁释放后继续运行）；storage._open_readonly 对运行中
+  WAL 库改走 SQLite 只读连接（doctor integrity_check 与 db-backup 并发不再随机失败）；扩展 classify 的
+  「非凭据失败」词表对齐后端完整短语表（旧式登录页「验证码：」标签不再整页否决 alert 里的「密码错误」）。
+- **P3 31 条**：doctor._update_check 改走只认 http(s) 重定向的 opener（302→ftp 不再被跟随）；notify_url
+  密文解不开时按空 URL 处理、存量坏密文不再卡死其它设置保存；browser_login 密码框改为单选择器 + 回退
+  （逗号选择器列表不再把密码填进错框）、LoginForm.classify 排除 hidden、`javascript:` 伪协议 action 放行；
+  serve() 关闭先等请求线程收尾再释放实例锁；speedup 跨进程锁与 usage 同形（不再凭单次 exists 降级，
+  path 存在继续等）；storage-config 回归（existing_accounts / bundle 复用 _open_readonly、cred import
+  --dry-run 计数与真实导入一致）；CLI 数值参数越界退 2、参数校验前移到 Store() 之前、console IPv6 host
+  加方括号；API 不存在路径 404/405 区分、monitor/start 显式 null 不改库、logout pause_seconds 越界 400；
+  设置页保存后刷新「清除已保存的 Key/URL」按钮与 placeholder；3.10+ 解释器探测（start.sh / service /
+  plist）、pre-commit scan 全仓、入库红线清单与 CI 闸门对齐、review9 明细 updated 日期；sigma_lite 非字符串
+  selection 键、audit redact.extra 校验与 evidence 状态白名单、portal.rules query 限定首个 ? 之后且 method
+  带 nocase、NET-S3-06 家族覆盖；测试补覆盖与去源码文本过拟合等。
+
 ## [2.23.0] - 2027-01-01
 
 ### 修复（v2.22.0 全量审查 review9：P1 1 条 + P2 5 条 + P3 27 条）
