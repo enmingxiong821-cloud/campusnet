@@ -11,12 +11,22 @@
 <!-- 发版前的改动先记在这里；打 tag 时改成对应版本的 `## [x.y.z] - YYYY-MM-DD` 段。 -->
 
 ### 新增
+- **bufferbloat 上行方向 `--bloat-upload`**（API 传 `bloat_upload: true`，配合 `--bufferbloat`）：下载阶段后再跑
+  一轮上行负载（`speedtest_upload` 灌 `__up`）并同样采样网关延迟；两个方向取延迟增量更差的一边评级（上行带宽窄
+  常比下行更堵），结果另给 `download_*` / `upload_*` 明细与 `worst_direction`；上传负载造不出来时
+  `upload_ok: false`、评级仍按下行。
 - **双链路体检 `failover --advice`**（只读，支持 `--json`）：列出各物理出口的默认/备用角色、metric、网关与
   ifIndex，识别 Clash/Mihomo 等 TUN（198.18.0.0/15 fake-IP 网关）是否接管默认路由，并给出「Windows 不做
   跨网卡带宽聚合，双连默认只提供冗余；要分担需按目的地址加静态路由或改用多路径隧道」的结论与注意点。
   配套把网卡自己的 DNS 服务器带进 `Adapter.dns`（PowerShell `Get-DnsClientServerAddress`）。
 
 ### 修复
+- **默认网关跳过代理 TUN 网关**：`quality.default_gateway()` 解析 ipconfig 分块，跳过虚拟网卡（Clash/Mihomo TUN、
+  Hyper-V 等）与 198.18.0.0/15 的网关，取物理网卡的默认网关——此前 TUN 排在最前时把 198.18.0.2 当默认网关，
+  质量采样的网关延迟/丢包与 bufferbloat 都在 ping 本机 TUN 端点（永远 0.5ms、A 级）；`diagnose` 的 `tun_gateway`
+  相应改记 fake 的 ip。
+- **门户侧退避加 ±20% 抖动**：`portal_backoff_delay()` 在指数退避上叠加 ±20% 随机化（仍 300 秒封顶），
+  多账号/多实例不会同拍重试，也不再是固定节奏。
 - **绑定/分网卡/绑源上传测速兼容代理 TUN（fake-IP）**：`speedtest --bind`、`--per-interface` 与
   `--upload --bind` 在 Clash/Mihomo TUN 接管默认路由时不再「各网卡都没跑出数据」——绑定连接改为先看系统
   解析结果，只拿到 198.18.0.0/15 的 fake-IP 就改问该网卡自己的 DNS 服务器（绑源地址 UDP 直查真实 A 记录），

@@ -586,6 +586,11 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="测 bufferbloat：空载 ping 网关 → 边下载边 ping，给出延迟增量与 A–F 分级",
     )
+    p_speedtest.add_argument(
+        "--bloat-upload",
+        action="store_true",
+        help="配合 --bufferbloat：再测一轮上行负载（下载、上传取延迟增量更差的一边评级）",
+    )
     p_speedtest.add_argument("--json", action="store_true", help="输出 JSON")
     p_speedtest.add_argument("--bind", default="", metavar="网卡|IP", help="把测速绑到指定网卡（名字或本机 IPv4）的源地址上")
     p_speedtest.add_argument(

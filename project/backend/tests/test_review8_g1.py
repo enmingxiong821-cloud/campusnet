@@ -946,3 +946,28 @@ def test_notify_still_follows_http_redirect(
         httpd.shutdown()
         httpd.server_close()
         thread.join(timeout=5)
+
+
+# ---------------------------------------------------------------- review12：bufferbloat 上行方向
+
+
+def test_speed_test_bloat_upload_passes_option(api_env, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: ANN001
+    seen: dict = {}
+
+    def fake_bloat(urls=None, streams=4, seconds=6.0, multi=False, **kw):  # noqa: ANN001, ANN201
+        seen.update(streams=streams, seconds=seconds, multi=multi, extra=dict(kw))
+        return {"ok": True, "idle_ms": 1.0, "loaded_ms": 2.0, "bloat_ms": 1.0, "grade": "A", "speed_mbps": 10.0}
+
+    monkeypatch.setattr(speedup_mod, "bufferbloat", fake_bloat)
+    status, data = call(
+        f"{api_env.base}/api/speed/test", "POST",
+        {"bufferbloat": True, "bloat_upload": True, "seconds": 1},
+    )
+    assert status == 200, data
+    assert seen["extra"] == {"upload": True}
+
+    seen.clear()
+    status, data = call(
+        f"{api_env.base}/api/speed/test", "POST", {"bufferbloat": True, "seconds": 1}
+    )
+    assert status == 200 and seen["extra"] == {}

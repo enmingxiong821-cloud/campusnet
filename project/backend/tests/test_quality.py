@@ -150,6 +150,41 @@ def test_default_gateway_windows(monkeypatch: pytest.MonkeyPatch) -> None:
     assert quality_mod.default_gateway() == "192.168.1.1"
 
 
+def test_default_gateway_skips_tun_fake_gateway(monkeypatch: pytest.MonkeyPatch) -> None:
+    # ipconfig 里 FlClash TUN 排在物理网卡前面：不能把 198.18.0.2 当默认网关
+    text = (
+        "未知适配器 FlClash:\r\n"
+        "   IPv4 地址 . . . . . . . . . . . . : 198.18.0.1\r\n"
+        "   默认网关. . . . . . . . . . . . . : 198.18.0.2\r\n"
+        "以太网适配器 以太网:\r\n"
+        "   IPv4 地址 . . . . . . . . . . . . : 10.128.228.108\r\n"
+        "   默认网关. . . . . . . . . . . . . : 10.128.0.1\r\n"
+    ).encode("gbk")
+    monkeypatch.setattr(quality_mod.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(quality_mod.subprocess, "run", lambda *a, **k: _Proc(text))
+    assert quality_mod.default_gateway() == "10.128.0.1"
+
+
+def test_default_gateway_skips_virtual_adapter_then_falls_back(monkeypatch: pytest.MonkeyPatch) -> None:
+    text = (
+        "以太网适配器 vEthernet (Default Switch):\r\n"
+        "   默认网关. . . . . . . . . . . . . : 172.19.96.1\r\n"
+        "无线局域网适配器 WLAN:\r\n"
+        "   默认网关. . . . . . . . . . . . . : 10.110.0.1\r\n"
+    ).encode("gbk")
+    monkeypatch.setattr(quality_mod.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(quality_mod.subprocess, "run", lambda *a, **k: _Proc(text))
+    assert quality_mod.default_gateway() == "10.110.0.1"
+
+    # 只有 TUN 一块虚拟网卡：退回第一个匹配（旧行为），返回非空而不是空串
+    only_tun = (
+        "未知适配器 FlClash:\r\n"
+        "   默认网关. . . . . . . . . . . . . : 198.18.0.2\r\n"
+    ).encode("gbk")
+    monkeypatch.setattr(quality_mod.subprocess, "run", lambda *a, **k: _Proc(only_tun))
+    assert quality_mod.default_gateway() == "198.18.0.2"
+
+
 def test_default_gateway_darwin_and_linux(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(quality_mod.platform, "system", lambda: "Darwin")
     monkeypatch.setattr(

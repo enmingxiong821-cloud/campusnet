@@ -234,7 +234,9 @@ def diagnose(
         # 默认路由被代理 TUN 接管时 local_ipv4/default_gateway 拿到的是 198.18.x
         # 的 fake 地址（如 198.18.0.1 / 198.18.0.2）；证据里改报物理出口，
         # TUN 网关单独记 tun_gateway，不把 198.18.0.1 当成本机 IP。
-        tun_gateway = gateway or ip
+        # quality.default_gateway() 现在会跳过 TUN 网关直接给物理网关，
+        # 此时 fake 的是 ip 本身：tun_gateway 记 fake 的那个（网关假记网关，否则记 ip）。
+        tun_gateway = gateway if _is_fake_ip(gateway) else ip
         real_ip, real_gateway = _physical_egress()
         if real_ip:
             ip, gateway = real_ip, real_gateway

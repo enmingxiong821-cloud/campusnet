@@ -1379,12 +1379,15 @@ def cmd_speedtest(args: argparse.Namespace) -> int:
             bind, urls=[url] if url else None, streams=args.streams, seconds=args.seconds
         )
     elif mode == "bufferbloat":
-        result = speedup_mod.bufferbloat(
-            urls=[url] if url else None,
-            streams=args.streams,
-            seconds=args.seconds,
-            multi=multi,
-        )
+        bloat_kwargs = {
+            "urls": [url] if url else None,
+            "streams": args.streams,
+            "seconds": args.seconds,
+            "multi": multi,
+        }
+        if getattr(args, "bloat_upload", False):
+            bloat_kwargs["upload"] = True
+        result = speedup_mod.bufferbloat(**bloat_kwargs)
     elif mode == "max":
         result = speedup_mod.speedtest_squeeze(
             urls=[url] if url else None, seconds=args.seconds, multi=multi
@@ -1442,6 +1445,13 @@ def cmd_speedtest(args: argparse.Namespace) -> int:
             f"bufferbloat：空载 {result['idle_ms']} ms → 满载 {result['loaded_ms']} ms"
             f"（+{result['bloat_ms']} ms，{result['grade']} 级；下载 {result['speed_mbps']} Mbps）"
         )
+        if result.get("upload_bloat_ms") is not None:
+            print(
+                f"  上行：满载 {result['upload_loaded_ms']} ms（+{result['upload_bloat_ms']} ms，"
+                f"上传 {result.get('upload_mbps', 0.0)} Mbps）；较差方向：{result.get('worst_direction', 'download')}"
+            )
+        elif result.get("upload_ok") is False:
+            print(f"  上行未测出：{result.get('upload_error') or '上传负载失败'}")
     elif result.get("ok"):
         urls = list(result.get("urls") or [])
         source = " + ".join(urls) if len(urls) > 1 else result["url"]

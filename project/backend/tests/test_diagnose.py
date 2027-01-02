@@ -206,6 +206,19 @@ def test_diagnose_tun_takeover_reports_physical_egress(monkeypatch: pytest.Monke
     assert result.evidence["tun_gateway"] == "198.18.0.2"
 
 
+def test_diagnose_tun_takeover_with_physical_gateway_marks_fake_ip(monkeypatch: pytest.MonkeyPatch) -> None:
+    """quality.default_gateway() 跳过 TUN 网关后（直接给物理网关），fake 的是 ip 本身：
+    tun_gateway 记 198.18.0.1，不能把物理网关误标成 TUN 网关。"""
+    monkeypatch.setattr(diag_mod, "local_ipv4", lambda: "198.18.0.1")
+    monkeypatch.setattr(diag_mod.quality, "default_gateway", lambda: "10.128.0.1")
+    monkeypatch.setattr(diag_mod.quality, "ping_stats", lambda *_a, **_k: {"sent": 1, "received": 1})
+    monkeypatch.setattr(diag_mod, "_physical_egress", lambda: ("10.128.228.108", "10.128.0.1"))
+    result = diag_mod.diagnose(status="online")
+    assert result.evidence["local_ip"] == "10.128.228.108"
+    assert result.evidence["gateway"] == "10.128.0.1"
+    assert result.evidence["tun_gateway"] == "198.18.0.1"
+
+
 def test_diagnose_without_tun_keeps_evidence_shape(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(diag_mod, "local_ipv4", lambda: "10.0.0.5")
     monkeypatch.setattr(diag_mod.quality, "default_gateway", lambda: "10.0.0.1")

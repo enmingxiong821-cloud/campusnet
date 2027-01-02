@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import random
 import re
 import threading
 import time
@@ -190,6 +191,19 @@ OFFLINE_REASON_PORTAL_BACKOFF = "portal_backoff"
 # 故障就能把每日登录尝试上限（默认 60）烧掉九成。
 PORTAL_BACKOFF_BASE_SECONDS = 15.0
 PORTAL_BACKOFF_MAX_SECONDS = 300.0
+# 退避再加 ±20% 抖动：多账号/多实例不会在同一拍重试，也避免固定节奏；
+# 下限仍是标称值的 0.8 倍，不会一抖就退回秒级空转。
+PORTAL_BACKOFF_JITTER = 0.2
+
+
+def portal_backoff_delay(count: int) -> float:
+    """第 count 次连续门户侧失败的退避秒数：指数增长 × ±20% 抖动，封顶 MAX。"""
+    nominal = min(
+        PORTAL_BACKOFF_BASE_SECONDS * (2 ** (max(1, int(count)) - 1)),
+        PORTAL_BACKOFF_MAX_SECONDS,
+    )
+    spread = PORTAL_BACKOFF_JITTER * (2.0 * random.random() - 1.0)
+    return max(1.0, min(nominal * (1.0 + spread), PORTAL_BACKOFF_MAX_SECONDS))
 
 
 @dataclass
@@ -2330,10 +2344,7 @@ class Monitor:
             with self._cooldown_lock:
                 prev_count = (self._portal_backoff.get(account.id) or (0, 0.0))[0]
                 count = prev_count + 1
-                delay = min(
-                    PORTAL_BACKOFF_BASE_SECONDS * (2 ** (count - 1)),
-                    PORTAL_BACKOFF_MAX_SECONDS,
-                )
+                delay = portal_backoff_delay(count)
                 self._portal_backoff[account.id] = (count, time.monotonic() + delay)
             backoff_note = f"，进入 {int(delay)} 秒退避（连续第 {count} 次）"
         self.store.set_state(account.id, state)

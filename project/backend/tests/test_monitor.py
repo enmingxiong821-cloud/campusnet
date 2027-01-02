@@ -2281,3 +2281,38 @@ def test_portal_backoff_grows_and_clears_on_online(store, account, offline_probe
     res = mon.check_account(acc)
     assert res.online is True
     assert acc_id not in mon._portal_backoff
+
+
+def test_portal_backoff_delay_has_jitter_and_caps(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(monitor_mod.random, "random", lambda: 0.0)
+    assert monitor_mod.portal_backoff_delay(1) == pytest.approx(12.0)   # 15 × 0.8
+    assert monitor_mod.portal_backoff_delay(2) == pytest.approx(24.0)   # 30 × 0.8
+    assert monitor_mod.portal_backoff_delay(99) == pytest.approx(240.0)  # 300 × 0.8
+
+    monkeypatch.setattr(monitor_mod.random, "random", lambda: 1.0)
+    assert monitor_mod.portal_backoff_delay(1) == pytest.approx(18.0)   # 15 × 1.2
+    assert monitor_mod.portal_backoff_delay(2) == pytest.approx(36.0)
+    # 已到封顶：+20% 也不超过 MAX
+    assert monitor_mod.portal_backoff_delay(99) == pytest.approx(monitor_mod.PORTAL_BACKOFF_MAX_SECONDS)
+
+    monkeypatch.setattr(monitor_mod.random, "random", lambda: 0.5)
+    assert monitor_mod.portal_backoff_delay(1) == pytest.approx(15.0)   # 中位 = 标称
+    assert monitor_mod.portal_backoff_delay(0) == pytest.approx(15.0)   # 非法计数按第 1 次
+
+
+def test_portal_backoff_applies_jittered_delay(store, account, offline_probe, monkeypatch) -> None:  # noqa: ANN001
+    acc_id = store.add_account(account)
+    offline_probe["online"] = False
+
+    def fake_login(*a, **k):
+        return LoginResult("failed", "E2901: (Third party 1)ldap_first_entry error")
+
+    monkeypatch.setattr(monitor_mod.portal, "login", fake_login)
+    monkeypatch.setattr(time, "sleep", lambda *_a: None)
+    monkeypatch.setattr(monitor_mod.random, "random", lambda: 1.0)
+    mon = Monitor(store, interval=10, warmup_seconds=0, warmup_interval=1, retry_interval=1)
+    mon.check_account(store.get_account(acc_id))
+    count, until = mon._portal_backoff[acc_id]
+    assert count == 1
+    # 标称 15 秒，random=1.0 → 上限 15×1.2=18 秒
+    assert 17.0 <= until - time.monotonic() <= 18.2

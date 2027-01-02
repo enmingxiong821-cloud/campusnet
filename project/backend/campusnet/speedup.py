@@ -2312,6 +2312,7 @@ def bufferbloat(
     seconds: float = BLOAT_SECONDS,
     multi: bool = False,
     gateway: str = "",
+    upload: bool = False,
 ) -> dict[str, Any]:
     """测 bufferbloat：空载 ping 默认网关 → 边下载边 ping → 算延迟增量。
 
@@ -2319,6 +2320,11 @@ def bufferbloat(
     的根源）。返回 {ok, idle_ms, loaded_ms, bloat_ms, grade, speed_mbps, ...}；
     没有默认网关、网关不回 ICMP 或下载源不可用（造不出负载）时 ok=False，
     不会把负载不足误判成 A 级。
+
+    upload=True 时再跑一轮上行负载（speedtest_upload 灌 __up）并同样采样网关
+    延迟；两个方向取延迟增量更差的一边评级（上行带宽窄，常比下行更堵）。此时
+    loaded_ms/bloat_ms/grade 是较差方向的取值，另给 download_*/upload_* 明细；
+    上传负载造不出来时 upload_ok=False、评级仍按下行。
     """
     from . import quality as quality_mod
 
@@ -2414,7 +2420,7 @@ def bufferbloat(
         }
     loaded_ms = float(loaded["avg_ms"])
     bloat = round(max(0.0, loaded_ms - idle_ms), 2)
-    return {
+    result: dict[str, Any] = {
         "ok": True,
         "gateway": gw,
         "idle_ms": round(idle_ms, 2),
@@ -2425,6 +2431,79 @@ def bufferbloat(
         "seconds": seconds,
         "speed_mbps": speed.get("mbps", 0.0),
         "speed_ok": True,
+    }
+    if upload:
+        up = _bloat_upload_phase(gw, idle_ms, streams, seconds)
+        result["upload_ok"] = bool(up.get("ok"))
+        if up.get("ok"):
+            result["download_loaded_ms"] = result["loaded_ms"]
+            result["download_bloat_ms"] = bloat
+            result["upload_loaded_ms"] = up["loaded_ms"]
+            result["upload_bloat_ms"] = up["bloat_ms"]
+            result["upload_mbps"] = up["mbps"]
+            if up["bloat_ms"] > bloat:
+                result["loaded_ms"] = up["loaded_ms"]
+                result["bloat_ms"] = up["bloat_ms"]
+                result["grade"] = bloat_grade(up["bloat_ms"])
+                result["worst_direction"] = "upload"
+            else:
+                result["worst_direction"] = "download"
+        else:
+            result["upload_error"] = str(up.get("error") or "上传负载失败")
+            if up.get("skipped"):
+                result["upload_skipped"] = up["skipped"]
+    return result
+
+
+def _bloat_upload_phase(gw: str, idle_ms: float, streams: int, seconds: float) -> dict[str, Any]:
+    """bufferbloat 的上行负载阶段：后台跑 speedtest_upload，主线程同时 ping 网关。
+
+    结构与下载阶段对称（worker 在测速互斥里跑，ping 在主线程）。speedtest_upload
+    没有外部 stop 参数：join 超时后它自己的计时到点会收尾（daemon 线程），这里只
+    报失败，不把半截数据当结果。
+    """
+    from . import quality as quality_mod
+
+    holder: dict[str, Any] = {}
+
+    def _upload() -> None:
+        try:
+            with _speed_guard() as acquired:
+                if not acquired:
+                    holder["busy"] = True
+                    return
+                try:
+                    holder["speed"] = speedtest_upload(streams=streams, seconds=seconds)
+                except Exception as exc:  # noqa: BLE001 - 后台线程异常转成失败结果
+                    holder["error"] = f"{type(exc).__name__}: {exc}"
+        finally:
+            holder["done"] = True
+
+    worker = threading.Thread(target=_upload, daemon=True)
+    worker.start()
+    time.sleep(min(1.0, max(0.2, seconds / 3)))
+    loaded = quality_mod.ping_stats(
+        gw, count=max(2, min(10, int(seconds) - 1)), timeout_ms=1000
+    )
+    join_timeout = (
+        float(seconds) + DEFAULT_SPEEDTEST_TIMEOUT * len(UPLOAD_SPEEDTEST_CANDIDATES) + BLOAT_JOIN_GRACE
+    )
+    worker.join(timeout=join_timeout)
+    if worker.is_alive():
+        return {"ok": False, "error": "上传超时，已停止后台测速"}
+    if holder.get("busy"):
+        return {"ok": False, "skipped": "busy", "error": "另一个测速正在进行，请稍后重试"}
+    speed = holder.get("speed") or {}
+    if not speed.get("ok"):
+        return {"ok": False, "error": "上传源不可用，未能制造负载"}
+    if not loaded or loaded.get("avg_ms") is None:
+        return {"ok": False, "error": "满载期间网关不响应 ICMP"}
+    loaded_ms = float(loaded["avg_ms"])
+    return {
+        "ok": True,
+        "loaded_ms": round(loaded_ms, 2),
+        "bloat_ms": round(max(0.0, loaded_ms - idle_ms), 2),
+        "mbps": speed.get("mbps", 0.0),
     }
 
 

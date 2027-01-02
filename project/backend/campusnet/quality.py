@@ -10,6 +10,7 @@ Monitor 后台按 `quality_interval` 采样（默认 60 秒），也可以 `camp
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import platform
 import re
@@ -46,6 +47,49 @@ _PING_TIME_RE = re.compile(r"(?:time|时间)\s*[=<]\s*(\d+(?:\.\d+)?)\s*ms", re.
 _GATEWAY_RE = re.compile(
     r"(?:默认网关|Default Gateway)[^:\n]*:\s*(\d{1,3}(?:\.\d{1,3}){3})", re.I
 )
+# Clash/Mihomo 等代理 TUN 的 fake-IP 段：它的「网关」是本机 TUN 端点，不是真网关。
+_TUN_GATEWAY_NET = ipaddress.IPv4Network("198.18.0.0/15")
+
+
+def _is_tun_gateway(gateway: str) -> bool:
+    try:
+        return ipaddress.IPv4Address(str(gateway or "").strip()) in _TUN_GATEWAY_NET
+    except ValueError:
+        return False
+
+
+def _windows_gateway(text: str) -> str:
+    """从 ipconfig 输出挑默认网关：跳过虚拟网卡（TUN 等）与 198.18.0.0/15 的网关。
+
+    ipconfig 按适配器分块（块头是「…适配器 名称:」行）。Clash/Mihomo 的 TUN 也是一块
+    虚拟网卡，metric 最低常排在最前——旧实现只取全文第一个网关匹配，于是把默认网关
+    认成 198.18.0.2：ping 网关测的其实是本机 TUN 端点（永远 0.5ms），bufferbloat
+    与质量采样都被它带偏成「A 级 / 0 丢包」。这里取第一个非虚拟网卡的网关；
+    全部落空时退回第一个匹配（保持旧行为，至少有个值）。
+    """
+    from . import access as access_mod
+
+    first_any = ""
+    adapter = ""
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if line.endswith(":") and ("适配器" in line or "adapter" in line.lower()):
+            adapter = line
+            continue
+        match = _GATEWAY_RE.search(line)
+        if not match:
+            continue
+        gateway = match.group(1)
+        if not first_any:
+            first_any = gateway
+        if _is_tun_gateway(gateway):
+            continue
+        if adapter and access_mod._is_virtual_name(adapter):
+            continue
+        return gateway
+    return first_any
 
 
 def _decode(raw: bytes) -> str:
@@ -225,8 +269,7 @@ def default_gateway() -> str:
                 creationflags=_no_window_flags(),
             )
             text = _decode(proc.stdout or b"")
-            m = _GATEWAY_RE.search(text)
-            return m.group(1) if m else ""
+            return _windows_gateway(text)
         if system == "darwin":
             proc = subprocess.run(
                 ["route", "-n", "get", "default"],

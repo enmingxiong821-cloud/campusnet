@@ -1267,6 +1267,86 @@ def test_bufferbloat_failure_paths(monkeypatch: pytest.MonkeyPatch) -> None:
     assert out["ok"] is False and "ICMP" in out["error"]
 
 
+def test_bufferbloat_upload_phase_takes_worse_direction(monkeypatch: pytest.MonkeyPatch) -> None:
+    from campusnet import quality as quality_mod
+
+    monkeypatch.setattr(sp.time, "sleep", lambda *_a: None)
+    # 三轮 ping：空载 2ms → 下载满载 20ms（+18，B）→ 上传满载 80ms（+78，D）
+    answers = iter([2.0, 20.0, 80.0])
+    pings: list[int] = []
+
+    def fake_ping(host, count=4, timeout_ms=1000):  # noqa: ANN001, ANN201
+        pings.append(count)
+        return {"avg_ms": next(answers)}
+
+    monkeypatch.setattr(quality_mod, "default_gateway", lambda: "10.0.0.1")
+    monkeypatch.setattr(quality_mod, "ping_stats", fake_ping)
+    monkeypatch.setattr(sp, "speedtest_auto", lambda urls=None, streams=4, seconds=6.0: {"ok": True, "mbps": 100.0})
+    monkeypatch.setattr(sp, "speedtest_upload", lambda streams=4, seconds=6.0: {"ok": True, "mbps": 20.0})
+
+    out = sp.bufferbloat(seconds=1.0, upload=True)
+    assert out["ok"] is True and out["upload_ok"] is True
+    assert out["download_bloat_ms"] == 18.0 and out["download_loaded_ms"] == 20.0
+    assert out["upload_bloat_ms"] == 78.0 and out["upload_loaded_ms"] == 80.0
+    # 评级取更差的一边：loaded_ms/bloat_ms/grade 都是上行的值
+    assert out["bloat_ms"] == 78.0 and out["loaded_ms"] == 80.0
+    assert out["grade"] == "D" and out["worst_direction"] == "upload"
+    assert out["upload_mbps"] == 20.0 and out["speed_mbps"] == 100.0
+    assert len(pings) == 3
+
+
+def test_bufferbloat_upload_phase_keeps_download_grade_when_better(monkeypatch: pytest.MonkeyPatch) -> None:
+    from campusnet import quality as quality_mod
+
+    monkeypatch.setattr(sp.time, "sleep", lambda *_a: None)
+    answers = iter([2.0, 50.0, 6.0])  # 下载 +48（C）比上传 +4（A）差
+    monkeypatch.setattr(quality_mod, "default_gateway", lambda: "10.0.0.1")
+    monkeypatch.setattr(quality_mod, "ping_stats", lambda host, count=4, timeout_ms=1000: {"avg_ms": next(answers)})
+    monkeypatch.setattr(sp, "speedtest_auto", lambda urls=None, streams=4, seconds=6.0: {"ok": True, "mbps": 100.0})
+    monkeypatch.setattr(sp, "speedtest_upload", lambda streams=4, seconds=6.0: {"ok": True, "mbps": 10.0})
+
+    out = sp.bufferbloat(seconds=1.0, upload=True)
+    assert out["ok"] is True and out["upload_ok"] is True
+    assert out["bloat_ms"] == 48.0 and out["grade"] == "C"
+    assert out["worst_direction"] == "download"
+    assert out["upload_bloat_ms"] == 4.0 and out["download_bloat_ms"] == 48.0
+
+
+def test_bufferbloat_upload_failure_keeps_download_grade(monkeypatch: pytest.MonkeyPatch) -> None:
+    from campusnet import quality as quality_mod
+
+    monkeypatch.setattr(sp.time, "sleep", lambda *_a: None)
+    answers = iter([2.0, 42.0, 3.0])  # 第三轮 ping 在上传阶段照样采样，但上传失败时不计入
+    monkeypatch.setattr(quality_mod, "default_gateway", lambda: "10.0.0.1")
+    monkeypatch.setattr(quality_mod, "ping_stats", lambda host, count=4, timeout_ms=1000: {"avg_ms": next(answers)})
+    monkeypatch.setattr(sp, "speedtest_auto", lambda urls=None, streams=4, seconds=6.0: {"ok": True, "mbps": 100.0})
+    monkeypatch.setattr(
+        sp, "speedtest_upload", lambda streams=4, seconds=6.0: {"ok": False, "mbps": 0.0, "errors": ["refused"]}
+    )
+
+    out = sp.bufferbloat(seconds=1.0, upload=True)
+    assert out["ok"] is True and out["upload_ok"] is False
+    assert "上传" in out["upload_error"]
+    assert out["bloat_ms"] == 40.0 and out["grade"] == "C"
+    assert "upload_bloat_ms" not in out and "worst_direction" not in out
+
+
+def test_bufferbloat_default_does_not_call_upload(monkeypatch: pytest.MonkeyPatch) -> None:
+    from campusnet import quality as quality_mod
+
+    monkeypatch.setattr(sp.time, "sleep", lambda *_a: None)
+    monkeypatch.setattr(quality_mod, "default_gateway", lambda: "10.0.0.1")
+    monkeypatch.setattr(quality_mod, "ping_stats", lambda host, count=4, timeout_ms=1000: {"avg_ms": 2.0})
+    monkeypatch.setattr(sp, "speedtest_auto", lambda urls=None, streams=4, seconds=6.0: {"ok": True, "mbps": 100.0})
+
+    def boom(*a, **k):  # noqa: ANN002, ANN003, ANN201
+        raise AssertionError("upload=False 不该跑上行负载")
+
+    monkeypatch.setattr(sp, "speedtest_upload", boom)
+    out = sp.bufferbloat(seconds=1.0)
+    assert out["ok"] is True and "upload_ok" not in out
+
+
 def test_speed_record_kinds_and_rejects_failed() -> None:
     assert sp.speed_record({"ok": False, "mbps": 1.0}) is None
     assert sp.speed_record({"ok": True}) is None

@@ -3009,13 +3009,17 @@ def routes_quality(
                 bind, urls=[url.strip()] if url.strip() else None, streams=streams, seconds=seconds
             )
         elif bufferbloat_flag:
-            # bufferbloat：空载 ping 网关 → 边下载边 ping → 延迟增量分级
-            result = speedup.bufferbloat(
-                urls=[url.strip()] if url.strip() else None,
-                streams=streams,
-                seconds=seconds,
-                multi=multi,
-            )
+            # bufferbloat：空载 ping 网关 → 边下载边 ping → 延迟增量分级；
+            # bloat_upload:true 时追加一轮上行负载，两方向取更差的一边评级
+            bloat_kwargs: dict[str, Any] = {
+                "urls": [url.strip()] if url.strip() else None,
+                "streams": streams,
+                "seconds": seconds,
+                "multi": multi,
+            }
+            if _bool_field(payload, "bloat_upload"):
+                bloat_kwargs["upload"] = True
+            result = speedup.bufferbloat(**bloat_kwargs)
         elif squeeze_flag:
             # 榨干模式：并发流 4→8→16 逐档加码，直到吞吐不再上涨
             result = speedup.speedtest_squeeze(

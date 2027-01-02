@@ -941,6 +941,47 @@ def test_speedtest_bufferbloat_flag_prints_grade(
     assert "bufferbloat" in out and "C 级" in out and "+40.0 ms" in out
 
 
+def test_speedtest_bufferbloat_upload_flag_passes_upload_and_prints_direction(
+    isolated_store: Account, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    from campusnet import speedup as speedup_mod
+
+    seen: dict = {}
+
+    def fake_bloat(urls=None, streams=4, seconds=6.0, multi=False, upload=False):  # noqa: ANN001, ANN201
+        seen.update(streams=streams, seconds=seconds, multi=multi, upload=upload)
+        return {
+            "ok": True, "idle_ms": 2.0, "loaded_ms": 80.0, "bloat_ms": 78.0, "grade": "D",
+            "speed_mbps": 90.0, "upload_ok": True, "upload_loaded_ms": 80.0,
+            "upload_bloat_ms": 78.0, "upload_mbps": 20.0, "worst_direction": "upload",
+        }
+
+    monkeypatch.setattr(speedup_mod, "bufferbloat", fake_bloat)
+    rc = run(["speedtest", "--bufferbloat", "--bloat-upload", "--seconds", "2"], monkeypatch)
+    out = capsys.readouterr().out
+    assert rc == 0
+    assert seen == {"streams": 4, "seconds": 2.0, "multi": False, "upload": True}
+    assert "bufferbloat" in out and "D 级" in out
+    assert "上行" in out and "+78.0 ms" in out and "upload" in out
+
+
+def test_speedtest_bufferbloat_upload_failure_prints_note(
+    isolated_store: Account, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
+) -> None:
+    from campusnet import speedup as speedup_mod
+
+    def fake_bloat(urls=None, streams=4, seconds=6.0, multi=False, upload=False):  # noqa: ANN001, ANN201
+        return {
+            "ok": True, "idle_ms": 2.0, "loaded_ms": 42.0, "bloat_ms": 40.0, "grade": "C",
+            "speed_mbps": 88.0, "upload_ok": False, "upload_error": "上传源不可用，未能制造负载",
+        }
+
+    monkeypatch.setattr(speedup_mod, "bufferbloat", fake_bloat)
+    rc = run(["speedtest", "--bufferbloat", "--bloat-upload", "--seconds", "2"], monkeypatch)
+    out = capsys.readouterr().out
+    assert rc == 0 and "上行未测出" in out and "上传源不可用" in out
+
+
 def test_speedtest_saves_history_and_lists_it(
     isolated_store: Account, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture
 ) -> None:
